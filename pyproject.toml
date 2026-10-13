@@ -1,0 +1,104 @@
+[project]
+name = "valkyrie"
+version = "0.1.0"
+description = "Valkyrie - An agentic harness that interfaces with benchmarks hosted by Vals AI"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+
+dependencies = [
+  "click>=8.1.0",
+  "httpx>=0.28.1",
+  "python-dotenv",
+  "valkyrie-sdk>=0.11.0,<1",
+  "tracker",
+  "pyyaml>=6.0.3",
+]
+
+[project.scripts]
+valkyrie = "valkyrie.cli.entry:main"
+valk = "valkyrie.cli.entry:main"
+
+[dependency-groups]
+dev = [
+  "check-wheel-contents>=0.6,<1",
+  "pytest",
+  "pytest-asyncio",
+  "ruff",
+  "basedpyright",
+  "packaging>=24,<26",
+  "pyinstaller",
+  "pytest-cov>=7.1.0",
+  "docstr-coverage>=2.3.2",
+  "twine>=6.2,<7",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.basedpyright]
+venvPath="."
+venv=".venv"
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+extraPaths = ["services/tracker/src"]
+
+reportExplicitAny = false
+reportAny = false
+reportMissingTypeStubs = false
+reportUnknownMemberType = false
+reportUnknownVariableType = false
+reportGeneralTypeIssues = false
+reportTypedDictNotRequiredAccess = false
+enableTypeIgnoreComments = true
+
+include = [
+  "src",
+  "packages/valkyrie-sdk/src",
+  "services/executor_artifact",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/valkyrie"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = [".", "services/tracker/src"]
+
+# Async test configuration
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+filterwarnings = [
+    "ignore::DeprecationWarning"
+]
+
+[tool.coverage.run]
+source = ["src/valkyrie"]
+branch = true
+omit = ["*/tests/*", "*/__pycache__/*"]
+
+[tool.coverage.report]
+fail_under = 1
+show_missing = true
+
+[tool.uv]
+prerelease = "allow"
+
+[tool.uv.workspace]
+members = ["packages/valkyrie-sdk"]
+
+[tool.uv.sources]
+tracker = { path = "services/tracker", editable = true }
+valkyrie-sdk = { workspace = true }

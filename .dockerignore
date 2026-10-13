@@ -1,0 +1,9 @@
+*
+!.dockerignore
+!services/
+services/*
+!services/tracker/
+services/tracker/*
+!services/tracker/src/
+services/tracker/src/*
+!services/tracker/src/executor_protocol.py

@@ -1,0 +1,813 @@
+"""Unit tests for benchmark-service failure handling.
+
+Run: uv run pytest tests/unit/utils/test_benchmark_service_failures.py
+"""
+
+import asyncio
+import json
+from pathlib import Path
+import socket
+import time
+from typing import Any, Never
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+import sentry_sdk
+from pythonjsonlogger.json import JsonFormatter
+from fastapi.testclient import TestClient
+from benchmark_service import ExecResult
+from benchmark_service.client import (
+    BenchmarkServiceClient,
+    BenchmarkServiceError,
+    BenchmarkServiceStreamClosedError,
+)
+from benchmark_service.schemas import RetrieveTaskResponse
+from sqlmodel import Session, desc, select
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosedError, InvalidStatus
+from websockets.frames import Close
+from websockets.http11 import Response
+
+import tracker.sandbox as sandbox_module
+import tracker.utils.run_orchestration as run_orchestration_module
+from tracker.aws.cloudwatch_logs import CloudWatchBenchmarkLogSink
+import tracker.utils.task_execution as utils_module
+from main import app
+from tests.unit.utils.task_execution_support import (
+    TEST_ORG,
+    bind_task_to_dispatch,
+    create_task_environment,
+    install_sqlite_evaluation_lock,
+    run_process_task,
+)
+from tracker.runtime.services import RuntimeServices
+from tracker.database.models import (
+    AgentContractRequest,
+    AgentCausedExitReason,
+    BenchmarkStatus,
+    ErrorResult,
+    EvaluationResult,
+    FailureCategory,
+    Task,
+    TaskBreakdown,
+    TaskStatus,
+)
+from tracker.logging.config import DevFormatter
+from tracker.types import ManagedExecutionContext, RunExecutionRequest
+from tracker.utils import (
+    fetch_benchmark_row,
+    process_benchmark,
+)
+
+
+def _context(request: Any, benchmark_id: Any, task_ids: list[str]) -> dict[str, Any]:
+    return ManagedExecutionContext(
+        version=3,
+        benchmark_id=benchmark_id,
+        verified_task_ids=task_ids,
+        start_benchmark_request=RunExecutionRequest.model_validate(request.model_dump(mode="python")),
+    ).model_dump(mode="json")
+
+
+class TestBenchmarkServiceFailures:
+    """Benchmark service disconnect, validation, and task error handling."""
+
+    def _latest_task_error_result(self, database_session: Session, task_row: Task) -> ErrorResult:
+        return database_session.exec(
+            select(ErrorResult)
+            .where(ErrorResult.task == task_row.id)
+            .where(ErrorResult.org_id == task_row.org_id)
+            .order_by(desc(ErrorResult.created_at))
+        ).one()
+
+    def _latest_task_error(self, database_session: Session, task_row: Task) -> str:
+        return self._latest_task_error_result(database_session, task_row).error_message
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_connection_closed_after_messages_produces_elapsed_error(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+
+        async def _mock_evaluate_instance(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + 10)
+            raise ConnectionClosedError(None, None)
+
+        real_monotonic = time.monotonic
+        monkeypatch.setattr(BenchmarkServiceClient, "evaluate_instance", _mock_evaluate_instance)
+
+        events: list[Any] = []
+        with sentry_sdk.init(
+            dsn="https://public@example.com/1",
+            transport=events.append,
+            default_integrations=False,
+        ):
+            utils_module.logger.addHandler(caplog.handler)
+            try:
+                result = await run_process_task(
+                    start_benchmark_request, task_row, benchmark_id, runtime_services, authority
+                )
+            finally:
+                utils_module.logger.removeHandler(caplog.handler)
+
+        assert result == {"task_0": None}
+
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.ERROR
+        error_result = self._latest_task_error_result(database_session, task_row)
+        assert "Benchmark service WebSocket disconnected: no close frame received or sent" in error_result.error_message
+        assert "last application message received" in error_result.error_message
+        assert "10s ago" in error_result.error_message
+        assert error_result.producer == "benchmark_service"
+        assert error_result.operation == "websocket"
+        assert error_result.error_type == "ConnectionClosedError"
+        assert error_result.cause_code == "websocket_connection_closed"
+        assert error_result.category == FailureCategory.BENCHMARK_SERVICE
+        assert error_result.retry_scheduled is False
+        assert error_result.failed_attempt_number is None
+
+        api_response = TestClient(app).get(f"/benchmarks/{benchmark_id}/tasks/{task_row.task_id}")
+        assert api_response.status_code == 200
+        assert api_response.json()["failure_category"] == "benchmark_service"
+        assert api_response.json()["error_message"] == error_result.error_message
+        client = TestClient(app)
+        task_list = client.get(f"/benchmarks/{benchmark_id}/tasks")
+        assert task_list.status_code == 200
+        assert task_list.json()["tasks"][0]["failure_category"] == error_result.category.value
+        results = client.get("/retrieve-results", params={"benchmark_id": str(benchmark_id)})
+        assert results.status_code == 200
+        assert results.json()["task_errors"] == {task_row.task_id: error_result.error_message}
+        assert results.json()["task_failure_categories"] == {task_row.task_id: error_result.category.value}
+        event = next(event for event in events if "exception" in event)
+        assert event["tags"]["failure_category"] == error_result.category.value
+        record = next(record for record in caplog.records if record.getMessage() == "Task execution failed")
+        formatted = DevFormatter("%(message)s").format(record)
+        assert f"failure_category={error_result.category.value}" in formatted
+        structured = json.loads(JsonFormatter().format(record))
+        assert structured["failure_category"] == error_result.category.value
+        # Export real test output for downstream SDK/CLI/Dashboard contract checks.
+        (tmp_path / "classification-proof.json").write_text(
+            json.dumps(
+                {
+                    "task": api_response.json(),
+                    "tasks": task_list.json(),
+                    "results": results.json(),
+                    "stored_error": error_result.model_dump(mode="json"),
+                    "sentry_category": event["tags"]["failure_category"],
+                    "log": structured,
+                },
+                indent=2,
+            )
+        )
+
+    @pytest.mark.parametrize(
+        ("code", "reason"),
+        [
+            (1008, "Unauthorized"),
+            (1011, "keepalive ping timeout"),
+        ],
+    )
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_connection_closed_preserves_remote_close_details(
+        self,
+        code: int,
+        reason: str,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+
+        async def _mock_evaluate_instance(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise ConnectionClosedError(Close(code, reason), Close(code, reason), True)
+
+        monkeypatch.setattr(BenchmarkServiceClient, "evaluate_instance", _mock_evaluate_instance)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": None}
+
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.ERROR
+        error_message = self._latest_task_error(database_session, task_row)
+        assert f"received {code}" in error_message
+        assert reason in error_message
+        assert "last application message received" in error_message
+
+    @pytest.mark.parametrize("stream_failure", ["wrapped", "raw"])
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_stream_close_with_saved_state_resumes_evaluation(
+        self,
+        stream_failure: str,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+        saved_state = {"artifact_prefix": "s3://bucket/run", "job_id": "job-1"}
+        resume_calls = 0
+
+        async def _mock_evaluate_instance(*_args: Any, on_eval_resume_state: Any, **_kwargs: Any) -> dict[str, Any]:
+            on_eval_resume_state(saved_state)
+            if stream_failure == "raw":
+                raise ConnectionClosedError(None, None)
+            raise BenchmarkServiceStreamClosedError(close_code=1011, close_reason="keepalive timeout", idle_s=30.0)
+
+        async def _mock_resume_evaluation(
+            *_args: Any, eval_resume_state: dict[str, Any], **_kwargs: Any
+        ) -> dict[str, Any]:
+            nonlocal resume_calls
+            resume_calls += 1
+            assert eval_resume_state == saved_state
+            return {"status": "success", "score": 1.0}
+
+        monkeypatch.setattr(BenchmarkServiceClient, "evaluate_instance", _mock_evaluate_instance)
+        monkeypatch.setattr(BenchmarkServiceClient, "resume_evaluation", _mock_resume_evaluation, raising=False)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": {"status": "success", "score": 1.0}}
+        assert resume_calls == 1
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.FINISHED
+        evaluation = database_session.exec(select(EvaluationResult).where(EvaluationResult.task == task_row.id)).one()
+        assert evaluation.instance_id == "mock-sandbox-id"
+        assert not database_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).first()
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_stream_recovery_preserves_sandbox_metadata(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+        saved_state = {"artifact_prefix": "s3://bucket/run", "job_id": "job-1"}
+
+        async def _mock_run_agent(*_args: Any, **_kwargs: Any) -> tuple[AgentCausedExitReason, float]:
+            return AgentCausedExitReason.TIMEOUT, 12.5
+
+        async def _mock_evaluate_instance(*_args: Any, on_eval_resume_state: Any, **_kwargs: Any) -> dict[str, Any]:
+            on_eval_resume_state(saved_state)
+            raise BenchmarkServiceStreamClosedError(close_code=1011, close_reason="keepalive timeout", idle_s=30.0)
+
+        async def _mock_resume_evaluation(
+            *_args: Any, eval_resume_state: dict[str, Any], **_kwargs: Any
+        ) -> dict[str, Any]:
+            assert eval_resume_state == saved_state
+            return {"status": "success", "score": 1.0}
+
+        monkeypatch.setattr(utils_module, "run_agent", _mock_run_agent)
+        monkeypatch.setattr(BenchmarkServiceClient, "evaluate_instance", _mock_evaluate_instance)
+        monkeypatch.setattr(BenchmarkServiceClient, "resume_evaluation", _mock_resume_evaluation, raising=False)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": {"status": "success", "score": 1.0}}
+        evaluation = database_session.exec(select(EvaluationResult).where(EvaluationResult.task == task_row.id)).one()
+        assert evaluation.instance_id == "mock-sandbox-id"
+        assert evaluation.agent_caused_exit_reason == AgentCausedExitReason.TIMEOUT
+        database_session.refresh(task_row)
+        breakdown = database_session.get(TaskBreakdown, task_row.task_breakdown)
+        assert breakdown is not None
+        assert breakdown.evaluation_run_duration is not None
+        assert breakdown.evaluation_run_duration > 0
+        assert breakdown.sandbox_run_duration is not None
+        assert breakdown.sandbox_run_duration > 0
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_durable_resume_without_breakdown_can_recover(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+        saved_state = {"artifact_prefix": "s3://bucket/run", "job_id": "job-1"}
+        task_row.status = TaskStatus.EVALUATING
+        task_row.eval_resume_state = saved_state
+        database_session.commit()
+        bind_task_to_dispatch(database_session, task_row, authority)
+        install_sqlite_evaluation_lock(database_session, monkeypatch)
+        resume_calls = 0
+
+        async def _mock_resume_evaluation(
+            *_args: Any, eval_resume_state: dict[str, Any], **_kwargs: Any
+        ) -> dict[str, Any]:
+            nonlocal resume_calls
+            resume_calls += 1
+            assert eval_resume_state == saved_state
+            if resume_calls == 1:
+                raise BenchmarkServiceStreamClosedError(close_code=1011, close_reason="keepalive timeout", idle_s=30.0)
+            return {"status": "success", "score": 1.0}
+
+        monkeypatch.setattr(BenchmarkServiceClient, "resume_evaluation", _mock_resume_evaluation, raising=False)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": {"status": "success", "score": 1.0}}
+        assert resume_calls == 2
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.FINISHED
+        assert task_row.task_breakdown is None
+        assert database_session.exec(select(EvaluationResult).where(EvaluationResult.task == task_row.id)).one()
+        assert not database_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).first()
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_stream_close_without_saved_state_produces_stream_error(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+
+        async def _mock_evaluate_instance(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise BenchmarkServiceStreamClosedError(close_code=1011, close_reason="keepalive timeout", idle_s=30.0)
+
+        monkeypatch.setattr(BenchmarkServiceClient, "evaluate_instance", _mock_evaluate_instance)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": None}
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.ERROR
+        error_message = self._latest_task_error(database_session, task_row)
+        assert "Benchmark service WebSocket stream failed" in error_message
+        assert "keepalive timeout" in error_message
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_stream_resume_failure_produces_terminal_error(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+        saved_state = {"artifact_prefix": "s3://bucket/run", "job_id": "job-1"}
+
+        async def _mock_evaluate_instance(*_args: Any, on_eval_resume_state: Any, **_kwargs: Any) -> dict[str, Any]:
+            on_eval_resume_state(saved_state)
+            raise BenchmarkServiceStreamClosedError(close_code=1011, close_reason="keepalive timeout", idle_s=30.0)
+
+        async def _mock_resume_evaluation(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise BenchmarkServiceError("resume endpoint unavailable")
+
+        monkeypatch.setattr(BenchmarkServiceClient, "evaluate_instance", _mock_evaluate_instance)
+        monkeypatch.setattr(BenchmarkServiceClient, "resume_evaluation", _mock_resume_evaluation, raising=False)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": None}
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.ERROR
+        error_message = self._latest_task_error(database_session, task_row)
+        assert "resuming evaluation from durable benchmark state" in error_message
+        assert "resume failed: resume endpoint unavailable" in error_message
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_stream_resume_stops_when_task_is_stopped_during_retry(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+        saved_state = {"artifact_prefix": "s3://bucket/run", "job_id": "job-1"}
+
+        async def _mock_evaluate_instance(*_args: Any, on_eval_resume_state: Any, **_kwargs: Any) -> dict[str, Any]:
+            on_eval_resume_state(saved_state)
+            raise BenchmarkServiceStreamClosedError(close_code=1011, close_reason="keepalive timeout", idle_s=30.0)
+
+        async def _mock_resume_evaluation(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            with Session(bind=database_session.bind) as session:
+                stopped_task = session.get(Task, task_row.id)
+                assert stopped_task is not None
+                stopped_task.status = TaskStatus.STOPPED
+                session.commit()
+            raise BenchmarkServiceError("resume endpoint unavailable")
+
+        monkeypatch.setattr(BenchmarkServiceClient, "evaluate_instance", _mock_evaluate_instance)
+        monkeypatch.setattr(BenchmarkServiceClient, "resume_evaluation", _mock_resume_evaluation, raising=False)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": None}
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.STOPPED
+        assert not database_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).first()
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_stream_recovery_is_abandoned_if_task_stops_during_error_handling(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+        saved_state = {"artifact_prefix": "s3://bucket/run", "job_id": "job-1"}
+        original_exception_message = utils_module._exception_message
+
+        async def _mock_evaluate_instance(*_args: Any, on_eval_resume_state: Any, **_kwargs: Any) -> dict[str, Any]:
+            on_eval_resume_state(saved_state)
+            raise BenchmarkServiceStreamClosedError(close_code=1011, close_reason="keepalive timeout", idle_s=30.0)
+
+        def _stop_task_before_recovery(error: BaseException) -> str:
+            with Session(bind=database_session.bind) as session:
+                stopped_task = session.get(Task, task_row.id)
+                assert stopped_task is not None
+                stopped_task.status = TaskStatus.STOPPED
+                session.commit()
+            return original_exception_message(error)
+
+        monkeypatch.setattr(BenchmarkServiceClient, "evaluate_instance", _mock_evaluate_instance)
+        monkeypatch.setattr(utils_module, "_exception_message", _stop_task_before_recovery)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": None}
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.STOPPED
+        assert not database_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).first()
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_stream_recovery_does_not_finish_a_stale_task(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+        commit_calls = 0
+        saved_state = {"artifact_prefix": "s3://bucket/run", "job_id": "job-1"}
+        original_commit_task_status_transition = utils_module.commit_task_status_transition
+
+        async def _mock_evaluate_instance(*_args: Any, on_eval_resume_state: Any, **_kwargs: Any) -> dict[str, Any]:
+            on_eval_resume_state(saved_state)
+            raise BenchmarkServiceStreamClosedError(close_code=1011, close_reason="keepalive timeout", idle_s=30.0)
+
+        async def _mock_resume_evaluation(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {"status": "success", "score": 1.0}
+
+        def _reject_finish(*args: Any, **kwargs: Any) -> bool:
+            nonlocal commit_calls
+            commit_calls += 1
+            if commit_calls == 4:
+                return False
+            return original_commit_task_status_transition(*args, **kwargs)
+
+        monkeypatch.setattr(BenchmarkServiceClient, "evaluate_instance", _mock_evaluate_instance)
+        monkeypatch.setattr(BenchmarkServiceClient, "resume_evaluation", _mock_resume_evaluation, raising=False)
+        monkeypatch.setattr(utils_module, "commit_task_status_transition", _reject_finish)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": None}
+        assert commit_calls == 4
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.EVALUATING
+
+    @pytest.mark.parametrize("failure", ["dns", "raw", "stream"])
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_preconnection_failure_ignores_stopped_task(
+        self,
+        failure: str,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+
+        async def _mock_retrieve_task(*_args: Any, **_kwargs: Any) -> Never:
+            with Session(bind=database_session.bind) as session:
+                stopped_task = session.get(Task, task_row.id)
+                assert stopped_task is not None
+                stopped_task.status = TaskStatus.STOPPED
+                session.commit()
+            if failure == "dns":
+                raise socket.gaierror(-2, "Name or service not known")
+            if failure == "raw":
+                raise ConnectionClosedError(None, None)
+            raise BenchmarkServiceStreamClosedError(close_code=1011, close_reason="keepalive timeout", idle_s=30.0)
+
+        monkeypatch.setattr(BenchmarkServiceClient, "retrieve_task", _mock_retrieve_task)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": None}
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.STOPPED
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_dns_failure_is_reported_as_preconnection_error(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+
+        async def _mock_evaluate_instance(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise socket.gaierror(-2, "Name or service not known")
+
+        monkeypatch.setattr(BenchmarkServiceClient, "evaluate_instance", _mock_evaluate_instance)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": None}
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.ERROR
+        error_message = self._latest_task_error(database_session, task_row)
+        assert "WebSocket connection failed during DNS resolution" in error_message
+        assert "Name or service not known" in error_message
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_retrieve_task_dns_failure_is_not_reported_as_websocket_error(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+
+        async def _mock_retrieve_task(*_args: Any, **_kwargs: Any) -> Never:
+            raise socket.gaierror(-2, "unrelated DNS failure")
+
+        monkeypatch.setattr(BenchmarkServiceClient, "retrieve_task", _mock_retrieve_task)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": None}
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.ERROR
+        error_result = self._latest_task_error_result(database_session, task_row)
+        assert "unrelated DNS failure" in error_result.error_message
+        assert "WebSocket" not in error_result.error_message
+        assert error_result.producer == "tracker"
+        assert error_result.operation == "process_task"
+        assert error_result.category == FailureCategory.UNKNOWN
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_validation_error_produces_human_readable_message(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        """VALKYRIE-5D: ValidationError from retrieve_task is caught with field names."""
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+
+        async def _mock_retrieve_task_invalid(*_args: Any, **_kwargs: Any) -> RetrieveTaskResponse:
+            return RetrieveTaskResponse.model_validate(
+                {"source": {"type": "image"}, "resources": {"vcpu_gb": 4, "memory": 4, "disk": 10}}
+            )
+
+        monkeypatch.setattr(BenchmarkServiceClient, "retrieve_task", _mock_retrieve_task_invalid)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": None}
+
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.ERROR
+        error_message = self._latest_task_error(database_session, task_row)
+        assert "Missing or invalid fields" in error_message
+        assert "source.image.image" in error_message
+        assert "resources.vcpu" in error_message
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_invalid_status_produces_human_readable_message(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        """VALKYRIE-5A: InvalidStatus from WebSocket rejection is caught with HTTP status."""
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+
+        async def _mock_setup_task(*_args: Any, **_kwargs: Any) -> Never:
+            raise InvalidStatus(Response(404, "Not Found", Headers()))
+
+        monkeypatch.setattr(BenchmarkServiceClient, "setup_task", _mock_setup_task)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": None}
+
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.ERROR
+        error_message = self._latest_task_error(database_session, task_row)
+        assert "rejected the WebSocket connection" in error_message
+        assert "404" in error_message
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_required_missing_output_artifact_persists_compatible_error(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        contract.output_artifacts = ["artifacts/missing.json"]
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+        expected_error = "Output artifact error: Required output artifact missing: /tmp/valkyrie/artifacts/missing.json"
+        expected_log = f"[ERROR] {expected_error}"
+        logged_messages: list[str] = []
+        expected_log_written = asyncio.Event()
+        event_loop = asyncio.get_running_loop()
+
+        async def _mock_install_agent_dependencies(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        async def _mock_stream_command_output(*_args: Any, **_kwargs: Any) -> tuple[None, float]:
+            return None, 0.0
+
+        async def _mock_exec(_sandbox: Any, command: str) -> ExecResult:
+            if command == "mkdir -p /testbed":
+                return ExecResult(exit_code=0, output="")
+            if command == "test -f /tmp/valkyrie/artifacts/missing.json":
+                return ExecResult(exit_code=1, output="")
+            raise AssertionError(f"unexpected command: {command}")
+
+        def _mock_write_benchmark_log_event(_self: Any, _stream_key: str, message: str) -> None:
+            logged_messages.append(message)
+            if expected_log in message:
+                event_loop.call_soon_threadsafe(expected_log_written.set)
+
+        monkeypatch.setattr(utils_module, "run_agent", sandbox_module.run_agent)
+        monkeypatch.setattr(sandbox_module, "install_agent_dependencies", _mock_install_agent_dependencies)
+        monkeypatch.setattr(sandbox_module, "stream_command_output", _mock_stream_command_output)
+        monkeypatch.setattr(sandbox_module, "_exec", _mock_exec)
+        monkeypatch.setattr(CloudWatchBenchmarkLogSink, "write", _mock_write_benchmark_log_event)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+        # Log writes are dispatched to an executor and never awaited, so the flush carrying the
+        # error can land after run_process_task returns. Wait for that flush, not just the first.
+        await asyncio.wait_for(expected_log_written.wait(), timeout=10)
+
+        assert result == {"task_0": None}
+
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.ERROR
+        error_result = self._latest_task_error_result(database_session, task_row)
+        assert error_result.error_message == expected_error
+        assert error_result.producer == "output_artifact"
+        assert error_result.operation == "upload_output_artifacts"
+        assert error_result.error_type == "OutputArtifactError"
+        assert error_result.cause_code is None
+        assert error_result.category == FailureCategory.INFRASTRUCTURE
+        assert error_result.retry_scheduled is False
+        assert error_result.failed_attempt_number is None
+        assert any(expected_log in message for message in logged_messages)
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_benchmark_service_error_produces_human_readable_message(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        """VALKYRIE-59: BenchmarkServiceError from setup_task is caught and stored."""
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+
+        async def _mock_setup_task(*_args: Any, **_kwargs: Any) -> Never:
+            raise BenchmarkServiceError(
+                "ProgramBench task container failed to start: task_cleanroom: Pulling from programbench/test"
+            )
+
+        monkeypatch.setattr(BenchmarkServiceClient, "setup_task", _mock_setup_task)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": None}
+
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.ERROR
+        error_message = self._latest_task_error(database_session, task_row)
+        assert "ProgramBench task container failed to start" in error_message
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_empty_network_error_stores_visible_message(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        """Network exceptions with empty strings must still produce visible task errors.
+
+        Test cases:
+        - Empty-string httpx.ConnectTimeout stores its exception type in the DB.
+        - The task log path receives the same visible exception type.
+        """
+        start_benchmark_request, task_row, benchmark_id, authority = create_task_environment(contract, database_session)
+        logged_messages: list[str] = []
+
+        async def _mock_retrieve_task_timeout(*_args: Any, **_kwargs: Any) -> RetrieveTaskResponse:
+            raise httpx.ConnectTimeout("")
+
+        def _mock_write_benchmark_log_event(_self: Any, _stream_key: str, message: str) -> None:
+            logged_messages.append(message)
+
+        monkeypatch.setattr(BenchmarkServiceClient, "retrieve_task", _mock_retrieve_task_timeout)
+        monkeypatch.setattr(CloudWatchBenchmarkLogSink, "write", _mock_write_benchmark_log_event)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, authority)
+
+        assert result == {"task_0": None}
+
+        database_session.refresh(task_row)
+        assert task_row.status == TaskStatus.ERROR
+        assert self._latest_task_error(database_session, task_row) == "ConnectTimeout"
+        assert any("[ERROR] ConnectTimeout" in message for message in logged_messages)
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_process_benchmark_blocks_external_internal_custom_destination(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        start_benchmark_request, _task_row, benchmark_id, authority = create_task_environment(
+            contract, database_session
+        )
+        start_benchmark_request = start_benchmark_request.model_copy(
+            update={"custom_benchmark_service": "http://service.internal:8001"}
+        )
+        monkeypatch.setattr(run_orchestration_module, "AUTH_REQUIRED", True)
+        monkeypatch.setattr(
+            "tracker.runtime.services.RuntimeServices.get_sandbox_provider_config",
+            AsyncMock(side_effect=AssertionError("sandbox config resolved before destination validation")),
+        )
+
+        await process_benchmark(
+            execution_context_json=_context(start_benchmark_request, benchmark_id, ["task_0"]),
+            executor_dispatch_id=str(authority.dispatch_id),
+        )
+
+        with Session(bind=database_session.bind) as session:
+            benchmark_row = fetch_benchmark_row(benchmark_id, session, TEST_ORG)
+            assert benchmark_row.status == BenchmarkStatus.ERROR
+            assert benchmark_row.error_message is not None
+            assert "Custom benchmark destination is not allowed" in benchmark_row.error_message
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_benchmark_service_error_in_process_benchmark(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        executor_authority_kwargs: Any,
+    ) -> None:
+        """VALKYRIE-1Z: BenchmarkServiceError from final_score is caught at the benchmark level."""
+        start_benchmark_request, _task_row, benchmark_id, _authority = create_task_environment(
+            contract, database_session
+        )
+
+        html_error = (
+            "Final score failed with status code 404, response: <!DOCTYPE html><html><body>404 Not Found</body></html>"
+        )
+
+        async def _mock_final_score(*_args: Any, **_kwargs: Any) -> Never:
+            raise BenchmarkServiceError(html_error)
+
+        monkeypatch.setattr(BenchmarkServiceClient, "final_score", _mock_final_score)
+        capture_exception = Mock()
+        monkeypatch.setattr(run_orchestration_module.sentry_sdk, "capture_exception", capture_exception)
+        benchmark_row = fetch_benchmark_row(benchmark_id, database_session, TEST_ORG)
+        authority_kwargs = executor_authority_kwargs(benchmark_row)
+
+        await process_benchmark(
+            execution_context_json=_context(start_benchmark_request, benchmark_id, ["task_0"]),
+            **authority_kwargs,
+        )
+
+        with Session(bind=database_session.bind) as session:
+            benchmark_row = fetch_benchmark_row(benchmark_id, session, TEST_ORG)
+            assert benchmark_row.status == BenchmarkStatus.ERROR
+            assert benchmark_row.error_message is not None
+            assert "Final score failed with status code 404" in benchmark_row.error_message
+        captured_error = capture_exception.call_args.args[0]
+        assert isinstance(captured_error, BenchmarkServiceError)

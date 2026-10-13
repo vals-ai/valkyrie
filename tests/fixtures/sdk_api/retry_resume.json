@@ -1,0 +1,18 @@
+{
+  "body": {
+    "task_ids": [
+      "task-1"
+    ],
+    "service_headers": {},
+    "secrets": {}
+  },
+  "query": {
+    "retry": false,
+    "update_agent": false,
+    "retry_mode": "auto",
+    "concurrency": 2
+  },
+  "response": {
+    "status": "success"
+  }
+}

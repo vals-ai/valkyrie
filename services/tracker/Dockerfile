@@ -1,0 +1,36 @@
+FROM python:3.12-slim AS build
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y \
+    gcc \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/
+
+COPY pyproject.toml uv.lock alembic.ini ./
+
+COPY src ./src
+COPY main.py ./
+
+RUN uv sync --frozen --no-dev
+
+FROM python:3.12-slim
+
+WORKDIR /app
+
+# The Tracker health check uses curl.
+RUN apt-get update && apt-get install -y \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /app /app
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+ENV PATH="/app/.venv/bin:$PATH"
+
+EXPOSE 8000
+
+ENTRYPOINT ["/entrypoint.sh"]

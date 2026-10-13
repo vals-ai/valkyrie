@@ -1,0 +1,576 @@
+"""Run lifecycle operations for the async Valkyrie SDK."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+from pathlib import Path
+from collections.abc import AsyncIterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from uuid import UUID
+
+from valkyrie.sdk.output_archive import extract_output_archive
+from valkyrie.sdk.errors import (
+    ValkyrieRunError,
+    ValkyrieStreamError,
+    handle_httpx_stream_errors,
+)
+from valkyrie.sdk.models import (
+    AgentContractRequest,
+    AnalyzeBenchmarkRequest,
+    AnalyzeEvent,
+    BenchmarkTableRow,
+    FetchBenchmarkResponse,
+    FetchBenchmarkMetadataResponse,
+    FetchBenchmarksRequest,
+    FetchBenchmarksResponse,
+    FilterOptionsResponse,
+    FinalViewResponse,
+    RetrieveResultsResponse,
+    ResultsExistResponse,
+    RetryMode,
+    RetryOrResumeBenchmarkResponse,
+    S3UploadResultsResponse,
+    StartBenchmarkRequest,
+    StartBenchmarkResponse,
+    StopBenchmarkResponse,
+    ShedBenchmarkRequest,
+    ShedBenchmarkResponse,
+    UpdateBenchmarkConcurrencyRequest,
+    UpdateBenchmarkConcurrencyResponse,
+)
+
+if TYPE_CHECKING:
+    from valkyrie.sdk.client import ValkyrieClient
+
+
+class RunsResource:
+    """Async operations for the Valkyrie run lifecycle."""
+
+    def __init__(self, client: ValkyrieClient) -> None:
+        self._sdk = client
+
+    async def start(
+        self,
+        agent: str | AgentContractRequest,
+        benchmark: str,
+        *,
+        model: str | None = None,
+        concurrency: int = 5,
+        priority: int | None = None,
+        task_ids: Sequence[str] | None = None,
+        slice_str: str | None = None,
+        dataset: str | None = None,
+        dataset_version: str | None = None,
+        label: str | None = None,
+        lambda_function: str | None = None,
+        provider: str | None = None,
+        agent_kwargs: Mapping[str, str] | None = None,
+        secrets: Mapping[str, str] | None = None,
+        service_headers: Mapping[str, str] | None = None,
+        ignore_custom_services: bool = False,
+    ) -> StartBenchmarkResponse:
+        """Start a run from an uploaded agent name or complete contract."""
+        if concurrency < 1:
+            raise ValkyrieRunError("concurrency must be greater than 0")
+        if priority is not None and (type(priority) is not int or priority not in range(5)):
+            raise ValkyrieRunError("priority must be an integer from 0 to 4")
+        if not benchmark.strip():
+            raise ValkyrieRunError("benchmark must not be blank")
+        if task_ids and slice_str:
+            raise ValkyrieRunError("task_ids and slice_str are mutually exclusive")
+
+        contract = self._normalize_contract(agent, model=model, agent_kwargs=agent_kwargs, secrets=secrets)
+
+        payload = StartBenchmarkRequest(
+            contract=contract,
+            benchmark_name=benchmark,
+            concurrency=concurrency,
+            priority=priority,
+            task_ids=list(task_ids) if task_ids else None,
+            slice_str=slice_str,
+            dataset=dataset,
+            dataset_version=dataset_version,
+            label=label,
+            lambda_function=lambda_function,
+            service_headers=dict(service_headers or {}),
+            sandbox_provider=provider,
+            ignore_custom_services=ignore_custom_services,
+        )
+        return await self._sdk.request_model(
+            "POST",
+            "/start-benchmark",
+            StartBenchmarkResponse,
+            json=payload.model_dump(mode="json", exclude={"environment"}, exclude_none=True),
+        )
+
+    async def fetch(self, run_id: UUID) -> FetchBenchmarkResponse:
+        """Fetch the latest state of a run."""
+        return await self._sdk.request_model(
+            "GET",
+            "/fetch-benchmark",
+            FetchBenchmarkResponse,
+            params={"benchmark_id": str(run_id)},
+        )
+
+    async def filter_options(self) -> FilterOptionsResponse:
+        """Discover valid run-filter values from this organization's run history."""
+        return await self._sdk.request_model("GET", "/benchmarks/filter-options", FilterOptionsResponse)
+
+    async def list(self, request: FetchBenchmarksRequest | None = None) -> FetchBenchmarksResponse:
+        """List runs using typed filters and pagination."""
+        resolved_request = request or FetchBenchmarksRequest()
+        return await self._sdk.request_model(
+            "GET",
+            "/fetch-benchmarks",
+            FetchBenchmarksResponse,
+            params=resolved_request.model_dump(exclude_none=True, mode="json"),
+        )
+
+    async def iter(self, request: FetchBenchmarksRequest | None = None) -> AsyncIterator[BenchmarkTableRow]:
+        """Iterate matching runs using cursor pagination, starting at the supplied cursor.
+
+        Use list() for explicit offset pagination. Filters and page size are preserved.
+        """
+        request = request or FetchBenchmarksRequest()
+        if request.offset:
+            raise ValueError("Run iteration uses cursors; use list() for offset pagination")
+        cursor = request.cursor or ""
+        seen: set[str] = set()
+        while True:
+            if cursor in seen:
+                raise ValkyrieStreamError("Tracker returned a repeated run-list cursor")
+            seen.add(cursor)
+            page = await self.list(request.model_copy(update={"cursor": cursor}))
+            for run in page.benchmarks:
+                yield run
+            if page.next_cursor is None:
+                return
+            cursor = page.next_cursor
+
+    @handle_httpx_stream_errors("Valkyrie stream failed")
+    async def stream(self, run_id: UUID) -> AsyncIterator[FetchBenchmarkResponse]:
+        """Yield typed updates until the run completes or disconnects."""
+        async with self._sdk.stream_response(
+            "GET",
+            "/fetch-benchmark",
+            params={"benchmark_id": str(run_id), "connect": "true"},
+        ) as response:
+            if not response.is_success:
+                await response.aread()
+                self._sdk.raise_for_status(response)
+
+            event_name = ""
+            data_lines: list[str] = []
+            async for line in response.aiter_lines():
+                if line == "":
+                    if event_name or data_lines:
+                        snapshot = self._parse_stream_event(event_name, data_lines)
+                        if snapshot is not None:
+                            yield snapshot
+                        if event_name in {"complete", "disconnect"}:
+                            return
+                    event_name = ""
+                    data_lines = []
+                elif line.startswith("event:"):
+                    event_name = line.removeprefix("event:").strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line.removeprefix("data:").lstrip())
+
+            if event_name or data_lines:
+                snapshot = self._parse_stream_event(event_name, data_lines)
+                if snapshot is not None:
+                    yield snapshot
+
+    @overload
+    async def results(
+        self,
+        run_id: UUID,
+        *,
+        task_ids: Sequence[str] | None = None,
+        upload_to_s3: Literal[False] = False,
+    ) -> FinalViewResponse: ...
+
+    @overload
+    async def results(
+        self,
+        run_id: UUID,
+        *,
+        task_ids: Sequence[str] | None = None,
+        upload_to_s3: Literal[True],
+    ) -> S3UploadResultsResponse: ...
+
+    @overload
+    async def results(
+        self,
+        run_id: UUID,
+        *,
+        task_ids: Sequence[str] | None = None,
+        upload_to_s3: bool,
+    ) -> RetrieveResultsResponse: ...
+
+    async def results(
+        self,
+        run_id: UUID,
+        *,
+        task_ids: Sequence[str] | None = None,
+        upload_to_s3: bool = False,
+    ) -> RetrieveResultsResponse:
+        """Fetch final results or upload them and return S3 links."""
+        params: dict[str, Any] = {"benchmark_id": str(run_id), "s3": upload_to_s3}
+        if task_ids:
+            params["task_ids"] = list(task_ids)
+        response_model = S3UploadResultsResponse if upload_to_s3 else FinalViewResponse
+        return await self._sdk.request_model("GET", "/retrieve-results", response_model, params=params)
+
+    async def preview(
+        self,
+        run_id: UUID,
+        *,
+        task_ids: Sequence[str] | None = None,
+    ) -> S3UploadResultsResponse:
+        """Archive the current S3 results, replace them with a fresh snapshot, and run the optional callback."""
+        params: dict[str, Any] = {"benchmark_id": str(run_id)}
+        if task_ids:
+            params["task_ids"] = list(task_ids)
+        return await self._sdk.request_model("GET", "/preview-results", S3UploadResultsResponse, params=params)
+
+    async def metadata(self, run_id: UUID) -> FetchBenchmarkMetadataResponse:
+        """Fetch the stored launch metadata for a run."""
+        return await self._sdk.request_model(
+            "GET",
+            f"/fetch-benchmark-metadata/{run_id}",
+            FetchBenchmarkMetadataResponse,
+        )
+
+    async def results_exist(self, run_id: UUID) -> ResultsExistResponse:
+        """Check whether the canonical result file already exists in S3."""
+        return await self._sdk.request_model(
+            "GET",
+            "/check-results-exist",
+            ResultsExistResponse,
+            params={"benchmark_id": str(run_id)},
+        )
+
+    @handle_httpx_stream_errors("Valkyrie analysis stream failed")
+    async def analyze(
+        self,
+        run_id: UUID,
+        *,
+        no_cache: bool = False,
+        lambda_function: str | None = None,
+    ) -> AsyncIterator[AnalyzeEvent]:
+        """Yield typed progress events while analyzing a finished run."""
+        payload = AnalyzeBenchmarkRequest(no_cache=no_cache, lambda_function=lambda_function)
+        async with self._sdk.stream_response(
+            "POST",
+            f"/analyze-benchmark/{run_id}",
+            json=payload.model_dump(mode="json"),
+        ) as response:
+            if not response.is_success:
+                await response.aread()
+                self._sdk.raise_for_status(response)
+
+            if "text/event-stream" not in response.headers.get("content-type", ""):
+                await response.aread()
+                cached_payload: Any = response.json()
+                if not isinstance(cached_payload, dict):
+                    raise ValkyrieStreamError("Invalid Valkyrie analysis response")
+                yield AnalyzeEvent(event="done", data=cast(dict[str, Any], cached_payload))
+                return
+
+            event_name = ""
+            data_lines: list[str] = []
+            async for line in response.aiter_lines():
+                if line == "":
+                    event = self._parse_analysis_event(event_name, data_lines)
+                    if event is not None:
+                        yield event
+                        if event.event == "done":
+                            return
+                    event_name = ""
+                    data_lines = []
+                elif line.startswith("event:"):
+                    event_name = line.removeprefix("event:").strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line.removeprefix("data:").lstrip())
+
+            event = self._parse_analysis_event(event_name, data_lines)
+            if event is not None:
+                yield event
+
+    @handle_httpx_stream_errors("Valkyrie output stream failed")
+    async def stream_outputs(
+        self,
+        run_id: UUID,
+        *,
+        task_ids: Sequence[str] | None = None,
+    ) -> AsyncIterator[bytes]:
+        """Yield chunks from the tar archive containing run outputs."""
+        params: dict[str, Any] = {}
+        if task_ids:
+            params["task_ids"] = list(task_ids)
+        async with self._sdk.stream_response(
+            "GET",
+            f"/fetch-run-outputs/{run_id}",
+            params=params,
+        ) as response:
+            if not response.is_success:
+                await response.aread()
+                self._sdk.raise_for_status(response)
+            async for chunk in response.aiter_bytes():
+                yield chunk
+
+    async def download_outputs(
+        self,
+        run_id: UUID,
+        output_dir: str | Path,
+        *,
+        task_ids: Sequence[str] | None = None,
+        max_archive_bytes: int = 1024**3,
+        max_expanded_bytes: int = 5 * 1024**3,
+        max_entries: int = 100_000,
+    ) -> Path:
+        """Download run outputs into a new directory and unpack nested task tarballs.
+
+        Existing directories are refused. Extraction accepts only regular files and directories.
+        Positive limits bound the downloaded archive, expanded bytes, and total member count.
+        """
+        if min(max_archive_bytes, max_expanded_bytes, max_entries) <= 0:
+            raise ValueError("Output archive limits must be positive")
+        output_dir = Path(output_dir)
+        if await asyncio.to_thread(lambda: output_dir.exists() or output_dir.is_symlink()):
+            raise FileExistsError(f"Output directory already exists: {output_dir}")
+        with tempfile.TemporaryFile() as stream:
+            size = 0
+            async for chunk in self.stream_outputs(run_id, task_ids=task_ids):
+                size += len(chunk)
+                if size > max_archive_bytes:
+                    raise ValueError("Run outputs exceed max_archive_bytes")
+                await asyncio.to_thread(stream.write, chunk)
+            await asyncio.to_thread(stream.seek, 0)
+            await asyncio.to_thread(output_dir.parent.mkdir, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=output_dir.parent) as temporary:
+                staging = Path(temporary) / "outputs"
+                extraction = asyncio.create_task(
+                    asyncio.to_thread(
+                        extract_output_archive,
+                        stream,
+                        staging,
+                        max_expanded_bytes=max_expanded_bytes,
+                        max_entries=max_entries,
+                    )
+                )
+                try:
+                    await asyncio.shield(extraction)
+                except asyncio.CancelledError:
+                    completion = asyncio.gather(extraction, return_exceptions=True)
+                    while not completion.done():
+                        try:
+                            await asyncio.shield(completion)
+                        except asyncio.CancelledError:
+                            continue
+                    raise
+
+                def publish() -> Path:
+                    if output_dir.exists() or output_dir.is_symlink():
+                        raise FileExistsError(f"Output directory already exists: {output_dir}")
+                    return staging.rename(output_dir)
+
+                # Once publication starts, return its result even if cancellation arrives during the rename.
+                publication = asyncio.create_task(asyncio.to_thread(publish))
+                while not publication.done():
+                    try:
+                        await asyncio.shield(publication)
+                    except asyncio.CancelledError:
+                        continue
+                return publication.result()
+
+    async def update_concurrency(self, run_id: UUID, *, concurrency: int) -> UpdateBenchmarkConcurrencyResponse:
+        """Change an active run's concurrency limit. Existing tasks continue running."""
+        request = UpdateBenchmarkConcurrencyRequest(concurrency=concurrency)
+        return await self._sdk.request_model(
+            "PATCH",
+            f"/benchmarks/{run_id}/concurrency",
+            UpdateBenchmarkConcurrencyResponse,
+            json=request.model_dump(mode="json"),
+        )
+
+    async def shed(self, run_id: UUID, *, concurrency: int, dry_run: bool = False) -> ShedBenchmarkResponse:
+        """Lower an active run's concurrency and force stop the newest tasks above the new limit."""
+        request = ShedBenchmarkRequest(concurrency=concurrency, dry_run=dry_run)
+        return await self._sdk.request_model(
+            "POST",
+            f"/benchmarks/{run_id}/shed",
+            ShedBenchmarkResponse,
+            json=request.model_dump(mode="json"),
+        )
+
+    async def stop(
+        self,
+        run_id: UUID,
+        *,
+        force: bool = False,
+        task_ids: Sequence[str] | None = None,
+    ) -> StopBenchmarkResponse:
+        """Stop a run or selected tasks."""
+        return await self._sdk.request_model(
+            "POST",
+            f"/stop-benchmark/{run_id}",
+            StopBenchmarkResponse,
+            params={"force": force},
+            json={"task_ids": list(task_ids)} if task_ids is not None else None,
+        )
+
+    async def resume(
+        self,
+        run_id: UUID,
+        *,
+        concurrency: int | None = None,
+        task_ids: Sequence[str] | None = None,
+        secrets: Mapping[str, str] | None = None,
+        service_headers: Mapping[str, str] | None = None,
+        from_scratch: bool = False,
+        update_agent: bool = False,
+        benchmark_url: str | None = None,
+    ) -> RetryOrResumeBenchmarkResponse:
+        """Resume unfinished work for a run."""
+        return await self._retry_or_resume(
+            run_id,
+            retry=False,
+            concurrency=concurrency,
+            task_ids=task_ids,
+            secrets=secrets,
+            service_headers=service_headers,
+            from_scratch=from_scratch,
+            update_agent=update_agent,
+            benchmark_url=benchmark_url,
+        )
+
+    async def retry(
+        self,
+        run_id: UUID,
+        *,
+        concurrency: int | None = None,
+        task_ids: Sequence[str] | None = None,
+        secrets: Mapping[str, str] | None = None,
+        service_headers: Mapping[str, str] | None = None,
+        from_scratch: bool = False,
+        update_agent: bool = False,
+        benchmark_url: str | None = None,
+    ) -> RetryOrResumeBenchmarkResponse:
+        """Retry failed or selected work for a run."""
+        return await self._retry_or_resume(
+            run_id,
+            retry=True,
+            concurrency=concurrency,
+            task_ids=task_ids,
+            secrets=secrets,
+            service_headers=service_headers,
+            from_scratch=from_scratch,
+            update_agent=update_agent,
+            benchmark_url=benchmark_url,
+        )
+
+    async def _retry_or_resume(
+        self,
+        run_id: UUID,
+        *,
+        retry: bool,
+        concurrency: int | None,
+        task_ids: Sequence[str] | None,
+        secrets: Mapping[str, str] | None,
+        service_headers: Mapping[str, str] | None,
+        from_scratch: bool,
+        update_agent: bool,
+        benchmark_url: str | None,
+    ) -> RetryOrResumeBenchmarkResponse:
+        """Send a retry or resume request."""
+        if concurrency is not None and concurrency < 1:
+            raise ValkyrieRunError("concurrency must be greater than 0")
+
+        params: dict[str, Any] = {
+            "retry": retry,
+            "update_agent": update_agent,
+            "retry_mode": RetryMode.FROM_SCRATCH.value if from_scratch else RetryMode.AUTO.value,
+        }
+        if concurrency is not None:
+            params["concurrency"] = concurrency
+
+        body: dict[str, Any] = {
+            "task_ids": list(task_ids or []),
+            "service_headers": dict(service_headers or {}),
+            "secrets": dict(secrets or {}),
+        }
+        if benchmark_url is not None:
+            body["benchmark_url"] = benchmark_url
+
+        return await self._sdk.request_model(
+            "POST",
+            f"/retry-or-resume-benchmark/{run_id}",
+            RetryOrResumeBenchmarkResponse,
+            params=params,
+            json=body,
+        )
+
+    @staticmethod
+    def _normalize_contract(
+        agent: str | AgentContractRequest,
+        *,
+        model: str | None,
+        agent_kwargs: Mapping[str, str] | None,
+        secrets: Mapping[str, str] | None,
+    ) -> AgentContractRequest:
+        """Build an agent contract request."""
+        if isinstance(agent, str):
+            if not agent.strip():
+                raise ValkyrieRunError("agent must not be blank")
+            contract = AgentContractRequest(name=agent)
+        else:
+            contract = agent
+
+        updates: dict[str, Any] = {
+            "kwargs": {**contract.kwargs, **dict(agent_kwargs or {})},
+            "secrets": {**contract.secrets, **dict(secrets or {})},
+        }
+        if model is not None:
+            updates["model"] = model
+        return contract.model_copy(update=updates)
+
+    @staticmethod
+    def _parse_stream_event(event_name: str, data_lines: Sequence[str]) -> FetchBenchmarkResponse | None:
+        """Parse one server-sent event."""
+        data = "\n".join(data_lines)
+        if event_name == "error":
+            try:
+                payload: Any = json.loads(data) if data else {}
+            except json.JSONDecodeError:
+                payload = data
+            detail = payload.get("error", payload) if isinstance(payload, dict) else payload
+            raise ValkyrieStreamError(f"Valkyrie run stream returned an error: {detail}")
+        if event_name in {"complete", "disconnect"}:
+            return None
+        if not data:
+            return None
+        try:
+            return FetchBenchmarkResponse.model_validate_json(data)
+        except (ValueError, TypeError) as exc:
+            raise ValkyrieStreamError(f"Invalid Valkyrie run stream event: {data}") from exc
+
+    @staticmethod
+    def _parse_analysis_event(event_name: str, data_lines: Sequence[str]) -> AnalyzeEvent | None:
+        """Parse one analysis server-sent event."""
+        data = "\n".join(data_lines)
+        if not event_name and not data:
+            return None
+        try:
+            payload: Any = json.loads(data) if data else {}
+        except json.JSONDecodeError as exc:
+            raise ValkyrieStreamError(f"Invalid Valkyrie analysis event: {data}") from exc
+        if not isinstance(payload, dict):
+            raise ValkyrieStreamError(f"Invalid Valkyrie analysis event: {data}")
+        if event_name == "error":
+            detail = payload.get("message", payload)
+            raise ValkyrieStreamError(f"Valkyrie analysis failed: {detail}")
+        return AnalyzeEvent(event=event_name or "message", data=cast(dict[str, Any], payload))

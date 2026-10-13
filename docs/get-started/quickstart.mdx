@@ -1,0 +1,53 @@
+---
+title: Quickstart
+description: Install Valkyrie, sign in, and start a benchmark run.
+---
+
+## Prerequisites
+
+- Python 3.12
+- [uv](https://docs.astral.sh/uv/) and Git, used by the install command below
+- A [sandbox-provider secret and mapping](/get-started/sandbox-providers), saved with `valkyrie secret set` and `valkyrie provider set` after you sign in
+- A Vals account, requested at [contact@vals.ai](mailto:contact@vals.ai)
+- For self-hosting, server IAM with the [required permissions](/self-hosting/aws-permissions) and an artifact bucket. [Hosted execution](/get-started/hosting#hosted-mode) uses deployment-configured resources.
+
+## Install the CLI
+
+```bash
+uv tool install git+https://github.com/vals-ai/Valkyrie@prod
+```
+
+Both `valkyrie` and `valk` invoke the same CLI.
+
+## Sign in
+
+```bash
+valkyrie login
+```
+
+This opens your browser to sign in with your Vals account. To use your own Tracker instead, see [Choose a hosting mode](/get-started/hosting).
+
+## Upload an agent
+
+Push a local agent directory that contains a valid `contract.yaml`:
+
+```bash
+valkyrie agent push ./agents/sweagent --name sweagent
+```
+
+See [Agent contract](/agents/agent-contract) to create a compatible agent.
+
+## Start your first run
+
+```bash
+valkyrie run start --agent sweagent --benchmark swebench --connect
+```
+
+`--connect` streams progress until the run finishes, so you can watch the first run end to end. The command prints the run id; use it with any other `run` command. Add `--model` when the agent contract requires one.
+
+## Next steps
+
+- [Start a run](/runs/start) for run scope, secrets, and repeated runs
+- [Monitor runs](/runs/monitor) for streaming, status, and history
+- [Results and outputs](/runs/results-and-outputs) for scores and agent files
+- [`valkyrie run start` reference](/reference/cli/run#start) for every option and default

@@ -1,0 +1,58 @@
+{
+  "request": {
+    "environment": "aws",
+    "contract": {
+      "name": "sweagent",
+      "model": "claude-sonnet",
+      "install_cmd": "",
+      "run_cmd": "",
+      "final_output": null,
+      "output_artifacts": [
+        {
+          "path": "report.json",
+          "source": "/workspace/report.json"
+        }
+      ],
+      "egress_allowlist": [],
+      "install_egress": null,
+      "secrets": {
+        "ANTHROPIC_API_KEY": "AnthropicSecret"
+      },
+      "kwargs": {
+        "temperature": "0"
+      },
+      "inference_settings_attested": false
+    },
+    "benchmark_name": "swebench",
+    "concurrency": 2,
+    "priority": null,
+    "label": "nightly",
+    "task_ids": [
+      "task-1"
+    ],
+    "slice_str": null,
+    "lambda_function": null,
+    "dataset": "default",
+    "ignore_custom_services": false,
+    "service_headers": {},
+    "sandbox_provider": "daytona",
+    "dataset_version": null
+  },
+  "response": {
+    "benchmark_name": "swebench",
+    "agent_name": "sweagent",
+    "benchmark_id": "11111111-1111-4111-8111-111111111111",
+    "concurrency": 2,
+    "started_at": "2026-07-08T12:00:00Z",
+    "task_count": 1,
+    "cloudwatch_url": "https://logs.test/run",
+    "s3_bucket_url": "s3://runs-bucket/run",
+    "storage_bucket": "runs-bucket",
+    "executor_release_id": null,
+    "current_execution_release_id": null,
+    "executor_artifact_digest": null,
+    "executor_protocol_version": null,
+    "dataset_version": null,
+    "dataset_version_warning": null
+  }
+}
