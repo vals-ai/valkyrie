@@ -9,6 +9,7 @@ import shlex
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, Never, cast
@@ -37,7 +38,9 @@ from websockets.frames import Close
 from websockets.http11 import Response
 
 import tracker.sandbox as sandbox_module
+import tracker.services.gateway.tokens as gateway_tokens
 from tracker.clients.model_gateway import tenant
+import tracker.egress_proxy.run_stage as proxy_stage
 import tracker.services.runs.start as run_orchestration_module
 from tracker.aws.clients import AWSClientProvider
 from tracker.aws.cloudwatch_logs import CloudWatchBenchmarkLogSink
@@ -313,6 +316,123 @@ class TestBenchmarkServiceFailures:
             .where(ErrorResult.org_id == task_row.org_id)
             .order_by(desc(ErrorResult.created_at))
         ).one()
+
+    @pytest.mark.description(
+        "Install and setup receive scoped proxy credentials, redact setup logs, and revoke grants after success or failure."
+    )
+    @pytest.mark.usefixtures("process_benchmark_env")
+    @pytest.mark.parametrize(
+        ("proxied", "install_fails", "setup_fails"),
+        [(True, False, False), (True, True, False), (False, False, False), (True, False, True)],
+    )
+    async def test_install_proxy_access_is_stage_scoped(
+        self,
+        contract: AgentContractRequest,
+        control_postgres_session: Session,
+        bound_controls: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+        proxied: bool,
+        install_fails: bool,
+        setup_fails: bool,
+    ) -> None:
+        contract = contract.model_copy(update={"install_egress": ["packages.example"]})
+        request, task_row, benchmark_id, control = create_task_environment(
+            contract, control_postgres_session, bound_controls
+        )
+        response = make_retrieve_task_response().model_copy(
+            update={
+                "egress": BenchmarkEgressPlan(
+                    run_through_proxy=proxied, setup_task=["setup.example"], run=["run.example"]
+                )
+            }
+        )
+        direct_policy = AsyncMock()
+        proxy_policy = AsyncMock()
+        monkeypatch.setattr(utils_module, "apply_egress_policy", direct_policy)
+        monkeypatch.setattr(proxy_stage, "apply_egress_policy", proxy_policy)
+        monkeypatch.setattr(proxy_stage, "install_proxy_ca", AsyncMock())
+        monkeypatch.setattr(proxy_stage, "start_proxy_tunnel", AsyncMock())
+        monkeypatch.setattr(
+            utils_module, "EGRESS_PROXY", EgressProxyEndpoint(("proxy.test",), 3128, ("192.0.2.1/32",), "ca")
+        )
+        monkeypatch.setattr(BenchmarkServiceClient, "retrieve_task", AsyncMock(return_value=response))
+        stages: list[str] = []
+        install_token_hash: str | None = None
+        setup_token: str | None = None
+        setup_logs: list[str] = []
+
+        def capture_log(_self: Any, _stream_key: str, lines: list[TaskLogLine]) -> None:
+            setup_logs.extend(line.message for line in lines)
+
+        monkeypatch.setattr(CloudWatchBenchmarkLogSink, "write", capture_log)
+
+        def policies() -> list[EgressProxyPolicy]:
+            with Session(control_postgres_session.get_bind()) as session:
+                return list(session.exec(select(EgressProxyPolicy)).all())
+
+        async def install(*_args: Any, **kwargs: Any) -> None:
+            nonlocal install_token_hash
+            stages.append("install")
+            if proxied:
+                token = urlsplit(kwargs["extra_env"]["HTTPS_PROXY"]).password
+                assert token is not None
+                assert kwargs["extra_env"]["HTTP_PROXY"] == kwargs["extra_env"]["HTTPS_PROXY"]
+                assert kwargs["extra_env"]["NODE_EXTRA_CA_CERTS"]
+                assert kwargs["extra_env"]["SSL_CERT_FILE"]
+                assert token not in kwargs["redact_error"](f"install failed {token}")
+                active = policies()
+                assert len(active) == 1
+                install_token_hash = active[0].token_sha256
+            else:
+                assert kwargs["extra_env"] == {}
+                assert policies() == []
+            if install_fails:
+                raise sandbox_module.AgentRunFailedError("Install failed")
+
+        async def setup(*_args: Any, **kwargs: Any) -> Any:
+            nonlocal setup_token
+            stages.append("setup")
+            if proxied:
+                setup_token = urlsplit(kwargs["env_vars"]["HTTPS_PROXY"]).password
+                assert setup_token is not None
+                assert kwargs["env_vars"]["HTTP_PROXY"] == kwargs["env_vars"]["HTTPS_PROXY"]
+                assert kwargs["env_vars"]["NO_PROXY"]
+                assert kwargs["env_vars"]["NODE_EXTRA_CA_CERTS"]
+                assert kwargs["env_vars"]["SSL_CERT_FILE"]
+                kwargs["on_message"](f"setup credentials {setup_token}")
+                active = policies()
+                assert len(active) == 1
+                assert active[0].token_sha256 != install_token_hash
+            else:
+                assert kwargs["env_vars"] == {}
+            if setup_fails:
+                raise UnsupportedSandboxConfigError("Setup failed")
+            return {"status": "ok"}
+
+        monkeypatch.setattr(utils_module, "install_agent_dependencies", install)
+        monkeypatch.setattr(BenchmarkServiceClient, "setup_task", setup)
+        result = await run_process_task(request, task_row, benchmark_id, runtime_services, control)
+
+        assert result == {"task_0": None if install_fails or setup_fails else {"status": "success", "score": 1.0}}
+        assert stages == (["install"] if install_fails else ["install", "setup"])
+        assert policies() == []
+        if setup_token is not None:
+            assert "setup credentials [REDACTED]" in setup_logs
+            assert all(setup_token not in line for line in setup_logs)
+        if proxied:
+            assert [call.args[1] for call in direct_policy.await_args_list] == (
+                [] if install_fails or setup_fails else ["*"]
+            )
+            assert all(call.args[1] == ["192.0.2.1/32"] for call in proxy_policy.await_args_list)
+            assert proxy_policy.await_count == (1 if install_fails else 2 if setup_fails else 3)
+        else:
+            proxy_policy.assert_not_awaited()
+            assert [call.args[1] for call in direct_policy.await_args_list] == [
+                ["packages.example"],
+                ["setup.example"],
+                "*",
+            ]
 
     def _latest_task_error(self, database_session: Session, task_row: Task) -> str:
         return self._latest_task_error_result(database_session, task_row).error_message
@@ -1280,6 +1400,7 @@ class TestBenchmarkServiceFailures:
             ("contract", "install"),
             ("gateway", "run"),
             ("gateway", "install"),
+            ("gateway_without_model", "run"),
         ],
     )
     async def test_agent_reported_error_reaches_task_api(
@@ -1295,9 +1416,9 @@ class TestBenchmarkServiceFailures:
         caplog: pytest.LogCaptureFixture,
         tmp_path: Path,
     ) -> None:
-        if secret_source in {"contract", "gateway", "provider_and_contract"}:
+        if secret_source in {"contract", "gateway", "gateway_without_model", "provider_and_contract"}:
             secrets = {"OPENAI_API_KEY": "test-key-reference"}
-            if secret_source == "gateway":
+            if secret_source in {"gateway", "gateway_without_model"}:
                 secrets = {
                     "MODEL_GATEWAY_API_KEY": "gateway-key-reference",
                     "MODEL_GATEWAY_URL": "gateway-url-reference",
@@ -1308,7 +1429,9 @@ class TestBenchmarkServiceFailures:
             async def read_secret(name: str) -> SecretValue:
                 values = {
                     "test-key-reference": "fake-sensitive-value",
-                    "gateway-key-reference": "fake-static-value",
+                    "gateway-key-reference": "fake-sensitive-value"
+                    if secret_source == "gateway_without_model"
+                    else "fake-static-value",
                     "gateway-url-reference": "https://gateway.test",
                 }
                 if name in values:
@@ -1317,6 +1440,9 @@ class TestBenchmarkServiceFailures:
                 return await original_get(name)
 
             monkeypatch.setattr(runtime_services.secrets, "get", read_secret)
+        if secret_source == "gateway_without_model":
+            contract = contract.model_copy(update={"model": None, "inference_settings_attested": False})
+            monkeypatch.setattr(gateway_tokens, "PASSKEY_ORGS", frozenset({"default"}))
         if secret_source == "gateway":
             contract = contract.model_copy(update={"model": "openai/gpt-4o", "inference_settings_attested": True})
 
@@ -1368,7 +1494,7 @@ class TestBenchmarkServiceFailures:
             yield "raw model output\n"
             raise ProviderSandboxCommandError(1)
 
-        async def _exec(command: str) -> ExecResult:
+        async def _exec(command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
             if command.startswith("python3 "):
                 error_reads.append(command)
                 argv = shlex.split(command)
@@ -1384,11 +1510,12 @@ class TestBenchmarkServiceFailures:
                 process = await asyncio.create_subprocess_exec(
                     sys.executable,
                     *argv[1:],
+                    cwd=cwd,
                     env=environment,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                stdout, stderr = await process.communicate()
+                stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
                 assert stderr == b""
                 assert b"fake-sensitive-value" not in stdout
                 return ExecResult(exit_code=process.returncode or 0, output=stdout.decode())
@@ -1409,6 +1536,8 @@ class TestBenchmarkServiceFailures:
         async def _mock_create_sandbox(*_args: Any, **_kwargs: Any) -> AsyncGenerator[Mock]:
             if secret_source == "gateway":
                 assert _kwargs["env_vars"]["MODEL_GATEWAY_API_KEY"] == "fake-sensitive-value"
+            if secret_source == "gateway_without_model":
+                assert not any(name.startswith("MODEL_GATEWAY_") for name in _kwargs["env_vars"])
             sandbox = Mock()
             sandbox.id = "mock-sandbox-id"
             sandbox.name = "mock-sandbox"
@@ -1462,7 +1591,7 @@ class TestBenchmarkServiceFailures:
         expected_error = f"AgentRunFailedError: Sandbox error: {subject} failed with exit code 1"
         if secret_source == "none":
             expected_error += ": AgentError: model returned no patch"
-        elif secret_source in {"contract", "gateway", "provider", "provider_and_contract"}:
+        elif secret_source in {"contract", "gateway", "gateway_without_model", "provider", "provider_and_contract"}:
             expected_error += ": AgentError: rejected [REDACTED]"
 
         assert error_result.error_message == expected_error

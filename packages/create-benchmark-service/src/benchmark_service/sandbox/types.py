@@ -7,7 +7,7 @@ from datetime import datetime
 from enum import StrEnum
 from pathlib import PurePosixPath
 from string import Formatter
-from typing import Annotated, Literal, Self
+from typing import Annotated, Generic, Literal, Self, TypeVar
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
@@ -476,8 +476,13 @@ class Sandbox(ABC):
 
 
 class SandboxProvider(ABC):
-    def validate_sandbox_config(self, *, requires_nested_docker: bool, resources: Resources) -> None:
-        """Raise UnsupportedSandboxConfigError for unsupported requirements without provisioning."""
+    def fit(self, resources: Resources, *, requires_nested_docker: bool = False) -> Resources:
+        """Return the shape this provider creates for `resources`, or raise UnsupportedSandboxConfigError.
+
+        Creation, admission demand and pricing all use this shape, so callers can check a task before provisioning.
+        Every production provider overrides this, and `tests/test_sandbox_contract.py` checks each one's shape.
+        """
+        return resources
 
     @property
     def capabilities(self) -> SandboxCapabilities:
@@ -524,6 +529,9 @@ class SandboxProvider(ABC):
     @abstractmethod
     def list_sandboxes(self, query: SandboxQuery) -> AsyncGenerator[Sandbox, None]: ...
 
+    async def delete_sandboxes(self, labels: Mapping[str, str]) -> None:
+        pass
+
     async def close(self) -> None:
         pass
 
@@ -532,3 +540,16 @@ class SandboxProvider(ABC):
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()
+
+
+_ProviderType = TypeVar("_ProviderType", bound=str, covariant=True)
+
+
+class ProviderConfig(BaseModel, Generic[_ProviderType], ABC):
+    type: _ProviderType = Field(frozen=True)
+
+    def accepts_service_requests(self) -> bool:
+        return True
+
+    @abstractmethod
+    def create_provider(self) -> SandboxProvider: ...

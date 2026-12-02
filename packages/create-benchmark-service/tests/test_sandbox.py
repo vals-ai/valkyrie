@@ -1,3 +1,4 @@
+import math
 import asyncio
 import logging
 import shlex
@@ -2550,6 +2551,19 @@ def test_compose_exec_forwards_secrets_but_not_outer_shell_identity() -> None:
     assert forwarded == {"LANG", "AGENT_SECRET", "MODEL_GATEWAY_URL"}
 
 
+def test_compose_exec_does_not_forward_outer_proxy_env() -> None:
+    """An outer loopback proxy address must not override the proxy env Docker gives the service container."""
+    printed = subprocess.run(
+        ["sh", "-c", f"printf '%s\\n' {_COMPOSE_EXEC_ENV_ARGS}"],
+        env={"HTTPS_PROXY": "http://127.0.0.1:34223", "https_proxy": "http://127.0.0.1:34223", "FOO": "bar"},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+
+    assert printed == ["-e", "FOO"]
+
+
 async def test_compose_sandbox_cleans_temp_files_when_copy_operations_fail() -> None:
     """Compose copy failures should raise while still deleting temporary outer files.
 
@@ -3957,8 +3971,8 @@ async def test_daytona_provider_creates_fresh_sandbox(requires_nested_docker: bo
     daytona = DaytonaClient(inner)
 
     request = _request(inner.name).model_copy(update={"requires_nested_docker": requires_nested_docker})
-    _provider(daytona).validate_sandbox_config(
-        requires_nested_docker=requires_nested_docker, resources=request.resources
+    assert _provider(daytona).fit(request.resources, requires_nested_docker=requires_nested_docker).vcpu == math.ceil(
+        request.resources.vcpu
     )
     sandbox = await _provider(daytona).create_sandbox(request)
 

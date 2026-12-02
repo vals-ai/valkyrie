@@ -17,9 +17,10 @@ def _reply(final_score: float | None, **properties: object) -> httpx.Response:
     )
 
 
-@pytest.mark.description("Rescore prints the new score.")
-def test_rescore_prints_the_new_score(tracker: MockTracker, cli_runner: CliRunner) -> None:
-    tracker.reply("POST", f"/rescore-benchmark/{_RUN_ID}", _reply(75.0, scorer={"digest": "sha256:x", "cached": False}))
+@pytest.mark.description("Rescore prints successful scores without interpreting benchmark-owned scorer metadata.")
+@pytest.mark.parametrize("scorer", [{"digest": "sha256:x", "cached": False}, {"error": "benchmark-owned"}, "benchmark"])
+def test_rescore_prints_the_new_score(tracker: MockTracker, cli_runner: CliRunner, scorer: object) -> None:
+    tracker.reply("POST", f"/rescore-benchmark/{_RUN_ID}", _reply(75.0, scorer=scorer))
 
     result = cli_runner.invoke(rescore, [str(_RUN_ID)])
 
@@ -42,14 +43,13 @@ def test_rescore_reports_a_failing_script_and_exits_with_an_error(tracker: MockT
     tracker.reply(
         "POST",
         f"/rescore-benchmark/{_RUN_ID}",
-        _reply(None, scorer={"digest": "sha256:x", "error": "The script exited with status 1: boom"}),
+        httpx.Response(502, json={"detail": "The script exited with status 1: boom"}),
     )
 
     result = cli_runner.invoke(rescore, [str(_RUN_ID)])
 
     assert result.exit_code == 1
-    assert "The metric script failed: The script exited with status 1: boom" in result.output
-    assert f"Run {_RUN_ID} has no score" in result.output
+    assert "The script exited with status 1: boom" in result.output
 
 
 @pytest.mark.description("Rescore shows the trackers refusal.")

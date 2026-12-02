@@ -1,6 +1,8 @@
 import asyncio
+import json
 from collections.abc import Mapping
 from pathlib import Path
+from typing import cast
 
 from benchmark_service import SandboxProviderConfig
 from benchmark_service.sandbox import DaytonaProviderConfig, DaytonaV2ProviderConfig, ModalProviderConfig
@@ -15,7 +17,7 @@ PROVIDER_SETTING_NAMES = frozenset(
     for config in (DaytonaProviderConfig, DaytonaV2ProviderConfig, ModalProviderConfig)
     for name in config.model_fields
     if name.isupper()
-)
+) | frozenset({"agent_token_key", "AGENT_TOKEN_KEY"})
 
 
 GATEWAY_SETTING_NAMES = frozenset({MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL})
@@ -69,4 +71,23 @@ def load_sandbox_provider_config(path: Path | None, provider: str) -> SandboxPro
     values: dict[str, SecretValue] = {
         name: value for name, value in dotenv_values(path, interpolate=False).items() if value is not None
     }
+    return sandbox_provider_config_from_secret(values, provider)
+
+
+def load_sandbox_provider_file(path: Path, provider: str | None = None) -> SandboxProviderConfig:
+    if not path.is_absolute():
+        raise InvalidSandboxConfigurationError("SANDBOX_PROVIDER_FILE must be an absolute path")
+    try:
+        values = cast(SecretValue, json.loads(path.read_text()))
+    except (OSError, ValueError):
+        raise InvalidSandboxConfigurationError("Cannot read SANDBOX_PROVIDER_FILE as JSON") from None
+    if not isinstance(values, dict):
+        raise InvalidSandboxConfigurationError("Expected sandbox provider secret to be a JSON object")
+    file_provider = values.get("type")
+    if file_provider is not None and file_provider != provider and provider is not None:
+        raise InvalidSandboxConfigurationError("Requested sandbox provider does not match SANDBOX_PROVIDER_FILE")
+    if provider is None:
+        if not isinstance(file_provider, str) or not file_provider:
+            raise InvalidSandboxConfigurationError("SANDBOX_PROVIDER_FILE requires a provider type")
+        provider = file_provider
     return sandbox_provider_config_from_secret(values, provider)

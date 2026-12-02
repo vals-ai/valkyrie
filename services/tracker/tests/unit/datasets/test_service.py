@@ -1,9 +1,11 @@
 from benchmark_service import SandboxProviders
 import asyncio
+import subprocess
+import sys
 import os
 import io
 import tarfile
-from collections.abc import AsyncIterable, AsyncIterator, Collection
+from collections.abc import AsyncIterable, AsyncIterator, Collection, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,11 +14,11 @@ from uuid import UUID, uuid4
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from benchmark_service import DockerfileSource, ImageSource, Resources, UnsupportedSandboxConfigError
+from benchmark_service import DockerfileSource, ImageSource, Resources, Sandbox, UnsupportedSandboxConfigError
 from benchmark_service.sandbox import DockerProviderConfig, ModalProviderConfig, SandboxProviderConfig
 from benchmark_service.remote_grading import RemoteGradingAuthorization
 
-from tests.unit.datasets.support import FakeSandbox, OuterSandbox, store_archive, zip_bytes
+from tests.unit.datasets.support import CommandSandbox, FakeSandbox, OuterSandbox, store_archive, zip_bytes
 from tracker.services.datasets import artifacts
 from tracker.runtime.artifacts import task_artifact_key
 from tracker.services.datasets.artifacts import (
@@ -32,7 +34,8 @@ from tracker.services.datasets.grading import (
     VERIFIER_OUTPUT_PATH,
     VerifierResultError,
 )
-from tracker.services.datasets.config import MultiStepRewardStrategy
+from tracker.services.datasets.config import HealthcheckConfig, MultiStepRewardStrategy
+from tracker.services.datasets.steps import combine_steps
 from tracker.services.datasets.image_config import ImageConfig
 from tracker.services.datasets.retrieve_task import TaskFolderResponse
 from tracker.clients import dataset_tasks
@@ -91,6 +94,41 @@ async def test_in_place_verifier_archive(
             for member in archive
             if member.isfile()
         } == {path.removeprefix("/logs/"): content for path, content in files.items()}
+
+
+@pytest.mark.description(
+    "The raw verifier archive omits the declared result file whether grading keeps or rejects the record."
+)
+@pytest.mark.parametrize("record", [b'{"evidence": "secret-value"}', b"not JSON"], ids=["kept", "rejected"])
+async def test_verifier_archive_omits_result_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: bytes
+) -> None:
+    write_task(tmp_path, "task-a", TASK_TOML.replace("[verifier]", '[verifier]\nresult_file = "result.json"', 1))
+    files = {
+        REWARD_TEXT_PATH: b"1",
+        "/logs/verifier/result.json": record,
+        "/logs/verifier/nested/result.json": b"nested",
+        VERIFIER_OUTPUT_PATH: b"full stdout",
+    }
+    uploaded: dict[str, bytes] = {}
+
+    async def sink(_task_id: str, name: str, chunks: AsyncIterable[bytes]) -> None:
+        uploaded[name] = b"".join([chunk async for chunk in chunks])
+
+    service = service_for(
+        LocalFolderSource(tmp_path), FakeSandbox(writes=files), monkeypatch, read_secret=None, artifact_sink=sink
+    )
+
+    if record == b"not JSON":
+        with pytest.raises(VerifierResultError):
+            await service.evaluate_instance("task-a", "sandbox-1", PROVIDER)
+    else:
+        result = await service.evaluate_instance("task-a", "sandbox-1", PROVIDER)
+        assert isinstance(result, dict) and result["verifier_result"]["details"] == {"evidence": "secret-value"}
+
+    with tarfile.open(fileobj=io.BytesIO(uploaded["verifier_output.tar.gz"])) as archive:
+        names = {member.name for member in archive if member.isfile()}
+    assert names == {"verifier/reward.txt", "verifier/nested/result.json", "verifier/test-stdout.txt"}
 
 
 @pytest.mark.description("A required verifier upload failure fails an otherwise successful task.")
@@ -557,6 +595,34 @@ class TestWorkingDirectoryOwner:
 
 @pytest.mark.description("Putting the instruction in the sandbox.")
 class TestSetupTask:
+    @pytest.mark.description("Both setup adapters satisfy the typed setup call contract.")
+    def test_setup_contract(self, tmp_path: Path) -> None:
+        probe = tmp_path / "setup_contract.py"
+        probe.write_text(
+            "from benchmark_service.client import BenchmarkServiceClient\n"
+            "from tracker.clients.dataset_tasks import DatasetTaskService\n"
+            "from tracker.clients.task_service import SetupTaskService\n\n"
+            "def setup_adapters(remote: BenchmarkServiceClient, local: DatasetTaskService) "
+            "-> tuple[SetupTaskService, SetupTaskService]:\n"
+            "    remote_setup: SetupTaskService = remote\n"
+            "    local_setup: SetupTaskService = local\n"
+            "    return remote_setup, local_setup\n"
+        )
+
+        result = subprocess.run(
+            [
+                str(Path(sys.executable).with_name("basedpyright")),
+                "--project",
+                str(Path(__file__).parents[3]),
+                str(probe),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+
     @pytest.mark.description("Compose verifiers are validated before agent setup with their own sandbox resources.")
     @pytest.mark.parametrize("stepped", [False, True])
     @pytest.mark.parametrize(
@@ -584,9 +650,9 @@ class TestSetupTask:
         reach_sandbox = AsyncMock(return_value=sandbox)
 
         async with config.create_provider() as provider, DatasetTaskService(LocalFolderSource(tmp_path)) as service:
-            validate = Mock(wraps=provider.validate_sandbox_config)
+            validate = Mock(wraps=provider.fit)
             create = AsyncMock()
-            monkeypatch.setattr(provider, "validate_sandbox_config", validate)
+            monkeypatch.setattr(provider, "fit", validate)
             monkeypatch.setattr(provider, "create_sandbox", create)
             monkeypatch.setattr(service, "get_sandbox_provider", lambda _config: provider)
             monkeypatch.setattr(service, "_sandbox", reach_sandbox)
@@ -602,7 +668,7 @@ class TestSetupTask:
 
             validate.assert_called_once()
             assert validate.call_args.kwargs["requires_nested_docker"] is True
-            resources = validate.call_args.kwargs["resources"]
+            resources = validate.call_args.args[0]
             assert resources.vcpu == 3
             assert resources.memory == 2
             create.assert_not_awaited()
@@ -628,6 +694,102 @@ class TestSetupTask:
         assert response.status == "ok"
         assert sandbox.files == {"/app/instruction.md": b"Instruction for task-b."}
         assert sandbox.commands == [LOG_DIRS_COMMAND, "mkdir -p /app"]
+
+    @pytest.mark.description(
+        "Setup commands receive proxy and CA settings without exposing their values in command text."
+    )
+    @pytest.mark.parametrize("compose", [False, True])
+    @pytest.mark.parametrize(
+        "env_vars", [None, {}, {"HTTPS_PROXY": "http://setup-token@proxy:8080", "SSL_CERT_FILE": "/setup/ca.pem"}]
+    )
+    async def test_setup_command_environment(
+        self, dataset: Path, monkeypatch: pytest.MonkeyPatch, compose: bool, env_vars: Mapping[str, str] | None
+    ) -> None:
+        (dataset / "task-a" / "task.toml").write_text(TASK_TOML + "\n[environment.healthcheck]\ncommand = 'ready?'")
+        if compose:
+            (dataset / "task-a" / "environment").mkdir()
+            (dataset / "task-a" / "environment" / "docker-compose.yaml").write_text("services:\n  main: {}\n")
+        sandbox = OuterSandbox() if compose else FakeSandbox()
+        service = service_for(LocalFolderSource(dataset), sandbox, monkeypatch)
+
+        response = await service.setup_task(
+            "task-a",
+            "sandbox-1",
+            sandbox_provider=DAYTONA if compose else PROVIDER,
+            on_message=lambda _message: None,
+            dataset=None,
+            child_egress={},
+            remote_grading_authorization=RemoteGradingAuthorization(issuer="dev", token="test-grant"),
+            env_vars=env_vars,
+        )
+
+        assert response.status == "ok"
+        assert any("ready?" in command for command in sandbox.commands)
+        assert any("mkdir -p /app" in command for command in sandbox.commands)
+        assert b"Instruction for task-a." in sandbox.files.values()
+        assert all(value not in command for value in (env_vars or {}).values() for command in sandbox.commands)
+        if env_vars:
+            assert sandbox.command_envs
+            assert all(env == env_vars for _, env in sandbox.command_envs)
+            for setup_command in (LOG_DIRS_COMMAND, "ready?", "mkdir -p /app"):
+                assert any(setup_command in command for command, _ in sandbox.command_envs)
+            if compose:
+                assert any("-T -e HTTPS_PROXY -e SSL_CERT_FILE main" in command for command, _ in sandbox.command_envs)
+                assert any(command == "docker info" for command, _ in sandbox.command_envs)
+        else:
+            assert sandbox.command_envs == []
+
+    @pytest.mark.description("Command-specific setup settings override the run environment.")
+    @pytest.mark.parametrize("compose", [False, True])
+    async def test_setup_command_environment_override(
+        self, dataset: Path, monkeypatch: pytest.MonkeyPatch, compose: bool
+    ) -> None:
+        (dataset / "task-a" / "task.toml").write_text(TASK_TOML + "\n[environment.healthcheck]\ncommand = 'ready?'")
+        if compose:
+            (dataset / "task-a" / "environment").mkdir()
+            (dataset / "task-a" / "environment" / "docker-compose.yaml").write_text("services:\n  main: {}\n")
+        sandbox = OuterSandbox() if compose else FakeSandbox()
+        service = service_for(LocalFolderSource(dataset), sandbox, monkeypatch)
+
+        async def healthcheck(runtime: Sandbox, config: HealthcheckConfig) -> None:
+            async for _ in runtime.command(config.command, env_vars={"HTTPS_PROXY": "http://command-proxy:8080"}):
+                pass
+
+        monkeypatch.setattr("tracker.clients.dataset_tasks.wait_until_healthy", healthcheck)
+
+        await service.setup_task(
+            "task-a",
+            "sandbox-1",
+            sandbox_provider=DAYTONA if compose else PROVIDER,
+            on_message=lambda _message: None,
+            dataset=None,
+            child_egress={},
+            remote_grading_authorization=None,
+            env_vars={"HTTPS_PROXY": "http://setup-proxy:8080", "SSL_CERT_FILE": "/setup/ca.pem"},
+        )
+
+        env = next(env for command, env in sandbox.command_envs if "ready?" in command)
+        assert env == {"HTTPS_PROXY": "http://command-proxy:8080", "SSL_CERT_FILE": "/setup/ca.pem"}
+        assert all(value not in command for value in env.values() for command in sandbox.commands)
+
+    @pytest.mark.description("Invalid setup environment names fail before any sandbox command runs.")
+    async def test_invalid_setup_environment(self, dataset: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        sandbox = FakeSandbox()
+        service = service_for(LocalFolderSource(dataset), sandbox, monkeypatch)
+
+        with pytest.raises(ValueError):
+            await service.setup_task(
+                "task-a",
+                "sandbox-1",
+                sandbox_provider=PROVIDER,
+                on_message=lambda _message: None,
+                dataset=None,
+                child_egress={},
+                remote_grading_authorization=None,
+                env_vars={"BAD-NAME": "value"},
+            )
+
+        assert sandbox.commands == []
 
     @pytest.mark.description("Leading canary lines are not shown to the agent.")
     async def test_leading_canary_lines_are_not_shown_to_the_agent(
@@ -1459,3 +1621,41 @@ class TestDockerfileTasks:
             await service.close()
 
         assert not Path(response.source.dockerfile).exists()
+
+
+@pytest.mark.description("Multi-step grading retains each step record in the combined task result.")
+async def test_step_result_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    toml = STEPS_TOML.replace("[verifier]", '[verifier]\nresult_file = "result.json"', 1)
+    sandbox = FakeSandbox(
+        writes={REWARD_TEXT_PATH: b"1", "/logs/verifier/result.json": b'{"items": [{"id": "first"}]}'}
+    )
+    service = service_for(LocalFolderSource(write_steps_task(tmp_path, toml)), sandbox, monkeypatch)
+    first = await service.grade_step("task-s", "sandbox-1", "one", PROVIDER)
+    sandbox.writes["/logs/verifier/result.json"] = b'{"items": [{"id": "second"}]}'
+    second = await service.grade_step("task-s", "sandbox-1", "two", PROVIDER)
+
+    result = combine_steps("task-s", MultiStepRewardStrategy.MEAN, [first, second])
+
+    assert result["rewards"] == {"reward": 1.0}
+    assert [step["details"] for step in result["metadata"]["steps"]] == [
+        {"items": [{"id": "first"}]},
+        {"items": [{"id": "second"}]},
+    ]
+
+
+@pytest.mark.description(
+    "A step whose verifier omits the declared file on a command-backed sandbox records a failed step, "
+    "and the earlier graded step still scores under MEAN."
+)
+async def test_step_missing_result_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    toml = STEPS_TOML.replace("[verifier]", '[verifier]\nresult_file = "result.json"', 1)
+    sandbox = CommandSandbox(writes={REWARD_TEXT_PATH: b"1", "/logs/verifier/result.json": b'{"id": "first"}'})
+    service = service_for(LocalFolderSource(write_steps_task(tmp_path, toml)), sandbox, monkeypatch)
+    first = await service.grade_step("task-s", "sandbox-1", "one", PROVIDER)
+    del sandbox.writes["/logs/verifier/result.json"]
+    second = await service.grade_step("task-s", "sandbox-1", "two", PROVIDER)
+
+    result = combine_steps("task-s", MultiStepRewardStrategy.MEAN, [first, second])
+
+    assert second.rewards is None and second.problem == "The verifier wrote no declared result file"
+    assert result["rewards"] == {"reward": 1.0}

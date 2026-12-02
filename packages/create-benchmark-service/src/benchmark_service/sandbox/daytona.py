@@ -61,7 +61,7 @@ from daytona.v0.common.errors import (
 from daytona.v0.common.pty import PtyResult, PtySize
 from daytona.v0.handle.async_pty_handle import AsyncPtyHandle
 from daytona_toolbox_api_client_async.models.pty_session_info import PtySessionInfo
-from pydantic import BaseModel, Field, field_validator
+from pydantic import Field, field_validator
 from tenacity import (
     RetryCallState,
     retry,
@@ -76,6 +76,7 @@ from benchmark_service.sandbox.created import notify_sandbox_created
 from benchmark_service.sandbox.egress import resolve_allowed_addresses
 from benchmark_service.sandbox.gpu import daytona_gpu_type
 from benchmark_service.sandbox.types import (
+    ProviderConfig,
     Checkpoint,
     ComposeSource,
     DockerfileSource,
@@ -250,8 +251,8 @@ def _resolve_daytona_allowed_addresses(allowed_addresses: list[str]) -> tuple[li
     return cidrs, domains
 
 
-class DaytonaProviderConfig(BaseModel):
-    type: Literal["daytona"] = "daytona"
+class DaytonaProviderConfig(ProviderConfig[Literal["daytona"]]):
+    type: Literal["daytona"] = Field(default="daytona", frozen=True)
     DAYTONA_API_KEY: str
     DAYTONA_API_URL: str
     DAYTONA_TARGET: str
@@ -1165,6 +1166,9 @@ class DaytonaSandboxProvider(SandboxProvider):
         except (OpenApiException, ClientError, TimeoutError, ValueError):
             raise SandboxError("Daytona capacity is unavailable") from None
 
+    def fit(self, resources: Resources, *, requires_nested_docker: bool = False) -> Resources:
+        return resources.model_copy(update={"vcpu": math.ceil(resources.vcpu)})
+
     async def check_admission(
         self,
         source: SandboxSource,
@@ -1181,7 +1185,7 @@ class DaytonaSandboxProvider(SandboxProvider):
 
         target = self._target
         sandbox_class = SandboxClass.CONTAINER
-        demand: tuple[float, float, float] = (math.ceil(resources.vcpu), resources.memory, resources.disk)
+        demand: tuple[float, float, float] = (self.fit(resources).vcpu, resources.memory, resources.disk)
 
         try:
             if isinstance(source, TargetedSnapshotSource):
@@ -1248,7 +1252,7 @@ class DaytonaSandboxProvider(SandboxProvider):
             source = source.outer
         target = source.target if isinstance(source, TargetedSnapshotSource) else self._target
         sandbox_class = SandboxClass.CONTAINER
-        cpu: float = math.ceil(resources.vcpu)
+        cpu: float = self.fit(resources).vcpu
         memory: float = resources.memory
         disk: float = resources.disk
         gpu: float = resources.gpu

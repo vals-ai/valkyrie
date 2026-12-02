@@ -55,6 +55,49 @@ async def test_gateway_secret_probe_errors(monkeypatch: pytest.MonkeyPatch, erro
     store.get.assert_awaited_once_with(f"{tenant_secret_prefix(org.id)}{GATEWAY_SECRET_NAME_PREFIX}{key_id}")
 
 
+@pytest.mark.description("Listed orgs and ValSmith tenants get project Gateway keys, and other orgs do not.")
+@pytest.mark.parametrize(
+    ("org_name", "expected", "asks_descope"),
+    [
+        ("vals.ai", True, False),
+        ("vals-smith-prod-gh-1", True, True),
+        ("customer.example", False, True),
+    ],
+    ids=["vals-ai", "valsmith-tenant", "other"],
+)
+def test_gateway_key_org(monkeypatch: pytest.MonkeyPatch, org_name: str, expected: bool, asks_descope: bool) -> None:
+    def valsmith_tenant(tenant_id: str) -> bool:
+        return tenant_id == "vals-smith-prod-gh-1"
+
+    lookup = MagicMock(side_effect=valsmith_tenant)
+    monkeypatch.setattr(keys, "valsmith_tenant", lookup)
+    monkeypatch.setattr(keys.local_config, "resources", None)
+
+    assert keys.automatic_project_gateway(Org(name=org_name)) is expected
+
+    assert lookup.called is asks_descope
+
+
+@pytest.mark.description("Only `provision` and `automatic` modes look up Gateway key approval in Descope.")
+@pytest.mark.parametrize(
+    ("mode", "requests", "selects"),
+    [("manual", False, False), ("provision", True, False), ("automatic", True, True)],
+)
+def test_mode_is_checked_before_approval(
+    monkeypatch: pytest.MonkeyPatch, mode: str, requests: bool, selects: bool
+) -> None:
+    lookup = MagicMock(return_value=True)
+    monkeypatch.setattr(keys, "valsmith_tenant", lookup)
+    monkeypatch.setattr(keys.local_config, "resources", None)
+    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", mode)
+    org = Org(name="customer.example")
+
+    assert keys.requests_project_gateway_key(org) is requests
+    assert keys.selects_project_gateway_key(org) is selects
+
+    assert lookup.called is (mode != "manual")
+
+
 @pytest.mark.description(
     "An existing project Gateway key the project service confirms needs no database lock or Projects write."
 )

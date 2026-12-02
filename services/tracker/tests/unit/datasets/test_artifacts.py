@@ -109,6 +109,30 @@ class TestSavedArtifacts:
             await saved_artifacts(objects, "old-run", "task-1", [artifact], "/app")
 
 
+@pytest.mark.description("The system tar leaves only the declared result file out of the verifier archive.")
+async def test_verifier_archive_excludes_result_file(
+    sandbox: Sandbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    verifier = tmp_path / "logs" / "verifier"
+    (verifier / "nested").mkdir(parents=True)
+    for relative in ("result.json", "reward.txt", "nested/result.json", "result.json.bak"):
+        (verifier / relative).write_text(relative)
+    monkeypatch.setattr(artifacts, "VERIFIER_DIR", str(verifier))
+    uploaded: dict[str, bytes] = {}
+
+    async def sink(_task_id: str, name: str, chunks: AsyncIterable[bytes]) -> None:
+        uploaded[name] = b"".join([chunk async for chunk in chunks])
+
+    async with collect_verifier_output("task-a", sandbox, sink, result_file="result.json"):
+        pass
+
+    assert member_names(uploaded["verifier_output.tar.gz"]) == [
+        "verifier/nested/result.json",
+        "verifier/result.json.bak",
+        "verifier/reward.txt",
+    ]
+
+
 @pytest.mark.description("Cancelled grading propagates cancellation without staging or uploading verifier output.")
 async def test_cancelled_grading_skips_verifier_snapshot() -> None:
     sandbox = FakeSandbox()

@@ -70,8 +70,10 @@ make stop
 make clean
 ```
 
-`MODEL_GATEWAY_PROJECT_KEYS_MODE` controls project Gateway keys for `vals.ai`
-projects using managed secrets.
+`MODEL_GATEWAY_PROJECT_KEYS_MODE` controls project Gateway keys for projects of
+eligible organizations using managed secrets.
+
+[Gateway key organizations](../../internal/tracker-operations.md#gateway-key-organizations) lists the eligible organizations.
 
 - Hosted DEV, BENCH, and PROD deploy with `automatic` mode. Their protected GitHub
   Environments each supply `MODEL_GATEWAY_URL` and an account-local
@@ -81,7 +83,7 @@ projects using managed secrets.
 - Release-test and file-backed local Tracker use supplied keys.
 - For a standalone Tracker with no mode set, the process defaults to `manual`.
 
-| Mode | New `vals.ai` projects | New runs selecting a `vals.ai` project |
+| Mode | New eligible projects | New runs selecting an eligible project |
 | --- | --- | --- |
 | `manual` | No Gateway request | Use supplied keys |
 | `provision` | Request a Gateway key and save its request ID | Use supplied keys |
@@ -101,7 +103,7 @@ relevant hosted stage and obtain its approval before deploying that stage's
 Tracker.
 
 - Other organizations and projectless runs continue to use supplied keys.
-- A file-only local Tracker also uses supplied keys, even for `vals.ai`.
+- A file-only local Tracker also uses supplied keys, even for an eligible organization.
 - An AWS-backed local Tracker can explicitly select a non-manual mode only with a Gateway
   configured for its own project database and organization. A DEV Gateway URL alone does
   not establish that trust.

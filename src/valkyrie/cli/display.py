@@ -160,7 +160,7 @@ class Failure(click.ClickException):
 def command(*parts: str) -> str:
     ctx = click.get_current_context(silent=True)
     tracker = ctx.meta.get("tracker") if ctx is not None else None
-    return " ".join(["valkyrie", *(["--tracker", shlex.quote(tracker)] if tracker else []), *parts])
+    return " ".join(["valkyrie", *(["--profile", shlex.quote(tracker)] if tracker else []), *parts])
 
 
 def subcommand_path(ctx: click.Context | None) -> list[str]:

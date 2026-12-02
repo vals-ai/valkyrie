@@ -692,6 +692,7 @@ async def _install_agent_dependencies_once(
     log_line: Callable[[str], None],
     redact_error: Callable[[str], str] | None = None,
     secret_env_names: tuple[str, ...] = (),
+    extra_env: dict[str, str] | None = None,
 ) -> None:
     if not contract.install_cmd:
         return
@@ -708,6 +709,7 @@ async def _install_agent_dependencies_once(
         failure_subject=f"Dependency installation for contract {contract.name}",
         redact_error=redact_error,
         secret_env_names=secret_env_names,
+        extra_env=extra_env,
     )
     if exit_reason == AgentCausedExitReason.TIMEOUT:
         raise SandboxError(
@@ -733,9 +735,16 @@ async def _install_agent_dependencies_with_retries(
     log_line: Callable[[str], None],
     redact_error: Callable[[str], str] | None = None,
     secret_env_names: tuple[str, ...] = (),
+    extra_env: dict[str, str] | None = None,
 ) -> None:
     await _install_agent_dependencies_once(
-        sandbox, contract, log_output, log_line=log_line, redact_error=redact_error, secret_env_names=secret_env_names
+        sandbox,
+        contract,
+        log_output,
+        log_line=log_line,
+        redact_error=redact_error,
+        secret_env_names=secret_env_names,
+        extra_env=extra_env,
     )
 
 
@@ -748,6 +757,7 @@ async def install_agent_dependencies(
     log_line: Callable[[str], None],
     redact_error: Callable[[str], str] | None = None,
     secret_env_names: tuple[str, ...] = (),
+    extra_env: dict[str, str] | None = None,
 ) -> None:
     if mode is DependencySetupMode.FINAL_FRESH_SANDBOX:
         await _install_agent_dependencies_once(
@@ -757,6 +767,7 @@ async def install_agent_dependencies(
             log_line=log_line,
             redact_error=redact_error,
             secret_env_names=secret_env_names,
+            extra_env=extra_env,
         )
         return
 
@@ -768,6 +779,7 @@ async def install_agent_dependencies(
             log_line=log_line,
             redact_error=redact_error,
             secret_env_names=secret_env_names,
+            extra_env=extra_env,
         )
     except SandboxError as error:
         raise DependencySetupExhaustedError(
@@ -800,7 +812,7 @@ _EGRESS_RETRY = retry(
 async def _exec(sandbox: Sandbox, command: str) -> ExecResult:
     _set_sandbox_span_attributes(sandbox)
     try:
-        return await sandbox.exec(command)
+        return await sandbox.exec(command, cwd="/")
     except SandboxNotFoundError:
         raise
     except ProviderSandboxError as e:
@@ -854,6 +866,7 @@ async def stream_command_output(
     failure_subject: str = "Agent command",
     redact_error: Callable[[str], str] | None = None,
     secret_env_names: tuple[str, ...] = (),
+    extra_env: dict[str, str] | None = None,
 ) -> AgentCausedExitReason | None:
     error_path: str | None = None
     if redact_error is not None:
@@ -864,7 +877,8 @@ async def stream_command_output(
     exit_code = _SUCCESS_EXIT_CODE
     try:
         try:
-            async for data in sandbox.command(command):
+            stream = sandbox.command(command, env_vars=extra_env) if extra_env else sandbox.command(command)
+            async for data in stream:
                 on_output(data)
         except ProviderSandboxCommandError as e:
             exit_code = e.exit_code

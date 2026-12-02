@@ -1,0 +1,28 @@
+{
+  "auth": {
+    "organization": "customer.example",
+    "keys": [
+      {
+        "id": "operator-1",
+        "sha256": "<SHA-256 of the customer requester key>",
+        "email": "engineer@customer.example",
+        "read_only": false
+      }
+    ]
+  },
+  "environment": {
+    "MODEL_GATEWAY_URL": "https://gateway.customer.example",
+    "MODEL_GATEWAY_API_KEY": "<customer-authorized Gateway key>",
+    "OIDC_ISSUER": "https://identity.customer.example/",
+    "OIDC_AUDIENCE": "valkyrie",
+    "OIDC_JWKS_URL": "https://identity.customer.example/.well-known/jwks.json",
+    "OIDC_PRINCIPALS_FILE": "/srv/valkyrie/private/oidc-principals.json"
+  },
+  "sandbox": {
+    "MODEL_GATEWAY_URL": "https://gateway.customer.example",
+    "MODEL_GATEWAY_API_KEY": "<same customer-authorized Gateway key>"
+  },
+  "files": {
+    "oidc-principals.json": "{\"organization\":\"customer.example\",\"principals\":{\"<stable OIDC subject>\":{\"email\":\"engineer@customer.example\",\"role\":\"runner\"}}}"
+  }
+}

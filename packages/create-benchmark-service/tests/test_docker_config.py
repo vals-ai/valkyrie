@@ -38,9 +38,9 @@ async def test_nested_docker_rejection_precedes_provisioning(monkeypatch: pytest
     )
 
     with pytest.raises(UnsupportedSandboxConfigError, match='daytona.*"runtime": "vm"'):
-        provider.validate_sandbox_config(requires_nested_docker=True, resources=request.resources)
+        provider.fit(request.resources, requires_nested_docker=True)
 
-    provider.validate_sandbox_config(requires_nested_docker=False, resources=request.resources)
+    provider.fit(request.resources)
 
     with pytest.raises(UnsupportedSandboxConfigError, match='daytona.*"runtime": "vm"'):
         await provider.create_sandbox(request)

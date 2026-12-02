@@ -219,6 +219,7 @@ class MockReleasingSandboxProvider:
     def __init__(self, release_after_polls: int) -> None:
         self.list_calls = 0
         self.deleted_sandbox_ids: list[str] = []
+        self.deleted_labels: list[dict[str, str]] = []
         self._release_after_polls = release_after_polls
 
     async def list_sandboxes(self, _query: SandboxQuery) -> AsyncGenerator[Mock, None]:
@@ -232,6 +233,9 @@ class MockReleasingSandboxProvider:
 
     async def delete_sandbox(self, sandbox_id: str) -> None:
         self.deleted_sandbox_ids.append(sandbox_id)
+
+    async def delete_sandboxes(self, labels: dict[str, str]) -> None:
+        self.deleted_labels.append(dict(labels))
 
     async def close(self) -> None:
         return None
@@ -3848,6 +3852,38 @@ class TestRunRecovery:
         assert provider.deleted_sandbox_ids == [MockReleasingSandboxProvider.sandbox_id]
         database_session.refresh(benchmark_row)
         assert benchmark_row.status == BenchmarkStatus.IN_PROGRESS
+
+    @pytest.mark.description(
+        "An unguarded force stop deletes the task's sandboxes by label, and a guarded one deletes only captured sandboxes."
+    )
+    @pytest.mark.parametrize("guarded", [False, True])
+    async def test_force_stop_deletes_by_label_only_without_captured_sandboxes(
+        self,
+        example_benchmark_postgres_object: Benchmark,
+        aws_runtime: AWSRuntime,
+        control_postgres_session: Session,
+        monkeypatch: MonkeyPatch,
+        guarded: bool,
+    ) -> None:
+        monkeypatch.setattr(sandbox_teardown_module, "engine", control_postgres_session.bind)
+        benchmark_row = example_benchmark_postgres_object
+        provider = MockReleasingSandboxProvider(_NEVER_RELEASED)
+        monkeypatch.setattr(DaytonaProviderConfig, "create_provider", Mock(return_value=provider))
+        captured = Mock(id="captured-1")
+
+        await force_stop_sandboxes(
+            benchmark_row,
+            CloudRuntimeFactory.create_runtime(aws_runtime, sandbox_provider_secret_name="provider-secret"),
+            self._test_org,
+            task_ids=["task_0"],
+            sandboxes=[captured] if guarded else None,
+        )
+
+        labels = {"Benchmark": benchmark_row.name, "Id": str(benchmark_row.id), "Task": "task_0"}
+        assert provider.deleted_labels == ([] if guarded else [labels])
+        assert provider.deleted_sandbox_ids == (
+            ["captured-1"] if guarded else [MockReleasingSandboxProvider.sandbox_id]
+        )
 
     @pytest.mark.description("A whole-run force stop also deletes CBS graders, found by their announced ids.")
     @pytest.mark.parametrize(

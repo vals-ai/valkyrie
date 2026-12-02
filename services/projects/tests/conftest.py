@@ -1,8 +1,10 @@
-from collections.abc import Iterator
+import asyncio
+from collections.abc import Callable, Iterator
 from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
+from projects import main
 from projects.database import engine
 from projects.main import app
 from projects.models import Base
@@ -24,6 +26,33 @@ ROUTER_BENCH = {
     "created_by_email": "owner@vals.ai",
     "archived_at": None,
 }
+
+
+@pytest.fixture
+def run_sweep_startup(monkeypatch: pytest.MonkeyPatch, missing: str | None) -> Iterator[Callable[[], list[object]]]:
+    for name in main.SWEEP_SETTINGS:
+        monkeypatch.setenv(name, "configured")
+    if missing is not None:
+        monkeypatch.delenv(missing, raising=False)
+    main.project_service_token.cache_clear()
+    jobs: list[object] = []
+
+    async def run(job: object, _label: str, interval: int = main.PUSH_INTERVAL_SECONDS) -> None:
+        jobs.append((getattr(job, "__func__", job), interval))
+
+    async def cycle() -> None:
+        async with main.lifespan(app):
+            await asyncio.sleep(0)
+
+    def start() -> list[object]:
+        asyncio.run(cycle())
+        return jobs
+
+    monkeypatch.setattr(main, "run_periodic_job", run)
+    try:
+        yield start
+    finally:
+        main.project_service_token.cache_clear()
 
 
 @pytest.fixture

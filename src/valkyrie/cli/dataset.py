@@ -278,6 +278,8 @@ def push_dataset(
     name="check",
     help=(
         "List every way the Harbor dataset under FOLDER departs from the porting standard, without uploading it.\n\n"
+        "The check also runs the dataset's `metric.py` with `uv run` on synthetic and sample rewards, as Harbor does. "
+        "This executes the dataset's code, so pass `--no-run-metric` for a dataset you don't trust.\n\n"
         "Example:\n"
         "    valkyrie dataset check out/a2j --details sample/details.json"
     ),
@@ -288,14 +290,36 @@ def push_dataset(
     "details",
     multiple=True,
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="A `details.json` a grader wrote, checked against the score types. Repeatable.",
+    help="A `details.json` a grader wrote, checked against the score types. Repeatable. Or save it at `samples/details.json`.",
 )
+@click.option(
+    "--rewards",
+    "rewards",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="A `reward.json` a grader wrote, scored by `metric.py`. Repeatable. Or save it at `samples/reward.json`.",
+)
+@click.option("--no-run-metric", is_flag=True, help="Skip running `metric.py`, so the check executes no dataset code.")
 @json_option()
-def check_dataset(folder: Path, details: tuple[Path, ...], output_format: str) -> None:
-    from valkyrie.sdk.harbor_dataset import dataset_problems
+def check_dataset(
+    folder: Path, details: tuple[Path, ...], rewards: tuple[Path, ...], no_run_metric: bool, output_format: str
+) -> None:
+    from valkyrie.sdk.harbor_dataset import check_harbor_dataset
 
-    problems = dataset_problems(folder, details)
-    if emit({"folder": str(folder), "problems": problems}, output_format):
+    result = check_harbor_dataset(folder, details, rewards=rewards, run_metric=not no_run_metric)
+    problems = result.problems
+    for warning in result.warnings:
+        warn(one_line(warning))
+    if emit(
+        {
+            "folder": str(folder),
+            "problems": problems,
+            "warnings": result.warnings,
+            "ran_metric": result.ran_metric,
+            "metric_skipped": result.metric_skipped,
+        },
+        output_format,
+    ):
         if problems:
             raise SystemExit(1)
         return

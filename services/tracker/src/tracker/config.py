@@ -5,6 +5,8 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
+from tracker.auth_keys import load_self_hosted_keys
+from tracker.auth_oidc import load_oidc_auth
 from tracker.logging import configure_logging
 from tracker.outbound_security import validate_benchmark_name
 
@@ -17,8 +19,7 @@ _CLOUDMAP_PORT = 8001
 _BENCHMARK_SERVICE_BASE_URL: str | None = os.environ.get("BENCHMARK_SERVICE_BASE_URL")
 BENCHMARK_CATALOG_URL = os.environ.get("BENCHMARK_CATALOG_URL", "").rstrip("/")
 PASSKEY_ORGS = frozenset(name.strip() for name in os.environ.get("TRACKER_PASSKEY_ORGS", "").split(",") if name.strip())
-VALSMITH_ORGS = frozenset({"smith-research"})
-GATEWAY_KEY_ORGS = frozenset({"vals.ai", *PASSKEY_ORGS, *VALSMITH_ORGS})
+GATEWAY_KEY_ORGS = frozenset({"vals.ai", *PASSKEY_ORGS})
 ORG_RUN_LIMITS_PARAMETER = os.environ.get("ORG_RUN_LIMITS_PARAMETER") or None
 PROVIDER_SPLIT_BENCHMARKS = frozenset(
     name.strip() for name in os.environ.get("PROVIDER_SPLIT_BENCHMARKS", "").split(",") if name.strip()
@@ -135,12 +136,33 @@ def build_database_url() -> str:
 
 
 AUTH_REQUIRED = os.environ.get("AUTH_REQUIRED", "false").lower() == "true"
+SELF_HOSTED_AUTH_FILE = os.environ.get("SELF_HOSTED_AUTH_FILE", "")
 SELF_SERVE_ORGS_ENABLED = os.environ.get("SELF_SERVE_ORGS_ENABLED", "false").lower() == "true"
 VALKYRIE_STAGE = os.environ.get("VALKYRIE_STAGE", "")
 SANDBOX_QUEUE_ENABLED = os.environ.get("SANDBOX_QUEUE_ENABLED", "false").lower() == "true"
 SANDBOX_BUILD_RATE_PER_MINUTE = int(os.environ.get("SANDBOX_BUILD_RATE_PER_MINUTE", "0"))
 DESCOPE_PROJECT_ID = os.environ.get("DESCOPE_PROJECT_ID", "")
 DESCOPE_MANAGEMENT_KEY = os.environ.get("DESCOPE_MANAGEMENT_KEY", "")
+if SELF_HOSTED_AUTH_FILE and (not AUTH_REQUIRED or DESCOPE_PROJECT_ID or DESCOPE_MANAGEMENT_KEY):
+    raise ValueError("SELF_HOSTED_AUTH_FILE requires AUTH_REQUIRED=true and no Descope configuration")
+if SELF_HOSTED_AUTH_FILE:
+    load_self_hosted_keys(SELF_HOSTED_AUTH_FILE)
+SELF_HOSTED_MODEL_GATEWAY_URL = os.environ.get("MODEL_GATEWAY_URL", "") if SELF_HOSTED_AUTH_FILE else ""
+
+
+def is_self_hosted_model_gateway(url: str) -> bool:
+    return bool(SELF_HOSTED_MODEL_GATEWAY_URL) and _normalized_origin(url) == _normalized_origin(
+        SELF_HOSTED_MODEL_GATEWAY_URL
+    )
+
+
+OIDC_AUTH = load_oidc_auth(
+    issuer=os.environ.get("OIDC_ISSUER", ""),
+    audience=os.environ.get("OIDC_AUDIENCE", ""),
+    jwks_url=os.environ.get("OIDC_JWKS_URL", ""),
+    principals_file=os.environ.get("OIDC_PRINCIPALS_FILE", ""),
+    local_keys_file=SELF_HOSTED_AUTH_FILE,
+)
 DESCOPE_BASE_URL = os.environ.get("DESCOPE_BASE_URL", "https://api.descope.com").rstrip("/")
 DESCOPE_CLI_CLIENT_ID = os.environ.get("DESCOPE_CLI_CLIENT_ID", "")
 DESCOPE_ORG_ADMIN_ROLE = os.environ.get("DESCOPE_ORG_ADMIN_ROLE", "Valkyrie Admin")

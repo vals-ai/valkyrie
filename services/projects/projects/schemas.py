@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, NamedTuple
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
@@ -13,6 +13,11 @@ def _utc(value: datetime) -> str:
 
 
 UTCDateTime = Annotated[datetime, PlainSerializer(_utc, return_type=str)]
+
+
+LimitedProject = NamedTuple(
+    "LimitedProject", [("id", UUID), ("org_id", UUID), ("since", datetime), ("limit", Decimal | None)]
+)
 
 
 class ProjectCopy(BaseModel):

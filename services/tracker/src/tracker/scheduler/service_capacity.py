@@ -85,7 +85,7 @@ def _latest(*moments: datetime | None) -> datetime | None:
 def read_demand(engine: Engine, now: datetime) -> dict[str, ServiceDemand]:
     since = now - timedelta(minutes=_IDLE_MINUTES)
     runs = active_runs(engine, _ACTIVE_RUN_STATUSES)
-    tasks = recent_tasks(engine, _ACTIVE_TASK_STATUSES, since)
+    tasks = recent_tasks(engine, _ACTIVE_TASK_STATUSES, _ACTIVE_RUN_STATUSES, since)
     wakes = wakes_since(engine, since)
 
     demand: dict[str, ServiceDemand] = {}

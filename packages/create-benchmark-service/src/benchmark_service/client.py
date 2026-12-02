@@ -7,7 +7,7 @@ import inspect
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from functools import partial
 from typing import Any, TypeVar, cast
 
@@ -670,6 +670,7 @@ class BenchmarkServiceClient:
         dataset: str | None = None,
         child_egress: dict[str, ChildEgress] | None = None,
         remote_grading_authorization: RemoteGradingAuthorization | None = None,
+        env_vars: Mapping[str, str] | None = None,
     ) -> SetupTaskResponse:
         """Set up a task instance via WebSocket.
 
@@ -686,6 +687,7 @@ class BenchmarkServiceClient:
             sandbox_provider=sandbox_provider,
             dataset=dataset,
             child_egress=child_egress or {},
+            env_vars=dict(env_vars or {}),
             tracker_sandboxes=sandbox_handler is not None,
         )
         try:

@@ -3283,6 +3283,7 @@ class TestTrackerAPI:
         expected: tuple[str, str, str | None],
     ) -> None:
         _as_user(monkeypatch, user_id)
+        monkeypatch.setenv("SANDBOX_PROVIDER_FILE", "/unused-hosted-provider.json")
 
         response = client.post("/start-benchmark", json=_start_body(contract, **fields))
 
@@ -4478,6 +4479,72 @@ async def test_local_start_persists_server_root_without_credentials(
     resumed_request = benchmark.local_start_benchmark_request(service_headers={})
     assert resumed_request.properties == root
     assert resumed_request.contract.secrets == {"MODEL_KEY": "model-key"}
+
+
+@pytest.mark.description("A local run uses its provider file ahead of saved defaults and rejects a different provider.")
+@pytest.mark.parametrize(
+    ("provider_file", "explicit_provider", "expected"),
+    [(True, None, "ecs_nitro"), (True, "ecs_nitro", "ecs_nitro"), (True, "docker", None), (False, None, "docker")],
+)
+async def test_local_provider_file_default(
+    tmp_path: Path,
+    contract: AgentContractRequest,
+    monkeypatch: MonkeyPatch,
+    database_session: Session,
+    mock_launcher: Any,
+    provider_file: bool,
+    explicit_provider: str | None,
+    expected: str | None,
+) -> None:
+    from tracker.local import config as local_config
+    from tracker.local.resources import LocalResources
+
+    monkeypatch.setattr(local_config, "resources", LocalResources(data_root=tmp_path / "root"))
+    monkeypatch.setattr(main_module, "SANDBOX_QUEUE_ENABLED", False)
+    monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_single_task_id)
+    database_session.add(UserDefaultProvider(org_id=TEST_ORG_ID, user_id="local", provider="docker"))
+    _save_service(database_session, "http://localhost:8001")
+    source = tmp_path / "provider.json"
+    source.write_text(
+        json.dumps(
+            {
+                "type": "ecs_nitro",
+                "region": "us-east-1",
+                "cluster": "sandbox",
+                "capacity_provider": "nitro",
+                "vpc_id": "vpc-test",
+                "subnet_ids": ["subnet-test"],
+                "control_security_group_id": "sg-control",
+                "execution_role_arn": "arn:aws:iam::123456789012:role/execution",
+                "agent_image": "agent:test",
+                "agent_token_key": "a" * 32,
+                "egress_ceiling_cidrs": ["10.0.0.0/8"],
+            }
+        )
+    )
+    if provider_file:
+        monkeypatch.setenv("SANDBOX_PROVIDER_FILE", str(source))
+    else:
+        monkeypatch.delenv("SANDBOX_PROVIDER_FILE", raising=False)
+    body = StartBenchmarkRequest(contract=contract, benchmark_name="swebench").model_dump(mode="json")
+    body.pop("sandbox_provider")
+    if explicit_provider is not None:
+        body["sandbox_provider"] = explicit_provider
+
+    response = local_client.post("/start-benchmark", json=body)
+
+    if expected is None:
+        assert response.status_code == 400, response.text
+        assert "does not match" in response.json()["detail"]
+        assert mock_launcher.queued_calls == []
+    else:
+        assert response.status_code == 200, response.text
+        benchmark = database_session.get(Benchmark, UUID(response.json()["benchmark_id"]))
+        assert benchmark is not None
+        assert benchmark.arguments.sandbox_provider == expected
+        assert "agent_token_key" not in benchmark.model_dump_json()
+        queued = mock_launcher.queued_calls[0]["execution_context_json"]["start_benchmark_request"]
+        assert queued["sandbox_provider"] == expected
 
 
 @pytest.mark.description("A local start with an invalid root is rejected before admission.")

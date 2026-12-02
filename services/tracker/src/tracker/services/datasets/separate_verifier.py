@@ -398,7 +398,9 @@ async def grade_separately(
             else None
         )
         await _carry_artifacts(grader, staged, skipped, on_message or ignore)
-        async with collect_verifier_output(task_id, grader, artifact_sink, artifact_folder):
+        async with collect_verifier_output(
+            task_id, grader, artifact_sink, artifact_folder, result_file=config.verifier.result_file
+        ):
             result = await grade_task(
                 task_id,
                 config,

@@ -1,0 +1,4 @@
+{
+  "cert": "<approved PEM CA certificate with newline escapes>",
+  "key": "<approved PEM CA private key with newline escapes>"
+}

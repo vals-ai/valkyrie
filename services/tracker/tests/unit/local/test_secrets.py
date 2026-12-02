@@ -55,6 +55,14 @@ class TestSecretsFile:
 
         assert await SecretsFile(source).get("JUDGE_KEY") == "sk-judge"
 
+    @pytest.mark.description("A local task can read a region without exposing the Nitro agent token key.")
+    async def test_a_task_reads_region(self, tmp_path: Path) -> None:
+        source = tmp_path / "run.env"
+        source.write_text("REGION=us-east-1\nagent_token_key=private\n")
+
+        assert await SecretsFile(source).get("REGION") == "us-east-1"
+        assert load_execution_secrets(source, {"REGION": "region-reference"}) == {"REGION": "us-east-1"}
+
     @pytest.mark.description("A name the file lacks is not found.")
     async def test_a_name_the_file_lacks_is_not_found(self, tmp_path: Path) -> None:
         source = tmp_path / "run.env"
@@ -65,7 +73,15 @@ class TestSecretsFile:
 
     @pytest.mark.description("Provider and gateway settings are off limits.")
     @pytest.mark.parametrize(
-        "name", ["DAYTONA_API_KEY", "DAYTONA_V2_API_KEY", "MODAL_TOKEN_SECRET", "MODEL_GATEWAY_API_KEY"]
+        "name",
+        [
+            "DAYTONA_API_KEY",
+            "DAYTONA_V2_API_KEY",
+            "MODAL_TOKEN_SECRET",
+            "MODEL_GATEWAY_API_KEY",
+            "agent_token_key",
+            "AGENT_TOKEN_KEY",
+        ],
     )
     async def test_provider_and_gateway_settings_are_off_limits(self, tmp_path: Path, name: str) -> None:
         source = tmp_path / "run.env"
@@ -73,3 +89,13 @@ class TestSecretsFile:
 
         with pytest.raises(SecretsError, match="cannot read sandbox provider or model gateway settings"):
             await SecretsFile(source).get(name)
+
+
+@pytest.mark.description("Agent secret declarations cannot expose Nitro provider credentials from dotenv.")
+@pytest.mark.parametrize("name", ["agent_token_key", "AGENT_TOKEN_KEY"])
+def test_nitro_agent_secrets_are_reserved(tmp_path: Path, name: str) -> None:
+    source = tmp_path / "run.env"
+    source.write_text(f"{name}=private\n")
+
+    with pytest.raises(SecretsError, match="cannot read sandbox provider settings"):
+        load_execution_secrets(source, {name: "provider-key"})

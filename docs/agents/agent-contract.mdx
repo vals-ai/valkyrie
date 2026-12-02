@@ -177,10 +177,13 @@ When `run_cmd` exits with a nonzero code, the task fails with
 An agent that calls a paid search API, such as Tavily or Exa, can report what each call cost.
 Valkyrie adds the cost to the run.
 
-- Append one JSON line per call to the file named by `VALKYRIE_SEARCH_COST_PATH`, such as
-  `{"provider": "tavily", "amount_usd": "0.016", "source_id": "REQUEST_ID"}`.
-- `provider` is lowercase, such as `tavily` or `exa`. `amount_usd` is a decimal from 0 to 100,
-  written as a string to keep its precision.
+- Append one JSON line per call to the file named by `VALKYRIE_SEARCH_COST_PATH`.
+- For Tavily, report the credits the response's `usage` field gives, such as
+  `{"provider": "tavily", "credits": 1, "source_id": "REQUEST_ID"}`. Valkyrie prices the credits
+  at Vals's contract rate, so the agent never holds a price.
+- For other providers, report the dollar cost, such as `{"provider": "exa", "amount_usd": "0.007"}`.
+  `amount_usd` is a decimal from 0 to 100, written as a string to keep its precision.
+- `provider` is lowercase, such as `tavily` or `exa`. A line has `credits` or `amount_usd`, not both.
 - Set `source_id` to the provider's request ID when the response has one, as Tavily's does. A
   call reported twice with the same ID is counted once.
 - Leave out `source_id` when the provider has no request ID, as with Exa. These calls are

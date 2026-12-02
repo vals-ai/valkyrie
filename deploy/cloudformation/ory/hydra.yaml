@@ -1,0 +1,23 @@
+serve:
+  public:
+    port: 4444
+    host: 0.0.0.0
+  admin:
+    port: 4445
+    host: 0.0.0.0
+strategies:
+  access_token: jwt
+  jwt:
+    scope_claim: string
+oauth2:
+  pkce:
+    enforced_for_public_clients: true
+ttl:
+  access_token: 5m
+  id_token: 5m
+  auth_code: 5m
+  refresh_token: 8h
+log:
+  level: info
+  format: json
+  leak_sensitive_values: false

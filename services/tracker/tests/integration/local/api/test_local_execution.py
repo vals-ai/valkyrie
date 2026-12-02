@@ -517,7 +517,7 @@ async def test_secrets_manager_run_rebuilds_saved_provider_for_force_stop(
         (False, {"sandbox_provider": "docker"}, "Docker sandbox provider requires a local benchmark service"),
         (True, {"lambda_function": "callback-fn"}, "Lambda callbacks require S3 storage"),
         (True, {}, "Sandbox access requires a provider secret name"),
-        (True, {}, "daytona.DAYTONA_TARGET: Field required"),
+        (True, {}, "Invalid daytona settings: DAYTONA_TARGET: Field required"),
     ],
     ids=["lambda", "docker-hosted-service", "lambda-secrets-manager", "no-provider-secret", "invalid-provider-secret"],
 )

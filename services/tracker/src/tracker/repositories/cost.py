@@ -1,12 +1,14 @@
 from collections.abc import Sequence
 from itertools import batched
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Annotated, Any, NamedTuple, cast
 from uuid import UUID, uuid4
 
 from dataclasses import dataclass
 
 from sqlalchemy import JSON, ColumnElement, case, delete, extract, func, or_, type_coerce, update
+from sqlalchemy import DateTime, Numeric, String, Uuid, cast as sql_cast, column, values
 from sqlalchemy.dialects.postgresql import insert
 from fastapi import Depends
 from sqlmodel import Session, col, select
@@ -43,6 +45,7 @@ _DAYTONA_USD_PER_SECOND = {
     SandboxResource.DISK: 0.000108 / 3600,
 }
 SEARCH_COST_TYPE = "search"
+SEARCH_CREDIT_UNIT = "credit"
 PROJECT_COST_TYPES = (SANDBOX_COST_TYPE, SEARCH_COST_TYPE)
 _HOUR = timedelta(hours=1)
 _LAST_MOMENT_OF_HOUR = _HOUR - timedelta(microseconds=1)
@@ -227,6 +230,9 @@ class CostRepository:
         return {project.id: project for project in ProjectRepository(self._session).list_all(org_id, True, True)}
 
     def _current_projects(self, org_id: UUID, *filters: Any) -> Any:
+        return self._latest_project_links(Benchmark.org_id == org_id, *filters)
+
+    def _latest_project_links(self, *filters: Any) -> Any:
         ranked = (
             cast(Any, select)(
                 col(RunProject.benchmark_id).label("benchmark_id"),
@@ -236,7 +242,7 @@ class CostRepository:
                 .label("newest"),
             )
             .join(Benchmark, col(Benchmark.id) == col(RunProject.benchmark_id))
-            .where(Benchmark.org_id == org_id, *filters)
+            .where(*filters)
         ).subquery()
         return cast(Any, select)(ranked.c.benchmark_id, ranked.c.project_id).where(ranked.c.newest == 1).subquery()
 
@@ -441,6 +447,34 @@ class CostRepository:
         )
         return cast(Sequence[ProjectRunCostRow], cast(Any, self._session.exec(statement)).all())
 
+    def project_budget_spend(self, starts: dict[UUID, tuple[UUID, datetime]]) -> dict[UUID, Decimal]:
+        if not starts:
+            return {}
+        requested = (
+            values(column("project_id", Uuid()), column("org_id", Uuid()), column("since", DateTime(timezone=True)))
+            .data([(project, org, since) for project, (org, since) in starts.items()])
+            .cte("requested")
+        )
+        candidate_runs = select(col(RunProject.benchmark_id)).where(
+            col(RunProject.project_id).in_(select(requested.c.project_id))
+        )
+        current = self._latest_project_links(col(Benchmark.id).in_(candidate_runs))
+        same_org = col(Benchmark.org_id) == requested.c.org_id
+        project_cost = col(RunCost.cost_type).in_(PROJECT_COST_TYPES)
+        since_start = _placed_at() >= requested.c.since
+        statement = (
+            cast(Any, select)(
+                requested.c.project_id,
+                func.coalesce(func.sum(sql_cast(sql_cast(col(RunCost.amount_usd), String()), Numeric())), 0),
+            )
+            .select_from(requested)
+            .outerjoin(current, current.c.project_id == requested.c.project_id)
+            .outerjoin(Benchmark, (col(Benchmark.id) == current.c.benchmark_id) & same_org)
+            .outerjoin(RunCost, (col(RunCost.benchmark_id) == col(Benchmark.id)) & project_cost & since_start)
+            .group_by(requested.c.project_id)
+        )
+        return dict(cast(Sequence[tuple[UUID, Decimal]], cast(Any, self._session.exec(statement)).all()))
+
     def run_resource_costs(self, run_id: UUID) -> Sequence[RunResourceCostRow]:
         group = (col(RunCost.cost_type), col(RunCost.provider), col(RunCost.resource), col(RunCost.unit))
         statement = (
@@ -615,6 +649,8 @@ class CostRepository:
                         "source_id": charge.source_id,
                         "provider": charge.provider,
                         "amount_usd": float(charge.amount_usd),
+                        "quantity": None if charge.credits is None else float(charge.credits),
+                        "unit": None if charge.credits is None else SEARCH_CREDIT_UNIT,
                         "usage_end": saved_at,
                     }
                     for charge in totals

@@ -1,0 +1,55 @@
+name: valkyrie-ory
+
+x-hydra: &hydra
+  image: oryd/hydra:v2.3.0@sha256:b94007e19a1f7f78157e7f4ea340da8a55b5f104a0f1198755c256f38ef32b4b
+  environment: &hydra-env
+    DSN: ${ORY_DSN:?Set the private PostgreSQL DSN}
+    SECRETS_SYSTEM: ${ORY_SYSTEM_SECRET:?Set a persistent random secret of at least 32 characters}
+    URLS_SELF_ISSUER: ${OIDC_ISSUER:?Set the stable private HTTPS issuer URL}
+    URLS_LOGIN: ${ORY_LOGIN_URL:?Set the customer login application URL}
+    URLS_CONSENT: ${ORY_CONSENT_URL:?Set the customer consent application URL}
+  volumes:
+    - ./hydra.yaml:/etc/ory/hydra.yaml:ro
+  networks:
+    - identity
+
+services:
+  migrate:
+    <<: *hydra
+    command: migrate -c /etc/ory/hydra.yaml sql up -e --yes
+    restart: "no"
+  hydra:
+    <<: *hydra
+    command: serve -c /etc/ory/hydra.yaml all
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    expose:
+      - "4444"
+      - "4445"
+    healthcheck:
+      test: [CMD, wget, -q, --spider, http://127.0.0.1:4445/health/ready]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+  bootstrap:
+    <<: *hydra
+    profiles: [bootstrap]
+    environment:
+      <<: *hydra-env
+      OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
+      ORY_REDIRECT_URI: ${ORY_REDIRECT_URI:-}
+    entrypoint: /bin/sh
+    command: /etc/ory/bootstrap.sh
+    volumes:
+      - ./bootstrap.sh:/etc/ory/bootstrap.sh:ro
+    depends_on:
+      hydra:
+        condition: service_healthy
+    restart: "no"
+
+networks:
+  identity:
+    internal: true

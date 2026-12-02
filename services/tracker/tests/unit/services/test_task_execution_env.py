@@ -4,6 +4,7 @@ import json
 import threading
 import subprocess
 import sys
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -18,6 +19,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 from cachetools import TTLCache
 import pytest
+import tracker.services.gateway.tokens as gateway_tokens
 from benchmark_service import (
     CreditedGeneration,
     DaytonaProviderConfig,
@@ -63,9 +65,14 @@ from tracker.database.models import (
 from executor_protocol import ExecutorDispatchStatus
 from tracker.types import AgentContractRequest
 from tracker.domain import TaskStatus
-from tracker.exceptions import ExecutionAuthorityRevoked
+from tracker.exceptions import ExecutionAuthorityRevoked, InvalidSandboxConfigurationError
 from tracker.executor.control_protocol import AttemptRef, TaskRef
-from tracker.executor.control_tasks import TaskAccountingRequest, TaskMutationRequest, TaskResultRequest
+from tracker.executor.control_tasks import (
+    TaskAccountingRequest,
+    TaskMutationRequest,
+    TaskReadResponse,
+    TaskResultRequest,
+)
 from tracker.executor.control_queue import QueueControl, reserved_queue_pool_id
 from tracker.sandbox import SandboxCreationState, create_sandbox
 from tracker.scheduler.admission import SandboxQueueContext
@@ -85,6 +92,7 @@ def _install_gateway(
     mint_requests: list[httpx.Request] | None = None,
     on_revoke: Callable[[], Awaitable[None]] | None = None,
     registry_models: dict[str, object] | None = None,
+    expires_at: float = 1_800_000_000.0,
 ) -> None:
 
     async def handle(request: httpx.Request) -> httpx.Response:
@@ -98,9 +106,7 @@ def _install_gateway(
             if mint_requests is not None:
                 mint_requests.append(request)
             minted.append(json.loads(request.content))
-            return httpx.Response(
-                200, json={"token": "mgwt_scoped", "lease_id": "lease-1", "expires_at": 1_800_000_000.0}
-            )
+            return httpx.Response(200, json={"token": "mgwt_scoped", "lease_id": "lease-1", "expires_at": expires_at})
         assert request.url.path == "/service-auth/revoke", request.url.path
         if on_revoke is not None:
             await on_revoke()
@@ -156,6 +162,15 @@ class TestQueuedTaskSource:
             control_postgres_session.add(task)
             tasks.append(task)
         control_postgres_session.commit()
+        task_reads = {
+            task.id: await control.read(TaskRef(org_id=task.org_id, task_row_id=task.id, task_id=task.task_id))
+            for task in tasks
+        }
+
+        async def read_task(ref: TaskRef) -> TaskReadResponse:
+            return task_reads[ref.task_row_id].model_copy(deep=True)
+
+        monkeypatch.setattr(control, "read", read_task)
         context = SandboxQueueContext(
             provider=Mock(),
             pool_id=reserved_queue_pool_id("pool_test"),
@@ -337,6 +352,79 @@ class TestQueuedTaskSource:
 
 @pytest.mark.description("Tracker-owned environment variables passed to agent tasks.")
 class TestProcessTaskEnvironment:
+    @pytest.mark.description(
+        "Passkey runs reject requested unattested models and scope only attested model credentials."
+    )
+    @pytest.mark.usefixtures("process_benchmark_env")
+    @pytest.mark.parametrize(
+        ("model", "attested"), [(None, False), ("provider/model", False), ("provider/model", True)]
+    )
+    async def test_passkey_model_attestation_controls_gateway_access(
+        self,
+        contract: AgentContractRequest,
+        control_postgres_session: Session,
+        bound_controls: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+        model: str | None,
+        attested: bool,
+    ) -> None:
+        selected = contract.model_copy(update={"model": model, "inference_settings_attested": attested})
+        request, task_row, benchmark_id, control = create_task_environment(
+            selected, control_postgres_session, bound_controls
+        )
+        gateway_env = {"MODEL_GATEWAY_URL": "https://gateway.test", "MODEL_GATEWAY_API_KEY": "static-root-key"}
+        captured: list[dict[str, str]] = []
+        minted: list[dict[str, Any]] = []
+        _install_gateway(monkeypatch, minted)
+        monkeypatch.setattr(gateway_tokens, "PASSKEY_ORGS", frozenset({"default"}))
+        monkeypatch.setattr(utils_module, "resolve_secrets", AsyncMock(return_value=gateway_env))
+        monkeypatch.setattr(utils_module, "create_sandbox", partial(_capture_sandbox_environment, captured))
+
+        result = await run_process_task(request, task_row, benchmark_id, runtime_services, control)
+
+        if model and not attested:
+            assert result == {"task_0": None}
+            assert captured == []
+            assert minted == []
+            error = control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).one()
+            assert "tracker-attested" in error.error_message
+        else:
+            assert result == {"task_0": {"status": "success", "score": 1.0}}
+            assert len(captured) == 1
+            if model:
+                assert captured[0]["MODEL_GATEWAY_API_KEY"] == "mgwt_scoped"
+                assert len(minted) == 1
+            else:
+                assert not any(name.startswith("MODEL_GATEWAY_") for name in captured[0])
+                assert minted == []
+
+    @pytest.mark.description("Child profiles reject an unattested parent model before any child gateway lease.")
+    async def test_child_grants_reject_unattested_parent_model(
+        self, contract: AgentContractRequest, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(gateway_tokens, "PASSKEY_ORGS", frozenset({"default"}))
+        child_gateway = Mock()
+        monkeypatch.setattr(utils_module, "child_gateway_token", child_gateway)
+        proxy = Mock()
+        attempt = Mock()
+
+        with pytest.raises(InvalidSandboxConfigurationError, match="tracker-attested"):
+            async with utils_module._child_egress_grants(
+                proxy,
+                {"judge": ChildPolicy(models=["provider/model"])},
+                attempt,
+                {},
+                task_id="task_0",
+                identity={},
+                org_name="default",
+                contract=contract.model_copy(update={"model": "provider/model", "inference_settings_attested": False}),
+            ):
+                pytest.fail("An unattested parent must not mint child leases")
+
+        child_gateway.assert_not_called()
+        proxy.child_egress.assert_not_called()
+
     @pytest.mark.parametrize("gateway_model", [True, False])
     @pytest.mark.usefixtures("process_benchmark_env")
     async def test_process_task_injects_tracker_owned_attribution_env(
@@ -439,6 +527,71 @@ class TestProcessTaskEnvironment:
                 "ttl_seconds": 7 * 24 * 60 * 60,
             }
         ]
+
+    @pytest.mark.description(
+        "A shortened gateway lease writes its token file before the agent starts, and a full lease writes none."
+    )
+    @pytest.mark.usefixtures("process_benchmark_env")
+    @pytest.mark.parametrize("shortened", [True, False], ids=["shortened-lease", "full-lease"])
+    async def test_shortened_lease_token_file_exists_before_agent(
+        self,
+        contract: AgentContractRequest,
+        control_postgres_session: Session,
+        bound_controls: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+        shortened: bool,
+    ) -> None:
+        contract = contract.model_copy(update={"model": "provider/model", "inference_settings_attested": True})
+        request, task_row, benchmark_id, control = create_task_environment(
+            contract, control_postgres_session, bound_controls
+        )
+        minted: list[dict[str, Any]] = []
+        _install_gateway(
+            monkeypatch,
+            minted,
+            expires_at=time.time() + 4 * 60 * 60 if shortened else 1_800_000_000.0,
+        )
+        events: list[str] = []
+
+        async def upload_file(remote_path: str, content: bytes) -> None:
+            events.append(f"upload {remote_path}")
+
+        async def exec_command(command: str, **_kwargs: Any) -> SimpleNamespace:
+            return SimpleNamespace(exit_code=0, output="")
+
+        @asynccontextmanager
+        async def recording_sandbox(
+            *_args: Any, env_vars: dict[str, str], **_kwargs: Any
+        ) -> AsyncGenerator[SimpleNamespace, None]:
+            events.append(f"key file {env_vars.get('MODEL_GATEWAY_API_KEY_FILE')}")
+            try:
+                yield SimpleNamespace(id="sandbox-id", name="sandbox-name", upload_file=upload_file, exec=exec_command)
+            finally:
+                events.append("teardown")
+
+        async def record_agent(*args: Any, **kwargs: Any) -> tuple[None, float]:
+            events.append("agent")
+            return await _complete_base_only_agent(*args, **kwargs)
+
+        monkeypatch.setattr(
+            utils_module,
+            "resolve_secrets",
+            AsyncMock(
+                return_value={"MODEL_GATEWAY_URL": "https://gateway.test", "MODEL_GATEWAY_API_KEY": "static-root-key"}
+            ),
+        )
+        monkeypatch.setattr(utils_module, "create_sandbox", recording_sandbox)
+        monkeypatch.setattr(utils_module, "run_agent", record_agent)
+
+        result = await run_process_task(request, task_row, benchmark_id, runtime_services, control)
+
+        assert result == {"task_0": {"status": "success", "score": 1.0}}
+        token_file = gateway_tokens.GATEWAY_TOKEN_FILE
+        if shortened:
+            assert events == [f"key file {token_file}", f"upload {token_file}.next", "agent", "teardown"]
+        else:
+            assert events == ["key file None", "agent", "teardown"]
 
     @pytest.mark.usefixtures("process_benchmark_env")
     @pytest.mark.parametrize("allowance", [None, 10.0], ids=["unbounded-generation", "credited-generation"])
@@ -674,6 +827,9 @@ class TestProcessTaskEnvironment:
         generation_url = "https://other-proxy.example.test" if route == "different-proxy" else proxy_url
         expected_generation_url = None if route in {"disabled", "different-upstream"} else generation_url
         run_through_proxy = route == "proxied"
+        expected_preparation_egress: list[EgressPolicy] = (
+            [[_EGRESS_PROXY_CIDR], [_EGRESS_PROXY_CIDR]] if run_through_proxy else [install_egress, setup_egress]
+        )
         contract = contract.model_copy(
             update={
                 "model": "provider/model",
@@ -745,7 +901,7 @@ class TestProcessTaskEnvironment:
             **_kwargs: Any,
         ) -> tuple[None, float]:
             assert generation_gateway_url == expected_generation_url
-            assert applied == [install_egress, setup_egress, expected_run_egress]
+            assert applied == [*expected_preparation_egress, expected_run_egress]
             if run_through_proxy:
                 policy = control_postgres_session.exec(
                     select(EgressProxyPolicy).where(EgressProxyPolicy.benchmark_id == benchmark_id)
@@ -766,7 +922,7 @@ class TestProcessTaskEnvironment:
         result = await run_process_task(request, task_row, benchmark_id, runtime_services, control)
 
         assert result == {"task_0": {"status": "success", "score": 1.0}}
-        assert applied == [install_egress, setup_egress, expected_run_egress, evaluation_egress]
+        assert applied == [*expected_preparation_egress, expected_run_egress, evaluation_egress]
         assert minted[0]["egress"] == run_egress
 
     @pytest.mark.usefixtures("process_benchmark_env")
@@ -1421,9 +1577,9 @@ class TestProcessTaskEnvironment:
             assert env["OPENAI_API_KEY"] == "sk-real"
             limit_to_proxy.assert_not_awaited()
             return
-        grant_policy.assert_awaited_once()
-        assert grant_policy.await_args is not None
-        assert grant_policy.await_args.args[1].gateway_url == (secrets["MODEL_GATEWAY_URL"] if gateway_model else None)
+        grant_policy.assert_awaited()
+        for grant in grant_policy.await_args_list:
+            assert grant.args[1].gateway_url == (secrets["MODEL_GATEWAY_URL"] if gateway_model else None)
         if not gateway_model:
             assert "MODEL_GATEWAY_URL" not in env
             assert "MODEL_GATEWAY_API_KEY" not in env
@@ -1807,7 +1963,7 @@ class TestProcessTaskEnvironment:
         assert "TAVILY_API_KEY" not in captured["env_vars"]
         assert "MODEL_GATEWAY_API_KEY" not in captured["env_vars"]
         assert "MODEL_GATEWAY_URL" not in captured["env_vars"]
-        assert redactor.call_args_list[0].args[0] == ["legacy-value"]
+        assert set(redactor.call_args_list[0].args[0]) == set(resolved_secrets.values())
         assert run_agent.call_args is not None
         names = run_agent.call_args.kwargs["secret_env_names"]
         assert names == ("LEGACY_API_KEY", "TAVILY_API_KEY")
@@ -1830,6 +1986,9 @@ class TestProcessTaskEnvironment:
             check=True,
         )
         assert run_agent.call_args.kwargs["redact_error"](masked.stdout) == "ValueError: [REDACTED] [REDACTED]"
+        assert run_agent.call_args.kwargs["redact_error"](" ".join(resolved_secrets.values())) == " ".join(
+            "[REDACTED]" for _ in resolved_secrets
+        )
 
     @pytest.mark.usefixtures("process_benchmark_env")
     async def test_stopped_task_output_is_fenced_while_sibling_keeps_dispatch_active(

@@ -30,6 +30,14 @@ _OUTER_SHELL_ENV = (
     "_",
     "DOCKER_[A-Za-z0-9_]*",
     "DIND_[A-Za-z0-9_]*",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
 )
 _COMPOSE_EXEC_ENV_ARGS = (
     "$(env | sed -En '/^(" + "|".join(_OUTER_SHELL_ENV) + ")=/d; s/^([A-Za-z_][A-Za-z0-9_]*)=.*/-e \\1/p')"

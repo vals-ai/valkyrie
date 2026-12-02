@@ -179,16 +179,22 @@ def test_credit_counts_only_the_overhead_after_the_baseline() -> None:
     assert behind.applied_credit_seconds() == 0.0
 
 
-@pytest.mark.description("Combined summaries add up and keep the latest counter.")
+@pytest.mark.description("Combined summaries add up and keep the task cap and latest counter.")
 def test_combined_summaries_add_up_and_keep_the_latest_counter() -> None:
     first = GenerationAccountingSummary("digest", 10.0, 60.0, 2.0, 2.0, 1, 4.0)
-    second = GenerationAccountingSummary("digest", 20.0, 60.0, 3.0, 3.0, 2, 6.0)
+    second = GenerationAccountingSummary("digest", 20.0, 58.0, 3.0, 3.0, 2, 6.0)
     ungated = GenerationAccountingSummary(None, 5.0, None, None, None, None, 1.0)
     unlimited = GenerationAccountingSummary(None, None, None, None, None, None, 1.0)
 
-    assert combine_accounting([first, second]) == GenerationAccountingSummary("digest", 30.0, 120.0, 5.0, 5.0, 2, 10.0)
-    assert combine_accounting([ungated, ungated]) == GenerationAccountingSummary(
+    assert combine_accounting([first, second], task_credit_cap_seconds=60.0) == GenerationAccountingSummary(
+        "digest", 30.0, 60.0, 5.0, 5.0, 2, 10.0
+    )
+    assert combine_accounting([ungated, ungated], task_credit_cap_seconds=None) == GenerationAccountingSummary(
         None, 10.0, None, None, None, None, 2.0
     )
-    assert combine_accounting([unlimited, first]).base_generation_allowance_seconds is None
-    assert combine_accounting([first, unlimited]).base_generation_allowance_seconds is None
+    assert (
+        combine_accounting([unlimited, first], task_credit_cap_seconds=60.0).base_generation_allowance_seconds is None
+    )
+    assert (
+        combine_accounting([first, unlimited], task_credit_cap_seconds=60.0).base_generation_allowance_seconds is None
+    )

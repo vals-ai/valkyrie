@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 import json
 import os
+from pathlib import Path
 from datetime import UTC, datetime
 from typing import Annotated, Any, TypeVar, cast
 from uuid import UUID, uuid4, uuid5
@@ -171,6 +172,7 @@ from tracker.exceptions import (
 from tracker.local import config as local_config
 from tracker.local.resources import LocalResources, reads_secrets_file
 from tracker.local.runtime import LocalRuntimeFactory
+from tracker.local.secrets import load_sandbox_provider_file
 from executor_protocol import ExecutorTelemetryContext
 from tracker.logging import configure_logging, get_logger, request_id_var
 from tracker.executor.release_control import (
@@ -1030,6 +1032,17 @@ async def start_benchmark(
 ) -> StartBenchmarkResponse:
     if request.admission_id is not None and request.contract.agent_release is None:
         raise HTTPException(status_code=400, detail="admission_id requires an exact agent release")
+    provider_file_config = None
+    if local_config.resources is not None and (provider_file := os.environ.get("SANDBOX_PROVIDER_FILE")):
+        try:
+            provider_file_config = await asyncio.to_thread(
+                load_sandbox_provider_file,
+                Path(provider_file),
+                request.sandbox_provider if "sandbox_provider" in request.model_fields_set else None,
+            )
+        except InvalidSandboxConfigurationError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        request.sandbox_provider = provider_file_config.type
     settings = await asyncio.to_thread(user_run_settings, RunSettingsRepository(session), run_starter)
     request.use_settings(
         settings, await asyncio.to_thread(ProviderSecretRepository(session).list_all, run_starter.org.id)
@@ -1076,7 +1089,7 @@ async def start_benchmark(
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         if not reads_secrets_file(local_config.resources):
-            if named_project is not None and selects_project_gateway_key(run_starter.org):
+            if named_project is not None and await asyncio.to_thread(selects_project_gateway_key, run_starter.org):
                 request = await _with_project_gateway_secrets(request, named_project, run_starter.org, bind)
                 selected_project_gateway_root = True
             request = _authorize_secret_names(request, run_starter.org)
@@ -1087,7 +1100,8 @@ async def start_benchmark(
             sandbox_provider_secret_name=request.sandbox_provider_secret_name,
         )
         try:
-            await runtime.get_sandbox_provider_config()
+            if provider_file_config is None:
+                await runtime.get_sandbox_provider_config()
         except InvalidSandboxConfigurationError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
     else:
@@ -1114,7 +1128,7 @@ async def start_benchmark(
             validate_managed_execution_request(request)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if named_project is not None and selects_project_gateway_key(run_starter.org):
+        if named_project is not None and await asyncio.to_thread(selects_project_gateway_key, run_starter.org):
             request = await _with_project_gateway_secrets(request, named_project, run_starter.org, bind)
             selected_project_gateway_root = True
         request = _authorize_secret_names(request, run_starter.org)
@@ -1172,7 +1186,7 @@ async def start_benchmark(
             )
     else:
         if request.environment == "local":
-            provider_config = await runtime.get_sandbox_provider_config()
+            provider_config = provider_file_config or await runtime.get_sandbox_provider_config()
         else:
             provider_secret_name = request.sandbox_provider_secret_name
             assert provider_secret_name is not None
@@ -1595,6 +1609,8 @@ async def _recompute_final_evaluation(
     http_request: Request,
     issued_keys: list[IssuedRunKey],
     task_ids: set[str] | None,
+    *,
+    fail_on_metric_error: bool = False,
 ) -> FinalEvaluation:
     scored_results = fetch_final_score_inputs(session, benchmark_row, org)
     if task_ids is not None:
@@ -1611,6 +1627,8 @@ async def _recompute_final_evaluation(
     if ref is not None:
         scorer = await scorer_for(ref, org.id, script_digest, get_agent_library_runtime(org).objects)
         scored = await scorer.score(scored_results)
+        if fail_on_metric_error and scored.error is not None:
+            raise HTTPException(status_code=502, detail=f"The metric script failed: {scored.error}")
         return FinalEvaluation(
             org_id=org.id, benchmark=benchmark_row.id, final_score=scored.final_score, properties=scored.properties
         )
@@ -1780,10 +1798,9 @@ async def rescore_benchmark(
         raise HTTPException(status_code=400, detail="Only a run on a dataset has a scorer to run again")
     if benchmark_row.status != BenchmarkStatus.FINISHED:
         raise HTTPException(status_code=409, detail="Only a finished run can be scored again")
-    rescored = await _recompute_final_evaluation(benchmark_row, session, org, http_request, issued_keys, None)
-    scorer_error = rescored.properties.get("scorer", {}).get("error")
-    if scorer_error is not None:
-        raise HTTPException(status_code=502, detail=f"The metric script failed: {scorer_error}")
+    rescored = await _recompute_final_evaluation(
+        benchmark_row, session, org, http_request, issued_keys, None, fail_on_metric_error=True
+    )
     stored = benchmark_row.final_evaluation
     if stored is None:
         stored = FinalEvaluationRow(org_id=org.id, benchmark=benchmark_row.id, final_score=None)

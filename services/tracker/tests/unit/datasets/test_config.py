@@ -2,6 +2,7 @@ import pytest
 from pydantic import ValidationError
 
 from tracker.services.datasets.config import NetworkMode, TaskConfig, TaskOS
+from tracker.services.datasets.steps import step_verifier
 
 MINIMAL = """
 schema_version = "1.4"
@@ -487,3 +488,59 @@ class TestSteps:
 )
 def test_settings_that_cannot_be_honored_are_rejected(toml: str, complaint: str) -> None:
     assert complaint in _rejection(toml)
+
+
+@pytest.mark.description(
+    "Verifier result declarations reject paths outside the verifier folder and reserved output names."
+)
+@pytest.mark.parametrize(
+    "filename",
+    ["../result.json", "/tmp/result.json", "nested/result.json", "reward.json", "reward.txt", "test-stdout.txt", ""],
+)
+@pytest.mark.parametrize("declaration", ["[verifier]\nresult_file", "[metadata.valkyrie]\nverifier_result_file"])
+def test_verifier_result_file(filename: str, declaration: str) -> None:
+    assert "result" in _rejection(f"{declaration} = '{filename}'")
+
+
+@pytest.mark.description(
+    "Namespaced verifier declarations preserve caller input and permit matching direct declarations."
+)
+@pytest.mark.parametrize("verifier", [{}, {"result_file": "details.json"}])
+def test_namespaced_verifier_result(verifier: dict[str, str]) -> None:
+    data = {"metadata": {"valkyrie": {"verifier_result_file": "details.json"}}, "verifier": verifier}
+    original = dict(verifier)
+
+    config = TaskConfig.model_validate(data)
+
+    assert config.verifier.result_file == "details.json"
+    assert verifier == original
+    assert config.metadata == data["metadata"]
+
+
+@pytest.mark.description("Invalid namespaced declarations fail instead of silently losing verifier evidence.")
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"metadata": {"valkyrie": "details.json"}},
+        {"metadata": {"valkyrie": {"verifier_result_file": None}}},
+        {"metadata": {"valkyrie": {"verifier_result_file": 1}}},
+        {"metadata": {"valkyrie": {"verifier_result_file": "details.json"}}, "verifier": None},
+        {"metadata": {"valkyrie": {"verifier_result_file": "details.json"}}, "verifier": {"result_file": None}},
+        {"metadata": {"valkyrie": {"verifier_result_file": "details.json"}}, "verifier": {"result_file": "other.json"}},
+    ],
+)
+def test_invalid_namespaced_verifier_result(data: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        TaskConfig.model_validate(data)
+
+
+@pytest.mark.description("Steps inherit the namespaced verifier record unless they explicitly override it.")
+def test_namespaced_verifier_step_override() -> None:
+    config = TaskConfig.parse(
+        '[metadata.valkyrie]\nverifier_result_file = "details.json"\n'
+        '[[steps]]\nname = "inherited"\n'
+        '[[steps]]\nname = "overridden"\n[steps.verifier]\nresult_file = "step.json"'
+    )
+
+    assert step_verifier(config, config.steps[0]).result_file == "details.json"
+    assert step_verifier(config, config.steps[1]).result_file == "step.json"

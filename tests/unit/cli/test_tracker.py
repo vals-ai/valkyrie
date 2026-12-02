@@ -24,26 +24,39 @@ def _invoke(*args: str) -> click.testing.Result:
 
 
 @pytest.mark.description(
-    "The Tracker comes from `--tracker`, then `VALKYRIE_URL`, then `.env`, then the saved default, then `vals`."
+    "The Tracker URL comes from `--profile`, `VALKYRIE_PROFILE`, `VALKYRIE_URL`, `.env`, the saved default, then `vals`."
 )
 @pytest.mark.parametrize(
     ("args", "environ", "dotenv", "saved", "expected"),
     [
         ([], None, None, None, HOSTED),
-        (["--tracker", "local"], None, None, None, "http://127.0.0.1:8000"),
-        (["--tracker", "https://direct.test/"], None, None, "not json", "https://direct.test"),
+        (["--profile", "local"], None, None, None, "http://127.0.0.1:8000"),
+        (["--profile", "https://direct.test/"], None, None, "not json", "https://direct.test"),
         ([], None, None, SAVED, "https://team.test"),
-        (["--tracker", "local"], None, None, SAVED, "http://127.0.0.1:9000"),
+        (["--profile", "local"], None, None, SAVED, "http://127.0.0.1:9000"),
         ([], None, "https://dotenv.test", SAVED, "https://dotenv.test"),
-        ([], "https://env.test", "https://dotenv.test", SAVED, "https://env.test"),
-        (["--tracker", "team"], "https://env.test", None, SAVED, "https://team.test"),
+        ([], {"VALKYRIE_URL": "https://env.test"}, "https://dotenv.test", SAVED, "https://env.test"),
+        (["--profile", "team"], {"VALKYRIE_URL": "https://env.test"}, None, SAVED, "https://team.test"),
+        ([], {"VALKYRIE_PROFILE": "local", "VALKYRIE_URL": "https://env.test"}, None, SAVED, "http://127.0.0.1:9000"),
+        (["--profile", "team"], {"VALKYRIE_PROFILE": "local"}, None, SAVED, "https://team.test"),
     ],
-    ids=["hosted", "built-in", "url-ignores-broken-file", "saved", "saved-overrides-built-in", "dotenv", "env", "flag"],
+    ids=[
+        "hosted",
+        "built-in",
+        "url-ignores-broken-file",
+        "saved",
+        "saved-overrides-built-in",
+        "dotenv",
+        "env",
+        "flag",
+        "tracker-env",
+        "flag-over-tracker-env",
+    ],
 )
 def test_tracker_resolution(
     monkeypatch: pytest.MonkeyPatch,
     args: list[str],
-    environ: str | None,
+    environ: dict[str, str] | None,
     dotenv: str | None,
     saved: dict[str, object] | str | None,
     expected: str,
@@ -53,8 +66,8 @@ def test_tracker_resolution(
         click.echo(os.environ["VALKYRIE_URL"])
 
     monkeypatch.setattr(cli_main.cli, "get_command", lambda ctx, name: probe)
-    if environ:
-        monkeypatch.setenv("VALKYRIE_URL", environ)
+    for name, value in (environ or {}).items():
+        monkeypatch.setenv(name, value)
     if dotenv:
         monkeypatch.setattr(cli_main, "load_cli_environment", lambda: os.environ.setdefault("VALKYRIE_URL", dotenv))
     if saved is not None:
@@ -63,13 +76,46 @@ def test_tracker_resolution(
     assert _invoke(*args, "probe").output == f"{expected}\n"
 
 
-@pytest.mark.description("Saved Trackers can be added, chosen, listed as JSON, and removed along with their login.")
+@pytest.mark.description(
+    "`-p` and `--profile` pick the profile before or after any command or group, and the last one wins."
+)
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["-p", "local", "probe"], "http://127.0.0.1:8000"),
+        (["probe", "x", "--profile", "local"], "http://127.0.0.1:8000"),
+        (["probe", "-plocal"], "http://127.0.0.1:8000"),
+        (["probe", "--profile=https://direct.test"], "https://direct.test"),
+        (["probe", "--", "-p", "local"], HOSTED),
+        (["probe", "--note", "-plocal"], HOSTED),
+        (["-p", "local", "probe", "-p", "https://direct.test"], "https://direct.test"),
+        (["group", "-p", "local", "probe"], "http://127.0.0.1:8000"),
+        (["group", "-p", "local", "probe", "-p", "https://direct.test"], "https://direct.test"),
+    ],
+)
+def test_tracker_flag_position(monkeypatch: pytest.MonkeyPatch, args: list[str], expected: str) -> None:
+    @click.command()
+    @click.option("--note")
+    @click.argument("rest", nargs=-1)
+    def probe(note: str | None, rest: tuple[str, ...]) -> None:
+        click.echo(os.environ["VALKYRIE_URL"])
+
+    group = click.Group("group", commands=[probe])
+    monkeypatch.setattr(cli_main.cli, "get_command", lambda ctx, name: group if name == "group" else probe)
+
+    result = _invoke(*args)
+    assert result.exit_code == 0, result.output
+    assert result.output == f"{expected}\n"
+
+
+@pytest.mark.description(
+    "Saved profiles can be added as the default, listed as JSON, and removed along with their login."
+)
 def test_tracker_profiles() -> None:
-    assert _invoke("tracker", "add", "team", "https://team.test/").exit_code == 0
-    assert _invoke("tracker", "add", "local", "https://x.test").exit_code == 1
-    assert _invoke("tracker", "add", "Bad_Name", "https://x.test").exit_code == 2
-    assert _invoke("tracker", "use", "missing").exit_code == 1
-    assert _invoke("tracker", "use", "team").exit_code == 0
+    assert _invoke("profile", "add", "team", "https://team.test/", "--use").exit_code == 0
+    assert _invoke("profile", "add", "local", "https://x.test").exit_code == 1
+    assert _invoke("profile", "add", "Bad_Name", "https://x.test").exit_code == 2
+    assert _invoke("profile", "use", "missing").exit_code == 1
     assert json.loads(tracker_profiles.USER_FILE.read_text()) == {
         "default": "team",
         "trackers": {"team": "https://team.test"},
@@ -82,21 +128,70 @@ def test_tracker_profiles() -> None:
         access_token="a",
         expires_at=0,
     ).save()
-    rows = {row["name"]: row for row in json.loads(_invoke("tracker", "list", "--json").stdout)}
+    rows = {row["name"]: row for row in json.loads(_invoke("profile", "list", "--json").stdout)}
     assert list(rows) == ["vals", "local", "team"]
     assert rows["team"]["default"] and rows["team"]["logged_in"]
     assert not rows["vals"]["default"]
 
-    assert _invoke("tracker", "remove", "team").exit_code == 1
-    assert _invoke("tracker", "remove", "local").exit_code == 1
-    assert _invoke("tracker", "use", "local").exit_code == 0
-    assert _invoke("tracker", "remove", "team").exit_code == 0
+    assert _invoke("profile", "remove", "team").exit_code == 1
+    assert _invoke("profile", "remove", "local").exit_code == 1
+    assert _invoke("profile", "use", "local").exit_code == 0
+    assert _invoke("profile", "remove", "team").exit_code == 0
     assert LoginSession.load("https://team.test") is None
     assert "team" not in tracker_profiles.TrackerProfiles.load().trackers
 
 
 @pytest.mark.description(
-    "With `XDG_CONFIG_HOME` set, saved Trackers and their logins both live in its `valkyrie` folder."
+    "Choosing a default warns on stderr, also with `--json`, when a non-blank environment variable overrides it."
+)
+@pytest.mark.parametrize(
+    ("environ", "warning"),
+    [
+        ({}, None),
+        ({"VALKYRIE_URL": "https://env.test"}, "VALKYRIE_URL is set and wins over the default. Unset it to use local."),
+        ({"VALKYRIE_PROFILE": "vals"}, "VALKYRIE_PROFILE is set and wins over the default. Unset it to use local."),
+        (
+            {"VALKYRIE_API_KEY": "key"},
+            "VALKYRIE_API_KEY is set, so requests to local send that key instead of your login.",
+        ),
+        ({"VALKYRIE_PROFILE": " ", "VALKYRIE_API_KEY": " "}, None),
+    ],
+    ids=["none", "url", "tracker", "api-key", "blank"],
+)
+def test_tracker_use_warns_about_overrides(
+    monkeypatch: pytest.MonkeyPatch, environ: dict[str, str], warning: str | None
+) -> None:
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+
+    for args in ([], ["--json"]):
+        result = _invoke("profile", "use", "local", *args)
+        assert result.exit_code == 0, result.output
+        assert (warning in result.stderr) if warning else ("!" not in result.stderr)
+    assert json.loads(result.stdout) == {"name": "local", "url": "http://127.0.0.1:8000"}
+
+
+@pytest.mark.description(
+    "With an override set, `profile add --use` points sign-in at the new profile, and an unknown `VALKYRIE_PROFILE` says how to recover."
+)
+def test_tracker_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VALKYRIE_PROFILE", "local")
+
+    added = _invoke("profile", "add", "dev", "https://dev.test", "--use")
+    assert added.exit_code == 0, added.output
+    assert "valkyrie --profile dev login" in added.stderr
+
+    assert _invoke("profile", "use", "vals").exit_code == 0
+    assert _invoke("profile", "remove", "dev").exit_code == 0
+    monkeypatch.setenv("VALKYRIE_PROFILE", "dev")
+    missing = _invoke("profile", "list")
+    assert missing.exit_code != 0
+    assert "VALKYRIE_PROFILE: unknown profile dev" in missing.stderr
+    assert "unset VALKYRIE_PROFILE" in missing.stderr
+
+
+@pytest.mark.description(
+    "With `XDG_CONFIG_HOME` set, saved profiles and their logins both live in its `valkyrie` folder."
 )
 def test_xdg_config_home(tmp_path: Path) -> None:
     result = subprocess.run(
@@ -107,11 +202,11 @@ def test_xdg_config_home(tmp_path: Path) -> None:
 from click.testing import CliRunner
 from valkyrie.cli.main import cli
 from valkyrie.sdk import LoginSession
-CliRunner().invoke(cli, ["tracker", "add", "team", "https://team.test"])
+CliRunner().invoke(cli, ["profile", "add", "team", "https://team.test"])
 LoginSession(
     tracker_url="https://team.test", project_id="P1", refresh_url="https://login.test", access_token="a", expires_at=0
 ).save()
-print(CliRunner().invoke(cli, ["tracker", "list", "--json"]).stdout)
+print(CliRunner().invoke(cli, ["profile", "list", "--json"]).stdout)
 """,
         ],
         env={**os.environ, "HOME": str(tmp_path / "home"), "XDG_CONFIG_HOME": str(tmp_path / "xdg")},
@@ -161,7 +256,7 @@ def test_start_reuses_local_keys(checkout: Path, monkeypatch: pytest.MonkeyPatch
     for _ in range(2):
         result = CliRunner().invoke(cli_main.cli, ["tracker", "start"])
         assert result.exit_code == 0, result.output
-        assert "valkyrie tracker use local" in result.output
+        assert "valkyrie profile use local" in result.output
 
     key_file = checkout / ".local" / "executor.keys"
     assert key_file.stat().st_mode & 0o777 == 0o600

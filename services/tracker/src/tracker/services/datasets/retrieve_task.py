@@ -138,6 +138,8 @@ def retrieve_task_response(task_dir: Path, config: TaskConfig) -> TaskFolderResp
         agent_timeout=config.agent.timeout_sec,
         resources=sandbox_resources(environment),
         egress=BenchmarkEgressPlan(
+            run_through_proxy=config.egress.run_through_proxy,
+            run_inspect=config.egress.run_inspect,
             setup_task="*" if compose else stage_egress(environment, environment),
             run=stage_egress(config.agent, environment),
             evaluation=stage_egress(config.verifier, environment),

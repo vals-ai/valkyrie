@@ -1,0 +1,195 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Proof-only private OIDC issuer that serves a JWKS and short-lived proof tokens over HTTPS inside the scale network.
+Parameters:
+  Deployment:
+    Type: String
+    AllowedPattern: '[a-z][a-z0-9-]{2,30}'
+  Owner:
+    Type: String
+    AllowedPattern: '[^@\s]+@[^@\s]+'
+  ExpiresOn:
+    Type: String
+    AllowedPattern: '\d{4}-\d{2}-\d{2}'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  ControlSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+  ControlSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  EndpointSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  StoragePrefixListId:
+    Type: String
+  ClusterName:
+    Type: String
+  GatewayAdapterImage:
+    Type: String
+    AllowedPattern: '[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9._/-]+@sha256:[0-9a-f]{64}'
+  RegistryRepositoryPrefix:
+    Type: String
+  IssuerSecretArn:
+    Type: String
+    AllowedPattern: 'arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+'
+    Description: Secret JSON from oidc_issuer.py generate with signing_key, tls_key, tls_cert and client_secret.
+  IssuerAddresses:
+    Type: CommaDelimitedList
+    Default: '10.82.1.16,10.82.2.16'
+    Description: Two fixed private load balancer addresses, one in each control subnet, matching the TLS certificate.
+  Audience:
+    Type: String
+    MinLength: 1
+  Subject:
+    Type: String
+    Default: applied-dev-proof
+  Email:
+    Type: String
+    AllowedPattern: '[^@\s]+@[^@\s]+'
+    Description: Verified email the token carries in ext.email. It must match the subject's entry in the Tracker principals file.
+Resources:
+  IssuerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/valkyrie/${Deployment}/oidc-proof'
+      RetentionInDays: 7
+  IssuerLoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Proof OIDC load balancer reachable on 443 from the control security group only.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, SourceSecurityGroupId: !Ref ControlSecurityGroupId}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 8443, ToPort: 8443, DestinationSecurityGroupId: !Ref IssuerSecurityGroup}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
+  IssuerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Proof OIDC tasks reachable on 8443 from the issuer load balancer and egress only to AWS endpoints.
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationSecurityGroupId: !Ref EndpointSecurityGroupId}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationPrefixListId: !Ref StoragePrefixListId}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
+  IssuerIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref IssuerSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8443
+      ToPort: 8443
+      SourceSecurityGroupId: !Ref IssuerLoadBalancerSecurityGroup
+  IssuerLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: network
+      Scheme: internal
+      IpAddressType: ipv4
+      SecurityGroups: [!Ref IssuerLoadBalancerSecurityGroup]
+      LoadBalancerAttributes:
+        - {Key: load_balancing.cross_zone.enabled, Value: 'true'}
+      SubnetMappings:
+        - {SubnetId: !Select [0, !Ref ControlSubnetIds], PrivateIPv4Address: !Select [0, !Ref IssuerAddresses]}
+        - {SubnetId: !Select [1, !Ref ControlSubnetIds], PrivateIPv4Address: !Select [1, !Ref IssuerAddresses]}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
+  IssuerTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Port: 8443
+      Protocol: TCP
+      TargetType: ip
+      HealthCheckProtocol: TCP
+  IssuerListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref IssuerLoadBalancer
+      Port: 443
+      Protocol: TCP
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref IssuerTargets}
+  IssuerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: pull-log-and-issuer-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${RegistryRepositoryPrefix}/*'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub '${IssuerLogGroup.Arn}:*'
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref IssuerSecretArn
+  IssuerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${Deployment}-oidc-proof'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !GetAtt IssuerExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: oidc-proof
+          Image: !Ref GatewayAdapterImage
+          Essential: true
+          Command: [oidc_issuer.py, serve]
+          PortMappings: [{ContainerPort: 8443, Protocol: tcp}]
+          Environment:
+            - {Name: OIDC_ISSUER, Value: !Sub ['https://${Address}', {Address: !Select [0, !Ref IssuerAddresses]}]}
+            - {Name: OIDC_AUDIENCE, Value: !Ref Audience}
+            - {Name: OIDC_SUBJECT, Value: !Ref Subject}
+            - {Name: OIDC_EMAIL, Value: !Ref Email}
+          Secrets:
+            - {Name: OIDC_SIGNING_KEY, ValueFrom: !Sub '${IssuerSecretArn}:signing_key::'}
+            - {Name: OIDC_TLS_KEY, ValueFrom: !Sub '${IssuerSecretArn}:tls_key::'}
+            - {Name: OIDC_TLS_CERT, ValueFrom: !Sub '${IssuerSecretArn}:tls_cert::'}
+            - {Name: OIDC_CLIENT_SECRET, ValueFrom: !Sub '${IssuerSecretArn}:client_secret::'}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref IssuerLogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: oidc-proof}
+  IssuerService:
+    Type: AWS::ECS::Service
+    DependsOn: [IssuerListener]
+    Properties:
+      ServiceName: oidc-proof
+      Cluster: !Ref ClusterName
+      TaskDefinition: !Ref IssuerTaskDefinition
+      DesiredCount: 1
+      LaunchType: FARGATE
+      LoadBalancers:
+        - {ContainerName: oidc-proof, ContainerPort: 8443, TargetGroupArn: !Ref IssuerTargets}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref ControlSubnetIds
+          SecurityGroups: [!Ref IssuerSecurityGroup]
+Outputs:
+  IssuerUrl:
+    Value: !Sub ['https://${Address}', {Address: !Select [0, !Ref IssuerAddresses]}]
+  JwksUrl:
+    Value: !Sub ['https://${Address}/.well-known/jwks.json', {Address: !Select [0, !Ref IssuerAddresses]}]
+  TokenUrl:
+    Value: !Sub ['https://${Address}/token', {Address: !Select [0, !Ref IssuerAddresses]}]

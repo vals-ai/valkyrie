@@ -111,11 +111,13 @@ class _LocalSandbox:
         self.error = error
         self.commands: list[str] = []
 
-    async def exec(self, command: str) -> ExecResult:
+    async def exec(self, command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
         self.commands.append(command)
         if self.error is not None:
             raise self.error
-        result = await asyncio.to_thread(subprocess.run, ["/bin/sh", "-c", command], capture_output=True, text=True)
+        result = await asyncio.to_thread(
+            subprocess.run, ["/bin/sh", "-c", command], capture_output=True, text=True, cwd=cwd, timeout=timeout
+        )
         return ExecResult(exit_code=result.returncode, output=result.stdout + result.stderr)
 
 

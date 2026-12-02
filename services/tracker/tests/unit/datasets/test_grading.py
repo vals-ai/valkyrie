@@ -1,10 +1,14 @@
+import json
 import shlex
+from collections.abc import AsyncGenerator
 from pathlib import Path
 
 import pytest
-from benchmark_service.sandbox.types import ExecResult
+from benchmark_service.sandbox.types import ExecResult, SandboxCommandError
 
+from tracker.services.datasets import results as result_files
 from tracker.services.datasets.config import TaskConfig
+from tracker.sandbox import create_agent_error_redactor
 from tracker.services.datasets.grading import (
     REWARD_JSON_PATH,
     REWARD_TEXT_PATH,
@@ -15,7 +19,7 @@ from tracker.services.datasets.grading import (
     upload_dir,
     verifier_command,
 )
-from tests.unit.datasets.support import FakeSandbox
+from tests.unit.datasets.support import CommandSandbox, FakeSandbox
 
 CONFIG = TaskConfig.parse("[verifier]\ntimeout_sec = 30\nenv = { MODE = 'test', NAME = \"it's\" }")
 
@@ -318,3 +322,147 @@ class TestGradeTask:
             await grade_task(
                 "task-1", CONFIG, CONFIG.verifier.env, write_tests_folder(tmp_path), FakeSandbox(writes=writes)
             )
+
+
+@pytest.mark.description(
+    "Declared verifier records retain nested values while secrets are redacted and rewards remain separate."
+)
+@pytest.mark.parametrize(
+    "declaration",
+    ['[verifier]\nresult_file = "result.json"', '[metadata.valkyrie]\nverifier_result_file = "result.json"'],
+)
+async def test_structured_verifier_result(tmp_path: Path, declaration: str) -> None:
+    payload = {
+        "schema": "example.result.v1",
+        "items": [{"id": "claim-a", "probability": 0.8, "detail": "secret-value", "unicode": "\U0001f600"}],
+    }
+    sandbox = FakeSandbox(writes={REWARD_TEXT_PATH: b"1", "/logs/verifier/result.json": json.dumps(payload).encode()})
+    config = TaskConfig.parse(declaration)
+
+    result = await grade_task(
+        "task-1",
+        config,
+        {},
+        write_tests_folder(tmp_path),
+        sandbox,
+        redact=create_agent_error_redactor(["secret-value"]),
+    )
+
+    assert result["rewards"] == {"reward": 1.0}
+    assert result["verifier_result"]["details"] == {
+        "schema": "example.result.v1",
+        "items": [{"id": "claim-a", "probability": 0.8, "detail": "[REDACTED]", "unicode": "\U0001f600"}],
+    }
+    assert "secret-value" not in json.dumps(result)
+
+
+@pytest.mark.description("Invalid declared records fail grading instead of silently retaining only the numeric reward.")
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,
+        b"",
+        b"[]",
+        b'{"a": 1, "a": 2}',
+        b'{"a": NaN}',
+        b'{"a": Infinity}',
+        b'{"evidence": "\\ud800"}',
+        b'{"\\ud800": 1}',
+        b"\xff",
+        b"{" + b"x" * result_files.MAX_RESULT_BYTES,
+    ],
+)
+async def test_invalid_verifier_result(tmp_path: Path, content: bytes | None) -> None:
+    writes = {REWARD_TEXT_PATH: b"1"}
+    if content is not None:
+        writes["/logs/verifier/result.json"] = content
+    sandbox = FakeSandbox(files={"/logs/verifier/result.json": b'{"stale": true}'}, writes=writes)
+    config = TaskConfig.parse('[verifier]\nresult_file = "result.json"')
+
+    with pytest.raises(VerifierResultError):
+        await grade_task("task-1", config, {}, write_tests_folder(tmp_path), sandbox)
+
+
+@pytest.mark.description("Tasks without a result declaration ignore files produced under the same name.")
+async def test_undeclared_result_file(tmp_path: Path) -> None:
+    sandbox = FakeSandbox(writes={REWARD_TEXT_PATH: b"1", "/logs/verifier/result.json": b"not JSON"})
+
+    result = await grade_task("task-1", CONFIG, {}, write_tests_folder(tmp_path), sandbox)
+
+    assert result["verifier_result"] == {"rewards": {"reward": 1.0}}
+
+
+class MockResultStream:
+    def __init__(self) -> None:
+        self.closed = False
+        self.trailing_chunk_read = False
+
+    async def stream_download(self, remote_path: str) -> AsyncGenerator[bytes, None]:
+        try:
+            yield b"x" * (result_files.MAX_RESULT_BYTES + 1)
+            self.trailing_chunk_read = True
+            yield b"unread"
+        finally:
+            self.closed = True
+
+
+@pytest.mark.description("An oversized result stops its download and closes the stream without reading later chunks.")
+async def test_result_download_bound() -> None:
+    sandbox = MockResultStream()
+
+    with pytest.raises(result_files.ResultFileError, match="larger than"):
+        await result_files.read_result(sandbox, "/logs/verifier/result.json", str)
+
+    assert sandbox.closed
+    assert not sandbox.trailing_chunk_read
+
+
+@pytest.mark.description(
+    "Result limits reject excessive values, nesting, redaction expansion, and secrets in field names."
+)
+@pytest.mark.parametrize("case", ["values", "nesting", "redaction-size", "secret-field"])
+def test_result_content_limits(case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    content = b'{"items": [1, 2, 3]}'
+    if case == "values":
+        monkeypatch.setattr(result_files, "MAX_RESULT_VALUES", 3)
+    elif case == "nesting":
+        monkeypatch.setattr(result_files, "MAX_RESULT_DEPTH", 1)
+    elif case == "redaction-size":
+        monkeypatch.setattr(result_files, "MAX_RESULT_BYTES", 15)
+        content = b'{"a": "x"}'
+    else:
+        content = b'{"x": 1}'
+
+    with pytest.raises(result_files.ResultFileError):
+        result_files.parse_result(content, create_agent_error_redactor(["x"]))
+
+
+@pytest.mark.description("Verifier evidence fits through the 512 KiB boundary and fails above it.")
+@pytest.mark.parametrize("size", [295_799, 463_820, 512 * 1024, 512 * 1024 + 1])
+def test_native_result_size(size: int) -> None:
+    content = json.dumps({"evidence": "x" * (size - len(json.dumps({"evidence": ""})))}).encode()
+    assert len(content) == size
+    if size > result_files.MAX_RESULT_BYTES:
+        with pytest.raises(result_files.ResultFileError, match="larger than"):
+            result_files.parse_result(content, str)
+    else:
+        assert len(result_files.parse_result(content, str)["evidence"]) == size - 16
+
+
+@pytest.mark.description(
+    "On a command-backed sandbox a missing declared file fails grading, and a failed read of a present file does not."
+)
+@pytest.mark.parametrize("case", ["missing", "unreadable"])
+async def test_command_backed_result_read(tmp_path: Path, case: str) -> None:
+    writes = {REWARD_TEXT_PATH: b"1"}
+    if case == "unreadable":
+        writes["/logs/verifier/result.json"] = b"{}"
+    sandbox = CommandSandbox(writes=writes, unreadable=("/logs/verifier/result.json",))
+    config = TaskConfig.parse('[verifier]\nresult_file = "result.json"')
+
+    if case == "missing":
+        with pytest.raises(VerifierResultError, match="no declared result file"):
+            await grade_task("task-1", config, {}, write_tests_folder(tmp_path), sandbox)
+    else:
+        with pytest.raises(SandboxCommandError):
+            await grade_task("task-1", config, {}, write_tests_folder(tmp_path), sandbox)

@@ -169,7 +169,7 @@ class CommandLine(Widget):
     def show(self, command: str) -> None:
         app = cast("ValkyrieApp", self.app)
         url = app.source.environment.url
-        self.command = shown(command if url == app.launch_url else f"VALKYRIE_URL={shlex.quote(url)} {command}")
+        self.command = shown(command if url == app.launch_url else f"VALKYRIE_PROFILE={shlex.quote(url)} {command}")
 
     def flash_copied(self) -> None:
         self.copied = True

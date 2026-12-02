@@ -41,7 +41,8 @@ class Sandbox:
         self.cancellations = 0
         self.commands = []
 
-    async def exec(self, command):
+    async def exec(self, command, *, cwd=None, timeout=None):
+        del cwd, timeout
         self.commands.append(command)
         return ExecResult(exit_code=0)
 

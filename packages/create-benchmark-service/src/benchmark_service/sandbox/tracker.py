@@ -17,6 +17,7 @@ from benchmark_service.sandbox.types import (
     ExecResult,
     Sandbox,
     SandboxCommandError,
+    Resources,
     SandboxCreateRequest,
     SandboxError,
     SandboxNotFoundError,
@@ -160,6 +161,9 @@ class TrackerSandbox(Sandbox):
 class TrackerSandboxProvider(SandboxProvider):
     def __init__(self, channel: TrackerChannel) -> None:
         self._channel = channel
+
+    def fit(self, resources: Resources, *, requires_nested_docker: bool = False) -> Resources:
+        return resources
 
     async def create_sandbox(self, request: SandboxCreateRequest) -> Sandbox:
         sandbox_id = await self._channel.call("create_sandbox", "", **request.model_dump(mode="json"))

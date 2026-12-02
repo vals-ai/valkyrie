@@ -1,6 +1,5 @@
 import asyncio
-import math
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 from uuid import UUID
@@ -15,7 +14,6 @@ from tracker.clients.metric_runner import (
     LambdaMetricInvoker,
     LocalMetricInvoker,
     MetricInvoker,
-    MetricResult,
     MetricRunnerError,
 )
 from tracker.runtime.artifacts import dataset_file_key
@@ -25,6 +23,7 @@ from tracker.runtime.storage import ObjectStore
 class Score(NamedTuple):
     final_score: float | None
     properties: dict[str, Any]
+    error: str | None = None
 
 
 class Scorer(Protocol):
@@ -54,38 +53,44 @@ class ScriptScorer:
             task_id: extract_rewards(evaluation_results[task_id]) for task_id in sorted(evaluation_results)
         }
         rewards = list(rewards_by_task.values())
-        base: dict[str, Any] = {
-            "total": len(rewards),
-            "n_trials": sum(reward is not None for reward in rewards),
-            "n_errors": sum(reward is None for reward in rewards),
-            "reward_stats": reward_stats(rewards_by_task),
-        }
         scorer: dict[str, Any] = {"digest": self._script_digest}
         try:
-            result = await self._run(await self._load_script(), rewards)
+            script = await self._load_script()
+            if self._invoker is None:
+                raise MetricRunnerError("No metric runner is configured for this Tracker")
+            result = await self._invoker.invoke(str(self._org_id), script, rewards, task_results=evaluation_results)
         except MetricRunnerError as error:
             scorer["error"] = str(error)
-            return Score(None, {**base, "metrics": [], "score_key": None, "mean_reward": None, "scorer": scorer})
-        metrics = result.metrics
+            properties: dict[str, Any] = {
+                **_reward_summary(rewards_by_task),
+                "metrics": [],
+                "score_key": None,
+                "mean_reward": None,
+            }
+            return Score(None, {**properties, "scorer": scorer}, str(error))
+        if result.final_score is not None:
+            return Score(result.final_score["score"], result.final_score["metadata"])
         scorer["duration"] = result.duration
-        headline = primary_score(metrics)
+        headline = primary_score(result.metrics)
         mean_reward, score_key = (None, None) if headline is None else headline
         properties = {
-            **base,
-            "metrics": [metrics],
+            **_reward_summary(rewards_by_task),
+            "metrics": [result.metrics],
             "score_key": score_key,
             "mean_reward": mean_reward,
             "scorer": scorer,
         }
         return Score(None if mean_reward is None else mean_reward * 100, properties)
 
-    async def _run(self, script: str, rewards: Sequence[RewardMap | None]) -> MetricResult:
-        if self._invoker is None:
-            raise MetricRunnerError("No metric runner is configured for this Tracker")
-        result = await self._invoker.invoke(str(self._org_id), script, rewards)
-        if not result.metrics or any(not math.isfinite(value) for value in result.metrics.values()):
-            raise MetricRunnerError("The metric runner returned no finite metrics")
-        return result
+
+def _reward_summary(rewards_by_task: Mapping[str, RewardMap | None]) -> dict[str, Any]:
+    rewards = list(rewards_by_task.values())
+    return {
+        "total": len(rewards),
+        "n_trials": sum(reward is not None for reward in rewards),
+        "n_errors": sum(reward is None for reward in rewards),
+        "reward_stats": reward_stats(rewards_by_task),
+    }
 
 
 def _hosted_revision(ref: DatasetRef | None) -> HostedDataset | None:

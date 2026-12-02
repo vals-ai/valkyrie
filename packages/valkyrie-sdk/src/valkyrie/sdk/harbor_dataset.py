@@ -2,20 +2,35 @@
 
 An exporter maps each native task record to a `HarborTask` and passes them to `write_dataset`. Each
 task's grader writes one `TaskEvaluation` to `/logs/verifier/details.json`, whose fields match the
-Vals format task evaluation. `dataset_problems` reports every way a folder departs from this layout.
+Vals format task evaluation, with `write_grader_output`. `dataset_problems` reports every way a folder
+departs from this layout.
 """
 
 import json
 import os
 import posixpath
 import re
+import shutil
+import tempfile
 import tomllib
+from dataclasses import dataclass, field
 from collections.abc import Iterable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TypeGuard, cast
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
+from valkyrie.sdk.grader_output import REWARD_FILE, RESULT_FILE, result_problems, reward_problems
+from valkyrie.sdk.harbor_metric import run_uv_script
 from valkyrie.sdk.metric_script import METRIC_FILE, MetricScriptError, read_metric_script
 from valkyrie.sdk.task_archive import CONFIG_FILE, INSTRUCTION_FILE, TaskFolderError, find_task_folders, task_problems
 
@@ -26,8 +41,12 @@ TASK_SCHEMA_VERSION = "1.3"
 TASK_FILE = CONFIG_FILE
 SCORE_TYPES_FILE = "score_types.json"
 HARBOR_JOB_FILE = "harbor.yaml"
-VERIFIER_RESULT_FILE = "details.json"
+VERIFIER_RESULT_FILE = RESULT_FILE
+VERIFIER_OUTPUT_DIR = Path("/logs/verifier")
+SAMPLE_DETAILS_FILE = "samples/details.json"
+SAMPLE_REWARDS_FILE = "samples/reward.json"
 TESTS_MOUNT = "/tests"
+METRIC_TIMEOUT_SEC = 120.0
 
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _TASK_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*")
@@ -65,11 +84,21 @@ class TaskEvaluation(_Model):
 
     `status` is `success` or `error`. Every key of `scores` must be declared in the dataset's
     `score_types`. `metadata` holds the judge evidence: verdicts, rubric hits, and judge cost.
+    `metric_context`, when set, is the JSON object the dataset's metric receives in place of
+    `status` and `scores`. It is left out of the serialized evaluation when it is `None`.
     """
 
     status: str = Field(pattern="^(success|error)$")
     scores: dict[str, Score] = Field(default_factory=dict[str, Score])
     metadata: dict[str, Any] = Field(default_factory=dict[str, Any])
+    metric_context: dict[str, Any] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_metric_context(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = cast(dict[str, Any], handler(self))
+        if self.metric_context is None:
+            data.pop("metric_context", None)
+        return data
 
 
 def _valid_name(name: object) -> TypeGuard[str]:
@@ -330,47 +359,190 @@ def write_dataset(
     return task_ids
 
 
-def dataset_problems(root: Path, details: Iterable[Path] = ()) -> list[str]:
+def write_grader_output(
+    evaluation: TaskEvaluation,
+    rewards: Mapping[str, float],
+    output_dir: Path = VERIFIER_OUTPUT_DIR,
+) -> None:
+    """Write a grader's `evaluation` to `details.json` and its `rewards` to `reward.json` in `output_dir`.
+
+    Raises `ValueError` and writes nothing when `rewards` is empty or holds a value that is not a
+    finite number, when `evaluation` is not a valid `TaskEvaluation`, or when its `details.json`
+    breaks the rules in `valkyrie.sdk.grader_output`, such as a non-finite score or the Tracker's
+    size limit. Each file is replaced whole, so a reader never sees a partial file.
+    """
+    problems = reward_problems(dict(rewards))
+    if problems:
+        raise ValueError(f"{REWARD_FILE}: {problems[0]}")
+    checked = TaskEvaluation.model_validate(evaluation.model_dump())
+    try:
+        details = json.dumps(checked.model_dump(), allow_nan=False)
+    except ValueError as error:
+        raise ValueError(f"The evaluation holds a score that is not finite: {error}") from error
+    problems = result_problems(details.encode())
+    if problems:
+        raise ValueError(f"{VERIFIER_RESULT_FILE}: {problems[0]}")
+    contents = {VERIFIER_RESULT_FILE: details + "\n", REWARD_FILE: json.dumps(dict(rewards)) + "\n"}
+    output_dir.mkdir(parents=True, exist_ok=True)
+    staged: dict[str, Path] = {}
+    try:
+        for name, text in contents.items():
+            handle, temp = tempfile.mkstemp(dir=output_dir, prefix=f".{name}.")
+            staged[name] = Path(temp)
+            with os.fdopen(handle, "w") as file:
+                file.write(text)
+        for name, temp in staged.items():
+            temp.replace(output_dir / name)
+    finally:
+        for temp in staged.values():
+            temp.unlink(missing_ok=True)
+
+
+class DatasetCheck(_Model):
+    """The result of checking a Harbor dataset: `problems` fail the check and `warnings` do not.
+
+    `metric_skipped` says why Harbor's scoring run of `metric.py` did not start, and `ran_metric`
+    is true when it did.
+    """
+
+    problems: list[str]
+    warnings: list[str]
+    ran_metric: bool = False
+    metric_skipped: str | None = None
+
+
+def dataset_problems(
+    root: Path,
+    details: Iterable[Path] = (),
+    *,
+    rewards: Iterable[Path] = (),
+    run_metric: bool = False,
+    metric_timeout_sec: float = METRIC_TIMEOUT_SEC,
+) -> list[str]:
     """Every problem with the Harbor dataset at `root`, or an empty list.
 
-    `details` are `details.json` files a grader wrote on sample tasks. Each must be a valid
-    `TaskEvaluation` that uses only declared score types.
+    The same as `check_harbor_dataset(...).problems`, without its warnings.
     """
-    problems: list[str] = []
-    score_types = _read_score_types(root, problems)
-    try:
-        if read_metric_script(root) is None:
-            problems.append(f"{METRIC_FILE}: missing. Write it with write_dataset.")
-    except MetricScriptError as error:
-        problems.append(str(error))
+    return check_harbor_dataset(
+        root, details, rewards=rewards, run_metric=run_metric, metric_timeout_sec=metric_timeout_sec
+    ).problems
+
+
+def check_harbor_dataset(
+    root: Path,
+    details: Iterable[Path] = (),
+    *,
+    rewards: Iterable[Path] = (),
+    run_metric: bool = False,
+    metric_timeout_sec: float = METRIC_TIMEOUT_SEC,
+) -> DatasetCheck:
+    """Every problem and warning for the Harbor dataset at `root`.
+
+    `details` are `details.json` files and `rewards` are `reward.json` files a grader wrote on
+    sample tasks. `samples/details.json` and `samples/reward.json` under `root` are checked too when
+    they exist. `samples/` holds no `task.toml`, so it is never packed into a task or mounted into a
+    sandbox. Each details file must follow `valkyrie.sdk.grader_output` and be a valid
+    `TaskEvaluation` that uses only declared score types. A warning says when the tasks declare a
+    result file and no sample was given.
+
+    With `run_metric`, the dataset's `metric.py` runs as Harbor runs it, `uv run metric.py -i
+    rewards.jsonl -o metric.json`, from `root`: first on a few synthetic reward maps, then on the
+    sample rewards. Each run must write a non-empty JSON object of finite numbers within
+    `metric_timeout_sec`. A synthetic run with a `null` line only warns, because plain Harbor leaves
+    out trials with no reward, and a warning says when there were no sample rewards. This executes
+    the dataset's code on this machine. Without `uv` on PATH the run is skipped with a warning.
+    """
+    score_types, problems = _read_score_types(root)
+    metric_problems = _metric_script_problems(root)
     try:
         task_dirs = find_task_folders(root)
     except (TaskFolderError, OSError) as error:
-        return [*problems, str(error)]
-    names: dict[str, str] = {}
-    for task_id, task_dir in task_dirs.items():
-        problems.extend(f"{task_id}: {problem}" for problem in task_problems(task_dir))
-        problems.extend(_check_task(task_id, task_dir, names))
-    for path in details:
-        problems.extend(_check_details(path, score_types))
+        return DatasetCheck(
+            problems=[*problems, *metric_problems, str(error)],
+            warnings=[],
+            metric_skipped="the task folders could not be read",
+        )
+    tasks = [_check_task(task_id, task_dir) for task_id, task_dir in task_dirs.items()]
+    samples = _check_samples(root, details, rewards, score_types, any(task.result_file for task in tasks))
+    if metric_problems:
+        metric = _MetricFindings(skipped=f"{METRIC_FILE} is missing or invalid")
+    elif not run_metric:
+        metric = _MetricFindings(skipped="run_metric is off")
+    else:
+        categories = list(dict.fromkeys(task.category for task in tasks if task.category))
+        metric = _check_metric(root, score_types or {}, categories, samples.rewards, metric_timeout_sec)
+    return DatasetCheck(
+        problems=[
+            *problems,
+            *metric_problems,
+            *(problem for task in tasks for problem in task.problems),
+            *_duplicate_name_problems(tasks),
+            *samples.problems,
+            *metric.problems,
+        ],
+        warnings=[*samples.warnings, *metric.warnings],
+        ran_metric=metric.skipped is None,
+        metric_skipped=metric.skipped,
+    )
+
+
+@dataclass(frozen=True)
+class _TaskFindings:
+    task_id: str
+    problems: list[str]
+    name: str | None = None
+    category: str | None = None
+    result_file: str | None = None
+
+
+@dataclass(frozen=True)
+class _SampleFindings:
+    problems: list[str]
+    warnings: list[str]
+    rewards: list[dict[str, float]]
+
+
+@dataclass(frozen=True)
+class _MetricFindings:
+    problems: list[str] = field(default_factory=list[str])
+    warnings: list[str] = field(default_factory=list[str])
+    skipped: str | None = None
+
+
+def _read_score_types(root: Path) -> tuple[dict[str, ScoreType] | None, list[str]]:
+    try:
+        raw = json.loads((root / SCORE_TYPES_FILE).read_text())
+        return {key: ScoreType.model_validate(value) for key, value in raw.items()}, []
+    except (OSError, ValueError, AttributeError) as error:
+        return None, [f"{SCORE_TYPES_FILE}: {error}"]
+
+
+def _metric_script_problems(root: Path) -> list[str]:
+    try:
+        return [] if read_metric_script(root) is not None else [f"{METRIC_FILE}: missing. Write it with write_dataset."]
+    except MetricScriptError as error:
+        return [str(error)]
+
+
+def _duplicate_name_problems(tasks: list[_TaskFindings]) -> list[str]:
+    owners: dict[str, str] = {}
+    problems: list[str] = []
+    for task in tasks:
+        if task.name is None:
+            continue
+        if task.name in owners:
+            problems.append(f"{task.task_id}: [task].name {task.name!r} is also used by {owners[task.name]}")
+        else:
+            owners[task.name] = task.task_id
     return problems
 
 
-def _read_score_types(root: Path, problems: list[str]) -> dict[str, ScoreType] | None:
-    try:
-        raw = json.loads((root / SCORE_TYPES_FILE).read_text())
-        return {key: ScoreType.model_validate(value) for key, value in raw.items()}
-    except (OSError, ValueError, AttributeError) as error:
-        problems.append(f"{SCORE_TYPES_FILE}: {error}")
-        return None
-
-
-def _check_task(task_id: str, task_dir: Path, names: dict[str, str]) -> list[str]:
+def _check_task(task_id: str, task_dir: Path) -> _TaskFindings:
+    problems = [f"{task_id}: {problem}" for problem in task_problems(task_dir)]
     try:
         config = tomllib.loads((task_dir / TASK_FILE).read_text())
     except (OSError, tomllib.TOMLDecodeError) as error:
-        return [f"{task_id}: {TASK_FILE}: {error}"]
-    problems: list[str] = []
+        return _TaskFindings(task_id, [*problems, f"{task_id}: {TASK_FILE}: {error}"])
     try:
         instruction = (task_dir / INSTRUCTION_FILE).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
@@ -380,11 +552,9 @@ def _check_task(task_id: str, task_dir: Path, names: dict[str, str]) -> list[str
     name = _table(config, "task").get("name")
     if not _valid_name(name):
         problems.append(f"{task_id}: [task].name must be lowercase <org>/<task>, got {name!r}")
-    elif name in names:
-        problems.append(f"{task_id}: [task].name {name!r} is also used by {names[name]}")
-    else:
-        names[name] = task_id
+    category = _table(config, "metadata").get("category")
     verifier = _table(config, "verifier")
+    problems.extend(_result_file_problems(task_id, config))
     if verifier.get("environment_mode") != "separate":
         problems.append(f"{task_id}: [verifier].environment_mode must be 'separate'")
     result_file = _table(_table(config, "metadata"), "valkyrie").get("verifier_result_file")
@@ -405,7 +575,99 @@ def _check_task(task_id: str, task_dir: Path, names: dict[str, str]) -> list[str
     first = lines[0].split() if lines else []
     if len(first) < 2 or first[0] != "FROM" or not _PINNED_IMAGE.fullmatch(first[1]):
         problems.append(f"{task_id}: tests/Dockerfile must start with FROM a grader image pinned by digest")
-    return problems
+    return _TaskFindings(
+        task_id,
+        problems,
+        name=name if _valid_name(name) else None,
+        category=category if isinstance(category, str) and category else None,
+        result_file=None if result_file is None else str(result_file),
+    )
+
+
+def _result_file_problems(task_id: str, config: Mapping[str, Any]) -> list[str]:
+    steps: object = config.get("steps", [])
+    verifiers = {"[verifier]": _table(config, "verifier")} | {
+        f"steps[{index}].verifier": _table(cast(dict[str, Any], step), "verifier")
+        for index, step in enumerate(cast(list[object], steps) if isinstance(steps, list) else [])
+        if isinstance(step, dict)
+    }
+    return [
+        f"{task_id}: {where}.result_file is not in Harbor's task schema, so `harbor lint` fails. "
+        f'Declare [metadata.valkyrie] verifier_result_file = "{VERIFIER_RESULT_FILE}" instead.'
+        for where, verifier in verifiers.items()
+        if "result_file" in verifier
+    ]
+
+
+def _check_samples(
+    root: Path,
+    details: Iterable[Path],
+    rewards: Iterable[Path],
+    score_types: Mapping[str, ScoreType] | None,
+    declares_result_file: bool,
+) -> _SampleFindings:
+    detail_paths = [*details, *(path for path in [root / SAMPLE_DETAILS_FILE] if path.is_file())]
+    reward_paths = [*rewards, *(path for path in [root / SAMPLE_REWARDS_FILE] if path.is_file())]
+    problems = [problem for path in detail_paths for problem in _check_details(path, score_types)]
+    warnings: list[str] = []
+    if declares_result_file and not detail_paths:
+        warnings.append(
+            f"No sample {VERIFIER_RESULT_FILE} was checked. "
+            f"Pass `--details` (or save {SAMPLE_DETAILS_FILE}) to validate the grader's output."
+        )
+    reward_maps: list[dict[str, float]] = []
+    for path in reward_paths:
+        try:
+            loaded: object = json.loads(path.read_text())
+        except (OSError, ValueError) as error:
+            problems.append(f"{path}: not a JSON reward map: {error}")
+            continue
+        found = reward_problems(loaded)
+        problems.extend(f"{path}: {problem}" for problem in found)
+        if not found:
+            reward_maps.append(cast(dict[str, float], loaded))
+    return _SampleFindings(problems, warnings, reward_maps)
+
+
+def _check_metric(
+    root: Path,
+    score_types: Mapping[str, ScoreType],
+    categories: list[str],
+    sample_rewards: list[dict[str, float]],
+    timeout_sec: float,
+) -> _MetricFindings:
+    if shutil.which("uv") is None:
+        return _MetricFindings(
+            warnings=[f"Skipped the Harbor scoring run of {METRIC_FILE} because `uv` is not on PATH."],
+            skipped="`uv` is not on PATH",
+        )
+    script = (root / METRIC_FILE).resolve()
+    keys = ["reward", *(key for key in score_types if key != "reward")]
+    groups: list[str | None] = [*categories[:3]] or [None]
+    synthetic: list[Mapping[str, float] | None] = []
+    for index, value in enumerate((1.0, 0.5, 0.0)):
+        group = groups[index % len(groups)]
+        synthetic.append(
+            {key: value for key in keys} | ({f"category/{group}/{key}": value for key in keys} if group else {})
+        )
+    run = f"{METRIC_FILE}: Harbor's `uv run {METRIC_FILE}`"
+    reason = run_uv_script(script, synthetic, timeout_sec, script.parent)
+    if reason is not None:
+        return _MetricFindings(problems=[f"{run} on 3 reward maps {reason}"])
+    warnings: list[str] = []
+    reason = run_uv_script(script, [*synthetic, None], timeout_sec, script.parent)
+    if reason is not None:
+        warnings.append(
+            f"{run} on 3 reward maps and a null line {reason}. Plain Harbor leaves out trials with no reward."
+        )
+    if not sample_rewards:
+        warnings.append(
+            "Only synthetic rewards were checked. "
+            f"Pass `--rewards` (or save {SAMPLE_REWARDS_FILE}) to run {METRIC_FILE} on a grader's real {REWARD_FILE}."
+        )
+        return _MetricFindings(warnings=warnings)
+    reason = run_uv_script(script, sample_rewards, timeout_sec, script.parent)
+    return _MetricFindings(problems=[f"{run} on the sample rewards {reason}"] if reason else [], warnings=warnings)
 
 
 def _agent_input_problems(task_id: str, config: Mapping[str, Any]) -> list[str]:
@@ -449,8 +711,14 @@ def _table(config: Mapping[str, Any], key: str) -> Mapping[str, Any]:
 
 def _check_details(path: Path, score_types: Mapping[str, ScoreType] | None) -> list[str]:
     try:
-        evaluation = TaskEvaluation.model_validate_json(path.read_bytes())
-    except (OSError, ValidationError) as error:
+        content = path.read_bytes()
+    except OSError as error:
+        return [f"{path}: {error}"]
+    if found := result_problems(content):
+        return [f"{path}: {problem}" for problem in found]
+    try:
+        evaluation = TaskEvaluation.model_validate_json(content)
+    except ValidationError as error:
         return [f"{path}: not a TaskEvaluation: {error}"]
     undeclared = sorted(set(evaluation.scores) - set(score_types or {}))
     return [f"{path}: scores {undeclared} are not declared in {SCORE_TYPES_FILE}"] if undeclared else []

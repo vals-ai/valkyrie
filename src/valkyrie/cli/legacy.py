@@ -15,18 +15,35 @@ _FLAGS = {
     "--order-by": "--order",
     "--output-dir": "--output",
     "--slice": "--task-range",
+    "--tracker": "--profile",
 }
 _COMMAND_FLAGS = {"start": {"-n": "--count"}, "results": {"--path": "--output"}}
 _POSITIONAL_FLAGS = {"status": "--ids", "artifacts": "--prefix"}
+_PROFILE_COMMANDS = {"list", "add", "use", "remove"}
 _FORMATS = {"json": ["--json"], "jsonl": ["--jsonl"], "text": []}
 _VALUE_FLAGS = {"--format", "--task-ids-file", "--ids", "--prefix", "--path", *_FLAGS}
 
 
-def _run_command_index(args: list[str]) -> int | None:
-    index = 0
+def _skip_options(args: list[str], index: int) -> int:
     while index < len(args) and args[index].startswith("-"):
-        index += 2 if args[index] == "--tracker" else 1
-    return index + 1 if index + 1 < len(args) and args[index] == "run" else None
+        index += 2 if args[index] in ("-p", "--profile", "--tracker") else 1
+    return index
+
+
+def _subcommand_index(args: list[str], group: str) -> int | None:
+    index = _skip_options(args, 0)
+    if index >= len(args) or args[index] != group:
+        return None
+    index = _skip_options(args, index + 1)
+    return index if index < len(args) else None
+
+
+def _upgrade_tracker_group(args: list[str]) -> tuple[list[str], list[str]]:
+    index = _subcommand_index(args, "tracker")
+    if index is None or args[index] not in _PROFILE_COMMANDS:
+        return args, []
+    group = _skip_options(args, 0)
+    return [*args[:group], "profile", *args[group + 1 :]], [f"tracker {args[index]} is now profile {args[index]}"]
 
 
 def _split_values(args: list[str]) -> list[str]:
@@ -39,11 +56,11 @@ def _split_values(args: list[str]) -> list[str]:
 
 def upgrade_args(args: list[str]) -> tuple[list[str], list[str]]:
     end = args.index("--") if "--" in args else len(args)
-    head, tail = _split_values(args[:end]), args[end:]
-    command_index = _run_command_index(head)
+    head, notes = _upgrade_tracker_group(_split_values(args[:end]))
+    tail = args[end:]
+    command_index = _subcommand_index(head, "run")
     command = head[command_index] if command_index is not None else ""
     flags = _FLAGS | _COMMAND_FLAGS.get(command, {})
-    notes: list[str] = []
     upgraded: list[str] = []
     trailing: list[str] = []
     tokens = iter(enumerate(head))
@@ -90,7 +107,7 @@ def _count_arguments(args: list[str]) -> int:
     for token in args:
         if skip:
             skip = False
-        elif token in ("-o", "--output"):
+        elif token in ("-o", "--output", "-p", "--profile"):
             skip = True
         elif not token.startswith("-"):
             count += 1

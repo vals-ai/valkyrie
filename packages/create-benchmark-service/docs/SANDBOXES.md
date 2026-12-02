@@ -13,8 +13,30 @@ The caller (usually the Tracker) creates each task's sandbox and sends its `inst
 {"type": "daytona", "DAYTONA_API_KEY": "...", "DAYTONA_API_URL": "...", "DAYTONA_TARGET": "...", "DAYTONA_ORGANIZATION_ID": "..."}
 {"type": "modal", "MODAL_TOKEN_ID": "...", "MODAL_TOKEN_SECRET": "..."}
 {"type": "daytona_v2", "DAYTONA_V2_API_KEY": "...", "DAYTONA_V2_API_URL": "https://api.daytona.com", "DAYTONA_V2_REGION": "...", "DAYTONA_V2_SPOT": false}
+{"type": "vals_sandbox", "VALS_SANDBOX_API_URL": "https://...", "VALS_SANDBOX_API_KEY": "..."}
 ```
 
+`vals_sandbox` runs sandboxes on a [Vals Sandbox](https://github.com/vals-ai/vals-sandbox) server, which places them on AWS Lambda MicroVMs or EC2:
+
+- It needs only the server URL and an org API key, and no AWS credentials.
+- Each request's config must carry both. `ValsSandboxProviderConfig.from_env()` reads them from the environment, for a service's own provider.
+- Commands and file transfers go straight to the sandbox, at an address and with a token that the server issues.
+- `VALS_SANDBOX_TIMEOUT_SECONDS` sets the lifetime of each sandbox. The default is 8 hours.
+- Image sources work. Other sources, such as Dockerfile sources, raise `UnsupportedSandboxConfigError`.
+- A snapshot source must name an image that the server built for the org. It goes to the server as a built template.
+- A sandbox that the server has ended raises `SandboxNotFoundError` on its next command, file transfer, or egress change.
+- Queued admission charges each MicroVM sandbox its baseline memory, a quarter of its peak, against the server's quota. A sandbox that goes to EC2 charges nothing.
+- Each server and org key gets its own admission pool, because a key sees only the sandboxes of its own org.
+- `delete_sandboxes(labels)` ends every live sandbox of the org with all the labels in one call, queued ones included.
+
+### Provider extensions
+
+- Install a provider package in each process that accepts its configuration, including services that delegate sandbox calls to the Tracker.
+- Register a configuration class in the `benchmark_service.sandbox_providers` entry-point group, using its provider type as the entry-point name.
+- Extend `benchmark_service.ProviderConfig[Literal["example"]]` and declare a matching literal `type` field and default.
+- Implement `create_provider()` to return a `SandboxProvider`, and override `accepts_service_requests()` when the service must opt in before it accepts caller-supplied settings.
+- Provider-specific fields survive request serialization, and an extension cannot replace a built-in provider.
+- The public request schema lists built-in providers only. An installed extension validates its own fields at runtime.
 ### Daytona header fallback
 
 - When a request omits `sandbox_provider`, the framework reads Daytona settings from the `x-api-key`, `x-api-url`, and `x-target` headers, plus an optional `x-organization-id`.
@@ -29,6 +51,7 @@ The caller (usually the Tracker) creates each task's sandbox and sends its `inst
 - It converts units: `cpu` cores are `vcpu / 2` (1 core is 2 vCPUs), and `memory_mib` and `disk_mib` are GiB times 1024.
 - It reserves `cpu` and caps it at `cores_max`, which is `cpu` rounded up to 0.5 cores (v2's smallest step). So `vcpu=0.25` reserves 0.125 cores and can burst to 1 vCPU.
 - Memory is capped at the request (`memory_max_mib`). Without caps, v2 boots at the plan cap of 4 cores and 2 GiB.
+- `DAYTONA_V2_REGION` is where sandboxes are requested and billed, and defaults to the org's default region. Images register in the org default region when it sits inside that one, since v2 refuses a broad region such as `earth` for an image.
 - It supports `image`, `snapshot` (an existing v2 image name or ID), and self-contained `dockerfile` sources with no local `COPY` or `ADD` context.
 - It rejects GPUs, volumes, and sandbox secrets.
 - Egress can only be set at creation (`network_block_all`), and the egress rule methods raise. So an eval resume with a non-empty `egress.evaluation` list fails right after it creates the sandbox.
@@ -58,7 +81,7 @@ These are for a caller, such as the Tracker, deciding where a sandbox fits. They
 - `Sandbox.labels` and `Sandbox.created_at` expose provider inventory metadata when the provider has it, and are `None` otherwise. Creation times are timezone-aware UTC.
 - `SandboxQuery.created_at_lte` is an inclusive creation-time bound. Daytona supports it (and always limits listing to the configured target, a region name or ID), while Modal rejects it.
 - `Sandbox.cost_usd(ended_at)` prices a sandbox from `created_at` to `ended_at` at the provider's published rates, and `Sandbox.has_ended` says when that lifetime is final.
-- Both exist for providers with no usage API, which `priced_provider_types()` lists (only `daytona_v2`). Other providers return `None` and `False`.
+- Both exist for providers with no usage API, which `priced_provider_types()` lists (`daytona_v2` and `vals_sandbox`). Other providers return `None` and `False`.
 
 ### Image and snapshot sources
 
@@ -79,6 +102,8 @@ These are for a caller, such as the Tracker, deciding where a sandbox fits. They
 ### Resources and GPUs
 
 - Modal has no disk-size parameter, so `Resources.disk` is accepted there but not enforced.
+- Modal gets `cpu=(vcpu, vcpu)`, with a 0.125 minimum, so it reserves and caps the sandbox at `vcpu`. The sandbox sees `vcpu` CPUs, and `nproc` and `OMP_NUM_THREADS` match.
+- Modal prices each requested CPU as a physical core (2 vCPU equivalent), and bills the higher of the request and the usage. A Modal CPU costs twice the vCPU rate, but it gives the same CPU count.
 - Request GPUs with `Resources.gpu` (a count) and `Resources.gpu_type` (one type, or a list of acceptable types in order of preference).
 - Common spellings such as `nvidia-h100-80gb` or `RTX 4090` are understood, and an unknown name is refused on every provider.
 - Modal requires a type. It asks for the first listed type Modal offers, in Modal's spelling, and sends `"<type>:<count>"` to the sandbox.

@@ -22,6 +22,7 @@ from tracker.runtime.services import RuntimeServices
 from tracker.secret_access import OrgSecretStore, selected_project_gateway_reference
 from tracker.services.datasets.artifacts import SAVED_ARTIFACTS_RUN
 from tracker.services.datasets.ref import HostedDataset
+from tracker.services.gateway.keys import gateway_key_org
 from tracker.services.runs.start import task_secret_reader
 from tracker.types import OrgContext, RunExecutionRequest
 
@@ -114,7 +115,7 @@ async def validate_regrade(
                     update={"contract": run.arguments.contract.model_copy(update={"secrets": {}})}
                 )
             else:
-                _require_gateway_key(run, request, org)
+                await _require_gateway_key(run, request, org)
         await _check_secrets(run.arguments.contract.secrets, run.arguments.properties, runtime, org)
         await runtime.get_sandbox_provider_config()
     except SecretConfigurationError as error:
@@ -158,9 +159,10 @@ async def _grading_models(
         await service.close()
 
 
-def _require_gateway_key(run: Benchmark, request: RunExecutionRequest, org: Org) -> None:
+async def _require_gateway_key(run: Benchmark, request: RunExecutionRequest, org: Org) -> None:
     if (
-        selected_project_gateway_reference(
+        not await to_thread(gateway_key_org, org)
+        or selected_project_gateway_reference(
             request.contract.secrets,
             org,
             run.arguments.selected_project_gateway_secret_ref,

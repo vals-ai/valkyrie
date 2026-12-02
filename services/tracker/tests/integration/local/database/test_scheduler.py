@@ -199,6 +199,9 @@ class MockProvider:
         self.domains = domains
         self.sources: list[SandboxSource] = []
 
+    def fit(self, resources: Resources, *, requires_nested_docker: bool = False) -> Resources:
+        return resources
+
     async def reservable_demand(self, _source: SandboxSource, resources: Resources) -> SandboxReservationDemand:
         if isinstance(self.demand, Exception):
             raise self.demand
@@ -2056,6 +2059,7 @@ async def test_queued_worker_setup_retry_waits_for_retention_then_finishes_with_
     monkeypatch.setattr(context.provider, "create_sandbox", create)
     monkeypatch.setattr(context.provider, "delete_sandbox", delete)
     monkeypatch.setattr(task_execution, "_SANDBOX_RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr("tracker.executor.control_queue._STATE_BATCH_WINDOW_SECONDS", 0)
     monkeypatch.setattr(coordinator, "_RECOVERY_SECONDS", 0.01)
     monkeypatch.setattr(task_execution.TaskLogBuffer, "buffer_logs", Mock())
     monkeypatch.setattr(task_execution, "upload_agent_artifacts", AsyncMock())
@@ -2495,8 +2499,7 @@ async def test_failed_reserved_create_recovers_after_provider_cleanup(
             await _enter(stack, context, task, events, postgres_engine, on_create=fail_create)
 
     assert events[:2] == ["capacity", "read_capacity"]
-    assert events[-1] == "create"
-    assert all(event == "read_capacity" for event in events[2:-1])
+    assert [event for event in events if event != "read_capacity"] == ["capacity", "create"]
     assert _reservation_count(postgres_engine, context.pool_id) == 1
     reservation = _reservation(postgres_engine, task, task.started_at)
     assert reservation.phase_dispatch_id == UUID(cast(str, bound["executor_dispatch_id"]))
@@ -2536,6 +2539,7 @@ async def test_failed_reserved_create_recovers_after_provider_cleanup(
         assert resumed.build_phase_token is None
 
     assert _reservation_count(postgres_engine, context.pool_id) == 0
+    assert [event for event in events if event in ("create", "cleanup")] == ["create", "create", "cleanup"]
 
 
 async def _recovery_orphan_control(
@@ -3958,11 +3962,13 @@ async def runtime_services(aws_runtime: AWSRuntime) -> AsyncGenerator[RuntimeSer
 
 
 @pytest.mark.description(
-    "Remote grading grants require live dispatch attempt ownership and an eligible saved project binding.\n"
+    "Remote grading grants require live dispatch attempt ownership and the project key the Tracker saved for the run.\n"
     "\n"
     "Test cases:\n"
+    "- An org outside the static Gateway list gets a grant for its saved key.\n"
     "- Repeated issuance for one attempt replays its token.\n"
     "- A task assigned to another live dispatch rejects issuance.\n"
+    "- A run with no saved project key rejects issuance.\n"
     "- An ineligible saved project binding rejects issuance.\n"
     "- A stale live dispatch cannot issue for a later attempt of the same assigned task."
 )
@@ -3981,7 +3987,7 @@ async def test_control_remote_grader_grant_assignment_and_project(
             ("second", TaskStatus.EVALUATING, _ATTEMPT),
         ],
     )
-    org.name = "vals.ai"
+    org.name = "approved-customer"
     benchmark.name = "vcb"
     project = Project(org_id=org.id, handle="selected", name="Selected", spend_type=SpendType.INTERNAL)
     project.gateway_key_id = uuid4()
@@ -4029,6 +4035,14 @@ async def test_control_remote_grader_grant_assignment_and_project(
     with pytest.raises(httpx.HTTPStatusError) as foreign:
         await first_control.issue_remote_grader_grant(second_attempt, "vcb")
     assert foreign.value.response.status_code == 403
+
+    benchmark.arguments = benchmark.arguments.model_copy(update={"selected_project_gateway_secret_ref": None})
+    postgres_session.add(benchmark)
+    postgres_session.commit()
+
+    with pytest.raises(httpx.HTTPStatusError) as unrecorded:
+        await second_control.issue_remote_grader_grant(second_attempt, "vcb")
+    assert unrecorded.value.response.status_code == 409
 
     benchmark.arguments = benchmark.arguments.model_copy(
         update={"selected_project_gateway_secret_ref": f"{tenant_secret_prefix(org.id)}model-gateway-{uuid4()}"}

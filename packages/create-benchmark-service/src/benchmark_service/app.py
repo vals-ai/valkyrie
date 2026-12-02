@@ -34,6 +34,7 @@ from benchmark_service.remote_grading import (
     remote_grading_authorization_from_headers,
     remote_grading_authorization_scope,
 )
+from benchmark_service.sandbox.command_env import CommandEnvSandbox
 from benchmark_service.sandbox.created import AnnouncedSandboxProvider, SandboxCreatedHook, sandbox_created_scope
 from benchmark_service.schemas import (
     DATASET_VERSION_HEADER,
@@ -134,12 +135,13 @@ def _create_provider(config: SandboxProviderConfig, websocket: WebSocket, tracke
 
 
 DOCKER_ENABLED_ENV = "CBS_DOCKER_ENABLED"
-_DOCKER_DISABLED_REASON = "Docker sandboxes are disabled on this service"
+_DOCKER_DISABLED_REASON = "This sandbox provider is disabled on this service"
 _AUTH_UNAVAILABLE_DETAIL = "Authentication is unavailable; this request was not started"
 
 
 def _request_may_use_provider(config: SandboxProviderConfig | None) -> bool:
-    """Docker needs no caller credentials and drives this host's daemon, so only an opted-in service accepts it."""
+    if config is not None and not config.accepts_service_requests():
+        return False
     return not isinstance(config, DockerProviderConfig) or os.environ.get(DOCKER_ENABLED_ENV, "").lower() == "true"
 
 
@@ -533,6 +535,8 @@ class BenchmarkServiceApp(FastAPI):
             async with self._dataset_scope(websocket, tenant, request.dataset, task_id=request.task_id):
                 async with _create_provider(sandbox_config, websocket, tracker_sandboxes) as provider:
                     sandbox = await provider.get_sandbox(request.instance_id)
+                    if request.env_vars:
+                        sandbox = CommandEnvSandbox(sandbox, request.env_vars)
 
                     with (
                         evaluation_caller_scope(

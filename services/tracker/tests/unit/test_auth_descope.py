@@ -57,10 +57,12 @@ def reset_access_key_state() -> Generator[None, None, None]:
     auth_module._exchange_and_normalize_access_key.cache_clear()
     auth_module._live_user_cache.clear()
     auth_module._project_roles_cache.clear()
+    auth_module._valsmith_tenant_cache.clear()
     yield
     auth_module._exchange_and_normalize_access_key.cache_clear()
     auth_module._live_user_cache.clear()
     auth_module._project_roles_cache.clear()
+    auth_module._valsmith_tenant_cache.clear()
 
 
 @pytest.fixture
@@ -506,6 +508,53 @@ class TestCurrentStarterResolution:
         )
         assert record.exc_info is not None
         assert isinstance(record.exc_info[1], ConnectionError)
+
+
+class TestValsmithTenant:
+    @pytest.mark.description("Only a tenant whose `valsmith` custom attribute is `true` is a ValSmith tenant.")
+    @pytest.mark.parametrize(
+        ("tenant", "expected"),
+        [
+            ({"customAttributes": {"valsmith": True}}, True),
+            ({"customAttributes": {"valsmith": "true"}}, False),
+            ({"customAttributes": {"valsmith": False}}, False),
+            ({}, False),
+            (AuthException(404), False),
+        ],
+        ids=["true", "string", "false", "no-attributes", "missing"],
+    )
+    def test_reads_the_tenant_attribute(
+        self,
+        mock_descope: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        tenant: dict[str, object] | AuthException,
+        expected: bool,
+    ) -> None:
+        monkeypatch.setattr(auth_module, "DESCOPE_MANAGEMENT_KEY", "management-key")
+        load = mock_descope.mgmt.tenant.load
+        if isinstance(tenant, AuthException):
+            load.side_effect = tenant
+        else:
+            load.return_value = tenant
+
+        assert auth_module.valsmith_tenant("customer-org") is expected
+
+        load.assert_called_once_with("customer-org")
+
+    @pytest.mark.description("A tenant lookup is cached, and a failed lookup is a 503 that the next call retries.")
+    def test_caches_results_but_not_failures(self, mock_descope: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(auth_module, "DESCOPE_MANAGEMENT_KEY", "management-key")
+        load = mock_descope.mgmt.tenant.load
+        load.side_effect = [AuthException(503), {"customAttributes": {"valsmith": True}}]
+
+        with pytest.raises(HTTPException) as raised:
+            auth_module.valsmith_tenant("customer-org")
+
+        assert raised.value.status_code == 503
+
+        assert auth_module.valsmith_tenant("customer-org")
+        assert auth_module.valsmith_tenant("customer-org")
+        assert load.call_count == 2
 
 
 class TestLiveUser:

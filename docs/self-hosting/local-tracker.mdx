@@ -30,15 +30,15 @@ You need Docker with Compose, Make, and `uv`.
 3. In a second terminal, make it the default Tracker and check the connection:
 
    ```bash
-   valk tracker use local
+   valk profile use local
 
    valk whoami
    ```
 
 Every `valk` command now talks to your local Tracker and works the same way it does against a hosted one.
 
-- A `VALKYRIE_URL` in your shell or `.env` overrides `tracker use`, so remove it first.
-- To go back to hosted Valkyrie, run `valk tracker use vals`.
+- A `VALKYRIE_URL` or `VALKYRIE_PROFILE` in your shell or `.env` overrides `profile use`, so remove it first.
+- To go back to hosted Valkyrie, run `valk profile use vals`.
 
 ## Add secrets
 

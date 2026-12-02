@@ -53,6 +53,7 @@ from tracker.services.gateway.tokens import (
     grading_gateway_token,
     scoped_gateway_url,
     task_scoped_gateway_key,
+    validate_gateway_model,
 )
 from tracker.runtime.task_logs import TaskLogBuffer
 from tracker.runtime.run_egress import (
@@ -101,7 +102,7 @@ from tracker.services.datasets.egress import allow_inference_hosts
 from tracker.services.datasets.oracle import ORACLE_AGENT
 from tracker.services.datasets.retrieve_task import StepPlan, TaskFolderResponse
 from tracker.clients.dataset_tasks import DatasetTaskService
-from tracker.clients.task_service import TaskService
+from tracker.clients.task_service import SetupTaskService, TaskService
 from tracker.services.datasets.steps import combine_steps
 from tracker.exceptions import (
     AgentRunFailedError,
@@ -219,7 +220,14 @@ async def _child_egress_grants(
     task_id: str,
     identity: dict[str, str],
     org_name: str,
+    contract: AgentContractRequest,
 ) -> AsyncGenerator[dict[str, ChildEgress]]:
+    validate_gateway_model(
+        requested_model=contract.model,
+        attested_model=contract.model if contract.inference_settings_attested else None,
+        org_name=org_name,
+        is_oracle=contract.name == ORACLE_AGENT,
+    )
     async with AsyncExitStack() as stack:
         grants: dict[str, ChildEgress] = {}
         for name, profile in children.items():
@@ -663,6 +671,7 @@ async def process_task(
     started_by_email: str | None,
 ) -> dict[str, dict[str, Any] | None]:
     dependency_setup_recovery = _DependencySetupRecoveryState()
+    setup_service: SetupTaskService = benchmark_service
 
     with observability_span(
         "task.started",
@@ -685,6 +694,7 @@ async def process_task(
                 task_row=task_row,
                 start_benchmark_request=start_benchmark_request,
                 benchmark_service=benchmark_service,
+                setup_service=setup_service,
                 benchmark_id=benchmark_id,
                 task_id=task_id,
                 runtime=runtime,
@@ -767,6 +777,7 @@ async def _process_task_attempt(
     recovery_attempt: SandboxRecoveryAttempt,
     control: TaskControl,
     *,
+    setup_service: SetupTaskService,
     claimed_at: datetime,
     sandbox_provider: SandboxProvider | None = None,
     queue_context: SandboxQueueContext | None = None,
@@ -1014,6 +1025,7 @@ async def _process_task_attempt(
             task_id=task_row.task_id,
             identity=identity,
             org_name=org.name,
+            contract=start_benchmark_request.contract,
         ) as grants:
             yield grants
 
@@ -1279,6 +1291,12 @@ async def _process_task_attempt(
                 control.untrack(task_row.id)
 
     try:
+        validate_gateway_model(
+            requested_model=start_benchmark_request.contract.model,
+            attested_model=attested_model,
+            org_name=org.name,
+            is_oracle=start_benchmark_request.contract.name == ORACLE_AGENT,
+        )
         evaluation_resume_state = task_row.eval_resume_state
         resuming_evaluation = task_row.status == TaskStatus.EVALUATING and evaluation_resume_state is not None
         if resuming_evaluation:
@@ -1470,6 +1488,7 @@ async def _process_task_attempt(
                         run_id=str(benchmark_id),
                         task_id=task_row.task_id,
                         attempt_id=attempt_id,
+                        requested_model=contract.model,
                         attested_model=attested_model,
                         companion_models=contract.kwargs.get("companion_models"),
                         identity=identity,
@@ -1477,6 +1496,7 @@ async def _process_task_attempt(
                         egress=stage_policy(run_egress_policy, "gateway"),
                         allow_provider_tools=contract.allow_provider_tools,
                         rotation=token_rotation,
+                        is_oracle=contract.name == ORACLE_AGENT,
                     )
                 )
                 deadline_controller = await _create_generation_deadline_controller(
@@ -1495,6 +1515,7 @@ async def _process_task_attempt(
                 redact_error = create_agent_error_redactor(
                     [
                         *(scoped_env_vars[name] for name in contract.secrets if name in scoped_env_vars),
+                        *(resolved_secrets[name] for name in contract.secrets if name in resolved_secrets),
                         *task_secret_values,
                     ]
                 )
@@ -1532,7 +1553,8 @@ async def _process_task_attempt(
                     record_sandbox_cost=control.record_sandbox_cost,
                 ) as sandbox:
                     try:
-                        yield sandbox
+                        async with token_rotation.into(sandbox):
+                            yield sandbox
                     finally:
                         if wall_timeout is not None and not wall_timeout.expired():
                             wall_timeout.reschedule(None)
@@ -1631,36 +1653,6 @@ async def _process_task_attempt(
 
                 agent_sandbox = runtime_sandbox(sandbox, task_data.source)
 
-                async def install_agent() -> None:
-                    if oracle:
-                        return
-                    install_policy = stage_policy(start_benchmark_request.contract.install_egress, "install")
-                    if not unrestricted_docker:
-                        await apply_egress_policy(agent_sandbox, install_policy)
-                    try:
-                        await install_agent_dependencies(
-                            agent_sandbox,
-                            start_benchmark_request.contract,
-                            log_output,
-                            dependency_setup_recovery.mode,
-                            log_line=task_logs.write_line,
-                            redact_error=redact_error,
-                            secret_env_names=secret_env_names,
-                        )
-                    except DependencySetupExhaustedError:
-                        dependency_setup_recovery.mode = DependencySetupMode.FINAL_FRESH_SANDBOX
-                        raise
-
-                install_after_setup = (
-                    isinstance(task_data.source, ComposeSource) or task_data.agent_install_order == "after_setup"
-                )
-                if not install_after_setup:
-                    await install_agent()
-
-                setup_policy = stage_policy(setup_egress, "setup")
-                if not unrestricted_docker:
-                    await apply_egress_policy(sandbox, setup_policy)
-
                 def run_attempt() -> RunAttempt:
                     assert task_row.credited_wall_deadline_at is not None
                     return RunAttempt(
@@ -1670,6 +1662,51 @@ async def _process_task_attempt(
                         task_row.credited_wall_deadline_at,
                         gateway_url=sandbox_gateway_url,
                     )
+
+                async def install_agent() -> None:
+                    if oracle:
+                        return
+                    install_policy = stage_policy(start_benchmark_request.contract.install_egress, "install")
+                    async with AsyncExitStack() as install_stack:
+                        install_access = RunStageAccess()
+                        if egress_proxy is not None:
+                            install_access = await install_stack.enter_async_context(
+                                stage_egress.run_stage(
+                                    agent_sandbox,
+                                    install_policy,
+                                    run_attempt(),
+                                    local_hosts=task_data.egress.sandbox_local_hosts,
+                                    inspect=task_data.egress.run_inspect,
+                                )
+                            )
+                        elif not unrestricted_docker:
+                            await apply_egress_policy(agent_sandbox, install_policy)
+                        install_redactor = create_agent_error_redactor(install_access.secrets)
+
+                        def redact_install_error(content: str) -> str:
+                            content = install_redactor(content)
+                            return redact_error(content) if redact_error is not None else content
+
+                        try:
+                            await install_agent_dependencies(
+                                agent_sandbox,
+                                start_benchmark_request.contract,
+                                log_output,
+                                dependency_setup_recovery.mode,
+                                log_line=task_logs.write_line,
+                                redact_error=redact_install_error,
+                                secret_env_names=secret_env_names,
+                                extra_env=install_access.env_vars,
+                            )
+                        except DependencySetupExhaustedError:
+                            dependency_setup_recovery.mode = DependencySetupMode.FINAL_FRESH_SANDBOX
+                            raise
+
+                install_after_setup = (
+                    isinstance(task_data.source, ComposeSource) or task_data.agent_install_order == "after_setup"
+                )
+                if not install_after_setup:
+                    await install_agent()
 
                 if egress_proxy is not None:
                     child_egress.update(
@@ -1682,23 +1719,48 @@ async def _process_task_attempt(
                                 task_id=task_row.task_id,
                                 identity=identity,
                                 org_name=org.name,
+                                contract=start_benchmark_request.contract,
                             )
                         )
                     )
                     sandbox_stack.callback(child_egress.clear)
 
-                task_logs.last_log_time = time.monotonic()
-                _ = await run_benchmark_service_websocket(
-                    benchmark_service.setup_task(
-                        task_row.task_id,
-                        sandbox.id,
-                        on_message=task_logs.write_line,
-                        dataset=start_benchmark_request.dataset,
-                        sandbox_provider=sandbox_provider_config,
-                        child_egress=child_egress,
-                        remote_grading_authorization=remote_grading_authorization,
+                setup_policy = stage_policy(setup_egress, "setup")
+                async with AsyncExitStack() as setup_stack:
+                    setup_access = RunStageAccess()
+                    if egress_proxy is not None:
+                        setup_access = await setup_stack.enter_async_context(
+                            stage_egress.run_stage(
+                                sandbox,
+                                setup_policy,
+                                run_attempt(),
+                                local_hosts=task_data.egress.sandbox_local_hosts,
+                                inspect=task_data.egress.run_inspect,
+                            )
+                        )
+                    elif not unrestricted_docker:
+                        await apply_egress_policy(sandbox, setup_policy)
+                    setup_redactor = create_agent_error_redactor(setup_access.secrets)
+                    previous_setup_redactor = redact_error
+
+                    def redact_with_setup_secrets(content: str) -> str:
+                        content = setup_redactor(content)
+                        return previous_setup_redactor(content) if previous_setup_redactor is not None else content
+
+                    redact_error = redact_with_setup_secrets
+                    task_logs.last_log_time = time.monotonic()
+                    _ = await run_benchmark_service_websocket(
+                        setup_service.setup_task(
+                            task_row.task_id,
+                            sandbox.id,
+                            on_message=lambda content: task_logs.write_line(redact_with_setup_secrets(content)),
+                            dataset=start_benchmark_request.dataset,
+                            sandbox_provider=sandbox_provider_config,
+                            child_egress=child_egress,
+                            remote_grading_authorization=remote_grading_authorization,
+                            env_vars=setup_access.env_vars,
+                        )
                     )
-                )
                 recovery_attempt.mark_replacement_ready()
 
                 if install_after_setup:

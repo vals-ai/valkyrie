@@ -19,8 +19,8 @@ Put these options before the command name.
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
-  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--tracker"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"text"}</code></span></div>
-  <p className="mb-0 mt-1">{"Use this saved Tracker name or URL for this call. Defaults to `VALKYRIE_URL`, then `tracker use`."}</p>
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"-p, --profile"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"text"}</code></span></div>
+  <p className="mb-0 mt-1">{"Use this saved profile name or URL for this call. Defaults to `VALKYRIE_PROFILE`, `VALKYRIE_URL`, then `profile use`."}</p>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
@@ -63,8 +63,11 @@ Put these options before the command name.
   <Card title="Login commands" icon="log-in" href="/reference/cli/login">
     3 commands for signing in, signing out, and checking which account your requests use.
   </Card>
+  <Card title="Profile commands" icon="server" href="/reference/cli/profile">
+    4 commands for saving Valkyrie URLs as named profiles and choosing the one commands use by default.
+  </Card>
   <Card title="Tracker commands" icon="server" href="/reference/cli/tracker">
-    5 commands for saving Trackers by name and choosing the one commands use by default.
+    1 command for running a local Tracker from a Valkyrie checkout.
   </Card>
   <Card title="Token commands" icon="key-round" href="/reference/cli/token">
     2 commands for creating and revoking access keys for CI and other headless use.

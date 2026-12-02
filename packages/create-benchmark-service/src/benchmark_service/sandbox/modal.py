@@ -20,13 +20,14 @@ from modal.exception import InvalidError as ModalInvalidError
 from modal.exception import NotFoundError as ModalNotFoundError
 from modal.exception import ResourceExhaustedError as ModalResourceExhaustedError
 from grpclib import Status
+from pydantic import Field
 from grpclib.exceptions import GRPCError, ProtocolError, StreamTerminatedError
-from pydantic import BaseModel
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_fixed
 
 from benchmark_service.sandbox.egress import resolve_allowed_addresses
 from benchmark_service.sandbox.gpu import modal_gpu_type
 from benchmark_service.sandbox.types import (
+    ProviderConfig,
     DockerfileSource,
     ExecResult,
     ImageSource,
@@ -55,11 +56,14 @@ from benchmark_service.sandbox.types import (
 _APP_NAME = "benchmark-service"
 # Modal's default sandbox timeout is 5 minutes; benchmark tasks run for hours.
 _MAX_LIFETIME_SECONDS = min(MAX_SANDBOX_LIFETIME_SECONDS, 24 * 60 * 60)
+# An image with `ENTRYPOINT []` and no CMD gives an argless sandbox nothing to run, so Modal shuts it down.
+_KEEP_ALIVE_COMMAND = ("sleep", "infinity")
 _ALLOW_ALL_CIDRS = ("0.0.0.0/0",)
 _ALLOW_ALL_DOMAINS = ("*",)
 _UNMATCHABLE_DOMAINS = ("blocked.invalid",)
 _COMMAND_STATUS_POLL_SECONDS = 10
 _CAPACITY_RETRY_DELAYS_SECONDS = (10, 20, 40, 60, 60)
+_MIN_CORES = 0.125
 _CONTROLLED_OUTPUT_TAIL_BYTES = 64 * 1024
 _OUTPUT_DRAIN_SECONDS = 5
 _INVALID_NAME_CHARS = re.compile(r"[^a-zA-Z0-9_.-]")
@@ -98,8 +102,8 @@ _PROVIDER_RETRY = retry(
 )
 
 
-class ModalProviderConfig(BaseModel):
-    type: Literal["modal"] = "modal"
+class ModalProviderConfig(ProviderConfig[Literal["modal"]]):
+    type: Literal["modal"] = Field(default="modal", frozen=True)
     runtime: Literal["gvisor", "vm"] = "gvisor"
     MODAL_TOKEN_ID: str
     MODAL_TOKEN_SECRET: str
@@ -243,7 +247,7 @@ class ModalSandbox(Sandbox):
         try:
             return await self._sandbox.exec.aio(
                 "/bin/sh",
-                "-lc",
+                "-c",
                 _command(command, cwd, timeout),
                 env=modal_env,
                 text=True,
@@ -490,7 +494,7 @@ class ModalSandboxProvider(SandboxProvider):
         except _PROVIDER_ERRORS as exc:
             raise _sandbox_error(exc) from exc
 
-    def validate_sandbox_config(self, *, requires_nested_docker: bool, resources: Resources) -> None:
+    def fit(self, resources: Resources, *, requires_nested_docker: bool = False) -> Resources:
         runtime = "gvisor" if resources.gpu else self._config.runtime
         if requires_nested_docker and runtime != "vm":
             if resources.gpu:
@@ -502,9 +506,12 @@ class ModalSandboxProvider(SandboxProvider):
                 'This sandbox runs Docker-in-Docker, which Modal\'s "gvisor" runtime cannot run. '
                 'Set "runtime": "vm" in the modal provider settings or use the daytona provider.'
             )
+        return resources
 
     async def create_sandbox(self, request: SandboxCreateRequest) -> Sandbox:
-        self.validate_sandbox_config(requires_nested_docker=request.requires_nested_docker, resources=request.resources)
+        request = request.model_copy(
+            update={"resources": self.fit(request.resources, requires_nested_docker=request.requires_nested_docker)}
+        )
         runtime = "gvisor" if request.resources.gpu else self._config.runtime
         if request.sandbox_secrets:
             raise SandboxError("Modal sandbox provider does not support sandbox_secrets")
@@ -515,6 +522,7 @@ class ModalSandboxProvider(SandboxProvider):
         modal_name = f"{prefix}-{uuid.uuid4().hex}"
         image = self._resolve_image(request.source, client)
         allow_all_egress = not request.network_block_all
+        cores = max(request.resources.vcpu, _MIN_CORES)
         gpu: str | None = None
         if request.resources.gpu:
             gpu_type = modal_gpu_type(request.resources.acceptable_gpu_types)
@@ -527,7 +535,7 @@ class ModalSandboxProvider(SandboxProvider):
             "image": image,
             "env": dict(request.env_vars),
             "tags": request.labels,
-            "cpu": (request.resources.vcpu, request.resources.vcpu),
+            "cpu": (cores, cores),
             "memory": request.resources.memory * 1024,
             "gpu": gpu,
             "idle_timeout": request.auto_stop_interval * 60 if request.auto_stop_interval else None,
@@ -547,7 +555,7 @@ class ModalSandboxProvider(SandboxProvider):
         try:
             async with asyncio.timeout(request.provider_timeout):
                 while True:
-                    creation = asyncio.create_task(ModalSdkSandbox.create.aio(**create_kwargs))  # pyright: ignore[reportUnknownMemberType]
+                    creation = asyncio.create_task(ModalSdkSandbox.create.aio(*_KEEP_ALIVE_COMMAND, **create_kwargs))  # pyright: ignore[reportUnknownMemberType]
                     try:
                         inner = await asyncio.shield(creation)
                         break

@@ -4,6 +4,22 @@
     "destination": "/reference/cli/run#show"
   },
   {
+    "source": "/reference/cli/tracker/list",
+    "destination": "/reference/cli/profile#list"
+  },
+  {
+    "source": "/reference/cli/tracker/add",
+    "destination": "/reference/cli/profile#add"
+  },
+  {
+    "source": "/reference/cli/tracker/use",
+    "destination": "/reference/cli/profile#use"
+  },
+  {
+    "source": "/reference/cli/tracker/remove",
+    "destination": "/reference/cli/profile#remove"
+  },
+  {
     "source": "/reference/cli/run/status",
     "destination": "/reference/cli/run#show"
   },
@@ -340,24 +356,24 @@
     "destination": "/reference/cli/provider#default"
   },
   {
+    "source": "/reference/cli/profile/list",
+    "destination": "/reference/cli/profile#list"
+  },
+  {
+    "source": "/reference/cli/profile/add",
+    "destination": "/reference/cli/profile#add"
+  },
+  {
+    "source": "/reference/cli/profile/use",
+    "destination": "/reference/cli/profile#use"
+  },
+  {
+    "source": "/reference/cli/profile/remove",
+    "destination": "/reference/cli/profile#remove"
+  },
+  {
     "source": "/reference/cli/tracker/start",
     "destination": "/reference/cli/tracker#start"
-  },
-  {
-    "source": "/reference/cli/tracker/list",
-    "destination": "/reference/cli/tracker#list"
-  },
-  {
-    "source": "/reference/cli/tracker/add",
-    "destination": "/reference/cli/tracker#add"
-  },
-  {
-    "source": "/reference/cli/tracker/use",
-    "destination": "/reference/cli/tracker#use"
-  },
-  {
-    "source": "/reference/cli/tracker/remove",
-    "destination": "/reference/cli/tracker#remove"
   },
   {
     "source": "/reference/cli/token/create",

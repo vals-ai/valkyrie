@@ -30,9 +30,18 @@ RUN = "123e4567-e89b-12d3-a456-426614174000"
     ("old", "new", "notes"),
     [
         (f"run fetch {RUN} --connect", f"run show {RUN} --follow", 2),
-        (f"--tracker run run status --ids {RUN},x --format=json", f"--tracker run run show --json {RUN} x", 3),
+        (f"--tracker run run status --ids {RUN},x --format=json", f"--profile run run show --json {RUN} x", 4),
+        (f"-p dev run fetch {RUN}", f"-p dev run show {RUN}", 1),
+        (f"run -p dev fetch {RUN}", f"run -p dev show {RUN}", 1),
+        ("run -p dev start -n2", "run -p dev start --count 2", 1),
         (f"run outputs {RUN} --output-dir out", f"run download {RUN} --output out", 2),
         (f"run output {RUN} -o out", f"run download {RUN} -o out ", 1),
+        (f"run output {RUN} -p local", f"run download {RUN} -p local ", 1),
+        (f"run output {RUN} --tracker=local", f"run download {RUN} --profile local ", 2),
+        ("tracker add dev https://dev.test --use", "profile add dev https://dev.test --use", 1),
+        ("--tracker=dev tracker use vals", "--profile dev profile use vals", 2),
+        ("run list --tracker dev", "run list --profile dev", 1),
+        ("tracker start", "tracker start", 0),
         (f"run output {RUN} a/b -o out", f"run download {RUN} a/b -o out", 1),
         (f"run output {RUN} -- -a", f"run download {RUN} -- -a", 1),
         (f"run artifacts {RUN} --prefix a/b", f"run files {RUN} a/b", 2),
@@ -293,7 +302,7 @@ def test_global_options(monkeypatch: pytest.MonkeyPatch, no_color: list[str]) ->
         monkeypatch.setenv("NO_COLOR", "")
     result = CliRunner().invoke(
         cli_main.cli,
-        ["--tracker", "https://override.test", "-v", *no_color, "probe"],
+        ["--profile", "https://override.test", "-v", *no_color, "probe"],
         color=True,
     )
     assert result.exit_code == 0, result.output
@@ -306,8 +315,8 @@ def test_global_options(monkeypatch: pytest.MonkeyPatch, no_color: list[str]) ->
 @pytest.mark.parametrize(
     ("value", "message"),
     [
-        ("dev", "unknown Tracker dev"),
-        ("", "unknown Tracker ."),
+        ("dev", "unknown profile dev"),
+        ("", "unknown profile ."),
         ("ftp://host", "plain http(s) URL"),
         ("https://u:p@host", "plain http(s) URL"),
         ("https://host?x=y", "plain http(s) URL"),
@@ -315,7 +324,7 @@ def test_global_options(monkeypatch: pytest.MonkeyPatch, no_color: list[str]) ->
     ],
 )
 def test_invalid_tracker(value: str, message: str) -> None:
-    result = CliRunner().invoke(cli_main.cli, ["--tracker", value, "whoami"])
+    result = CliRunner().invoke(cli_main.cli, ["--profile", value, "whoami"])
     assert result.exit_code == 2
     assert message in result.output
 

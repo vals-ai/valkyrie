@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, timedelta
 
 from benchmark_service import (
+    ComposeSource,
     Resources,
     Sandbox,
     SandboxError,
@@ -187,6 +188,7 @@ async def enter_queued_sandbox(
             return None
         if state.status != "PENDING":
             return None
+        context.provider.fit(resources, requires_nested_docker=isinstance(source, ComposeSource))
         demand = _queue_demand(await context.provider.reservable_demand(source, resources))
         grading_demand = None if grading is None else _queue_demand(await context.provider.reservable_demand(*grading))
         prepared = False

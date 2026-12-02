@@ -1,0 +1,182 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private single-node Valkyrie in an existing customer VPC, with Daytona sandboxes.
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PrivateSubnetId:
+    Type: AWS::EC2::Subnet::Id
+  AvailabilityZone:
+    Type: AWS::EC2::AvailabilityZone::Name
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.medium, t3.large, m6i.large]
+  DataSizeGiB:
+    Type: Number
+    Default: 20
+    MinValue: 20
+  ExistingDataVolumeId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^vol-[0-9a-f]+$'
+    Description: Optional retained data volume in the same availability zone. Stop the old node first.
+  ArtifactBucket:
+    Type: String
+  ArtifactKey:
+    Type: String
+  ArtifactSha256:
+    Type: String
+    AllowedPattern: '[0-9a-f]{64}'
+  RegistryRepositoryPrefix:
+    Type: String
+    AllowedPattern: '[a-z0-9][a-z0-9/_-]+'
+  TrackerImage:
+    Type: String
+    AllowedPattern: '[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9/_-]+@sha256:[0-9a-f]{64}'
+  ProjectsImage:
+    Type: String
+    AllowedPattern: '[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9/_-]+@sha256:[0-9a-f]{64}'
+  PostgresImage:
+    Type: String
+    AllowedPattern: '[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9/_-]+@sha256:[0-9a-f]{64}'
+  ConfigurationSecretArn:
+    Type: String
+    AllowedPattern: 'arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+'
+Conditions:
+  CreateDataVolume: !Equals [!Ref ExistingDataVolumeId, '']
+Resources:
+  ReadyHandle:
+    Type: AWS::CloudFormation::WaitConditionHandle
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: No inbound access. HTTPS egress for AWS and the Daytona carveout.
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: AWS bootstrap, SSM, ECR, S3, Secrets Manager and Daytona HTTPS.
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: CustomerAssets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucket}/${ArtifactKey}
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref ConfigurationSecretArn
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${RegistryRepositoryPrefix}/*
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref NodeRole]
+  DataVolume:
+    Type: AWS::EC2::Volume
+    Condition: CreateDataVolume
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      AvailabilityZone: !Ref AvailabilityZone
+      Encrypted: true
+      Size: !Ref DataSizeGiB
+      VolumeType: gp3
+      Tags:
+        - Key: ValkyrieStack
+          Value: !Ref AWS::StackName
+  Node:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      AvailabilityZone: !Ref AvailabilityZone
+      IamInstanceProfile: !Ref Profile
+      Volumes:
+        - Device: /dev/sdf
+          VolumeId: !If [CreateDataVolume, !Ref DataVolume, !Ref ExistingDataVolumeId]
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref PrivateSubnetId
+          GroupSet: [!Ref SecurityGroup]
+          AssociatePublicIpAddress: false
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: 20
+            Encrypted: true
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            set -euo pipefail
+            signal() {
+              code=$?
+              trap - EXIT
+              status=FAILURE
+              [ "$code" -ne 0 ] || status=SUCCESS
+              curl --fail --retry 3 -X PUT -H 'Content-Type:' --data-binary "{\"Status\":\"$status\",\"Reason\":\"See /var/log/cloud-init-output.log\",\"UniqueId\":\"bootstrap\",\"Data\":\"$status\"}" '${ReadyHandle}'
+              exit "$code"
+            }
+            trap signal EXIT
+            dnf install -y docker
+            systemctl enable --now docker
+            install -d -m 0700 /opt/valkyrie
+            aws s3 cp 's3://${ArtifactBucket}/${ArtifactKey}' /opt/valkyrie/bundle.tgz --region '${AWS::Region}'
+            echo '${ArtifactSha256}  /opt/valkyrie/bundle.tgz' | sha256sum --check
+            tar -xzf /opt/valkyrie/bundle.tgz -C /opt/valkyrie
+            cat > /opt/valkyrie/deployment.env <<'ENV'
+            AWS_REGION=${AWS::Region}
+            CONFIGURATION_SECRET_ARN=${ConfigurationSecretArn}
+            TRACKER_IMAGE=${TrackerImage}
+            PROJECTS_IMAGE=${ProjectsImage}
+            POSTGRES_IMAGE=${PostgresImage}
+            DATA_VOLUME=${VolumeId}
+            ENV
+            chmod 0600 /opt/valkyrie/deployment.env
+            bash /opt/valkyrie/bootstrap.sh
+          - VolumeId: !If [CreateDataVolume, !Ref DataVolume, !Ref ExistingDataVolumeId]
+  Ready:
+    Type: AWS::CloudFormation::WaitCondition
+    DependsOn: Node
+    Properties:
+      Handle: !Ref ReadyHandle
+      Timeout: '1800'
+Outputs:
+  InstanceId:
+    Value: !Ref Node
+  DataVolumeId:
+    Description: Retained on deletion. Snapshot or explicitly delete after validation.
+    Value: !If [CreateDataVolume, !Ref DataVolume, !Ref ExistingDataVolumeId]
+  TrackerTunnelCommand:
+    Value: !Sub >-
+      aws ssm start-session --region ${AWS::Region} --target ${Node}
+      --document-name AWS-StartPortForwardingSession
+      --parameters '{"portNumber":["8000"],"localPortNumber":["18000"]}'

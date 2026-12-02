@@ -29,7 +29,7 @@ New commands should read like the ones already there. Check `valk <group> --help
 | Sort | `--order` |
 
 - Use `json_option()` from `cli/display.py` for `--json`/`--jsonl`, and `resolve_task_ids` for task IDs.
-- Global flags (`--tracker`, `--verbose`, `--no-color`) live on `valk` itself. Don't add per-command copies.
+- Global flags (`--profile`, `--verbose`, `--no-color`) live on `valk` itself. Don't add per-command copies.
 
 ## Output
 

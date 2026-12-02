@@ -66,10 +66,14 @@ async def run_steps(run: StepRun, controller: ExternalServiceDeadlineController)
     result = StepsResult()
     accounting: list[GenerationAccountingSummary] = []
     counter = controller.snapshot
+    remaining_credit_seconds = controller.credit_cap_seconds
+    task_credit_cap_seconds = controller.summary().cumulative_time_credit_cap_seconds
     log_output = run.task_logs.write
 
     async def persist_accounting(summary: GenerationAccountingSummary) -> None:
-        await run.persist_accounting(combine_accounting([*accounting, summary]))
+        await run.persist_accounting(
+            combine_accounting([*accounting, summary], task_credit_cap_seconds=task_credit_cap_seconds)
+        )
 
     for index, step in enumerate(run.task.steps):
         if run.restrict_egress is not None:
@@ -96,6 +100,7 @@ async def run_steps(run: StepRun, controller: ExternalServiceDeadlineController)
         step_controller = replace(
             controller,
             base_allowance_seconds=step.agent_timeout,
+            credit_cap_seconds=remaining_credit_seconds,
             snapshot=counter,
             baseline_overhead_ms=counter.cumulative_neutral_overhead_ms if counter is not None else 0,
         )
@@ -111,6 +116,7 @@ async def run_steps(run: StepRun, controller: ExternalServiceDeadlineController)
             break
         counter = step_controller.snapshot
         accounting.append(step_controller.summary())
+        remaining_credit_seconds -= step_controller.applied_credit_seconds()
         result.agent_time += step_run_time
         result.abnormal_exit = result.abnormal_exit or step_exit
         run.set_phase(FailurePhase.EVALUATION)

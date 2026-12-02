@@ -310,8 +310,6 @@ def test_secret_name_candidates_put_the_run_org_first(
 
 @pytest.mark.description("A hosted run keeps a project-service Gateway key under its tenant path as its selected key.")
 def test_project_service_gateway_key_is_selected_for_a_hosted_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(config, "GATEWAY_KEY_ORGS", frozenset({"internal.example"}))
-
     def hosted(_benchmark_name: str, _custom_service: str | None) -> config.BenchmarkServiceDestination:
         return config.BenchmarkServiceDestination.HOSTED
 
@@ -325,8 +323,7 @@ def test_project_service_gateway_key_is_selected_for_a_hosted_run(monkeypatch: p
 
 
 @pytest.mark.description("A dataset project key does not depend on its benchmark name being a service hostname.")
-def test_dataset_gateway_key_accepts_resource_names(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(config, "GATEWAY_KEY_ORGS", frozenset({"internal.example"}))
+def test_dataset_gateway_key_accepts_resource_names() -> None:
     reference = f"valkyrie/tenants/{_ORG_ID}/projects/gateway-keys/00000000-0000-0000-0000-0000000000aa"
     org = Org(id=_ORG_ID, name="internal.example")
     names = {"MODEL_GATEWAY_URL": reference, "MODEL_GATEWAY_API_KEY": reference}

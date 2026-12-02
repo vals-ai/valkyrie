@@ -61,20 +61,19 @@ async def stop_sandbox(sandbox: Sandbox, provider: SandboxProvider, org: Org, *,
         raise ForceStopError("Unable to send force-stop signal")
 
 
+def stop_labels(benchmark_row: Benchmark, task_ids: list[str] | None) -> list[dict[str, str]]:
+    labels = {"Benchmark": benchmark_row.name, "Id": str(benchmark_row.id)}
+    return [{**labels, "Task": task_id} for task_id in task_ids] if task_ids else [labels]
+
+
 async def sandbox_generator(
     benchmark_row: Benchmark,
     provider: SandboxProvider,
     task_ids: list[str] | None = None,
 ) -> AsyncGenerator[Sandbox, None]:
-    labels = {"Benchmark": benchmark_row.name, "Id": str(benchmark_row.id)}
-    queries = (
-        [SandboxQuery(labels={**labels, "Task": task_id}) for task_id in task_ids]
-        if task_ids
-        else [SandboxQuery(labels=labels)]
-    )
     seen_sandbox_ids: set[str] = set()
-    for query in queries:
-        async for sandbox in provider.list_sandboxes(query):
+    for labels in stop_labels(benchmark_row, task_ids):
+        async for sandbox in provider.list_sandboxes(SandboxQuery(labels=labels)):
             if sandbox.id in seen_sandbox_ids:
                 continue
             seen_sandbox_ids.add(sandbox.id)
@@ -149,6 +148,11 @@ async def force_stop_sandboxes(
         config = await runtime.get_sandbox_provider_config()
         async with config.create_provider() as provider:
             if sandboxes is None:
+                for labels in stop_labels(benchmark_row, task_ids):
+                    try:
+                        await provider.delete_sandboxes(labels)
+                    except Exception:
+                        logger.exception("Force stop label delete failed for benchmark %s", benchmark_row.id)
                 sandboxes = []
                 try:
                     async for sandbox in sandbox_generator(benchmark_row, provider, task_ids=task_ids):

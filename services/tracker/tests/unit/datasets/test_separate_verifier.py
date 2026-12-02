@@ -180,6 +180,27 @@ async def test_separate_verifier_archive(tests_dir: Path, reward: bytes | None) 
         } == {path.removeprefix("/logs/"): content for path, content in files.items()}
 
 
+@pytest.mark.description("Separate grading archives the verifier directory without the declared result file.")
+@pytest.mark.parametrize("record", [b'{"evidence": "raw"}', b"not JSON"], ids=["kept", "rejected"])
+async def test_separate_verifier_archive_omits_result_file(tests_dir: Path, record: bytes) -> None:
+    files = {REWARD_TEXT_PATH: b"1", "/logs/verifier/result.json": record}
+    provider = FakeProvider([FakeSandbox(writes=files)])
+    uploaded: dict[str, bytes] = {}
+
+    async def sink(_task_id: str, name: str, chunks: AsyncIterable[bytes]) -> None:
+        uploaded[name] = b"".join([chunk async for chunk in chunks])
+
+    config = TaskConfig.parse("[verifier]\nenvironment_mode = 'separate'\nresult_file = 'result.json'")
+    if record == b"not JSON":
+        with pytest.raises(VerifierResultError):
+            await grade(config, provider, tests_dir, artifact_sink=sink)
+    else:
+        await grade(config, provider, tests_dir, artifact_sink=sink)
+
+    with tarfile.open(fileobj=io.BytesIO(uploaded["verifier_output.tar.gz"])) as archive:
+        assert {member.name for member in archive if member.isfile()} == {"verifier/reward.txt"}
+
+
 @pytest.mark.description("A verifier upload failure fails separate grading and the sandbox is still deleted.")
 async def test_separate_verifier_upload_failure(tests_dir: Path) -> None:
     provider = FakeProvider([verifier_sandbox()])

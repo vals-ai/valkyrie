@@ -146,14 +146,14 @@ _RUN_ID = "00000000-0000-0000-0000-000000000001"
             ["run", "show", _RUN_ID],
             401,
             "bad key",
-            "error: The Tracker rejected your credentials.\n  try: valkyrie --tracker https://other.test login\n",
+            "error: The Tracker rejected your credentials.\n  try: valkyrie --profile https://other.test login\n",
             1,
         ),
         (
             ["run", "show", _RUN_ID],
             404,
             "Run not found",
-            "error: Run not found\n  try: valkyrie --tracker https://other.test run list\n",
+            "error: Run not found\n  try: valkyrie --profile https://other.test run list\n",
             1,
         ),
         (
@@ -161,14 +161,14 @@ _RUN_ID = "00000000-0000-0000-0000-000000000001"
             422,
             "Sandbox provider configuration is unavailable",
             "error: Sandbox provider configuration is unavailable\n"
-            "  try: valkyrie --tracker https://other.test provider list\n",
+            "  try: valkyrie --profile https://other.test provider list\n",
             1,
         ),
         (
             ["run", "show"],
             None,
             None,
-            "error: Missing argument 'RUN_IDS...'.\n  try: valkyrie --tracker https://other.test run show --help\n",
+            "error: Missing argument 'RUN_IDS...'.\n  try: valkyrie --profile https://other.test run show --help\n",
             2,
         ),
     ],
@@ -188,7 +188,7 @@ def test_failures_share_one_shape(
             method, f"/fetch-benchmark-metadata/{_RUN_ID}", httpx.Response(status or 500, json={"detail": detail})
         )
 
-    result = CliRunner().invoke(cli, ["--tracker", "https://other.test", *arguments])
+    result = CliRunner().invoke(cli, ["--profile", "https://other.test", *arguments])
 
     assert result.exit_code == exit_code
     assert result.stderr == output
