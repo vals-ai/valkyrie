@@ -31,6 +31,7 @@ from benchmark_service.sandbox.types import (
     SnapshotSource,
     TargetedSnapshotSource,
     VolumeMount,
+    validate_command_env,
 )
 
 _COMPOSE_LEGACY_DOCKER_IMAGE = "compose+source-required"
@@ -455,6 +456,8 @@ class RetrieveTaskResponse(BaseModel):
 class SetupTaskRequest(BaseModel):
     """Request to setup a task in a sandbox environment."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     task_id: str = Field(description="Unique identifier for the task")
     instance_id: str = Field(description="Unique identifier for the sandbox instance")
     sandbox_provider: SandboxProviderConfig | None = Field(default=None, description="Sandbox provider config")
@@ -469,6 +472,17 @@ class SetupTaskRequest(BaseModel):
         exclude_if=lambda value: not value,
         description="The caller serves sandbox_call chunks for this sandbox; older clients omit it",
     )
+    env_vars: dict[str, str] = Field(
+        default={},
+        repr=False,
+        exclude_if=lambda value: not value,
+        description="Environment for sandbox setup commands. A command's own `env_vars` take precedence.",
+    )
+
+    @field_validator("env_vars")
+    @classmethod
+    def validate_env_vars(cls, env_vars: dict[str, str]) -> dict[str, str]:
+        return validate_command_env(env_vars)
 
 
 class SetupTaskResponse(BaseModel):

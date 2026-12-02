@@ -3488,7 +3488,7 @@
     "/projects/by-id/{project_id}/limit-requests": {
       "post": {
         "summary": "File Limit Request",
-        "description": "File a request to raise a project's limit in the project service, pending a platform admin's decision.",
+        "description": "File a request to raise a project's limit in the project service, pending a decision by an org admin or a platform admin.",
         "operationId": "file_limit_request",
         "parameters": [
           {
@@ -3602,7 +3602,7 @@
     "/projects/by-id/{project_id}/limit-requests/{request_id}/{decision}": {
       "post": {
         "summary": "Decide Limit Request",
-        "description": "Approve or deny a pending limit request as a platform admin, in any org named by the tenant header. An approval sets the project's limit.",
+        "description": "Approve or deny a pending limit request as an admin of its org, or as a platform admin in any org named by the tenant header. An approval sets the project's limit.",
         "operationId": "decide_limit_request",
         "parameters": [
           {
@@ -3656,7 +3656,7 @@
             }
           },
           "403": {
-            "description": "The caller is not a platform administrator.",
+            "description": "The caller is not an admin of the org or a platform admin.",
             "content": {
               "application/json": {
                 "schema": {

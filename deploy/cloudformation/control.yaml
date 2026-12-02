@@ -1,0 +1,1168 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Customer-owned private Valkyrie control plane on Fargate with Multi-AZ Postgres and encrypted shared storage.
+Parameters:
+  Deployment:
+    Type: String
+    AllowedPattern: '[a-z][a-z0-9-]{2,30}'
+  Owner:
+    Type: String
+    AllowedPattern: '[^@\s]+@[^@\s]+'
+  ExpiresOn:
+    Type: String
+    AllowedPattern: '\d{4}-\d{2}-\d{2}'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  ControlSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+  ControlSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  ArtifactBucket:
+    Type: String
+  ArtifactKey:
+    Type: String
+  ArtifactSha256:
+    Type: String
+    AllowedPattern: '[0-9a-f]{64}'
+  RegistryRepositoryPrefix:
+    Type: String
+  TrackerImage:
+    Type: String
+    AllowedPattern: '[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9._/-]+@sha256:[0-9a-f]{64}'
+  ProjectsImage:
+    Type: String
+    AllowedPattern: '[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9._/-]+@sha256:[0-9a-f]{64}'
+  EgressProxyImage:
+    Type: String
+    Default: ''
+    AllowedPattern: '([0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9._/-]+@sha256:[0-9a-f]{64})?'
+  EgressProxyCaSecretArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '(arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+)?'
+    Description: Full ARN of the secret holding the inspection CA as JSON fields cert and key. Proxy mode only.
+  VpcCidr:
+    Type: String
+  ModelEgress:
+    Type: String
+    Default: proxy
+    AllowedValues: [proxy, gateway]
+    Description: proxy runs the egress proxy. gateway runs the Responses gateway adapter and no proxy.
+  GatewayAdapterImage:
+    Type: String
+    Default: ''
+    AllowedPattern: '([0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9._/-]+@sha256:[0-9a-f]{64})?'
+  GatewayAdapterSecretArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '(arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+)?'
+    Description: Secret with JSON fields upstream_api_key and root_api_key. Gateway mode only.
+  GatewayAddresses:
+    Type: CommaDelimitedList
+    Default: ','
+    Description: Two fixed private adapter addresses, one in each control subnet. Gateway mode only.
+  GatewayPort:
+    Type: Number
+    Default: 8080
+  CustomerGatewayUrl:
+    Type: String
+    Default: ''
+    Description: Base URL of the customer Responses API gateway, for example https://gateway.internal/v1.
+  CustomerGatewayCidr:
+    Type: String
+    Default: 0.0.0.0/32
+    Description: Private CIDR of the customer gateway. The adapter may reach only this range on CustomerGatewayPort.
+  CustomerGatewayPort:
+    Type: Number
+    Default: 443
+  EndpointSecurityGroupId:
+    Type: String
+    Default: ''
+    Description: Security group of the VPC interface endpoints. Gateway mode only.
+  StoragePrefixListId:
+    Type: String
+    Default: ''
+    Description: AWS-managed S3 prefix list for image layer pulls through the S3 gateway endpoint. Gateway mode only.
+  GatewayModels:
+    Type: String
+    Default: '{}'
+    Description: JSON object from approved model ID to the customer gateway model name.
+  ProxyAddresses:
+    Type: CommaDelimitedList
+    Default: ','
+    Description: Two fixed private proxy addresses, one in each control subnet. Proxy mode only.
+  ProxyCidrs:
+    Type: CommaDelimitedList
+    Default: ','
+  ProxyTaskCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 4
+  ConfigurationSecretArn:
+    Type: String
+    AllowedPattern: 'arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+'
+  SandboxClusterArn:
+    Type: String
+  SandboxExecutionRoleArn:
+    Type: String
+  SandboxTaskRoleArn:
+    Type: String
+    Default: ''
+  SandboxLogGroupName:
+    Type: String
+  SandboxImageRepositoryArn:
+    Type: String
+  SandboxTaskFamilyPrefix:
+    Type: String
+  SandboxProviderConfig:
+    Type: String
+    MaxLength: 4096
+    Description: Non-secret ECS Nitro provider JSON. The agent token key is generated privately on the control task.
+  DesiredCount:
+    Type: Number
+    Default: 1
+    AllowedValues: [0, 1]
+    Description: Set 0 to stop the control plane. The local executor and data root allow one writer task.
+  ControlCpu:
+    Type: Number
+    Default: 8192
+    AllowedValues: [2048, 4096, 8192]
+  ControlMemory:
+    Type: Number
+    Default: 0
+    AllowedValues: [0, 8192, 16384, 30720, 32768]
+    Description: Task memory in MiB. Set 0 to use the largest listed size that Fargate allows for ControlCpu.
+  DatabaseInstanceClass:
+    Type: String
+    Default: db.t4g.medium
+  DatabaseMultiAz:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  OperatorHostEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create a private SSM-only host that forwards an operator port to the Tracker.
+  OperatorImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30]
+Rules:
+  ControlMemoryFitsCpu:
+    RuleCondition: !Not [!Equals [!Ref ControlMemory, '0']]
+    Assertions:
+      - Assert: !Or
+          - !And [!Equals [!Ref ControlCpu, '2048'], !Contains [['8192', '16384'], !Ref ControlMemory]]
+          - !And [!Equals [!Ref ControlCpu, '4096'], !Contains [['8192', '16384', '30720'], !Ref ControlMemory]]
+          - !And [!Equals [!Ref ControlCpu, '8192'], !Contains [['16384', '32768'], !Ref ControlMemory]]
+        AssertDescription: ControlMemory must be a Fargate memory size for ControlCpu.
+Mappings:
+  ControlMemoryByCpu:
+    '2048': {Memory: 16384}
+    '4096': {Memory: 30720}
+    '8192': {Memory: 32768}
+Conditions:
+  AutoControlMemory: !Equals [!Ref ControlMemory, 0]
+  OperatorHost: !Equals [!Ref OperatorHostEnabled, 'true']
+  HasSandboxTaskRole: !Not [!Equals [!Ref SandboxTaskRoleArn, '']]
+  Running: !Equals [!Ref DesiredCount, 1]
+  UseProxy: !Equals [!Ref ModelEgress, proxy]
+  UseGateway: !Equals [!Ref ModelEgress, gateway]
+Resources:
+  DataKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      EnableKeyRotation: true
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'}
+            Action: kms:*
+            Resource: '*'
+          - Effect: Allow
+            Principal: {Service: !Sub 'logs.${AWS::Region}.amazonaws.com'}
+            Action: [kms:Encrypt*, kms:Decrypt*, kms:ReEncrypt*, kms:GenerateDataKey*, kms:Describe*]
+            Resource: '*'
+            Condition:
+              ArnLike:
+                kms:EncryptionContext:aws:logs:arn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/valkyrie/${Deployment}/*'
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/valkyrie/${Deployment}/control'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt DataKey.Arn
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  DatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'valkyrie/${Deployment}/database'
+      KmsKeyId: !Ref DataKey
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "valkyrie"}'
+        GenerateStringKey: password
+        PasswordLength: 40
+        ExcludePunctuation: true
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Postgres reachable only from the control plane.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref ControlSecurityGroupId}
+      SecurityGroupEgress:
+        - {IpProtocol: '-1', CidrIp: 127.0.0.1/32}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:boundary, Value: data}
+  DatabaseSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Valkyrie control plane database subnets.
+      SubnetIds: !Ref ControlSubnetIds
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  DatabaseParameters:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: Require TLS for Valkyrie Postgres.
+      Family: postgres17
+      Parameters:
+        rds.force_ssl: '1'
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: postgres
+      EngineVersion: '17.9'
+      DBInstanceClass: !Ref DatabaseInstanceClass
+      DBName: tracker
+      AllocatedStorage: '50'
+      StorageType: gp3
+      StorageEncrypted: true
+      KmsKeyId: !Ref DataKey
+      MultiAZ: !Ref DatabaseMultiAz
+      PubliclyAccessible: false
+      EnableIAMDatabaseAuthentication: true
+      DBSubnetGroupName: !Ref DatabaseSubnets
+      DBParameterGroupName: !Ref DatabaseParameters
+      VPCSecurityGroups: [!Ref DatabaseSecurityGroup]
+      MasterUsername: !Sub '{{resolve:secretsmanager:${DatabaseSecret}:SecretString:username}}'
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DatabaseSecret}:SecretString:password}}'
+      BackupRetentionPeriod: 1
+      CopyTagsToSnapshot: true
+      DeletionProtection: false
+      AutoMinorVersionUpgrade: true
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
+        - {Key: valkyrie:boundary, Value: data}
+  FileSystemSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Shared Valkyrie data root reachable only from the control plane.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 2049, ToPort: 2049, SourceSecurityGroupId: !Ref ControlSecurityGroupId}
+      SecurityGroupEgress:
+        - {IpProtocol: '-1', CidrIp: 127.0.0.1/32}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:boundary, Value: data}
+  FileSystem:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      Encrypted: true
+      KmsKeyId: !GetAtt DataKey.Arn
+      PerformanceMode: generalPurpose
+      ThroughputMode: elastic
+      FileSystemPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: {AWS: '*'}
+            Action: '*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+          - Effect: Allow
+            Principal: {AWS: !GetAtt TaskRole.Arn}
+            Action: [elasticfilesystem:ClientMount, elasticfilesystem:ClientWrite, elasticfilesystem:ClientRootAccess]
+      FileSystemTags:
+        - {Key: Name, Value: !Sub '${Deployment}-data'}
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:boundary, Value: data}
+  MountTargetA:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !Select [0, !Ref ControlSubnetIds]
+      SecurityGroups: [!Ref FileSystemSecurityGroup]
+  MountTargetB:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !Select [1, !Ref ControlSubnetIds]
+      SecurityGroups: [!Ref FileSystemSecurityGroup]
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub '${Deployment}-control'
+      CapacityProviders: [FARGATE]
+      ClusterSettings:
+        - {Name: containerInsights, Value: enhanced}
+      Configuration:
+        ExecuteCommandConfiguration:
+          KmsKeyId: !Ref DataKey
+          Logging: OVERRIDE
+          LogConfiguration:
+            CloudWatchLogGroupName: !Ref LogGroup
+            CloudWatchEncryptionEnabled: true
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
+        - {Key: valkyrie:boundary, Value: control}
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: pull-log-and-database-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${RegistryRepositoryPrefix}/*'
+                  - !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:*:repository/aws-guardduty-agent-fargate'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub '${LogGroup.Arn}:*'
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !If [UseProxy, [!Ref DatabaseSecret, !Ref EgressProxyCaSecretArn], [!Ref DatabaseSecret]]
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: !GetAtt DataKey.Arn
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: control-plane
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ArtifactBucket}/${ArtifactKey}'
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref ConfigurationSecretArn
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: !GetAtt DataKey.Arn
+              - Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:DescribeLogStreams, logs:PutLogEvents]
+                Resource: !Sub '${LogGroup.Arn}:*'
+              - Effect: Allow
+                Action: [ssmmessages:CreateControlChannel, ssmmessages:CreateDataChannel, ssmmessages:OpenControlChannel, ssmmessages:OpenDataChannel]
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecs:RegisterTaskDefinition, ecs:DescribeTaskDefinition, ecs:DeregisterTaskDefinition, ecs:ListTaskDefinitions]
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecs:RunTask, ecs:StartTask]
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${SandboxTaskFamilyPrefix}*'
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !Ref SandboxClusterArn
+              - Effect: Allow
+                Action: [ecs:StopTask, ecs:DescribeTasks, ecs:ListTasks, ecs:ExecuteCommand, ecs:TagResource, ecs:DescribeContainerInstances]
+                Resource: '*'
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !Ref SandboxClusterArn
+              - Effect: Allow
+                Action: ecs:TagResource
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    ecs:CreateAction: [RunTask, RegisterTaskDefinition]
+              - Effect: Allow
+                Action: ecs:DescribeClusters
+                Resource: !Ref SandboxClusterArn
+              - Effect: Allow
+                Action: ecs:DescribeCapacityProviders
+                Resource: '*'
+              - Effect: Allow
+                Action: [ec2:DescribeSecurityGroups, ec2:DescribeSecurityGroupRules, ec2:DescribeNetworkInterfaces, ec2:DescribeSubnets]
+                Resource: '*'
+              - Effect: Allow
+                Action: ec2:CreateSecurityGroup
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${VpcId}'
+              - Effect: Allow
+                Action: ec2:CreateSecurityGroup
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/valkyrie:deployment: !Ref Deployment
+              - Effect: Allow
+                Action: ec2:CreateTags
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction: CreateSecurityGroup
+                    aws:RequestTag/valkyrie:deployment: !Ref Deployment
+              - Effect: Allow
+                Action: [ec2:AuthorizeSecurityGroupEgress, ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupEgress, ec2:RevokeSecurityGroupIngress, ec2:DeleteSecurityGroup]
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/valkyrie:deployment: !Ref Deployment
+                    ec2:Vpc: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${VpcId}'
+                  'Null':
+                    aws:ResourceTag/valkyrie:boundary: 'true'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !If [HasSandboxTaskRole, [!Ref SandboxExecutionRoleArn, !Ref SandboxTaskRoleArn], [!Ref SandboxExecutionRoleArn]]
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+              - Effect: Allow
+                Action: [logs:GetLogEvents, logs:FilterLogEvents, logs:DescribeLogStreams]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${SandboxLogGroupName}:*'
+              - Effect: Allow
+                Action: [ecr:DescribeImages, ecr:BatchGetImage]
+                Resource: !Ref SandboxImageRepositoryArn
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:boundary, Value: control}
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${Deployment}-control'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref ControlCpu
+      Memory: !If [AutoControlMemory, !FindInMap [ControlMemoryByCpu, !Ref ControlCpu, Memory], !Ref ControlMemory]
+      RuntimePlatform: {OperatingSystemFamily: LINUX, CpuArchitecture: X86_64}
+      EphemeralStorage: {SizeInGiB: 50}
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      Volumes:
+        - Name: data
+          EFSVolumeConfiguration:
+            FilesystemId: !Ref FileSystem
+            TransitEncryption: ENABLED
+            AuthorizationConfig: {IAM: ENABLED}
+      ContainerDefinitions:
+        - Name: configure
+          Image: !Ref TrackerImage
+          Essential: false
+          EntryPoint: [python, -c]
+          Command:
+            - "import boto3,hashlib,io,os,runpy,sys,tarfile\nbody=boto3.client('s3').get_object(Bucket=os.environ['ARTIFACT_BUCKET'],Key=os.environ['ARTIFACT_KEY'])['Body'].read()\nif hashlib.sha256(body).hexdigest()!=os.environ['ARTIFACT_SHA256']: sys.exit('artifact digest mismatch')\ntarfile.open(fileobj=io.BytesIO(body)).extractall('/tmp/bundle',filter='data')\nrunpy.run_path('/tmp/bundle/scale_configure.py')"
+          Environment:
+            - {Name: AWS_REGION, Value: !Ref AWS::Region}
+            - {Name: ARTIFACT_BUCKET, Value: !Ref ArtifactBucket}
+            - {Name: ARTIFACT_KEY, Value: !Ref ArtifactKey}
+            - {Name: ARTIFACT_SHA256, Value: !Ref ArtifactSha256}
+            - {Name: CONFIGURATION_SECRET_ARN, Value: !Ref ConfigurationSecretArn}
+            - {Name: SANDBOX_PROVIDER_CONFIG, Value: !Ref SandboxProviderConfig}
+            - {Name: DB_HOST, Value: !GetAtt Database.Endpoint.Address}
+            - {Name: DB_PORT, Value: !GetAtt Database.Endpoint.Port}
+          Secrets:
+            - {Name: DB_USERNAME, ValueFrom: !Sub '${DatabaseSecret}:username::'}
+            - {Name: DB_PASSWORD, ValueFrom: !Sub '${DatabaseSecret}:password::'}
+          MountPoints: [{SourceVolume: data, ContainerPath: /srv/valkyrie}]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: configure}
+        - Name: migrate-tracker
+          Image: !Ref TrackerImage
+          Essential: false
+          DependsOn: [{ContainerName: configure, Condition: SUCCESS}]
+          EntryPoint: [sh, -c]
+          Command: ['set -a && . /srv/valkyrie/private/tracker.env && set +a && exec alembic upgrade head']
+          MountPoints: [{SourceVolume: data, ContainerPath: /srv/valkyrie, ReadOnly: true}]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: migrate-tracker}
+        - Name: migrate-projects
+          Image: !Ref ProjectsImage
+          Essential: false
+          DependsOn: [{ContainerName: configure, Condition: SUCCESS}]
+          EntryPoint: [sh, -c]
+          Command: ['set -a && . /srv/valkyrie/private/projects.env && set +a && exec alembic upgrade head']
+          MountPoints: [{SourceVolume: data, ContainerPath: /srv/valkyrie, ReadOnly: true}]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: migrate-projects}
+        - Name: projects
+          Image: !Ref ProjectsImage
+          Essential: true
+          DependsOn: [{ContainerName: migrate-projects, Condition: SUCCESS}]
+          EntryPoint: [sh, -c]
+          Command: ['set -a && . /srv/valkyrie/private/projects.env && set +a && exec uvicorn projects.main:app --host 127.0.0.1 --port 8010']
+          MountPoints: [{SourceVolume: data, ContainerPath: /srv/valkyrie, ReadOnly: true}]
+          HealthCheck:
+            Command: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/health', timeout=5)"]
+            Interval: 15
+            Timeout: 10
+            Retries: 4
+            StartPeriod: 60
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: projects}
+        - Name: control
+          Image: !Ref TrackerImage
+          Essential: true
+          DependsOn: [{ContainerName: migrate-tracker, Condition: SUCCESS}]
+          EntryPoint: [sh, -c]
+          Command: ['set -a && . /srv/valkyrie/private/tracker.env && set +a && exec uvicorn tracker.executor.control_app:app --host 127.0.0.1 --port 8002']
+          LinuxParameters: {InitProcessEnabled: true}
+          MountPoints: [{SourceVolume: data, ContainerPath: /srv/valkyrie}]
+          HealthCheck:
+            Command: [CMD, curl, -fsS, 'http://127.0.0.1:8002/health']
+            Interval: 15
+            Timeout: 10
+            Retries: 4
+            StartPeriod: 60
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: control}
+        - Name: tracker
+          Image: !Ref TrackerImage
+          Essential: true
+          DependsOn:
+            - {ContainerName: migrate-tracker, Condition: SUCCESS}
+            - {ContainerName: projects, Condition: HEALTHY}
+            - {ContainerName: control, Condition: HEALTHY}
+          EntryPoint: [sh, -c]
+          Command: ['set -a && . /srv/valkyrie/private/tracker.env && set +a && exec python -m tracker.serve --config /srv/valkyrie/private/local.yaml']
+          Environment: !If
+            - UseProxy
+            - - {Name: EGRESS_PROXY_HOSTS, Value: !Join [',', !Ref ProxyAddresses]}
+              - {Name: EGRESS_PROXY_CIDRS, Value: !Join [',', !Ref ProxyCidrs]}
+            - !Ref AWS::NoValue
+          Secrets: !If
+            - UseProxy
+            - - {Name: EGRESS_PROXY_CA_CERT, ValueFrom: !Sub '${EgressProxyCaSecretArn}:cert::'}
+            - !Ref AWS::NoValue
+          LinuxParameters: {InitProcessEnabled: true}
+          MountPoints: [{SourceVolume: data, ContainerPath: /srv/valkyrie}]
+          HealthCheck:
+            Command: [CMD, curl, -fsS, 'http://127.0.0.1:8000/health']
+            Interval: 15
+            Timeout: 10
+            Retries: 4
+            StartPeriod: 120
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: tracker}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: [MountTargetA, MountTargetB]
+    Properties:
+      ServiceName: control
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      EnableExecuteCommand: true
+      PropagateTags: SERVICE
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 0
+        MaximumPercent: 100
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref ControlSubnetIds
+          SecurityGroups: [!Ref ControlSecurityGroupId]
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:boundary, Value: control}
+  ProxyLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: UseProxy
+    Properties:
+      LogGroupName: !Sub '/valkyrie/${Deployment}/egress-proxy'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt DataKey.Arn
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  ProxySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseProxy
+    Properties:
+      GroupDescription: Egress proxy tasks reachable on 3128 only through the proxy load balancer.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 3128, ToPort: 3128, SourceSecurityGroupId: !Ref ProxyLoadBalancerSecurityGroup}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:boundary, Value: egress}
+  ProxyDatabaseEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: UseProxy
+    Properties:
+      GroupId: !Ref ProxySecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      DestinationSecurityGroupId: !Ref DatabaseSecurityGroup
+  ProxyDatabaseIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: UseProxy
+    Properties:
+      GroupId: !Ref DatabaseSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref ProxySecurityGroup
+  ProxyLoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseProxy
+    Properties:
+      GroupDescription: Egress proxy load balancer reachable on 3128 only from sandbox subnets.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 3128, ToPort: 3128, CidrIp: !Select [8, !Cidr [!Ref VpcCidr, 16, 8]]}
+        - {IpProtocol: tcp, FromPort: 3128, ToPort: 3128, CidrIp: !Select [9, !Cidr [!Ref VpcCidr, 16, 8]]}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 3128, ToPort: 3128, CidrIp: !Ref VpcCidr}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:boundary, Value: control}
+  ProxyLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: UseProxy
+    Properties:
+      Type: network
+      Scheme: internal
+      IpAddressType: ipv4
+      SecurityGroups: [!Ref ProxyLoadBalancerSecurityGroup]
+      SubnetMappings:
+        - SubnetId: !Select [0, !Ref ControlSubnetIds]
+          PrivateIPv4Address: !Select [0, !Ref ProxyAddresses]
+        - SubnetId: !Select [1, !Ref ControlSubnetIds]
+          PrivateIPv4Address: !Select [1, !Ref ProxyAddresses]
+      LoadBalancerAttributes:
+        - {Key: load_balancing.cross_zone.enabled, Value: 'true'}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
+        - {Key: valkyrie:boundary, Value: egress}
+  ProxyTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: UseProxy
+    Properties:
+      VpcId: !Ref VpcId
+      Port: 3128
+      Protocol: TCP
+      TargetType: ip
+      HealthCheckProtocol: TCP
+      HealthCheckPort: '3128'
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '900'}
+        - {Key: preserve_client_ip.enabled, Value: 'false'}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  ProxyListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: UseProxy
+    Properties:
+      LoadBalancerArn: !Ref ProxyLoadBalancer
+      Port: 3128
+      Protocol: TCP
+      ListenerAttributes:
+        - {Key: tcp.idle_timeout.seconds, Value: '900'}
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref ProxyTargets}
+  ProxyExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: UseProxy
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: pull-log-and-ca-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${RegistryRepositoryPrefix}/*'
+                  - !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:*:repository/aws-guardduty-agent-fargate'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub '${ProxyLogGroup.Arn}:*'
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref EgressProxyCaSecretArn
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  ProxyTaskRole:
+    Type: AWS::IAM::Role
+    Condition: UseProxy
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: read-policies
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: rds-db:connect
+                Resource: !Sub 'arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${Database.DbiResourceId}/egress_proxy_reader'
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:boundary, Value: egress}
+  ProxyTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: UseProxy
+    Properties:
+      Family: !Sub '${Deployment}-egress-proxy'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '2048'
+      Memory: '4096'
+      RuntimePlatform: {OperatingSystemFamily: LINUX, CpuArchitecture: X86_64}
+      ExecutionRoleArn: !GetAtt ProxyExecutionRole.Arn
+      TaskRoleArn: !GetAtt ProxyTaskRole.Arn
+      ContainerDefinitions:
+        - Name: egress-proxy
+          Image: !Ref EgressProxyImage
+          Essential: true
+          PortMappings: [{ContainerPort: 3128, Protocol: tcp}]
+          Ulimits: [{Name: nofile, SoftLimit: 65536, HardLimit: 65536}]
+          Environment:
+            - Name: EGRESS_POLICY_DATABASE_URL
+              Value: !Sub 'postgresql://egress_proxy_reader@${Database.Endpoint.Address}:${Database.Endpoint.Port}/tracker?sslmode=require'
+            - {Name: EGRESS_POLICY_DB_IAM_REGION, Value: !Ref AWS::Region}
+            - {Name: SQUID_WORKERS, Value: '2'}
+            - Name: EGRESS_PROXY_TLS_NAMES
+              Value: !Join [',', [!GetAtt ProxyLoadBalancer.DNSName, !Join [',', !Ref ProxyAddresses]]]
+          Secrets:
+            - {Name: EGRESS_PROXY_CA_CERT, ValueFrom: !Sub '${EgressProxyCaSecretArn}:cert::'}
+            - {Name: EGRESS_PROXY_CA_KEY, ValueFrom: !Sub '${EgressProxyCaSecretArn}:key::'}
+          HealthCheck:
+            Command: [CMD-SHELL, test -s /run/egress_proxy/policies.json]
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 60
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref ProxyLogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: egress-proxy}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  ProxyService:
+    Type: AWS::ECS::Service
+    Condition: UseProxy
+    DependsOn: [ProxyListener]
+    Properties:
+      ServiceName: egress-proxy
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref ProxyTaskDefinition
+      DesiredCount: !If [Running, !Ref ProxyTaskCount, 0]
+      LaunchType: FARGATE
+      PropagateTags: SERVICE
+      HealthCheckGracePeriodSeconds: 120
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      LoadBalancers:
+        - {ContainerName: egress-proxy, ContainerPort: 3128, TargetGroupArn: !Ref ProxyTargets}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref ControlSubnetIds
+          SecurityGroups: [!Ref ProxySecurityGroup]
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:boundary, Value: egress}
+  PolicyStaleMetric:
+    Type: AWS::Logs::MetricFilter
+    Condition: UseProxy
+    Properties:
+      LogGroupName: !Ref ProxyLogGroup
+      FilterPattern: '{ $.logger = "egress_policy_sync" }'
+      MetricTransformations:
+        - {MetricNamespace: !Sub 'Valkyrie/${Deployment}/EgressProxy', MetricName: PolicySnapshotAge, MetricValue: $.snapshot_age_seconds}
+  PolicyStaleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseProxy
+    Properties:
+      AlarmDescription: Egress proxy policies are over 3 minutes old and deny everything at 10.
+      Namespace: !Sub 'Valkyrie/${Deployment}/EgressProxy'
+      MetricName: PolicySnapshotAge
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 180
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  GatewayLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: UseGateway
+    Properties:
+      LogGroupName: !Sub '/valkyrie/${Deployment}/gateway-adapter'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt DataKey.Arn
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  GatewaySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseGateway
+    Properties:
+      GroupDescription: Gateway adapter tasks reachable only through the adapter load balancer.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref GatewayLoadBalancerSecurityGroup}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: !Ref CustomerGatewayPort, ToPort: !Ref CustomerGatewayPort, CidrIp: !Ref CustomerGatewayCidr}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationSecurityGroupId: !Ref EndpointSecurityGroupId}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationPrefixListId: !Ref StoragePrefixListId}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:boundary, Value: gateway}
+  GatewayLoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseGateway
+    Properties:
+      GroupDescription: Gateway adapter load balancer reachable on the adapter port from inside the VPC.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: !Ref GatewayPort, ToPort: !Ref GatewayPort, CidrIp: !Ref VpcCidr}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: !Ref VpcCidr}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:boundary, Value: gateway}
+  GatewayLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: UseGateway
+    Properties:
+      Type: network
+      Scheme: internal
+      IpAddressType: ipv4
+      SecurityGroups: [!Ref GatewayLoadBalancerSecurityGroup]
+      SubnetMappings:
+        - SubnetId: !Select [0, !Ref ControlSubnetIds]
+          PrivateIPv4Address: !Select [0, !Ref GatewayAddresses]
+        - SubnetId: !Select [1, !Ref ControlSubnetIds]
+          PrivateIPv4Address: !Select [1, !Ref GatewayAddresses]
+      LoadBalancerAttributes:
+        - {Key: load_balancing.cross_zone.enabled, Value: 'true'}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
+        - {Key: valkyrie:boundary, Value: gateway}
+  GatewayTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: UseGateway
+    Properties:
+      VpcId: !Ref VpcId
+      Port: 8080
+      Protocol: TCP
+      TargetType: ip
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health/live
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '900'}
+        - {Key: preserve_client_ip.enabled, Value: 'false'}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  GatewayListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: UseGateway
+    Properties:
+      LoadBalancerArn: !Ref GatewayLoadBalancer
+      Port: !Ref GatewayPort
+      Protocol: TCP
+      ListenerAttributes:
+        - {Key: tcp.idle_timeout.seconds, Value: '900'}
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref GatewayTargets}
+  GatewayExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: UseGateway
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: pull-log-and-gateway-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${RegistryRepositoryPrefix}/*'
+                  - !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:*:repository/aws-guardduty-agent-fargate'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub '${GatewayLogGroup.Arn}:*'
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref GatewayAdapterSecretArn
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  GatewayTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: UseGateway
+    Properties:
+      Family: !Sub '${Deployment}-gateway-adapter'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '1024'
+      Memory: '2048'
+      RuntimePlatform: {OperatingSystemFamily: LINUX, CpuArchitecture: X86_64}
+      ExecutionRoleArn: !GetAtt GatewayExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: gateway-adapter
+          Image: !Ref GatewayAdapterImage
+          Essential: true
+          PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
+          Environment:
+            - {Name: RESPONSES_UPSTREAM_URL, Value: !Ref CustomerGatewayUrl}
+            - {Name: GATEWAY_MODELS, Value: !Ref GatewayModels}
+            - {Name: GATEWAY_PORT, Value: '8080'}
+          Secrets:
+            - {Name: RESPONSES_UPSTREAM_API_KEY, ValueFrom: !Sub '${GatewayAdapterSecretArn}:upstream_api_key::'}
+            - {Name: GATEWAY_ROOT_API_KEY, ValueFrom: !Sub '${GatewayAdapterSecretArn}:root_api_key::'}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref GatewayLogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: gateway-adapter}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  GatewayService:
+    Type: AWS::ECS::Service
+    Condition: UseGateway
+    DependsOn: [GatewayListener]
+    Properties:
+      ServiceName: gateway-adapter
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref GatewayTaskDefinition
+      DesiredCount: !If [Running, 1, 0]
+      LaunchType: FARGATE
+      PropagateTags: SERVICE
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 0
+        MaximumPercent: 100
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      LoadBalancers:
+        - {ContainerName: gateway-adapter, ContainerPort: 8080, TargetGroupArn: !Ref GatewayTargets}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref ControlSubnetIds
+          SecurityGroups: [!Ref GatewaySecurityGroup]
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:boundary, Value: gateway}
+  OperatorSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: OperatorHost
+    Properties:
+      GroupDescription: SSM-only operator host with no inbound access.
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 8000, ToPort: 8000, DestinationSecurityGroupId: !Ref ControlSecurityGroupId}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:boundary, Value: operator}
+  ControlFromOperator:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: OperatorHost
+    Properties:
+      GroupId: !Ref ControlSecurityGroupId
+      Description: Tracker API from the operator host.
+      IpProtocol: tcp
+      FromPort: 8000
+      ToPort: 8000
+      SourceSecurityGroupId: !Ref OperatorSecurityGroup
+  OperatorRole:
+    Type: AWS::IAM::Role
+    Condition: OperatorHost
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  OperatorProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: OperatorHost
+    Properties:
+      Roles: [!Ref OperatorRole]
+  OperatorInstance:
+    Type: AWS::EC2::Instance
+    Condition: OperatorHost
+    Properties:
+      ImageId: !Ref OperatorImageId
+      InstanceType: t4g.nano
+      IamInstanceProfile: !Ref OperatorProfile
+      SubnetId: !Select [0, !Ref ControlSubnetIds]
+      SecurityGroupIds: [!Ref OperatorSecurityGroup]
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+      Tags:
+        - {Key: Name, Value: !Sub '${Deployment}-operator'}
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
+        - {Key: valkyrie:boundary, Value: operator}
+Outputs:
+  ControlClusterName:
+    Value: !Ref Cluster
+  ControlServiceName:
+    Value: !GetAtt Service.Name
+  ControlTaskRoleArn:
+    Value: !GetAtt TaskRole.Arn
+  ControlLogGroupName:
+    Value: !Ref LogGroup
+  DatabaseEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+  DatabaseInstanceId:
+    Value: !Ref Database
+  FileSystemId:
+    Value: !Ref FileSystem
+  GatewayServiceName:
+    Condition: UseGateway
+    Value: !GetAtt GatewayService.Name
+  ProxyServiceName:
+    Condition: UseProxy
+    Value: !GetAtt ProxyService.Name
+  ProxyDnsName:
+    Condition: UseProxy
+    Value: !GetAtt ProxyLoadBalancer.DNSName
+  ProxyLogGroupName:
+    Condition: UseProxy
+    Value: !Ref ProxyLogGroup
+  OperatorInstanceId:
+    Condition: OperatorHost
+    Value: !Ref OperatorInstance

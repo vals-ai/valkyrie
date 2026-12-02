@@ -43,7 +43,7 @@ def test_project_gateway_configuration_at_startup(
 @pytest.mark.description("`TRACKER_PASSKEY_ORGS` parsing into `PASSKEY_ORGS` and `GATEWAY_KEY_ORGS`.")
 class TestPasskeyOrgs:
     @pytest.mark.description(
-        "Passkey orgs are trimmed and sorted, and each also gets a gateway key along with `vals.ai` and `smith-research`."
+        "Passkey orgs are trimmed and sorted, and each also gets a gateway key along with `vals.ai`."
     )
     def test_listed_orgs_are_trimmed_and_get_gateway_keys(self, tmp_path: Path) -> None:
         result = subprocess.run(
@@ -62,4 +62,4 @@ class TestPasskeyOrgs:
 
         passkey_orgs, gateway_key_orgs = json.loads(result.stdout.splitlines()[-1])
         assert passkey_orgs == ["other", "passkey-org"]
-        assert gateway_key_orgs == ["other", "passkey-org", "smith-research", "vals.ai"]
+        assert gateway_key_orgs == ["other", "passkey-org", "vals.ai"]

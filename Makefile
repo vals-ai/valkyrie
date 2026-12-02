@@ -69,7 +69,7 @@ lint: venv_check
 
 test: venv_check
 	@uv run pytest -n auto tests/unit/cli tests/unit/tui tests/unit/sdk tests/unit/docs tests/contract \
-		$(wildcard tests/unit/egress_proxy) tests/integration/local \
+		$(wildcard tests/unit/egress_proxy) $(wildcard tests/unit/responses_gateway) tests/integration/local \
 		--cov=src/valkyrie --cov-report=xml --cov-report=term-missing --cov-fail-under=80
 	@cd services/projects && uv run --frozen pytest -q
 

@@ -9,6 +9,7 @@
   "reference/cli/secret",
   "reference/cli/provider",
   "reference/cli/login",
+  "reference/cli/profile",
   "reference/cli/tracker",
   "reference/cli/token",
   "reference/cli/org",

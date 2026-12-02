@@ -1,5 +1,7 @@
 from asyncio import to_thread
 from dataclasses import dataclass
+import os
+from pathlib import Path
 from uuid import UUID
 
 from benchmark_service import DockerProviderConfig, SandboxProviderConfig
@@ -8,7 +10,7 @@ from tracker.aws.clients import AWSClientProvider
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.local.logs import FilesystemLogs
 from tracker.local.resources import LocalResources
-from tracker.local.secrets import InMemorySecretStore, load_sandbox_provider_config
+from tracker.local.secrets import InMemorySecretStore, load_sandbox_provider_config, load_sandbox_provider_file
 from tracker.local.storage import FilesystemObjectStore
 from tracker.runtime.secrets import SecretStore
 from tracker.runtime.services import RuntimeServices
@@ -23,6 +25,8 @@ class LocalRuntimeServices(RuntimeServices):
         await self.logs.create_benchmark(str(benchmark_id), retention_days=0)
 
     async def get_sandbox_provider_config(self) -> SandboxProviderConfig:
+        if provider_file := os.environ.get("SANDBOX_PROVIDER_FILE"):
+            return await to_thread(load_sandbox_provider_file, Path(provider_file), self.sandbox_provider)
         if self.sandbox_provider == "docker":
             return DockerProviderConfig()
         if self.resources.secrets_manager_region is not None:

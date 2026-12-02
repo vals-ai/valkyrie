@@ -3,21 +3,26 @@ import json
 import logging
 import os
 import secrets
+from datetime import datetime
 from enum import StrEnum
 from functools import cache
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 import httpx
+from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from projects.models import Project, ProjectLimit
+from projects.spend_upstreams import read_response
 
 if TYPE_CHECKING:
     from mypy_boto3_secretsmanager import SecretsManagerClient
 
 MACHINE_PATH = "/admin/managed-auth/machine"
+LIMIT_EXCEEDED_PATH = MACHINE_PATH + "/projects/{}/limit-exceeded"
+LIMIT_EXCEEDED_TIMEOUT = httpx.Timeout(20.0, connect=2.0)
 ORG_ID_TAG = "valkyrie:org-id"
 TIMEOUT_SECONDS = 5.0
 BUDGET_TIMEOUT_SECONDS = 10.0
@@ -60,6 +65,23 @@ def verifier(secret: str) -> str:
     return hashlib.sha256(secret.encode()).hexdigest()
 
 
+class RegistryMetadata(BaseModel):
+    ignored_for_cost: StrictBool
+
+
+class RegistryModel(BaseModel):
+    metadata: RegistryMetadata
+
+
+class Registry(BaseModel):
+    models: dict[str, RegistryModel] = Field(min_length=1)
+
+
+class RunTokenProject(BaseModel):
+    org_id: UUID
+    project_id: UUID
+
+
 class GatewayClient:
     def __init__(self, url: str, machine_key: str) -> None:
         self._client = httpx.Client(
@@ -67,6 +89,27 @@ class GatewayClient:
             headers={"Authorization": f"Bearer {machine_key}"},
             timeout=httpx.Timeout(TIMEOUT_SECONDS, connect=2.0),
         )
+
+    def introspect_run_token(self, token: str) -> RunTokenProject | None:
+        response = self._client.post(f"{MACHINE_PATH}/run-tokens/introspect", json={"run_token": token})
+        if response.status_code == 401:
+            return None
+
+        return RunTokenProject.model_validate_json(response.raise_for_status().content)
+
+    def put_limit_exceeded(self, project_id: UUID, evaluated_at: datetime) -> None:
+        _ = self._client.put(
+            LIMIT_EXCEEDED_PATH.format(project_id),
+            json={"evaluated_at": evaluated_at.isoformat()},
+            timeout=LIMIT_EXCEEDED_TIMEOUT,
+        ).raise_for_status()
+
+    def delete_limit_exceeded(self, project_id: UUID, evaluated_at: datetime) -> None:
+        _ = self._client.delete(
+            LIMIT_EXCEEDED_PATH.format(project_id),
+            params={"evaluated_at": evaluated_at.isoformat()},
+            timeout=LIMIT_EXCEEDED_TIMEOUT,
+        ).raise_for_status()
 
     def _get(self, path: str) -> httpx.Response:
         try:
@@ -80,6 +123,11 @@ class GatewayClient:
         body = response.json()
         key_id = body.get("key_id")
         return KeyRequestStatus(body["status"]), UUID(key_id) if key_id else None
+
+    def ignored_cost_models(self) -> tuple[str, ...]:
+        response = self._get("/registry?include_deprecated=true")
+        registry = read_response(response, Registry)
+        return tuple(sorted(key for key, model in registry.models.items() if model.metadata.ignored_for_cost))
 
     def key_state(self, key_id: UUID) -> tuple[KeyStatus, int]:
         response = self._get(f"{MACHINE_PATH}/keys/{key_id}")
@@ -154,6 +202,11 @@ class SecretStore:
 @cache
 def gateway() -> GatewayClient:
     return GatewayClient(os.environ["MODEL_GATEWAY_URL"], os.environ["MODEL_GATEWAY_MACHINE_API_KEY"])
+
+
+@cache
+def registry_gateway() -> GatewayClient:
+    return GatewayClient(os.environ["MODEL_GATEWAY_URL"], os.environ["MODEL_GATEWAY_PROJECT_AUTH_KEY"])
 
 
 def put_project_budget(project: Project, limit: ProjectLimit) -> None:

@@ -65,8 +65,9 @@ class TestStartComposeRuntime:
         }
         assert outer.files["/valkyrie/compose/task.env"] == b'MODE="fast"\n'
 
+        local = "localhost,127.0.0.1,::1,main"
         assert json.loads(outer.files["/valkyrie/compose/main-env.json"]) == {
-            "services": {"main": {"environment": {"MODE": "fast"}}}
+            "services": {"main": {"environment": {"MODE": "fast", "NO_PROXY": local, "no_proxy": local}}}
         }
         assert outer.timeouts_by_command["docker compose -p demo build"] == 900
 
@@ -77,8 +78,27 @@ class TestStartComposeRuntime:
         await start(outer, runtime, {"PASSWORD": "pa$word", "TEMPLATE": "${HOME}"})
 
         environment = json.loads(outer.files["/valkyrie/compose/main-env.json"])["services"]["main"]["environment"]
-        assert environment == {"PASSWORD": "pa$$word", "TEMPLATE": "$${HOME}"}
+        assert environment["PASSWORD"] == "pa$$word"
+        assert environment["TEMPLATE"] == "$${HOME}"
         assert outer.files["/valkyrie/compose/task.env"] == b'PASSWORD="pa\\$word"\nTEMPLATE="\\${HOME}"\n'
+
+    @pytest.mark.description("Every service reaches the other services directly, not through the egress proxy.")
+    async def test_every_service_reaches_the_other_services_directly_not_through_the_egress_proxy(
+        self, runtime: ComposeRuntime
+    ) -> None:
+        outer = OuterSandbox(services="legacy-app\nlegacy-workstation\n")
+
+        await start(outer, runtime, {"MODE": "fast", "NO_PROXY": "localhost,127.0.0.1,::1,gateway"})
+
+        services = json.loads(outer.files["/valkyrie/compose/main-env.json"])["services"]
+        local = "localhost,127.0.0.1,::1,main,legacy-app,legacy-workstation"
+        main = "localhost,127.0.0.1,::1,gateway,main,legacy-app,legacy-workstation"
+        assert services == {
+            "main": {"environment": {"MODE": "fast", "NO_PROXY": main, "no_proxy": main}},
+            "legacy-app": {"environment": {"NO_PROXY": local, "no_proxy": local}},
+            "legacy-workstation": {"environment": {"NO_PROXY": local, "no_proxy": local}},
+        }
+        assert "docker compose -p demo config --services 2>/dev/null" in outer.commands
 
     @pytest.mark.description("A failing step reports its command and a bounded output.")
     async def test_a_failing_step_reports_its_command_and_a_bounded_output(self, runtime: ComposeRuntime) -> None:
@@ -134,3 +154,53 @@ class TestStartComposeRuntime:
         assert error.value.transient is True
         assert "failed to start daemon: cgroups" in str(error.value)
         assert outer.commands.count("docker info") == compose.DOCKER_READY_ATTEMPTS
+        assert outer.commands.count(START_DOCKERD) == 2
+
+    @pytest.mark.description("A daemon that exits before it is ready is started once more.")
+    async def test_a_daemon_that_exits_before_it_is_ready_is_started_once_more(
+        self, runtime: ComposeRuntime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        monkeypatch.setattr(asyncio, "sleep", no_sleep)
+        outer = OuterSandbox(docker_ready=False)
+        exec_ = outer.exec
+
+        async def exec_with_restart(command: str, *, cwd: str | None = None, timeout: float | None = None):
+            if command == START_DOCKERD and outer.commands.count(START_DOCKERD) == 1:
+                outer.docker_ready = True
+            return await exec_(command, cwd=cwd, timeout=timeout)
+
+        monkeypatch.setattr(outer, "exec", exec_with_restart)
+
+        await start(outer, runtime)
+
+        assert outer.commands[:5] == [DOCKERD_RUNNING, START_DOCKERD, "docker info", DOCKERD_RUNNING, START_DOCKERD]
+        assert outer.commands[5] == "docker info"
+
+    @pytest.mark.description("A daemon that is still running is not started again until it exits.")
+    async def test_a_daemon_that_is_still_running_is_not_started_again_until_it_exits(
+        self, runtime: ComposeRuntime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def no_sleep(_seconds: float) -> None:
+            return None
+
+        monkeypatch.setattr(asyncio, "sleep", no_sleep)
+        outer = OuterSandbox(docker_ready=False, daemon_running=True)
+        exec_ = outer.exec
+
+        async def exec_with_late_exit(command: str, *, cwd: str | None = None, timeout: float | None = None):
+            if command == "docker info" and outer.commands.count("docker info") == 3:
+                outer.daemon_running = False
+            if command == START_DOCKERD:
+                outer.docker_ready = True
+            return await exec_(command, cwd=cwd, timeout=timeout)
+
+        monkeypatch.setattr(outer, "exec", exec_with_late_exit)
+
+        await start(outer, runtime)
+
+        restart = outer.commands.index(START_DOCKERD)
+        assert outer.commands[:restart].count("docker info") == 4
+        assert outer.commands.count(START_DOCKERD) == 1

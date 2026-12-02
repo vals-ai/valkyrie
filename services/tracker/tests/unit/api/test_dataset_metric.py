@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -26,7 +26,7 @@ from tracker.services.datasets import scoring
 from tracker.services.datasets.metric_script import file_digest
 from tracker.services.datasets.ref import HostedDataset
 from tracker.services.datasets.rewards import RewardMap
-from tracker.clients.metric_runner import MetricResult, MetricRunnerError
+from tracker.clients.metric_runner import LocalMetricInvoker, MetricResult, MetricRunnerError
 from tracker.local import config as local_config
 from tracker.local.resources import LocalResources
 from tracker.types import StartBenchmarkRequest
@@ -54,7 +54,14 @@ class Runner:
     def __call__(self, function_name: str) -> "Runner":
         return self
 
-    async def invoke(self, tenant_id: str, script: str, rewards: Sequence[RewardMap | None]) -> MetricResult:
+    async def invoke(
+        self,
+        tenant_id: str,
+        script: str,
+        rewards: Sequence[RewardMap | None],
+        *,
+        task_results: Mapping[str, object] | None = None,
+    ) -> MetricResult:
         self.calls.append((tenant_id, script, list(rewards)))
         if self.error is not None:
             raise MetricRunnerError(self.error)
@@ -116,10 +123,15 @@ class TestMetricFiles:
 
     @pytest.mark.description("A script is stored under its digest and listed on the version.")
     @pytest.mark.usefixtures("scoring_available")
-    def test_a_script_is_stored_under_its_digest_and_listed_on_the_version(self, tmp_path: Path) -> None:
-        digest = put_script()
+    @pytest.mark.parametrize(
+        "content", [_SCRIPT, b'# /// script\n# [tool.valkyrie]\n# metric-input = "task-results-v1"\n# ///\n']
+    )
+    def test_a_script_is_stored_under_its_digest_and_listed_on_the_version(
+        self, tmp_path: Path, content: bytes
+    ) -> None:
+        digest = put_script(content)
 
-        again = _client.put(f"{_BASE}/files/{digest}", content=_SCRIPT)
+        again = _client.put(f"{_BASE}/files/{digest}", content=content)
         version = publish(digest)
 
         assert again.status_code == 200
@@ -222,6 +234,41 @@ def preview(run_id: UUID, *task_ids: str) -> dict[str, Any]:
 @pytest.mark.description("A run on a version that carries a metric script.")
 @pytest.mark.usefixtures("scoring_available")
 class TestScoredRun:
+    @pytest.mark.description(
+        "Structured scores preserve benchmark metadata through preview, rescore, and stored results."
+    )
+    @pytest.mark.usefixtures("mock_launcher")
+    def test_structured_score_round_trip(
+        self, contract: AgentContractRequest, database_session: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(scoring, "LambdaMetricInvoker", lambda _function: LocalMetricInvoker())
+        script = (
+            '# /// script\n# [tool.valkyrie]\n# metric-input = "task-results-v1"\n'
+            '# metric-output = "final-score-v1"\n# ///\n'
+            "import json, sys\n"
+            "rows = [json.loads(line) for line in open(sys.argv[sys.argv.index('-i') + 1])]\n"
+            "score = -2.5 * sum(row['result']['rewards']['reward'] for row in rows)\n"
+            "metadata = {'tasks': rows, 'scorer': {'error': 'benchmark-owned value'}, 'cost': None}\n"
+            "json.dump({'score': score, 'metadata': metadata}, open(sys.argv[sys.argv.index('-o') + 1], 'w'))\n"
+        ).encode()
+        publish(put_script(script))
+        run_id = start_run(contract)
+        finish_run(database_session, run_id, {"task-a": {"reward": 1.0}, "task-b": {"reward": 0.0}})
+
+        evaluation = preview(run_id)
+        response = _client.post(f"/rescore-benchmark/{run_id}")
+
+        assert response.status_code == 200, response.text
+        assert response.json()["final_score"] == evaluation["final_score"] == -2.5
+        assert evaluation["properties"]["scorer"] == {"error": "benchmark-owned value"}
+        assert evaluation["properties"]["cost"] is None
+        assert [row["task_id"] for row in evaluation["properties"]["tasks"]] == ["task-a", "task-b"]
+
+        database_session.expire_all()
+        stored = database_session.exec(select(FinalEvaluation).where(FinalEvaluation.benchmark == run_id)).one()
+        assert stored.final_score == -2.5
+        assert stored.properties == evaluation["properties"] == response.json()["properties"]
+
     @pytest.mark.description("The script's metric is the score of the run, of a repeat request and of a subset.")
     def test_the_scripts_metric_is_the_score_of_the_run_of_a_repeat_request_and_of_a_subset(
         self, contract: AgentContractRequest, runner: Runner, database_session: Session, mock_launcher: MockLauncher

@@ -10,6 +10,7 @@ from benchmark_service.sandbox.types import ExecResult
 
 from tracker.services.datasets.config import TaskConfig, is_table
 from tracker.services.datasets.rewards import RewardMap, normalize_rewards
+from tracker.services.datasets.results import ResultFileError, ResultSandbox, read_result
 from tracker.services.datasets.user import run_as
 
 TESTS_DIR = "/tests"
@@ -31,7 +32,7 @@ class VerifierResultError(Exception):
     pass
 
 
-class GradingSandbox(Protocol):
+class GradingSandbox(ResultSandbox, Protocol):
     async def exec(self, command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult: ...
 
     async def upload_file(self, remote_path: str, content: bytes) -> None: ...
@@ -60,12 +61,16 @@ async def upload_dir(sandbox: GradingSandbox, source: Path, target: str) -> None
     await exec_in_batches(sandbox, "chmod +x", executable)
 
 
-async def try_download(sandbox: GradingSandbox, remote_path: str) -> bytes | None:
+async def file_state(sandbox: GradingSandbox, remote_path: str) -> str:
     quoted = shlex.quote(remote_path)
     probe = await sandbox.exec(
         f"if [ -s {quoted} ]; then echo full; elif [ -e {quoted} ]; then echo empty; else echo missing; fi"
     )
-    state = (probe.output.split() or [""])[-1]
+    return (probe.output.split() or [""])[-1]
+
+
+async def try_download(sandbox: GradingSandbox, remote_path: str) -> bytes | None:
+    state = await file_state(sandbox, remote_path)
     if state == "missing":
         return None
     if state == "empty":
@@ -153,12 +158,24 @@ async def grade_task(
         shown = redact(output.decode(errors="replace"))[-SAVED_OUTPUT_CHARS:]
         raise VerifierResultError(f"The verifier failed with exit code {result.exit_code}: {shown}") from None
 
+    verifier_result: dict[str, Any] = {"rewards": rewards}
+    if config.verifier.result_file is not None:
+        result_path = f"{VERIFIER_DIR}/{config.verifier.result_file}"
+        try:
+            if await file_state(sandbox, result_path) == "missing":
+                raise FileNotFoundError(result_path)
+            verifier_result["details"] = await read_result(sandbox, result_path, redact)
+        except (FileNotFoundError, SandboxNotFoundError):
+            raise VerifierResultError("The verifier wrote no declared result file") from None
+        except ResultFileError as error:
+            raise VerifierResultError(str(error)) from None
+
     output = await try_download(sandbox, VERIFIER_OUTPUT_PATH)
     say(f"Verifier rewards for {task_id}: {json.dumps(rewards, sort_keys=True)}")
     return {
         "task_id": task_id,
         "rewards": rewards,
-        "verifier_result": {"rewards": rewards},
+        "verifier_result": verifier_result,
         "metadata": {
             "reward_source": source,
             "verifier_exit_code": result.exit_code,

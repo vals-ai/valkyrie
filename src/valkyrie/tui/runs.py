@@ -217,7 +217,7 @@ class RunsScreen(BrowseScreen[None]):
         if current.url not in {choice.url for choice in choices}:
             choices = [current, *choices]
         if len(choices) < 2:
-            self.notify("Only this Tracker has a saved login. `VALKYRIE_URL=<url> valk login` adds another.")
+            self.notify("Only this Tracker has a saved login. `VALKYRIE_PROFILE=<url> valk login` adds another.")
             return
         menu = MenuScreen("Tracker", {choice.url: choice.url for choice in choices}, current.url, key="c")
         app.push_screen(menu, self._switch_to)

@@ -83,39 +83,29 @@ class TestResultsCommand:
             assert "excluded-secret-name" not in result.stdout
             assert "excluded-kwarg-value" not in result.stdout
 
-    @pytest.mark.description("A run without a headline score says so, and a scored run does not.")
-    @pytest.mark.parametrize(("score", "says_no_headline"), [(None, True), (50.0, False)])
-    def test_a_run_without_a_headline_score_says_so_and_a_scored_run_does_not(
+    @pytest.mark.description(
+        "A run without a headline score says so neutrally whatever benchmark-owned properties it has."
+    )
+    @pytest.mark.parametrize(
+        ("score", "properties"),
+        [
+            (None, {}),
+            (None, {"scorer": {"digest": "sha256:x", "error": "The script exited with status 1: boom"}}),
+            (None, {"scorer": {"error": "benchmark-owned"}, "tasks": []}),
+            (None, {"scorer": "benchmark"}),
+            (50.0, {"scorer": {"error": "benchmark-owned"}}),
+        ],
+        ids=["empty", "scorer-error", "structured-error", "structured-string", "scored"],
+    )
+    def test_a_run_without_a_headline_score_says_so_neutrally(
         self,
         tmp_path: Path,
         tracker: MockTracker,
         cli_runner: CliRunner,
         score: float | None,
-        says_no_headline: bool,
+        properties: dict[str, object],
     ) -> None:
-        response = make_final_view(_RUN_ID, status=BenchmarkStatus.FINISHED, error_message=None).model_copy(
-            update={"final_evaluation": FinalEvaluation(org_id="org", benchmark=str(_RUN_ID), final_score=score)}
-        )
-        tracker.reply("GET", "/retrieve-results", ok(response))
-
-        result = cli_runner.invoke(results, [str(_RUN_ID), "--output", str(tmp_path / "results.json")])
-
-        assert result.exit_code == 0, result.output
-        assert ("no single headline score" in result.output) is says_no_headline
-
-    @pytest.mark.description("A failed metric script shows its error and the rescore command.")
-    def test_a_run_whose_metric_script_failed_shows_the_error_and_the_rescore_command(
-        self,
-        tmp_path: Path,
-        tracker: MockTracker,
-        cli_runner: CliRunner,
-    ) -> None:
-        evaluation = FinalEvaluation(
-            org_id="org",
-            benchmark=str(_RUN_ID),
-            final_score=None,
-            properties={"scorer": {"digest": "sha256:x", "error": "The script exited with status 1: boom"}},
-        )
+        evaluation = FinalEvaluation(org_id="org", benchmark=str(_RUN_ID), final_score=score, properties=properties)
         response = make_final_view(_RUN_ID, status=BenchmarkStatus.FINISHED, error_message=None).model_copy(
             update={"final_evaluation": evaluation}
         )
@@ -124,9 +114,28 @@ class TestResultsCommand:
         result = cli_runner.invoke(results, [str(_RUN_ID), "--output", str(tmp_path / "results.json")])
 
         assert result.exit_code == 0, result.output
-        assert "metric script failed, so the run has no score: The script exited with status 1: boom" in result.output
-        assert f"valkyrie run rescore {_RUN_ID}" in result.output
-        assert "no single headline score" not in result.output
+        assert ("The run has no headline score." in result.output) is (score is None)
+        assert "metric script failed" not in result.output
+        assert "rescore" not in result.output
+        assert "properties.metrics" not in result.output
+
+    @pytest.mark.description("A run without a headline score shows the Tracker's own run error when it has one.")
+    def test_a_run_without_a_headline_score_shows_the_trackers_error(
+        self,
+        tmp_path: Path,
+        tracker: MockTracker,
+        cli_runner: CliRunner,
+    ) -> None:
+        evaluation = FinalEvaluation(org_id="org", benchmark=str(_RUN_ID), final_score=None)
+        response = make_final_view(_RUN_ID, status=BenchmarkStatus.ERROR, error_message="Scoring timed out").model_copy(
+            update={"final_evaluation": evaluation}
+        )
+        tracker.reply("GET", "/retrieve-results", ok(response))
+
+        result = cli_runner.invoke(results, [str(_RUN_ID), "--output", str(tmp_path / "results.json")])
+
+        assert result.exit_code == 0, result.output
+        assert "The run has no headline score: Scoring timed out" in result.output
 
     @pytest.mark.description("S3 uploads print usable links, and only an explicit yes replaces results already in S3.")
     @pytest.mark.parametrize(

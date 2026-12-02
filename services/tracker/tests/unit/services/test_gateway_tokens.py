@@ -10,6 +10,7 @@ from benchmark_service import Sandbox
 from benchmark_service.sandbox.types import ExecResult
 from cachetools import TTLCache
 
+import tracker.config as config
 import tracker.services.gateway.tokens as tokens
 from tracker.clients.model_gateway import tenant
 from tracker.exceptions import InvalidSandboxConfigurationError, ModelGatewayConfigurationError
@@ -47,6 +48,7 @@ def _scoped(env: dict[str, str], **overrides: Any) -> Any:
         "run_id": "run-1",
         "task_id": "task_0",
         "attempt_id": "attempt-1",
+        "requested_model": MODEL,
         "attested_model": MODEL,
         "companion_models": None,
         "identity": IDENTITY,
@@ -231,7 +233,6 @@ async def test_unattested_or_missing_gateway_configuration_is_untouched(
 @pytest.mark.parametrize(
     ("env", "attested_model"),
     [
-        (_env(), None),
         ({"MODEL_GATEWAY_API_KEY": STATIC_KEY}, MODEL),
         ({"MODEL_GATEWAY_URL": "https://gateway.test"}, MODEL),
         ({}, MODEL),
@@ -246,6 +247,54 @@ async def test_an_approved_identity_org_never_gets_the_raw_key(
     with pytest.raises(InvalidSandboxConfigurationError):
         async with _scoped(env, org_name="passkey-org", attested_model=attested_model):
             pass
+    assert gateway.requests == []
+
+
+@pytest.mark.description("A passkey-only task without a model receives no gateway settings and keeps other variables.")
+@pytest.mark.parametrize(
+    ("requested_model", "is_oracle", "attested_model"),
+    [(None, False, None), ("", False, None), (MODEL, True, None), (MODEL, True, MODEL)],
+)
+@pytest.mark.parametrize(
+    "gateway_env", [{}, _env(MODEL_GATEWAY_API_KEY_FILE="/private/key", MODEL_GATEWAY_EXTRA="value")]
+)
+async def test_no_model_passkey_task_strips_gateway_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    gateway_env: dict[str, str],
+    requested_model: str | None,
+    is_oracle: bool,
+    attested_model: str | None,
+) -> None:
+    gateway = RecordingGateway()
+    gateway.install(monkeypatch)
+    monkeypatch.setattr(tokens, "PASSKEY_ORGS", frozenset({"passkey-org"}))
+    env = {**gateway_env, "OTHER": "keep"}
+    original = env.copy()
+    async with _scoped(
+        env,
+        org_name="passkey-org",
+        requested_model=requested_model,
+        is_oracle=is_oracle,
+        attested_model=attested_model,
+    ) as scoped:
+        assert scoped == {"OTHER": "keep"}
+    assert env == original
+    assert gateway.requests == []
+
+
+@pytest.mark.description("A passkey task requesting an unattested model fails before any gateway lease is minted.")
+@pytest.mark.parametrize("env", [{}, _env()])
+async def test_requested_unattested_passkey_model_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
+) -> None:
+    gateway = RecordingGateway()
+    gateway.install(monkeypatch)
+    monkeypatch.setattr(tokens, "PASSKEY_ORGS", frozenset({"passkey-org"}))
+
+    with pytest.raises(InvalidSandboxConfigurationError, match="tracker-attested"):
+        async with _scoped(env, org_name="passkey-org", attested_model=None):
+            pytest.fail("An unattested model must not receive gateway access")
+
     assert gateway.requests == []
 
 
@@ -454,6 +503,44 @@ async def test_the_key_is_not_sent_to_a_private_destination(monkeypatch: pytest.
             pytest.fail("the executor's key must not leave for a private host")
 
     assert gateway.requests == []
+
+
+_OPERATOR_GATEWAY = "http://10.82.1.12:8080"
+
+
+@pytest.mark.description("A self-hosted Tracker mints a scoped key at the private Gateway URL its operator configured.")
+async def test_the_operator_gateway_url_is_reachable_when_self_hosted(monkeypatch: pytest.MonkeyPatch) -> None:
+    gateway = RecordingGateway()
+    gateway.install(monkeypatch)
+    monkeypatch.setattr(tokens, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(config, "SELF_HOSTED_MODEL_GATEWAY_URL", _OPERATOR_GATEWAY)
+
+    async with _scoped(_env(MODEL_GATEWAY_URL=_OPERATOR_GATEWAY), org_name="customer.example") as scoped:
+        assert scoped["MODEL_GATEWAY_API_KEY"] == TOKEN
+
+    assert gateway.paths == ["/service-auth", "/service-auth/revoke"]
+
+
+@pytest.mark.description("A private Gateway URL is rejected unless it is exactly the self-hosted operator URL.")
+@pytest.mark.parametrize(
+    ("operator_url", "run_url"),
+    [
+        ("", _OPERATOR_GATEWAY),
+        (_OPERATOR_GATEWAY, "http://10.82.1.13:8080"),
+        (_OPERATOR_GATEWAY, "http://10.82.1.12:8081"),
+        (_OPERATOR_GATEWAY, "https://10.82.1.12:8080"),
+        (_OPERATOR_GATEWAY, "http://169.254.169.254"),
+    ],
+    ids=["hosted", "host", "port", "scheme", "metadata"],
+)
+def test_other_private_gateway_urls_are_rejected(
+    monkeypatch: pytest.MonkeyPatch, operator_url: str, run_url: str
+) -> None:
+    monkeypatch.setattr(tokens, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(config, "SELF_HOSTED_MODEL_GATEWAY_URL", operator_url)
+
+    with pytest.raises(ValueError):
+        scoped_gateway_url(_env(MODEL_GATEWAY_URL=run_url), attested_model=MODEL, org_name="customer.example")
 
 
 @pytest.mark.description("Tenant orgs also get a scoped `MODEL_GATEWAY_API_KEY` that is minted and revoked.")

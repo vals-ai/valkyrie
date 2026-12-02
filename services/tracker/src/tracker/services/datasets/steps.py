@@ -140,6 +140,7 @@ class StepOutcome(NamedTuple):
     stopped: str | None = None
     problem: str | None = None
     metadata: dict[str, Any] | None = None
+    details: dict[str, Any] | None = None
 
 
 def combine_steps(task_id: str, strategy: MultiStepRewardStrategy, outcomes: Sequence[StepOutcome]) -> dict[str, Any]:
@@ -164,6 +165,9 @@ def combine_steps(task_id: str, strategy: MultiStepRewardStrategy, outcomes: Seq
         "verifier_result": {"rewards": rewards},
         "metadata": {
             "multi_step_reward_strategy": strategy.value,
-            "steps": [outcome._asdict() for outcome in outcomes],
+            "steps": [
+                {key: value for key, value in outcome._asdict().items() if key != "details" or value is not None}
+                for outcome in outcomes
+            ],
         },
     }

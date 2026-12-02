@@ -31,7 +31,14 @@ class FakeInvoker:
         self.error = error
         self.calls: list[tuple[str, str, list[RewardMap | None]]] = []
 
-    async def invoke(self, tenant_id: str, script: str, rewards: Sequence[RewardMap | None]) -> MetricResult:
+    async def invoke(
+        self,
+        tenant_id: str,
+        script: str,
+        rewards: Sequence[RewardMap | None],
+        *,
+        task_results: Mapping[str, object] | None = None,
+    ) -> MetricResult:
         self.calls.append((tenant_id, script, list(rewards)))
         if self.error is not None:
             raise MetricRunnerError(self.error)
@@ -114,8 +121,12 @@ class TestScriptScorer:
         assert score.properties["scorer"]["error"] == "The metric script could not be read: gone"
 
     @pytest.mark.description("A runner reply with no finite metrics is an error.")
-    async def test_a_runner_reply_with_no_finite_metrics_is_an_error(self) -> None:
-        score = await scorer(FakeInvoker({"reward": float("nan")})).score(RESULTS)
+    async def test_a_runner_reply_with_no_finite_metrics_is_an_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = mock.Mock()
+        client.invoke.return_value = {"Payload": io.BytesIO(b'{"metrics": {"reward": NaN}, "duration": 1}')}
+        monkeypatch.setattr(metric_runner.boto3, "client", mock.Mock(return_value=client))
+
+        score = await ScriptScorer(script_loader(), "sha256:script", ORG, LambdaMetricInvoker("metric")).score(RESULTS)
 
         assert score.final_score is None
         assert "no finite metrics" in score.properties["scorer"]["error"]
@@ -268,3 +279,405 @@ class TestFolderScorer:
 
         assert score.final_score is None
         assert "could not be read" in score.properties["scorer"]["error"]
+
+
+_TASK_INPUT_HEADER = '# /// script\n# [tool.valkyrie]\n# metric-input = "task-results-v1"\n# ///\n'
+_TASK_INPUT_SCRIPT = _TASK_INPUT_HEADER + (
+    "import argparse, json\n"
+    "parser = argparse.ArgumentParser()\n"
+    "parser.add_argument('-i')\n"
+    "parser.add_argument('-o')\n"
+    "args = parser.parse_args()\n"
+    "rows = [json.loads(line) for line in open(args.i)]\n"
+    "categories = {'a': 'first', 'b': 'first', 'c': 'second', 'd': 'second'}\n"
+    "groups = {}\n"
+    "for row in rows:\n"
+    "    reward = (row['result'] or {}).get('rewards', {}).get('reward', 0)\n"
+    "    groups.setdefault(categories[row['task_id']], []).append(reward)\n"
+    "score = sum(sum(values) / len(values) for values in groups.values()) / len(groups)\n"
+    "probabilities = [item['probability'] for row in rows for item in (row['result'] or {}).get('items', [])]\n"
+    "json.dump({'reward': score, 'probabilities': sum(probabilities), "
+    "'missing': sum(row['result'] is None for row in rows)}, open(args.o, 'w'))\n"
+)
+
+
+@pytest.mark.description("Task IDs select the correct category score while nested results and missing tasks survive.")
+@pytest.mark.parametrize(("task_ids", "expected_score"), [(("a", "b", "c"), 25.0), (("a", "c", "d"), 50.0)])
+async def test_task_result_metric(tmp_path: Path, task_ids: tuple[str, str, str], expected_score: float) -> None:
+    (tmp_path / "metric.py").write_text(_TASK_INPUT_SCRIPT)
+    first, second, third = task_ids
+    results = {
+        third: None,
+        second: {"rewards": {"reward": 0.0}},
+        first: {"rewards": {"reward": 1.0}, "items": [{"probability": 0.8}]},
+    }
+
+    score = await score_folder(tmp_path, results)
+
+    assert score.final_score == expected_score
+    assert score.properties["metrics"] == [{"reward": expected_score / 100, "probabilities": 0.8, "missing": 1.0}]
+    assert score.properties["n_errors"] == 1
+
+
+@pytest.mark.description("Invalid task input fails before invoking Lambda and leaves the run without a score.")
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"items": [{"probability": float("nan")}]},
+        {"items": "x" * metric_process.MAX_TASK_RESULT_BYTES},
+        [],
+    ],
+)
+async def test_invalid_task_result(result: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = mock.Mock()
+    monkeypatch.setattr(metric_runner.boto3, "client", mock.Mock(return_value=client))
+    invoker = LambdaMetricInvoker("metric-runner")
+
+    score = await ScriptScorer(script_loader(_TASK_INPUT_SCRIPT), "sha256:script", ORG, invoker).score({"a": result})
+
+    assert score.final_score is None
+    assert score.properties["scorer"]["error"]
+    client.invoke.assert_not_called()
+
+
+@pytest.mark.description(
+    "Lambda receives the declared task contract with task identity and the saved structured result."
+)
+async def test_task_result_lambda_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = mock.Mock()
+    client.invoke.return_value = {"Payload": io.BytesIO(b'{"metrics": {"reward": 0.5}, "duration": 1.0}')}
+    monkeypatch.setattr(metric_runner.boto3, "client", mock.Mock(return_value=client))
+    invoker = LambdaMetricInvoker("metric-runner")
+    results = {"b": None, "a": {"rewards": {"reward": 1.0}, "items": [{"probability": 0.8}]}}
+
+    result = await invoker.invoke("org-1", _TASK_INPUT_SCRIPT, [{"reward": 1.0}, None], task_results=results)
+
+    assert result.metrics == {"reward": 0.5}
+
+    event = json.loads(client.invoke.call_args.kwargs["Payload"])
+    _, lines = metric_process.input_lines(event)
+    assert event["contract"] == 2
+    assert [json.loads(line) for line in lines.splitlines()] == [
+        {"task_id": "a", "result": results["a"]},
+        {"task_id": "b", "result": None},
+    ]
+
+
+@pytest.mark.description(
+    "The metric runner rejects duplicate tasks, excessive task counts, and mismatched input contracts."
+)
+def test_task_result_contract_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    row = {"task_id": "a", "result": None}
+    event = {"script": _TASK_INPUT_SCRIPT, "contract": 2, "tasks": [row, row]}
+    with pytest.raises(metric_process.MetricError, match="Duplicate task ID"):
+        metric_process.input_lines(event)
+
+    monkeypatch.setattr(metric_process, "MAX_TASK_RESULTS", 1)
+    with pytest.raises(metric_process.MetricError, match="more than 1 task results"):
+        metric_process.input_lines(event)
+
+    with pytest.raises(metric_process.MetricError, match="does not match"):
+        metric_process.input_lines({"script": _TASK_INPUT_SCRIPT, "contract": 1, "rewards": []})
+
+    with pytest.raises(metric_process.MetricError, match="does not match"):
+        metric_process.input_lines({"script": HALVING_SCRIPT, "contract": 2, "tasks": []})
+
+
+@pytest.mark.description("Task input and invocation size limits fail before the metric process starts.")
+async def test_task_input_byte_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(metric_process, "MAX_REWARDS_BYTES", 100)
+    event = {
+        "script": _TASK_INPUT_SCRIPT,
+        "contract": 2,
+        "tasks": [{"task_id": "a", "result": {"items": "x" * 100}}],
+    }
+    with pytest.raises(metric_process.MetricError, match="metric input is larger"):
+        metric_process.input_lines(event)
+
+    with pytest.raises(MetricRunnerError, match="metric request is larger"):
+        await LocalMetricInvoker().invoke("org-1", _TASK_INPUT_SCRIPT, [], task_results={})
+
+
+_FINAL_SCORE_HEADER = '# /// script\n# [tool.valkyrie]\n# metric-output = "final-score-v1"\n# ///\n'
+
+
+class TestFinalScoreOutput:
+    @pytest.mark.description("A declared final score retains its units and nested export metadata through Lambda.")
+    @pytest.mark.parametrize("headline", [82.5, -2.5, None])
+    async def test_lambda_preserves_score(self, headline: float | None, monkeypatch: pytest.MonkeyPatch) -> None:
+        metadata = {"tasks": [{"id": "claim-a", "value": None}], "metrics": {"cost": None}, "scorer": "benchmark"}
+        body = {"final_score": {"score": headline, "metadata": metadata}, "duration": 1.5}
+        client = mock.Mock()
+        client.invoke.return_value = {"Payload": io.BytesIO(json.dumps(body).encode())}
+        monkeypatch.setattr(metric_runner.boto3, "client", mock.Mock(return_value=client))
+        invoker = LambdaMetricInvoker("metric-runner")
+
+        result = await ScriptScorer(script_loader(_FINAL_SCORE_HEADER), "sha256:script", ORG, invoker).score(RESULTS)
+
+        assert result.final_score == headline
+        assert result.properties == metadata
+
+        event = json.loads(client.invoke.call_args.kwargs["Payload"])
+        assert event["contract"] == 3
+        _, lines = metric_process.input_lines(event)
+        assert [json.loads(line) for line in lines.splitlines()] == [{"reward": 1.0}, {"reward": 0.0}, None]
+
+    @pytest.mark.description("A legacy runner response cannot silently replace a declared final score.")
+    async def test_rejects_legacy_reply(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = mock.Mock()
+        client.invoke.return_value = {"Payload": io.BytesIO(b'{"metrics": {"reward": 1}, "duration": 1}')}
+        monkeypatch.setattr(metric_runner.boto3, "client", mock.Mock(return_value=client))
+        invoker = LambdaMetricInvoker("metric-runner")
+
+        result = await ScriptScorer(script_loader(_FINAL_SCORE_HEADER), "sha256:script", ORG, invoker).score(RESULTS)
+
+        assert result.final_score is None
+        assert "declared final score format" in result.properties["scorer"]["error"]
+
+    @pytest.mark.description("Malformed, ambiguous, nonfinite, and deeply nested final scores fail before storage.")
+    @pytest.mark.parametrize(
+        ("content", "message"),
+        [
+            (b'{"score":true,"metadata":{}}', "finite number or null"),
+            (b'{"score":NaN,"metadata":{}}', "finite number or null"),
+            (b'{"score":' + b"9" * 400 + b',"metadata":{}}', "finite number or null"),
+            (b'{"score":1,"metadata":{"value":Infinity}}', "finite JSON"),
+            (b'{"score":1,"metadata":[]}', "metadata must be an object"),
+            (b'{"score":1,"metadata":{},"extra":1}', "exactly"),
+            (b'{"score":1,"metadata":{"value":1,"value":2}}', "Duplicate"),
+            (b'{"score":1,"metadata":{"value":"\xff"}}', "UTF-8 JSON"),
+            (b'{"score":1,"metadata":{"value":"\\ud800"}}', "valid Unicode"),
+            (b'{"score":1,"metadata":{"\\ud800":1}}', "valid Unicode"),
+            (b'{"score":1,"metadata":{"value":' + b"[" * 40 + b"0" + b"]" * 40 + b"}}", "depth"),
+        ],
+    )
+    def test_rejects_invalid_output(self, tmp_path: Path, content: bytes, message: str) -> None:
+        path = tmp_path / "output.json"
+        path.write_bytes(content)
+
+        with pytest.raises(metric_process.MetricError, match=message):
+            metric_process.read_final_score(path)
+
+    @pytest.mark.description("Final scores respect both file size and the larger escaped Lambda response size.")
+    @pytest.mark.parametrize("value", ["x" * 200, "é" * 35])
+    def test_size_limits(self, value: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(metric_process, "MAX_FINAL_SCORE_BYTES", 150)
+        path = tmp_path / "output.json"
+        path.write_text(json.dumps({"score": 1, "metadata": {"value": value}}, ensure_ascii=False))
+
+        with pytest.raises(metric_process.MetricError, match="larger than 150 bytes"):
+            metric_process.read_final_score(path)
+
+    @pytest.mark.description("The runner rejects final score declarations sent under an older contract.")
+    @pytest.mark.parametrize("contract", [1, 2])
+    def test_rejects_older_contract(self, contract: int) -> None:
+        with pytest.raises(metric_process.MetricError, match="output format"):
+            metric_process.input_lines({"contract": contract, "script": _FINAL_SCORE_HEADER, "rewards": []})
+
+
+@pytest.mark.description(
+    "Compact metric inputs preserve task identity and costs without changing stored verifier evidence."
+)
+async def test_compact_result_subprocess(tmp_path: Path) -> None:
+    script = """# /// script
+# [tool.valkyrie]
+# metric-input = "task-results-v1"
+# metric-output = "final-score-v1"
+# ///
+import argparse, json
+from pathlib import Path
+p = argparse.ArgumentParser()
+p.add_argument("-i")
+p.add_argument("-o")
+a = p.parse_args()
+rows = [json.loads(line) for line in Path(a.i).read_text().splitlines()]
+Path(a.o).write_text(json.dumps({"score": 50.0, "metadata": {"tasks": rows}}))
+"""
+    context = {"usage_components": {"judge": {"cost": 0.7}, "helper": {"cost": 0.2}}}
+    details = {"evidence": "x" * 300_000, "metric_context": context}
+    results: dict[str, object] = {
+        "missing": None,
+        "graded": {"rewards": {"reward": 1.0}, "verifier_result": {"rewards": {"reward": 1.0}, "details": details}},
+        "failed": {"error": "grader failed"},
+    }
+    (tmp_path / "metric.py").write_text(script)
+
+    score = await score_folder(tmp_path, results)
+
+    assert score.final_score == 50.0
+    assert score.properties["tasks"] == [
+        {"task_id": "failed", "result": {"error": "grader failed"}},
+        {
+            "task_id": "graded",
+            "result": {"rewards": {"reward": 1.0}, "verifier_result": {"rewards": {"reward": 1.0}, "details": context}},
+        },
+        {"task_id": "missing", "result": None},
+    ]
+    assert details["evidence"] == "x" * 300_000
+    assert details["metric_context"] == context
+
+
+_STRUCTURED_SCRIPT = """# /// script
+# [tool.valkyrie]
+# metric-input = "task-results-v1"
+# metric-output = "final-score-v1"
+# ///
+import argparse, json
+p = argparse.ArgumentParser()
+p.add_argument("-i")
+p.add_argument("-o")
+a = p.parse_args()
+rows = [json.loads(line) for line in open(a.i)]
+json.dump({"score": 75.0, "metadata": {"rows": len(rows)}}, open(a.o, "w"))
+"""
+
+
+@pytest.mark.description(
+    "A local structured score parses the header once, validates the output once, and builds no reward statistics."
+)
+async def test_structured_score_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    parsed: list[str] = []
+    validated: list[object] = []
+    stats: list[object] = []
+    loads, validate, reward_stats = (
+        metric_process.tomllib.loads,
+        metric_process.validate_final_score,
+        scoring.reward_stats,
+    )
+
+    def count_loads(text: str) -> dict[str, Any]:
+        parsed.append(text)
+        return loads(text)
+
+    def count_validate(value: object) -> metric_process.FinalScore:
+        validated.append(value)
+        return validate(value)
+
+    def count_stats(rewards: Any) -> Any:
+        stats.append(rewards)
+        return reward_stats(rewards)
+
+    monkeypatch.setattr(metric_process, "tomllib", mock.Mock(loads=count_loads, TOMLDecodeError=ValueError))
+    monkeypatch.setattr(metric_process, "validate_final_score", count_validate)
+    monkeypatch.setattr(scoring, "reward_stats", count_stats)
+    (tmp_path / "metric.py").write_text(_STRUCTURED_SCRIPT + f"# {tmp_path}\n")
+
+    score = await score_folder(tmp_path, RESULTS)
+
+    assert score == Score(75.0, {"rows": 3})
+    assert (len(parsed), len(validated), stats) == (1, 1, [])
+
+    (tmp_path / "metric.py").write_text(HALVING_SCRIPT)
+    legacy = await score_folder(tmp_path, RESULTS)
+
+    assert legacy.final_score == 25.0 and len(stats) == 1
+
+
+def _step_result(details: dict[str, object] | None) -> dict[str, object]:
+    step: dict[str, object] = {"name": "one", "rewards": {"reward": 1.0}, "stopped": None, "problem": None}
+    if details is not None:
+        step["details"] = details
+    return {
+        "task_id": "multi",
+        "rewards": {"reward": 1.0},
+        "verifier_result": {"rewards": {"reward": 1.0}},
+        "metadata": {"multi_step_reward_strategy": "mean", "steps": [step, {**step, "name": "two"}]},
+    }
+
+
+@pytest.mark.description(
+    "Multi-step task input sends each step's metric context in place of its full record, like single-step input."
+)
+async def test_step_metric_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = mock.Mock()
+    client.invoke.return_value = {"Payload": io.BytesIO(b'{"metrics": {"reward": 0.5}, "duration": 1.0}')}
+    monkeypatch.setattr(metric_runner.boto3, "client", mock.Mock(return_value=client))
+    context = {"usage_components": {"judge": {"cost": 0.7}}}
+    details = {"evidence": "x" * 300_000, "metric_context": context}
+    stored = _step_result(details)
+
+    await LambdaMetricInvoker("metric").invoke("org-1", _TASK_INPUT_SCRIPT, [None], task_results={"multi": stored})
+
+    event = json.loads(client.invoke.call_args.kwargs["Payload"])
+    (row,) = event["tasks"]
+    assert [step["details"] for step in row["result"]["metadata"]["steps"]] == [context, context]
+    assert stored["metadata"]["steps"][0]["details"] is details  # type: ignore[index]
+    assert details["evidence"] == "x" * 300_000
+
+
+@pytest.mark.description("An oversized task row fails with an error naming the task.")
+async def test_oversized_step_row() -> None:
+    stored = _step_result({"status": "success", "metric_context": {"evidence": "x" * 300_000}})
+
+    with pytest.raises(MetricRunnerError, match="The result of task 'multi' is larger than 262144 bytes"):
+        await LocalMetricInvoker().invoke("org-1", _TASK_INPUT_SCRIPT, [None], task_results={"multi": stored})
+
+
+def _graded(evidence_bytes: int) -> dict[str, object]:
+    details = {
+        "status": "success",
+        "scores": {"accuracy": {"value": 1.0}},
+        "metadata": {"evidence": "x" * evidence_bytes},
+    }
+    return {"rewards": {"reward": 1.0}, "verifier_result": {"rewards": {"reward": 1.0}, "details": details}}
+
+
+@pytest.mark.description("Full Tax and FAB sized runs fit the metric input once details are trimmed.")
+@pytest.mark.parametrize(("tasks", "evidence_bytes"), [(193, 79_000), (448, 21_000)])
+async def test_full_run_input_fits(tmp_path: Path, tasks: int, evidence_bytes: int) -> None:
+    results = {f"task-{index:03d}": _graded(evidence_bytes) for index in range(tasks)}
+    full = sum(len(json.dumps(result)) for result in results.values())
+    assert full > metric_process.MAX_REWARDS_BYTES
+    (tmp_path / "metric.py").write_text(_STRUCTURED_SCRIPT)
+
+    score = await score_folder(tmp_path, results)
+
+    assert score == Score(75.0, {"rows": tasks})
+    assert all(
+        len(result["verifier_result"]["details"]["metadata"]["evidence"]) == evidence_bytes  # type: ignore[index]
+        for result in results.values()
+    )
+
+
+@pytest.mark.description(
+    "Metric input carries only status and scores from details, or the metric context when present, for every step."
+)
+async def test_details_projection(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = mock.Mock()
+    client.invoke.return_value = {"Payload": io.BytesIO(b'{"metrics": {"reward": 0.5}, "duration": 1.0}')}
+    monkeypatch.setattr(metric_runner.boto3, "client", mock.Mock(return_value=client))
+    graded = _graded(1_000)
+    partial: dict[str, object] = {
+        "rewards": {"reward": 0.0},
+        "verifier_result": {"rewards": {"reward": 0.0}, "details": {"status": "error", "metadata": {"why": "x"}}},
+    }
+    context = {"usage": 0.7}
+    with_context: dict[str, object] = {
+        "rewards": {"reward": 1.0},
+        "verifier_result": {"rewards": {"reward": 1.0}, "details": {"status": "success", "metric_context": context}},
+    }
+    steps = _step_result({"status": "success", "scores": {"accuracy": {"value": 0.5}}, "metadata": {"e": "x"}})
+    steps["metadata"]["steps"][1]["details"] = {"scores": {}, "metric_context": context}  # type: ignore[index]
+    stored = {"graded": graded, "partial": partial, "context": with_context, "steps": steps}
+    before = json.loads(json.dumps(stored))
+
+    await LambdaMetricInvoker("metric").invoke("org-1", _TASK_INPUT_SCRIPT, [None], task_results=stored)
+
+    rows = {row["task_id"]: row["result"] for row in json.loads(client.invoke.call_args.kwargs["Payload"])["tasks"]}
+    assert rows["graded"] == {
+        "rewards": {"reward": 1.0},
+        "verifier_result": {
+            "rewards": {"reward": 1.0},
+            "details": {"status": "success", "scores": {"accuracy": {"value": 1.0}}},
+        },
+    }
+    assert rows["partial"]["verifier_result"]["details"] == {"status": "error"}
+    assert rows["context"]["verifier_result"]["details"] == context
+    assert [step["details"] for step in rows["steps"]["metadata"]["steps"]] == [
+        {"status": "success", "scores": {"accuracy": {"value": 0.5}}},
+        context,
+    ]
+    assert {key: value for key, value in rows["steps"]["metadata"].items() if key != "steps"} == {
+        "multi_step_reward_strategy": "mean"
+    }
+    assert stored == before

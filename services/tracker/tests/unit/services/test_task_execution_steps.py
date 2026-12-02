@@ -1,7 +1,7 @@
 import socket
 import logging
 from datetime import UTC, datetime, timedelta
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -10,7 +10,9 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 from benchmark_service import DockerProviderConfig, ImageSource, Resources, SandboxCreatedData
-from benchmark_service.schemas import EgressPolicy, RetrieveTaskResponse
+from benchmark_service.remote_grading import RemoteGradingAuthorization
+from benchmark_service.sandbox import SandboxProviderConfig
+from benchmark_service.schemas import ChildEgress, EgressPolicy, RetrieveTaskResponse, SetupTaskResponse
 from sqlmodel import Session, col, select
 
 from tests.unit.services.task_execution_support import (
@@ -93,9 +95,19 @@ class StepRun:
         async def retrieve_task(_service: DatasetTaskService, *_args: Any, **_kwargs: Any) -> RetrieveTaskResponse:
             return self._response
 
-        async def setup_task(_service: DatasetTaskService, *_args: Any, **_kwargs: Any) -> Mock:
+        async def setup_task(
+            _service: DatasetTaskService,
+            task_id: str,
+            instance_id: str,
+            sandbox_provider: SandboxProviderConfig | None = None,
+            on_message: Callable[[str], None] | None = None,
+            dataset: str | None = None,
+            child_egress: dict[str, ChildEgress] | None = None,
+            remote_grading_authorization: RemoteGradingAuthorization | None = None,
+            env_vars: Mapping[str, str] | None = None,
+        ) -> SetupTaskResponse:
             self.events.append("setup")
-            return Mock()
+            return SetupTaskResponse(status="ok")
 
         async def prepare_step(
             _service: DatasetTaskService, _task_id: str, _instance_id: str, step_name: str, **_kwargs: Any
@@ -763,8 +775,8 @@ class TestSteps:
         assert "setup printed [REDACTED]" in error.error_message
         assert "s3cret" not in error.error_message
 
-    @pytest.mark.description("Each step gets its own gateway credit and the accounting row adds them up.")
-    async def test_each_step_gets_its_own_gateway_credit_and_the_accounting_row_adds_them_up(
+    @pytest.mark.description("The task accounting row sums measured per-step gateway credit.")
+    async def test_task_accounting_row_sums_measured_per_step_gateway_credit(
         self,
         stepped: StepStarter,
         contract: AgentContractRequest,

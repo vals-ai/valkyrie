@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 import click
 from valkyrie.sdk.models import FinalViewResponse, RetrieveResultsResponse
 
 from valkyrie.cli.client import call
-from valkyrie.cli.display import emit, terminal_safe, json_option, confirm, done, echo, fail, warn
+from valkyrie.cli.display import emit, terminal_safe, json_option, confirm, done, echo, warn
 from valkyrie.cli.run.task_ids import resolve_task_ids
 
 _PRIVATE_CONFIG = {"benchmark_arguments": {"contract": {"secrets", "kwargs"}}}
@@ -99,19 +99,13 @@ def results(
             return
         evaluation = results_response.final_evaluation
         if evaluation is not None and evaluation.final_score is None:
-            scorer = evaluation.properties.get("scorer")
-            error = cast(dict[str, object], scorer).get("error") if isinstance(scorer, dict) else None
-            if error:
-                fail(
-                    f"The dataset's metric script failed, so the run has no score: "
-                    f"{terminal_safe(str(error), preserve_newlines=True)}\n"
-                    f"Fix it and run `valkyrie run rescore {run_id}`."
+            if results_response.error_message:
+                warn(
+                    "The run has no headline score: "
+                    f"{terminal_safe(results_response.error_message, preserve_newlines=True)}"
                 )
             else:
-                warn(
-                    "The run has no single headline score: its tasks report several rewards and none is named "
-                    "'reward'. Every mean is in the results file under final_evaluation.properties.metrics."
-                )
+                warn("The run has no headline score. The results file holds its full final evaluation.")
     else:
         if emit(results_response, output_format):
             return

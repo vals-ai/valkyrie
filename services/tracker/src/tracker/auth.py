@@ -12,24 +12,26 @@ import json
 import math
 import random
 import secrets
-from threading import Condition
+from threading import Condition, Lock
 import time
 from typing import Any, TypeVar, cast
 from weakref import WeakKeyDictionary, ref, ReferenceType
 
-from cachetools import TLRUCache, cached
+from cachetools import TLRUCache, TTLCache, cached
 from descope import DescopeClient
 from descope.exceptions import AuthException, RateLimitException
 from descope.management.access_key import AccessKey
 from descope.mgmt import MGMT
 from fastapi import Depends, HTTPException, Request
 from jwt import PyJWTError
+from pydantic import BaseModel, Field
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import ReadTimeout
 from sqlmodel import Session
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from tracker import config
+from tracker.auth_keys import load_self_hosted_keys
 from tracker.config import (
     AUTH_REQUIRED,
     DESCOPE_CLI_CLIENT_ID,
@@ -70,6 +72,8 @@ _USER_LOOKUP_ATTEMPTS = 5
 _USER_LOOKUP_CACHE_TTL_SECONDS = 5.0
 _USER_LOOKUP_CACHE_MAX_SIZE = 1024
 _DESCOPE_CONCURRENCY = 8
+_VALSMITH_TENANT_ATTRIBUTE = "valsmith"
+_VALSMITH_TENANT_CACHE_TTL_SECONDS = 60.0
 _descope_executor = ThreadPoolExecutor(max_workers=_DESCOPE_CONCURRENCY, thread_name_prefix="tracker-auth-user")
 _credential_executor = ThreadPoolExecutor(max_workers=_DESCOPE_CONCURRENCY, thread_name_prefix="tracker-auth-key")
 _descope_slots: WeakKeyDictionary[
@@ -100,6 +104,8 @@ class _Credentials:
     name: str | None = None
     user_id: str | None = None
     passkey: bool = False
+    self_hosted: bool = False
+    oidc_role: str | None = None
 
 
 _Identity = TypeVar("_Identity", RequestIdentity, _Credentials)
@@ -451,6 +457,29 @@ async def _get_credentials(request: Request) -> _Credentials | None:
         return None
 
     token, is_session = _request_credentials(request)
+    if config.OIDC_AUTH is not None and is_session:
+        oidc = await asyncio.to_thread(config.OIDC_AUTH.authenticate, token, request.headers.get(TENANT_HEADER))
+        _require_read_method(request, oidc.role == "reader")
+        return _Credentials(
+            tenant_name=oidc.organization,
+            email=oidc.email,
+            user_id=oidc.user_id,
+            self_hosted=True,
+            oidc_role=oidc.role,
+        )
+    if config.SELF_HOSTED_AUTH_FILE:
+        if is_session:
+            raise HTTPException(status_code=401, detail="This Tracker requires an x-api-key access key")
+        keys = await asyncio.to_thread(load_self_hosted_keys, config.SELF_HOSTED_AUTH_FILE)
+        key = keys.authenticate(token, request.headers.get(TENANT_HEADER))
+        _require_read_method(request, key.read_only)
+        return _Credentials(
+            tenant_name=keys.organization,
+            access_key_id=key.id,
+            email=key.email.lower(),
+            user_id=key.id,
+            self_hosted=True,
+        )
     if is_session:
         claims = await _descope_call(_validate_bearer, token, executor=_credential_executor)
         tenants_claim = claims.get("tenants")
@@ -644,6 +673,38 @@ def descope_call(action: str) -> Generator[None]:
         raise HTTPException(status_code=503, detail=f"Could not {action}; try again") from exc
 
 
+class _DescopeTenant(BaseModel):
+    custom_attributes: dict[str, object] | None = Field(default=None, alias="customAttributes")
+
+
+_valsmith_tenant_cache: TTLCache[str, bool] = TTLCache(
+    maxsize=_USER_LOOKUP_CACHE_MAX_SIZE, ttl=_VALSMITH_TENANT_CACHE_TTL_SECONDS, timer=time.monotonic
+)
+
+
+@cached(cache=_valsmith_tenant_cache, key=str, lock=Lock())
+def _load_valsmith_tenant(tenant_id: str) -> bool:
+    assert _descope_user_client is not None
+    with descope_call("load the organization"):
+        try:
+            response = cast(Callable[[str], dict[str, Any]], _descope_user_client.mgmt.tenant.load)(tenant_id)
+        except AuthException as error:
+            if error.status_code in (400, 404):
+                return False
+
+            raise
+
+    attributes = _DescopeTenant.model_validate(response).custom_attributes or {}
+    return attributes.get(_VALSMITH_TENANT_ATTRIBUTE) is True
+
+
+def valsmith_tenant(tenant_id: str) -> bool:
+    if _descope_user_client is None or not DESCOPE_MANAGEMENT_KEY:
+        return False
+
+    return _load_valsmith_tenant(tenant_id)
+
+
 def user_tenant_roles(user: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
     return {t["tenantId"]: tuple(t.get("roleNames") or ()) for t in user.get("userTenants") or ()}
 
@@ -764,6 +825,10 @@ async def _resolve_run_owner(
 
 
 async def _authorize_runner(identity: _Identity) -> _Identity:
+    if isinstance(identity, _Credentials) and identity.self_hosted:
+        if identity.oidc_role == "reader":
+            raise HTTPException(status_code=403, detail="This login cannot start or retry runs")
+        return identity
     if identity.tenant_name in PASSKEY_ORGS and not identity.passkey:
         raise HTTPException(status_code=403, detail=f"Runs in {identity.tenant_name} need a passkey `valkyrie login`")
     subject_id = identity.user_id or identity.access_key_id

@@ -20,6 +20,7 @@ from benchmark_service import (
     run_with_sandbox_recovery,
 )
 from benchmark_service.sandbox import SandboxProviderConfig
+from benchmark_service.sandbox.command_env import CommandEnvSandbox
 from benchmark_service.remote_grading import RemoteGradingAuthorization
 from benchmark_service.sandbox.types import Sandbox, SandboxSource
 from benchmark_service.schemas import (
@@ -392,14 +393,19 @@ class DatasetTaskService:
         dataset: str | None = None,
         child_egress: dict[str, ChildEgress] | None = None,
         remote_grading_authorization: RemoteGradingAuthorization | None = None,
+        env_vars: Mapping[str, str] | None = None,
     ) -> SetupTaskResponse:
         task = await self._task(task_id)
         for resources in task.compose_verifier_resources:
-            self._provider(sandbox_provider).validate_sandbox_config(requires_nested_docker=True, resources=resources)
+            self._provider(sandbox_provider).fit(resources, requires_nested_docker=True)
         outer = await self._sandbox(instance_id, sandbox_provider)
+        if env_vars:
+            outer = CommandEnvSandbox(outer, env_vars)
         if isinstance(task.response.source, ComposeSource) and task.response.compose is not None:
             await start_compose_runtime(outer, task.response.source, task.response.compose, task.response.env)
         sandbox = runtime_sandbox(outer, task.response.source)
+        if env_vars and sandbox is not outer:
+            sandbox = CommandEnvSandbox(sandbox, env_vars)
         await sandbox.exec(OPEN_LOG_DIRS)
         if task.response.healthcheck is not None:
             await wait_until_healthy(sandbox, task.response.healthcheck)
@@ -562,7 +568,13 @@ class DatasetTaskService:
                     return StepOutcome(step.name, None, problem=str(error))
         rewards = extract_rewards(result)
         stopped = below_min_reward(step, rewards) if rewards is not None else None
-        return StepOutcome(step.name, rewards, stopped, metadata=result.get("metadata"))
+        return StepOutcome(
+            step.name,
+            rewards,
+            stopped,
+            metadata=result.get("metadata"),
+            details=result.get("verifier_result", {}).get("details"),
+        )
 
     async def grading_requirements(self, task_id: str, dataset: str | None = None) -> list[str]:
         return list((await self._task(task_id)).grading_models)
@@ -656,7 +668,9 @@ class DatasetTaskService:
             if not config.verifier.is_separate:
                 await discard_staged(services, staged)
                 async with (
-                    collect_verifier_output(task_id, sandbox, self._artifact_sink, folder),
+                    collect_verifier_output(
+                        task_id, sandbox, self._artifact_sink, folder, result_file=config.verifier.result_file
+                    ),
                     _open_to_gateway(outer, stage_egress(config.verifier, config.environment), gateway),
                 ):
                     return await grade_task(

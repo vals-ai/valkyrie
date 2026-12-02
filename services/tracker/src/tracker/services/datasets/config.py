@@ -358,6 +358,7 @@ class EnvironmentConfig(NetworkSettings):
 
 
 class VerifierConfig(NetworkSettings):
+    result_file: str | None = None
     timeout_sec: float = 600.0
     env: dict[str, str] = Field(default_factory=dict)
     user: SandboxUser | None = None
@@ -365,6 +366,15 @@ class VerifierConfig(NetworkSettings):
     environment: EnvironmentConfig | None = None
     collect: list[CollectConfig] = Field(default_factory=list)
     models: list[str] = Field(default_factory=list)
+
+    @field_validator("result_file")
+    @classmethod
+    def check_result_file(cls, value: str | None) -> str | None:
+        if value is not None and (not SERVICE_NAME.fullmatch(value) or len(value.encode()) > MAX_NAME_PART_BYTES):
+            raise ValueError("a verifier result file must be a single file name of letters, digits, '_', '.' and '-'.")
+        if value in ("reward.json", "reward.txt", "test-stdout.txt"):
+            raise ValueError("the verifier result file must differ from the reward and log files.")
+        return value
 
     @model_validator(mode="after")
     def mode_agrees_with_environment(self) -> Self:
@@ -402,6 +412,13 @@ class StepConfig(BaseModel):
         return name
 
 
+class EgressConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_through_proxy: bool = False
+    run_inspect: list[str] = Field(default_factory=list)
+
+
 class TaskConfig(BaseModel):
     schema_version: str = "1.3"
     task: PackageInfo | None = None
@@ -410,9 +427,33 @@ class TaskConfig(BaseModel):
     agent: AgentConfig = Field(default_factory=AgentConfig)
     environment: EnvironmentConfig = Field(default_factory=EnvironmentConfig)
     solution: SolutionConfig = Field(default_factory=SolutionConfig)
+    egress: EgressConfig = Field(default_factory=EgressConfig)
     artifacts: list[ArtifactConfig] = Field(default_factory=list)
     steps: list[StepConfig] = Field(default_factory=list, max_length=MAX_STEPS)
     multi_step_reward_strategy: MultiStepRewardStrategy | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_namespaced_verifier_result(cls, data: Any) -> Any:
+        if not is_table(data):
+            return data
+        metadata = data.get("metadata")
+        if not is_table(metadata) or "valkyrie" not in metadata:
+            return data
+        options = metadata["valkyrie"]
+        if not is_table(options):
+            raise ValueError("metadata.valkyrie must be a table.")
+        if "verifier_result_file" not in options:
+            return data
+        result_file = options["verifier_result_file"]
+        if not isinstance(result_file, str):
+            raise ValueError("metadata.valkyrie.verifier_result_file must be a string.")
+        verifier = data.get("verifier", {})
+        if not is_table(verifier):
+            raise ValueError("verifier must be a table.")
+        if "result_file" in verifier and verifier["result_file"] != result_file:
+            raise ValueError("Conflicting verifier.result_file and metadata.valkyrie.verifier_result_file.")
+        return {**data, "verifier": {**verifier, "result_file": result_file}}
 
     @model_validator(mode="before")
     @classmethod

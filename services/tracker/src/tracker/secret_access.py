@@ -112,8 +112,7 @@ def selected_project_gateway_reference(
     reference = secret_names.get(MODEL_GATEWAY_API_KEY)
     prefix = tenant_secret_prefix(org.id)
     if (
-        org.name in config.GATEWAY_KEY_ORGS
-        and (
+        (
             dataset_task
             or config.classify_benchmark_service_destination(benchmark_name, custom_benchmark_service)
             == config.BenchmarkServiceDestination.HOSTED

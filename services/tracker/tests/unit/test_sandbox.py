@@ -831,7 +831,8 @@ class _FakeControlledSandbox:
         self.controlled_calls: list[tuple[str, str | None, Mapping[str, str] | None]] = []
         self.exec_calls: list[str] = []
 
-    async def exec(self, command: str) -> ExecResult:
+    async def exec(self, command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
+        del cwd, timeout
         self.exec_calls.append(command)
         return ExecResult(exit_code=0)
 
@@ -1856,9 +1857,9 @@ print(json.dumps({"orchestrator_gateway": os.environ["MODEL_GATEWAY_URL"], "slot
             state = "started"
             workload: LocalWorkload | None = None
 
-            async def exec(self, command: str) -> ExecResult:
-                process = await asyncio.create_subprocess_shell(command)
-                return ExecResult(exit_code=await process.wait())
+            async def exec(self, command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
+                process = await asyncio.create_subprocess_shell(command, cwd=cwd)
+                return ExecResult(exit_code=await asyncio.wait_for(process.wait(), timeout))
 
             async def upload_file(self, path: str, content: bytes) -> None:
                 if path.startswith(f"{sandbox_module._STAGE_DIR}/ack/"):
@@ -4285,7 +4286,10 @@ print(json.dumps({"orchestrator_gateway": os.environ["MODEL_GATEWAY_URL"], "slot
             if path.endswith("/ack/2"):
                 end_ack.set()
 
-        async def exec_container_command(command: str) -> ExecResult:
+        async def exec_container_command(
+            command: str, *, cwd: str | None = None, timeout: float | None = None
+        ) -> ExecResult:
+            del cwd, timeout
             if command == "docker rm -f nested-live":
                 confirming.set()
                 await release_confirmation.wait()
@@ -4900,6 +4904,44 @@ class TestSandboxLifecycle:
 
         with pytest.raises(SandboxError, match="exec failed"):
             await _exec(mock_sandbox, "echo hi")
+
+    @pytest.mark.description("System commands read artifact sizes after the sandbox working directory is deleted.")
+    async def test_exec_survives_deleted_working_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        artifact = tmp_path / "result.json"
+        artifact.write_bytes(b"result")
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        script = (
+            "import os, subprocess, sys\n"
+            "os.chdir(sys.argv[1])\n"
+            "os.rmdir(sys.argv[1])\n"
+            "result = subprocess.run(['/bin/sh', '-c', sys.argv[2]], cwd=sys.argv[3] or None, "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n"
+            "sys.stdout.buffer.write(result.stdout)\n"
+            "sys.exit(result.returncode)\n"
+        )
+
+        async def execute(command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
+            completed = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "-c", script, str(workspace), command, cwd or ""],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+            )
+
+            return ExecResult(exit_code=completed.returncode, output=completed.stdout.decode())
+
+        sandbox = Mock()
+        sandbox.exec = AsyncMock(side_effect=execute)
+        monkeypatch.setattr(sandbox_module, "_set_sandbox_span_attributes", Mock())
+
+        result = await _exec(sandbox, f"stat -c%s {shlex.quote(str(artifact))}")
+
+        assert result.exit_code == 0
+        assert int(result.stdout.strip()) == len(b"result")
 
     @pytest.mark.description("Sandbox creation emits its duration and context.")
     async def test_create_sandbox_emits_create_duration_and_context(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5805,7 +5847,8 @@ class TestStreamCommandOutputAgentFailure:
             yield "unrelated raw output"
             raise ProviderSandboxCommandError(1)
 
-        async def execute(command: str) -> ExecResult:
+        async def execute(command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
+            del cwd, timeout
             commands.append(command)
             if command.startswith("head -c "):
                 limit = int(command.split()[2])
@@ -5994,7 +6037,8 @@ class TestStreamCommandOutputAgentFailure:
             yield "raw model output that must not be persisted\n"
             raise ProviderSandboxCommandError(1)
 
-        async def exec_command(command: str) -> ExecResult:
+        async def exec_command(command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
+            del cwd, timeout
             exec_commands.append(command)
             if command.startswith("head -c "):
                 path = command.rsplit(" ", 1)[1]
@@ -6037,7 +6081,8 @@ class TestStreamCommandOutputAgentFailure:
             yield ""
             raise ProviderSandboxCommandError(3)
 
-        async def exec_command(command: str) -> ExecResult:
+        async def exec_command(command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
+            del cwd, timeout
             if command.startswith("head -c "):
                 raise ProviderSandboxError("exec transport failed")
             return ExecResult(exit_code=0)
@@ -6069,7 +6114,8 @@ class TestStreamCommandOutputAgentFailure:
             yield ""
             raise ProviderSandboxCommandError(4)
 
-        async def exec_command(command: str) -> ExecResult:
+        async def exec_command(command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
+            del cwd, timeout
             if command.startswith(read_prefix):
                 raise SandboxNotFoundError("sandbox-123")
             return ExecResult(exit_code=0)
@@ -6099,7 +6145,8 @@ class TestStreamCommandOutputAgentFailure:
             yield ""
             raise ProviderSandboxCommandError(5)
 
-        async def exec_command(command: str) -> ExecResult:
+        async def exec_command(command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
+            del cwd, timeout
             if command.startswith("head -c "):
                 await asyncio.Event().wait()
             return ExecResult(exit_code=0)
@@ -6128,7 +6175,8 @@ class TestStreamCommandOutputAgentFailure:
             yield "raw model output must not enter the task error"
             raise ProviderSandboxCommandError(1)
 
-        async def exec_command(command: str) -> ExecResult:
+        async def exec_command(command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
+            del cwd, timeout
             if command.startswith("head -c "):
                 return ExecResult(exit_code=0, output="TimeoutError: controlled timeout")
             if command.startswith("rm -f "):
@@ -6156,12 +6204,17 @@ class TestStreamCommandOutputAgentFailure:
     @pytest.mark.description(
         "A failed dependency install names the contract, the exit code, and the installer's last error line."
     )
-    async def test_install_failure_names_the_install_phase(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        async def stream_command(_command: str) -> AsyncIterator[str]:
+    @pytest.mark.parametrize("extra_env", [None, {"HTTPS_PROXY": "http://proxy.test:3128"}])
+    async def test_install_failure_names_the_install_phase(
+        self, monkeypatch: pytest.MonkeyPatch, extra_env: dict[str, str] | None
+    ) -> None:
+        async def stream_command(_command: str, **kwargs: Any) -> AsyncIterator[str]:
+            assert kwargs == ({"env_vars": extra_env} if extra_env else {})
             yield ""
             raise ProviderSandboxCommandError(2)
 
-        async def exec_command(command: str) -> ExecResult:
+        async def exec_command(command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
+            del cwd, timeout
             if command.startswith("head -c "):
                 return ExecResult(exit_code=0, output="pip: No matching distribution found for torch==99")
             return ExecResult(exit_code=0)
@@ -6181,6 +6234,7 @@ class TestStreamCommandOutputAgentFailure:
                 _ignore_output,
                 redact_error=sandbox_module.create_agent_error_redactor(()),
                 log_line=_ignore_output,
+                extra_env=extra_env,
             )
 
         assert str(exc_info.value) == (

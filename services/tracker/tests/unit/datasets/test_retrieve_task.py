@@ -50,6 +50,24 @@ def mapped(tmp_path: Path, toml: str = IMAGE_TASK, *, dockerfile: str | None = N
 
 @pytest.mark.description("The fields every task gets.")
 class TestSandboxContract:
+    @pytest.mark.description("Task egress defaults to direct traffic and preserves explicit proxy inspection settings.")
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_task_egress_proxy_settings(self, tmp_path: Path, enabled: bool) -> None:
+        toml = IMAGE_TASK
+        if enabled:
+            toml += '\n[egress]\nrun_through_proxy = true\nrun_inspect = ["api.example.com"]\n'
+
+        response = mapped(tmp_path, toml)
+
+        assert response.egress.run_through_proxy is enabled
+        assert response.egress.run_inspect == (["api.example.com"] if enabled else [])
+
+    @pytest.mark.description("Task egress rejects unknown options and invalid inspection lists.")
+    @pytest.mark.parametrize("settings", ["unknown = true", 'run_inspect = "api.example.com"'])
+    def test_invalid_task_egress(self, settings: str) -> None:
+        with pytest.raises(ValueError):
+            TaskConfig.parse(f"[egress]\n{settings}\n")
+
     @pytest.mark.description("An image task maps every field.")
     def test_an_image_task_maps_every_field(self, tmp_path: Path) -> None:
         response = mapped(tmp_path)

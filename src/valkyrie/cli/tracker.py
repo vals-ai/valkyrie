@@ -1,6 +1,5 @@
 import base64
 import os
-import re
 import secrets
 import signal
 import subprocess
@@ -9,23 +8,13 @@ from types import FrameType
 
 import click
 
-from valkyrie.cli.display import command, details, done, emit, format_table, json_option
-from valkyrie.cli.tracker_profiles import TrackerProfiles, checked_url
+from valkyrie.cli.display import command, details
+from valkyrie.cli.tracker_profiles import TrackerProfiles
 
 _STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
-def _name(ctx: click.Context, param: click.Parameter, value: str) -> str:
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", value):
-        raise click.BadParameter("use lowercase letters, digits, and hyphens, starting with a letter or digit.")
-    return value
-
-
-def _url(ctx: click.Context, param: click.Parameter, value: str) -> str:
-    return checked_url(value)
-
-
-@click.group(help="Save Trackers by name and choose the one commands use by default.")
+@click.group(help="Run a local Tracker from a Valkyrie checkout.")
 def tracker() -> None:
     pass
 
@@ -87,7 +76,7 @@ def tracker_start(config: Path | None) -> None:
                 ("URL", profiles.built_in["local"]),
                 ("Secrets", str(dotenv) if config is None and dotenv.is_file() else None),
             ],
-            [("Use it by default", command("tracker", "use", "local") if profiles.default != "local" else None)],
+            [("Use it by default", command("profile", "use", "local") if profiles.default != "local" else None)],
             err=True,
         )
         code = _run_until_stopped(command_line, env)
@@ -95,65 +84,3 @@ def tracker_start(config: Path | None) -> None:
         raise click.ClickException(str(error)) from error
     if code:
         raise click.exceptions.Exit(code)
-
-
-@tracker.command("list", help="List saved Trackers, marking the default and those you are signed in to.")
-@json_option()
-def tracker_list(output_format: str) -> None:
-    from valkyrie.sdk import LoginSession
-
-    profiles = TrackerProfiles.load()
-    rows = [
-        {"name": name, "url": url, "default": name == profiles.default, "logged_in": LoginSession.load(url) is not None}
-        for name, url in profiles.trackers.items()
-    ]
-    if emit(rows, output_format):
-        return
-    format_table(
-        [
-            {
-                "Name": str(row["name"]),
-                "URL": str(row["url"]),
-                "Default": "yes" if row["default"] else "",
-                "Logged in": "yes" if row["logged_in"] else "",
-            }
-            for row in rows
-        ],
-        ["Name", "URL", "Default", "Logged in"],
-        item_name="Tracker",
-    )
-
-
-@tracker.command("add", help="Save a Tracker URL under a name.")
-@click.argument("name", callback=_name)
-@click.argument("url", callback=_url)
-@json_option()
-def tracker_add(name: str, url: str, output_format: str) -> None:
-    TrackerProfiles.load().add(name, url)
-    if emit({"name": name, "url": url}, output_format):
-        return
-    done(f"Tracker {name} saved at {url}.")
-    details("", [], [("Make it the default", command("tracker", "use", name))], err=True)
-
-
-@tracker.command("use", help="Make a saved Tracker the default for later commands.")
-@click.argument("name")
-@json_option()
-def tracker_use(name: str, output_format: str) -> None:
-    url = TrackerProfiles.load().use(name)
-    if emit({"name": name, "url": url}, output_format):
-        return
-    done(f"Commands now use {name} at {url} by default.")
-
-
-@tracker.command("remove", help="Remove a saved Tracker and forget its login.")
-@click.argument("name")
-@json_option()
-def tracker_remove(name: str, output_format: str) -> None:
-    from valkyrie.sdk import LoginSession
-
-    url = TrackerProfiles.load().remove(name)
-    LoginSession.forget(url)
-    if emit({"name": name, "url": url}, output_format):
-        return
-    done(f"Tracker {name} at {url} removed.")

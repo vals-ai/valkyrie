@@ -1,0 +1,426 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Customer-owned two-zone private network for the Valkyrie control plane and sandbox fleet.
+Parameters:
+  Deployment:
+    Type: String
+    AllowedPattern: '[a-z][a-z0-9-]{2,30}'
+  Owner:
+    Type: String
+    AllowedPattern: '[^@\s]+@[^@\s]+'
+  ExpiresOn:
+    Type: String
+    AllowedPattern: '\d{4}-\d{2}-\d{2}'
+  VpcCidr:
+    Type: String
+    Default: 10.80.0.0/16
+  SandboxSubnetMask:
+    Type: Number
+    Default: 7
+    MinValue: 5
+    MaxValue: 7
+    Description: Host bits per sandbox subnet. The default gives two /25 subnets, which caps sandbox ENIs near 246.
+  InternetAccess:
+    Type: String
+    Default: nat
+    AllowedValues: [nat, none]
+    Description: nat adds an internet and NAT gateway. none adds no internet path and reaches AWS through VPC endpoints.
+  GatewayPort:
+    Type: Number
+    Default: 8080
+    Description: Gateway adapter port that the control plane may reach when InternetAccess is none.
+  StoragePrefixListId:
+    Type: String
+    Default: ''
+    Description: S3 managed prefix list that the control plane may reach on 443 when InternetAccess is none.
+  TransitGatewayId:
+    Type: String
+    Default: ''
+    Description: Customer transit gateway that routes CustomerGatewayCidr. Empty adds no attachment.
+  CustomerGatewayCidr:
+    Type: String
+    Default: ''
+    Description: Customer gateway range routed through TransitGatewayId.
+  OidcCidr:
+    Type: String
+    Default: ''
+    Description: Private range of the customer OIDC issuer. Tracker may reach it on 443.
+Conditions:
+  HasOidc: !Not [!Equals [!Ref OidcCidr, '']]
+  HasOidcRoute: !And [!Condition HasOidc, !Condition HasTransitGateway, !Not [!Equals [!Ref OidcCidr, !Ref CustomerGatewayCidr]]]
+  HasNat: !Equals [!Ref InternetAccess, nat]
+  HasTransitGateway: !Not [!Equals [!Ref TransitGatewayId, '']]
+  NoInternet: !Equals [!Ref InternetAccess, none]
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - {Key: Name, Value: !Ref Deployment}
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Condition: HasNat
+    Properties:
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Condition: HasNat
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Condition: HasNat
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 16, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: !Sub '${Deployment}-nat'}
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  ControlSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 16, 8]]
+      Tags:
+        - {Key: Name, Value: !Sub '${Deployment}-control-a'}
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  ControlSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Ref VpcCidr, 16, 8]]
+      Tags:
+        - {Key: Name, Value: !Sub '${Deployment}-control-b'}
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  SandboxSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Select [8, !Cidr [!Ref VpcCidr, 16, 8]], 2, !Ref SandboxSubnetMask]]
+      Tags:
+        - {Key: Name, Value: !Sub '${Deployment}-sandbox-a'}
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  SandboxSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Select [9, !Cidr [!Ref VpcCidr, 16, 8]], 2, !Ref SandboxSubnetMask]]
+      Tags:
+        - {Key: Name, Value: !Sub '${Deployment}-sandbox-b'}
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  NatAddress:
+    Type: AWS::EC2::EIP
+    Condition: HasNat
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Condition: HasNat
+    Properties:
+      AllocationId: !GetAtt NatAddress.AllocationId
+      SubnetId: !Ref PublicSubnet
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  PublicRoutes:
+    Type: AWS::EC2::RouteTable
+    Condition: HasNat
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    Condition: HasNat
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRoutes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: HasNat
+    Properties:
+      RouteTableId: !Ref PublicRoutes
+      SubnetId: !Ref PublicSubnet
+  PrivateRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  TransitGatewayAttachment:
+    Type: AWS::EC2::TransitGatewayAttachment
+    Condition: HasTransitGateway
+    Properties:
+      TransitGatewayId: !Ref TransitGatewayId
+      VpcId: !Ref Vpc
+      SubnetIds: [!Ref ControlSubnetA, !Ref ControlSubnetB]
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  CustomerGatewayRoute:
+    Type: AWS::EC2::Route
+    Condition: HasTransitGateway
+    DependsOn: TransitGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PrivateRoutes
+      DestinationCidrBlock: !Ref CustomerGatewayCidr
+      TransitGatewayId: !Ref TransitGatewayId
+  OidcRoute:
+    Type: AWS::EC2::Route
+    Condition: HasOidcRoute
+    DependsOn: TransitGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PrivateRoutes
+      DestinationCidrBlock: !Ref OidcCidr
+      TransitGatewayId: !Ref TransitGatewayId
+  OidcEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: HasOidc
+    Properties:
+      GroupId: !Ref ControlSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      CidrIp: !Ref OidcCidr
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Condition: HasNat
+    Properties:
+      RouteTableId: !Ref PrivateRoutes
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+  ControlAssociationA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRoutes
+      SubnetId: !Ref ControlSubnetA
+  ControlAssociationB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRoutes
+      SubnetId: !Ref ControlSubnetB
+  SandboxAssociationA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRoutes
+      SubnetId: !Ref SandboxSubnetA
+  SandboxAssociationB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRoutes
+      SubnetId: !Ref SandboxSubnetB
+  StorageEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRoutes]
+  EndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Interface endpoints reachable over HTTPS from inside the VPC.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref VpcCidr}
+      SecurityGroupEgress:
+        - {IpProtocol: '-1', CidrIp: 127.0.0.1/32}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:boundary, Value: endpoint}
+  SessionEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ssmmessages'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref SandboxSubnetA, !Ref SandboxSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  EcsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: NoInternet
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecs'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ControlSubnetA, !Ref ControlSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  EcsAgentEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: NoInternet
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecs-agent'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ControlSubnetA, !Ref ControlSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  EcsTelemetryEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: NoInternet
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecs-telemetry'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ControlSubnetA, !Ref ControlSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  EcrApiEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: NoInternet
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.api'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ControlSubnetA, !Ref ControlSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  EcrDkrEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: NoInternet
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.dkr'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ControlSubnetA, !Ref ControlSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  LogsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: NoInternet
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.logs'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ControlSubnetA, !Ref ControlSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  SecretsmanagerEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: NoInternet
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.secretsmanager'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ControlSubnetA, !Ref ControlSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  StsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: NoInternet
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.sts'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ControlSubnetA, !Ref ControlSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  Ec2Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: NoInternet
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ec2'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ControlSubnetA, !Ref ControlSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  KmsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: NoInternet
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.kms'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ControlSubnetA, !Ref ControlSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  SsmEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: NoInternet
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ssm'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ControlSubnetA, !Ref ControlSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  Ec2messagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: NoInternet
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ec2messages'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ControlSubnetA, !Ref ControlSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+  ControlSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Valkyrie control plane tasks with no inbound access.
+      VpcId: !Ref Vpc
+      SecurityGroupEgress: !If
+        - NoInternet
+        - - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref VpcCidr}
+          - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationPrefixListId: !Ref StoragePrefixListId}
+          - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, CidrIp: !Ref VpcCidr}
+          - {IpProtocol: tcp, FromPort: 2049, ToPort: 2049, CidrIp: !Ref VpcCidr}
+          - {IpProtocol: tcp, FromPort: 7070, ToPort: 7070, CidrIp: !Ref VpcCidr}
+          - {IpProtocol: tcp, FromPort: !Ref GatewayPort, ToPort: !Ref GatewayPort, CidrIp: !Ref VpcCidr}
+        - - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+          - {IpProtocol: tcp, FromPort: 0, ToPort: 65535, CidrIp: !Ref VpcCidr}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:boundary, Value: control}
+Outputs:
+  ControlSecurityGroupId:
+    Value: !Ref ControlSecurityGroup
+  VpcId:
+    Value: !Ref Vpc
+  VpcCidr:
+    Value: !GetAtt Vpc.CidrBlock
+  ControlSubnetIds:
+    Value: !Join [',', [!Ref ControlSubnetA, !Ref ControlSubnetB]]
+  SandboxSubnetIds:
+    Value: !Join [',', [!Ref SandboxSubnetA, !Ref SandboxSubnetB]]
+  EndpointSecurityGroupId:
+    Value: !Ref EndpointSecurityGroup
+  ProxyAddresses:
+    Value: !Join
+      - ','
+      - - !Select [0, !Split ['/', !Select [5, !Cidr [!Select [1, !Cidr [!Ref VpcCidr, 16, 8]], 16, 1]]]]
+        - !Select [0, !Split ['/', !Select [5, !Cidr [!Select [2, !Cidr [!Ref VpcCidr, 16, 8]], 16, 1]]]]
+  ProxyCidrs:
+    Value: !Join
+      - ','
+      - - !Join ['', [!Select [0, !Split ['/', !Select [5, !Cidr [!Select [1, !Cidr [!Ref VpcCidr, 16, 8]], 16, 1]]]], '/32']]
+        - !Join ['', [!Select [0, !Split ['/', !Select [5, !Cidr [!Select [2, !Cidr [!Ref VpcCidr, 16, 8]], 16, 1]]]], '/32']]
+  GatewayAddresses:
+    Value: !Join
+      - ','
+      - - !Select [0, !Split ['/', !Select [6, !Cidr [!Select [1, !Cidr [!Ref VpcCidr, 16, 8]], 16, 1]]]]
+        - !Select [0, !Split ['/', !Select [6, !Cidr [!Select [2, !Cidr [!Ref VpcCidr, 16, 8]], 16, 1]]]]
+  GatewayCidrs:
+    Value: !Join
+      - ','
+      - - !Join ['', [!Select [0, !Split ['/', !Select [6, !Cidr [!Select [1, !Cidr [!Ref VpcCidr, 16, 8]], 16, 1]]]], '/32']]
+        - !Join ['', [!Select [0, !Split ['/', !Select [6, !Cidr [!Select [2, !Cidr [!Ref VpcCidr, 16, 8]], 16, 1]]]], '/32']]

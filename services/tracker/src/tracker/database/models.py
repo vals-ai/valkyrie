@@ -607,7 +607,7 @@ class RunProject(SQLModel, table=True):
 
     id: int | None = Field(default=None, sa_column=Column(Integer, Identity(), primary_key=True))
     benchmark_id: UUID = Field(foreign_key="benchmark.id", index=True)
-    project_id: UUID
+    project_id: UUID = Field(index=True)
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(ZoneInfo("UTC")),
         sa_column=Column(DateTime(timezone=True), nullable=False),

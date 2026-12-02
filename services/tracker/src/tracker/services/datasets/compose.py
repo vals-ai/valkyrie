@@ -37,7 +37,7 @@ SERVICE_ENV_FILE = "main-env.json"
 TASK_ENV_FILE = "task.env"
 DOCKERD_RUNNING = "pidof dockerd > /dev/null || pgrep -f '[d]ockerd-entrypoint' > /dev/null"
 DOCKERD_LOG = "/var/log/dockerd.log"
-START_DOCKERD = f"dockerd-entrypoint.sh dockerd > {DOCKERD_LOG} 2>&1 < /dev/null &"
+START_DOCKERD = f"dockerd-entrypoint.sh dockerd >> {DOCKERD_LOG} 2>&1 < /dev/null &"
 DOCKER_READY_ATTEMPTS = 30
 DOCKER_READY_INTERVAL_SEC = 1.0
 READY_TIMEOUT_SEC = 60.0
@@ -54,6 +54,12 @@ def _dotenv(env: Mapping[str, str]) -> str:
         return f'"{escaped}"'
 
     return "".join(f"{name}={quoted(value)}\n" for name, value in env.items())
+
+
+def _no_proxy(env: Mapping[str, str], hosts: list[str]) -> dict[str, str]:
+    given = [*env.get("NO_PROXY", "").split(","), *env.get("no_proxy", "").split(",")]
+    value = ",".join(dict.fromkeys(filter(None, [*given, *hosts])))
+    return {"NO_PROXY": value, "no_proxy": value}
 
 
 class ComposeRuntime(BaseModel):
@@ -136,17 +142,22 @@ def compose_source(task_id: str, config: TaskConfig) -> ComposeSource:
     return ComposeSource(outer=ImageSource(image=DIND_IMAGE), compose_command=shlex.join([*prefix, *command]))
 
 
-async def _run(sandbox: Sandbox, command: str, *, timeout: float) -> None:
+async def _run(sandbox: Sandbox, command: str, *, timeout: float) -> str:
     result = await sandbox.exec(command, timeout=timeout)
     if result.exit_code != 0:
         transient = any(marker in result.output.lower() for marker in TRANSIENT_MARKERS)
         raise ComposeRuntimeError(f"Command failed: {command}\n{result.output[-BUILD_LOG_CHARS:]}", transient=transient)
+    return result.output
 
 
 async def _wait_for_docker(sandbox: Sandbox) -> None:
+    restarted = False
     for attempt in range(DOCKER_READY_ATTEMPTS):
         if (await sandbox.exec("docker info", timeout=10)).exit_code == 0:
             return
+        if not restarted and (await sandbox.exec(DOCKERD_RUNNING, timeout=10)).exit_code != 0:
+            restarted = True
+            await _run(sandbox, START_DOCKERD, timeout=10)
         if attempt < DOCKER_READY_ATTEMPTS - 1:
             await asyncio.sleep(DOCKER_READY_INTERVAL_SEC)
     log = await sandbox.exec(f"tail -c {BUILD_LOG_CHARS} {DOCKERD_LOG}", timeout=10)
@@ -165,16 +176,19 @@ async def start_compose_runtime(
     await make_directories(outer, [COMPOSE_DIR, str(bundle_path), *log_dirs])
     await outer.exec(f"chmod 777 {' '.join(log_dirs)}")
     escaped = {name: value.replace("$", "$$") for name, value in env.items()}
-    overlays = {
-        **runtime.overlays,
-        SERVICE_ENV_FILE: json.dumps({"services": {MAIN_SERVICE: {"environment": escaped}}}),
-    }
-    for name, content in overlays.items():
+    for name, content in {**runtime.overlays, SERVICE_ENV_FILE: json.dumps({"services": {}})}.items():
         await outer.upload_file(f"{COMPOSE_DIR}/{name}", content.encode())
     await outer.upload_file(f"{COMPOSE_DIR}/{TASK_ENV_FILE}", _dotenv(env).encode())
     await upload_dir(outer, Path(runtime.environment_dir), ENVIRONMENT_DIR_REMOTE)
 
     compose = source.compose_command
+    listed = await _run(outer, f"{compose} config --services 2>/dev/null", timeout=READY_TIMEOUT_SEC)
+    names = list(dict.fromkeys([MAIN_SERVICE, *listed.split()]))
+    hosts = ["localhost", "127.0.0.1", "::1", *names]
+    environments = {name: _no_proxy({}, hosts) for name in names}
+    environments[MAIN_SERVICE] = escaped | _no_proxy(escaped, hosts)
+    services = {name: {"environment": environment} for name, environment in environments.items()}
+    await outer.upload_file(f"{COMPOSE_DIR}/{SERVICE_ENV_FILE}", json.dumps({"services": services}).encode())
     await _run(outer, f"{compose} build", timeout=round(runtime.build_timeout_sec))
     await _run(outer, f"{compose} up --detach --wait", timeout=round(runtime.build_timeout_sec))
     await _run(outer, f"{compose} exec -T {MAIN_SERVICE} true", timeout=READY_TIMEOUT_SEC)

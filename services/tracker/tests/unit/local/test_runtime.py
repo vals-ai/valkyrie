@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 from contextlib import nullcontext
 from pathlib import Path
@@ -7,14 +8,121 @@ from uuid import uuid4
 
 import pytest
 from sqlmodel import Session
+from valkyrie_sandboxes.ecs_nitro.config import EcsNitroProviderConfig
 
 from executor_protocol import source_executor_artifact_uri
 from tracker.database.models import ExecutorAdmission, ExecutorRelease
-from tracker.exceptions import SecretsError
+from tracker.exceptions import InvalidSandboxConfigurationError, SecretNotFoundError, SecretsError
 from tracker.runtime.secrets import resolve_secrets
 from tracker.local.resources import LocalResources
 from tracker.local.runtime import LocalRuntimeFactory
-from tracker.local.secrets import InMemorySecretStore
+from tracker.local.secrets import InMemorySecretStore, load_sandbox_provider_file
+
+
+@pytest.mark.description("A provider file without a valid type cannot supply a run default.")
+@pytest.mark.parametrize(
+    "content", ["not-json", "[]", "{}", '{"type": "unknown"}', '{"type": "ecs_nitro", "agent_token_key": "private"}']
+)
+def test_invalid_provider_file_default(tmp_path: Path, content: str) -> None:
+    source = tmp_path / "provider.json"
+    source.write_text(content)
+
+    with pytest.raises(InvalidSandboxConfigurationError) as error:
+        load_sandbox_provider_file(source)
+
+    assert "private" not in str(error.value)
+
+
+@pytest.mark.description("A provider JSON file preserves structured Nitro settings without exposing task secrets.")
+async def test_nitro_provider_file_preserves_structured_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "provider.json"
+    source.write_text(
+        json.dumps(
+            {
+                "region": "us-east-1",
+                "cluster": "sandbox",
+                "capacity_provider": "nitro",
+                "vpc_id": "vpc-test",
+                "subnet_ids": ["subnet-a", "subnet-b"],
+                "control_security_group_id": "sg-control",
+                "execution_role_arn": "arn:aws:iam::123456789012:role/execution",
+                "agent_image": "agent:test",
+                "agent_token_key": "a" * 32,
+                "egress_ceiling_cidrs": ["10.0.0.0/8"],
+                "task_family_prefix": "deployment-sandbox",
+                "resource_tags": {"valkyrie:deployment": "test"},
+            }
+        )
+    )
+    monkeypatch.setenv("SANDBOX_PROVIDER_FILE", str(source))
+    runtime = LocalRuntimeFactory.create_runtime(
+        LocalResources(data_root=tmp_path), uuid4(), sandbox_provider="ecs_nitro"
+    )
+
+    provider = await runtime.get_sandbox_provider_config()
+
+    assert isinstance(provider, EcsNitroProviderConfig)
+    assert provider.subnet_ids == ["subnet-a", "subnet-b"]
+    assert provider.egress_ceiling_cidrs == ["10.0.0.0/8"]
+    assert provider.task_family_prefix == "deployment-sandbox"
+    assert provider.resource_tags == {"valkyrie:deployment": "test"}
+    with pytest.raises(SecretNotFoundError):
+        await runtime.secrets.get("agent_token_key")
+    assert "sandbox_provider_file" not in runtime.resources.model_dump()
+
+
+@pytest.mark.description("Invalid provider files fail without including credential values in the error.")
+@pytest.mark.parametrize("content", ["not-json", "[]", "{}", '{"agent_token_key": "private"}'])
+async def test_invalid_provider_file(tmp_path: Path, content: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "provider.json"
+    source.write_text(content)
+    monkeypatch.setenv("SANDBOX_PROVIDER_FILE", str(source))
+    runtime = LocalRuntimeFactory.create_runtime(
+        LocalResources(data_root=tmp_path), uuid4(), sandbox_provider="ecs_nitro"
+    )
+
+    with pytest.raises(InvalidSandboxConfigurationError) as error:
+        await runtime.get_sandbox_provider_config()
+
+    assert "private" not in str(error.value)
+
+
+@pytest.mark.description("A JSON file supports other providers while an unset file preserves dotenv loading.")
+@pytest.mark.parametrize("json_file", [True, False])
+async def test_provider_file_and_legacy_dotenv(
+    tmp_path: Path, json_file: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "provider"
+    source.write_text(
+        json.dumps({"MODAL_TOKEN_ID": "id", "MODAL_TOKEN_SECRET": "secret"})
+        if json_file
+        else "MODAL_TOKEN_ID=id\nMODAL_TOKEN_SECRET=secret\n"
+    )
+    if json_file:
+        monkeypatch.setenv("SANDBOX_PROVIDER_FILE", str(source))
+    else:
+        monkeypatch.delenv("SANDBOX_PROVIDER_FILE", raising=False)
+    resources = LocalResources(data_root=tmp_path, secrets_file=None if json_file else source)
+    runtime = LocalRuntimeFactory.create_runtime(resources, uuid4(), sandbox_provider="modal")
+
+    provider = await runtime.get_sandbox_provider_config()
+
+    assert provider.type == "modal"
+    assert provider.model_dump()["MODAL_TOKEN_ID"] == "id"
+
+
+@pytest.mark.description("A provider file must use an absolute path and must exist.")
+@pytest.mark.parametrize("relative", [False, True])
+async def test_invalid_provider_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: bool) -> None:
+    monkeypatch.setenv("SANDBOX_PROVIDER_FILE", "provider.json" if relative else str(tmp_path / "missing.json"))
+    runtime = LocalRuntimeFactory.create_runtime(
+        LocalResources(data_root=tmp_path), uuid4(), sandbox_provider="ecs_nitro"
+    )
+
+    with pytest.raises(InvalidSandboxConfigurationError, match="absolute path" if relative else "as JSON"):
+        await runtime.get_sandbox_provider_config()
 
 
 @pytest.mark.description(

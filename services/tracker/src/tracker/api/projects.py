@@ -345,25 +345,28 @@ def set_project_limit(
     org = organizations.get(org_id)
     if org is None:
         raise HTTPException(status_code=404, detail="Not found")
-    if not _may_set_limit(login, org):
-        raise HTTPException(
-            status_code=403, detail=f"Only {DESCOPE_ORG_ADMIN_ROLE}s of {org.name} or platform admins can set a limit"
-        )
+    _require_limit_admin(login, org, "set a limit")
     project = _project_or_404(repository.get_by_id(org.id, project_id), project_id)
     repository.set_limit(project, request)
     return request
 
 
-def _may_set_limit(login: LoginIdentity, org: Org) -> bool:
-    is_org_admin = DESCOPE_ORG_ADMIN_ROLE in login.organizations.get(org.name, ())
-    return is_org_admin or PLATFORM_ADMIN_PERMISSION in login.permissions
+def _require_limit_admin(login: LoginIdentity, org: Org, action: str) -> None:
+    if (
+        DESCOPE_ORG_ADMIN_ROLE not in login.organizations.get(org.name, ())
+        and PLATFORM_ADMIN_PERMISSION not in login.permissions
+    ):
+        raise HTTPException(
+            status_code=403, detail=f"Only {DESCOPE_ORG_ADMIN_ROLE}s of {org.name} or platform admins can {action}"
+        )
 
 
-def platform_admin_org(
+def limit_admin_org(
     request: Request, organizations: OrganizationRepositoryDependency, login: LoginIdentity = Depends(get_current_login)
 ) -> Org:
-    _require_platform_admin(login)
-    return _requested_org(request, organizations, login)
+    org = _requested_org(request, organizations, login)
+    _require_limit_admin(login, org, "decide a limit request")
+    return org
 
 
 def member_or_platform_admin_org(
@@ -409,7 +412,8 @@ def _org_by_id(organizations: OrganizationRepository, value: str) -> Org | None:
     status_code=201,
     response_model=LimitRequest,
     responses={400: {"model": ErrorMessage, "description": "The login has no selected organization."}},
-    description="File a request to raise a project's limit in the project service, pending a platform admin's decision.",
+    description="File a request to raise a project's limit in the project service, pending a decision by an org admin "
+    "or a platform admin.",
 )
 def file_limit_request(
     project_id: UUID,
@@ -456,11 +460,11 @@ def list_limit_requests(
     response_model=LimitRequest,
     responses={
         400: {"model": ErrorMessage, "description": "The login has no selected organization."},
-        403: {"model": ErrorMessage, "description": "The caller is not a platform administrator."},
+        403: {"model": ErrorMessage, "description": "The caller is not an admin of the org or a platform admin."},
         409: {"model": ErrorMessage, "description": "The limit request is already decided."},
     },
-    description="Approve or deny a pending limit request as a platform admin, in any org named by the tenant header. "
-    "An approval sets the project's limit.",
+    description="Approve or deny a pending limit request as an admin of its org, or as a platform admin in any org named "
+    "by the tenant header. An approval sets the project's limit.",
 )
 def decide_limit_request(
     project_id: UUID,
@@ -468,7 +472,7 @@ def decide_limit_request(
     decision: LimitDecision,
     repository: ProjectRepositoryDependency,
     login: LoginIdentity = Depends(get_current_login),
-    org: Org = Depends(platform_admin_org),
+    org: Org = Depends(limit_admin_org),
 ) -> LimitRequest:
     project = _project_or_404(repository.get_by_id(org.id, project_id), project_id)
     body = {"decided_by_email": login.email}

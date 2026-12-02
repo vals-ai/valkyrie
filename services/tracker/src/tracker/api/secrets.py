@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from typing import Annotated
@@ -37,7 +38,7 @@ async def secret_writer_login(
     org = Org(name=credentials.tenant_name if credentials is not None else DEFAULT_ORG_NAME)
     name = str(request.path_params.get("name", ""))
     if (VALKYRIE_STAGE, org.name) == ("bench", "vals.ai") or (
-        automatic_project_gateway(org) and is_generated_project_gateway_secret_name(name)
+        is_generated_project_gateway_secret_name(name) and await asyncio.to_thread(automatic_project_gateway, org)
     ):
         return await get_current_login(request)
     return None
@@ -64,7 +65,7 @@ def require_named_secret_writer(
     login: LoginIdentity | None = Depends(secret_writer_login),
     org: Org = Depends(require_secret_writer),
 ) -> Org:
-    if automatic_project_gateway(org) and is_generated_project_gateway_secret_name(name):
+    if is_generated_project_gateway_secret_name(name) and automatic_project_gateway(org):
         _require_org_secret_admin(login, org)
     return org
 

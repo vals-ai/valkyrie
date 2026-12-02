@@ -10,7 +10,7 @@ from sqlmodel import Session, select
 from tests.factories import make_benchmark
 from tracker.database.models import BenchmarkStatus, Org, RunCost
 from tracker.repositories.cost import CostRepository
-from tracker.search_cost import SearchCharge, search_cost_source_id
+from tracker.search_cost import SearchCharge, parse_search_costs, search_cost_source_id
 
 
 @pytest.mark.description(
@@ -73,3 +73,32 @@ def test_overlapping_reports_of_one_step_save_one_search_row(
         rows = check.exec(select(RunCost.source_id).where(RunCost.benchmark_id == run_id)).all()
     assert (first_saved, second_saved) == (1, 0)
     assert rows == ["task:attempt:one"]
+
+
+@pytest.mark.description(
+    "A run's credits lines are priced at the configured rate in its cost breakdown, beside an old amount_usd line."
+)
+def test_credit_lines_show_priced_in_the_run_cost_breakdown(postgres_session: Session) -> None:
+    org = Org(id=uuid4(), name="search-cost-credits")
+    postgres_session.add(org)
+    postgres_session.commit()
+    run = make_benchmark(status=BenchmarkStatus.FINISHED, org_id=org.id, session=postgres_session)
+    report = "\n".join(
+        [
+            '{"provider": "tavily", "credits": 1, "source_id": "c60ef190-5a03-4962-9cf2-3d1d3ae6841d"}',
+            '{"provider": "tavily", "credits": 2, "source_id": "4ffd30f0-24ac-4150-95a7-d23bb066a11c"}',
+            '{"provider": "exa", "amount_usd": "0.007"}',
+        ]
+    )
+    charges, invalid = parse_search_costs(report)
+    repository = CostRepository(postgres_session)
+
+    repository.add_search_costs(benchmark_id=run.id, attempt_id="task:attempt", charges=charges)
+    postgres_session.commit()
+
+    rows = [tuple(row) for row in repository.run_resource_costs(run.id)]
+    assert invalid == 0
+    assert rows == [
+        ("search", "exa", None, None, None, pytest.approx(0.007)),
+        ("search", "tavily", None, "credit", 3.0, pytest.approx(0.0129)),
+    ]

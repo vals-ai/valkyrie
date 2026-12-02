@@ -6,6 +6,8 @@ from fastapi import HTTPException
 from sqlalchemy.engine import Connection, Engine
 from sqlmodel import Session
 
+from tracker import config
+from tracker.auth import valsmith_tenant
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
 from tracker.clients.model_gateway.machine import (
@@ -15,7 +17,6 @@ from tracker.clients.model_gateway.machine import (
     wait_for_gateway_to_accept,
 )
 from tracker.clients.projects import GatewayKeyConflictError, ProjectServiceUnavailableError, project_service
-from tracker.config import GATEWAY_KEY_ORGS
 from tracker.database.models import Org, Project
 from tracker.types import GatewayKeyHandOverResponse
 from tracker.exceptions import SecretAccessDeniedError, SecretNotFoundError
@@ -29,19 +30,23 @@ from tracker.secret_access import (
 )
 
 
+def gateway_key_org(org: Org) -> bool:
+    return org.name in config.GATEWAY_KEY_ORGS or valsmith_tenant(org.name)
+
+
 def automatic_project_gateway(org: Org) -> bool:
-    return org.name in GATEWAY_KEY_ORGS and not reads_secrets_file(local_config.resources)
+    return not reads_secrets_file(local_config.resources) and gateway_key_org(org)
 
 
 def requests_project_gateway_key(org: Org) -> bool:
-    return automatic_project_gateway(org) and project_gateway_keys_mode() in {
+    return project_gateway_keys_mode() in {
         ProjectGatewayKeysMode.PROVISION,
         ProjectGatewayKeysMode.AUTOMATIC,
-    }
+    } and automatic_project_gateway(org)
 
 
 def selects_project_gateway_key(org: Org) -> bool:
-    return automatic_project_gateway(org) and project_gateway_keys_mode() is ProjectGatewayKeysMode.AUTOMATIC
+    return project_gateway_keys_mode() is ProjectGatewayKeysMode.AUTOMATIC and automatic_project_gateway(org)
 
 
 def _gateway_secret_reference(org: Org, key_id: UUID) -> str:

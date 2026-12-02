@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from sqlalchemy import case, func, or_
+from sqlalchemy import and_, case, func, or_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, col, select
@@ -20,18 +20,19 @@ def active_runs(engine: Engine, statuses: Sequence[BenchmarkStatus]) -> list[tup
 
 
 def recent_tasks(
-    engine: Engine, statuses: Sequence[TaskStatus], since: datetime
+    engine: Engine, statuses: Sequence[TaskStatus], run_statuses: Sequence[BenchmarkStatus], since: datetime
 ) -> list[tuple[str, str | None, int, datetime | None]]:
+    active = and_(col(Task.status).in_(statuses), col(Benchmark.status).in_(run_statuses))
     with Session(engine) as session:
         rows = session.exec(
             select(
                 Benchmark.name,
                 Benchmark.custom_benchmark_service,
-                func.sum(case((col(Task.status).in_(statuses), 1), else_=0)),
+                func.sum(case((active, 1), else_=0)),
                 func.max(Task.finished_at),
             )
             .join(Task, col(Task.benchmark) == col(Benchmark.id))
-            .where(or_(col(Task.status).in_(statuses), col(Task.finished_at) >= since))
+            .where(or_(active, col(Task.finished_at) >= since))
             .group_by(col(Benchmark.name), col(Benchmark.custom_benchmark_service))
         ).all()
     return [(name, custom, int(count or 0), finished_at) for name, custom, count, finished_at in rows]

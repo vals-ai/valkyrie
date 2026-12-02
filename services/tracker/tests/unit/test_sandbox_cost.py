@@ -406,6 +406,19 @@ class TestAddSandboxHourCost:
             ("search", "tavily", "req-1", 0.016),
         ]
 
+    @pytest.mark.description("A credits charge saves its credit count and unit next to the priced amount.")
+    def test_search_credits_are_saved_with_quantity(self, database_session: Session) -> None:
+        benchmark, _ = _run(database_session, status=BenchmarkStatus.FINISHED)
+        charges = [SearchCharge("tavily", Decimal("0.0086"), "req-1", Decimal(2))]
+
+        CostRepository(database_session).add_search_costs(
+            benchmark_id=benchmark.id, attempt_id="task-1:attempt-1", charges=charges
+        )
+        database_session.commit()
+
+        rows = database_session.exec(select(RunCost.amount_usd, RunCost.quantity, RunCost.unit)).all()
+        assert rows == [(0.0086, 2.0, "credit")]
+
 
 def _hour_rows(session: Session) -> dict[str, float]:
     return dict(session.exec(select(RunCost.source_id, RunCost.amount_usd)).all())

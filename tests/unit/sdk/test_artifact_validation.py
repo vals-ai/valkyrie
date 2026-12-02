@@ -89,14 +89,14 @@ def test_sdk_package_configuration_matches_release_boundaries() -> None:
     assert (PACKAGE_ROOT / ".gitignore").read_text(encoding="utf-8") == ".ruff_cache/\n__pycache__/\ndist/\n"
 
 
-@pytest.mark.description("The CLI requires an SDK version that supports sorting tasks by their last log time.")
+@pytest.mark.description("The CLI requires an SDK version that can run a dataset's metric in `dataset check`.")
 def test_cli_requires_sdk_benchmark_and_dataset_methods() -> None:
     with (ROOT / "pyproject.toml").open("rb") as root_file:
         dependencies = tomllib.load(root_file)["project"]["dependencies"]
     requirement = next(Requirement(value) for value in dependencies if value.startswith("valkyrie-sdk"))
     assert not requirement.specifier.contains("0.43.0")
-    assert not requirement.specifier.contains("0.45.0")
-    assert requirement.specifier.contains("0.45.1")
+    assert not requirement.specifier.contains("0.45.2")
+    assert requirement.specifier.contains("0.46.0")
 
 
 @pytest.mark.description("A correctly built wheel and sdist pass validation.")

@@ -273,10 +273,10 @@ class TestSandboxProviderIntegration:
         release = asyncio.Event()
         sandboxes: list[ModalSdkSandbox] = []
 
-        async def delayed_create(**kwargs: Any) -> ModalSdkSandbox:
+        async def delayed_create(*args: str, **kwargs: Any) -> ModalSdkSandbox:
             first = not started.is_set()
             started.set()
-            sandbox = await native_create(**kwargs)
+            sandbox = await native_create(*args, **kwargs)
             if first:
                 sandboxes.append(sandbox)
                 allocated.set()
@@ -387,7 +387,7 @@ class TestSandboxProviderIntegration:
             await native_close()
             closed.set()
 
-        async def late_create(**_kwargs: Any) -> ModalSdkSandbox:
+        async def late_create(*_args: str, **_kwargs: Any) -> ModalSdkSandbox:
             await release.wait()
             return inner
 
@@ -749,6 +749,32 @@ class TestSandboxProviderIntegration:
         finally:
             await sandbox_provider.delete_sandbox(sandbox.id)
 
+    @pytest.mark.parametrize("provider_type", ["modal", "daytona_v2"], indirect=True)
+    async def test_a_sandbox_sees_the_requested_vcpu_count(self, sandbox_provider: SandboxProvider) -> None:
+        """A sandbox asked for 2 vCPUs reports 2 CPUs to `nproc`, `os.cpu_count()` and its CPU affinity.
+
+        Daytona v1 limits CPU time with a cgroup quota and shows every host CPU, so this test does not cover it.
+        """
+        name = f"cbs-cpu-count-test-{uuid4().hex[:10]}"
+        sandbox = await sandbox_provider.create_sandbox(
+            SandboxCreateRequest(
+                source=ImageSource(image=_TEST_IMAGE),
+                resources=Resources(vcpu=2, memory=2, disk=5),
+                name=name,
+                labels={"ProviderIntegrationTest": name},
+                env_vars={},
+                auto_stop_interval=10,
+                create_timeout=360,
+            )
+        )
+        try:
+            result = await sandbox.exec(
+                "nproc && " + _python_command("import os; print(os.cpu_count(), len(os.sched_getaffinity(0)))")
+            )
+            assert (result.exit_code, result.stdout.split()) == (0, ["2", "2", "2"]), result.output
+        finally:
+            await sandbox_provider.delete_sandbox(sandbox.id)
+
     @pytest.mark.parametrize("provider_type", ["daytona_v2"], indirect=True)
     async def test_a_sandbox_outlives_the_platform_default_timeout(self, sandbox_provider: SandboxProvider) -> None:
         """A sandbox running one long command is still there after seven minutes."""
@@ -775,6 +801,7 @@ class TestSandboxProviderIntegration:
 
         Test cases:
         - Create-time and command-time environment variables reach sandbox commands.
+        - Commands see the image's own `PATH` and do not source shell profiles.
         - Memory, storage, timeout, and OS-kill faults preserve their command exit codes.
         - Egress rules allow the configured host, block an off-list host, and restore unrestricted access.
         - A host on the same CDN as an allowed one stays blocked, and a `*.` wildcard allows its subdomains.
@@ -808,6 +835,10 @@ class TestSandboxProviderIntegration:
             exec_result = await sandbox.exec('printf "$PROVIDER_CREATE_VALUE"', cwd="/tmp")
             assert exec_result.exit_code == 0
             assert exec_result.stdout == "create-ready"
+
+            await sandbox.exec("echo 'export PROVIDER_PROFILE=sourced' | tee -a /etc/profile ~/.profile ~/.bashrc")
+            exec_env = await sandbox.exec('echo "${PROVIDER_PROFILE:-unset} $(command -v python)"')
+            assert exec_env.stdout.strip() == "unset /usr/local/bin/python", exec_env.output
 
             command_output = "".join(
                 [

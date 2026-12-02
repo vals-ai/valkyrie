@@ -145,7 +145,12 @@ async def upload_artifacts(
 
 @asynccontextmanager
 async def collect_verifier_output(
-    task_id: str, sandbox: Sandbox, sink: ArtifactSink | None, folder: str = "artifacts"
+    task_id: str,
+    sandbox: Sandbox,
+    sink: ArtifactSink | None,
+    folder: str = "artifacts",
+    *,
+    result_file: str | None = None,
 ) -> AsyncIterator[None]:
     grading_failed = False
     cancelled = False
@@ -161,8 +166,11 @@ async def collect_verifier_output(
         try:
             if sink is not None and not cancelled:
                 services = {MAIN_SERVICE: sandbox}
+                exclude = [] if result_file is None else [posixpath.join(posixpath.basename(VERIFIER_DIR), result_file)]
                 staged, skipped = await stage_artifacts(
-                    services, [ArtifactConfig(source=VERIFIER_DIR, destination="verifier_output")], "/"
+                    services,
+                    [ArtifactConfig(source=VERIFIER_DIR, destination="verifier_output", exclude=exclude)],
+                    "/",
                 )
                 try:
                     if skipped:

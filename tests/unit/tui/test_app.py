@@ -262,7 +262,7 @@ class TestRunsScreen:
             assert pilot.app.screen.query_one(DataTable).row_count > 0
 
             await pilot.press("y")
-            assert app.clipboard.startswith("VALKYRIE_URL=http://localhost:8000 valk run ")
+            assert app.clipboard.startswith("VALKYRIE_PROFILE=http://localhost:8000 valk run ")
 
     @pytest.mark.description(
         "`s` opens a menu of how many days back the run list goes, and runs still going show whatever the window."

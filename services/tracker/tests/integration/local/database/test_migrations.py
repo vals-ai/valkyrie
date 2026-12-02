@@ -1557,6 +1557,48 @@ def test_dropping_aws_managed_downgrades_with_every_aws_run_marked_managed(migra
     engine.dispose()
 
 
+@pytest.mark.description("The project index migration leaves a valid index after retrying with a leftover index.")
+@pytest.mark.parametrize("valid", [pytest.param(False, id="invalid"), pytest.param(True, id="valid")])
+def test_project_index_migration_rebuilds_leftover_index(migration_database_url: str, valid: bool) -> None:
+    upgrade = _run_alembic(migration_database_url, "upgrade", "8158c0d1e46f")
+    assert upgrade.returncode == 0, upgrade.stderr
+    engine = create_engine(migration_database_url)
+    validity = text("SELECT indisvalid FROM pg_index WHERE indexrelid = 'ix_run_project_project_id'::regclass")
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("CREATE INDEX ix_run_project_project_id ON run_project (project_id)"))
+            if not valid:
+                connection.execute(
+                    text(
+                        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'ix_run_project_project_id'::regclass"
+                    )
+                )
+            assert connection.execute(validity).scalar_one() is valid
+
+        upgrade = _run_alembic(migration_database_url, "upgrade", "624a6f0d9e3b")
+        assert upgrade.returncode == 0, upgrade.stderr
+        with engine.connect() as connection:
+            assert connection.execute(validity).scalar_one() is True
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.description("Downgrading the project index migration drops the index and preserves the link table.")
+def test_project_index_migration_downgrade_removes_index(migration_database_url: str) -> None:
+    upgrade = _run_alembic(migration_database_url, "upgrade", "624a6f0d9e3b")
+    assert upgrade.returncode == 0, upgrade.stderr
+    engine = create_engine(migration_database_url)
+    try:
+        assert inspect(engine).has_index("run_project", "ix_run_project_project_id")
+
+        downgrade = _run_alembic(migration_database_url, "downgrade", "8158c0d1e46f")
+        assert downgrade.returncode == 0, downgrade.stderr
+        assert inspect(engine).has_table("run_project")
+        assert not inspect(engine).has_index("run_project", "ix_run_project_project_id")
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.description(
     "A run's last-appended link is its project even when link timestamps tie, and downgrade removes `run_project`."
 )
@@ -1570,9 +1612,10 @@ def test_project_migration_matches_the_models_and_downgrades(
     assert {column["name"]: column["nullable"] for column in inspector.get_columns("run_project")} == {
         column.name: column.nullable for column in SQLModel.metadata.tables["run_project"].columns
     }
-    assert [(index["name"], index["column_names"]) for index in inspector.get_indexes("run_project")] == [
-        ("ix_run_project_benchmark_id", ["benchmark_id"])
-    ]
+    assert {index["name"]: index["column_names"] for index in inspector.get_indexes("run_project")} == {
+        index.name: [column.name for column in index.columns]
+        for index in SQLModel.metadata.tables["run_project"].indexes
+    }
     assert sorted(
         (foreign_key["constrained_columns"], foreign_key["referred_table"], foreign_key["referred_columns"])
         for foreign_key in inspector.get_foreign_keys("run_project")

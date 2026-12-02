@@ -1,0 +1,18 @@
+[project]
+name = "responses-gateway"
+version = "0.1.0"
+description = "Python dependencies of the Responses API gateway adapter image"
+requires-python = "==3.12.*"
+dependencies = [
+  "fastapi==0.136.0",
+  "cryptography==50.0.2",
+  "httpx==0.28.1",
+  "pydantic==2.13.4",
+  "pyjwt==2.15.1",
+  "uvicorn==0.44.0",
+]
+
+[tool.uv]
+required-version = ">=0.13.5"
+package = false
+exclude-newer = "7 days"

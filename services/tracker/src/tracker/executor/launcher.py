@@ -86,7 +86,7 @@ def _run_task_params(dispatch: ExecutorDispatch, client_token: str) -> dict[str,
             "awsvpcConfiguration": {
                 "subnets": os.environ["EXECUTOR_RUNNER_SUBNETS"].split(","),
                 "securityGroups": [os.environ["EXECUTOR_RUNNER_SECURITY_GROUP"]],
-                "assignPublicIp": "ENABLED",
+                "assignPublicIp": "DISABLED",
             }
         },
         "overrides": {

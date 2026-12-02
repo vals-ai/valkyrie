@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
@@ -16,6 +17,7 @@ from tracker.exceptions import (
     SecretsError,
 )
 from tracker.runtime.secrets import SecretValue, secret_display_name
+from tracker.local.resources import LocalResources
 
 
 def reader_of(values: dict[str, str]) -> SecretReader:
@@ -299,3 +301,20 @@ async def test_missing_json_field_reports_fix_and_honors_default() -> None:
     assert "`valkyrie secret set Config`" in str(captured.value)
     assert "private-value" not in str(captured.value)
     assert await resolve_env({"KEY": "${Config#API_KEY:-fallback}"}, read, "env") == ({"KEY": "fallback"}, [])
+
+
+@pytest.mark.description("A local Docker task resolves its region from its secrets file.")
+async def test_local_docker_task_resolves_region(tmp_path: Path) -> None:
+    source = tmp_path / "run.env"
+    source.write_text("REGION=us-east-1\nagent_token_key=private\n")
+    request = cast(
+        Any,
+        SimpleNamespace(properties=LocalResources(data_root=tmp_path, secrets_file=source), sandbox_provider="docker"),
+    )
+    org = OrgContext(id=UUID(int=1), name="customer.test", storage_key=None)
+    read = start.task_secret_reader(request, cast(Any, None), org)
+
+    assert await resolve_env({"REGION": "${REGION}"}, read, "[environment].env") == (
+        {"REGION": "us-east-1"},
+        ["REGION"],
+    )

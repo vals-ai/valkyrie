@@ -1,0 +1,215 @@
+# /// script
+# requires-python = ">=3.9"
+# dependencies = []
+# [tool.valkyrie]
+# metric-input = "task-results-v1"
+# metric-output = "final-score-v1"
+# ///
+"""A dataset metric that scores Valkyrie task results and plain Harbor reward maps."""
+
+import argparse
+import json
+import math
+import re
+from collections import defaultdict
+
+SCORE_TYPES = {
+    "score": {"unit": "percent", "description": "Partial credit, macro-averaged by category."},
+    "balanced_accuracy": {
+        "unit": "percent",
+        "description": "All-pass rate, macro-averaged by category.",
+    },
+}
+CATEGORIES = {
+    "task-1": "cat-a",
+    "task-2": "cat-b",
+    "task-3": "cat-c",
+}
+SCORES = (("score", "reward"), ("balanced_accuracy", "all_pass"))
+PRIMARY_POPULATION = "full"
+CATEGORY_KEY = re.compile(r"^category/(.+)/(reward|all_pass)$")
+
+
+def number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def macro_mean(by_category):
+    return sum(sum(v) / len(v) for v in by_category.values()) / len(by_category) * 100
+
+
+def macro_stderr(by_category, ddof):
+    """Category-balanced standard error. Singleton categories add no variance."""
+    total = 0.0
+    for values in by_category.values():
+        n = len(values)
+        if n - ddof <= 0:
+            continue
+        mean = sum(values) / n
+        total += sum((v - mean) ** 2 for v in values) / (n - ddof) / n
+    return math.sqrt(total) / len(by_category) * 100
+
+
+def task_row(task_id, result):
+    """The task's status, its two values (0 to 1), and its Vals format row."""
+    verifier = (result or {}).get("verifier_result") or {}
+    details = verifier.get("details") if isinstance(verifier.get("details"), dict) else {}
+    rewards = verifier.get("rewards") or (result or {}).get("rewards") or {}
+    graded = result is not None and details.get("status", "success") == "success"
+    values = {}
+    for score_key, reward_key in SCORES:
+        value = number(rewards.get(reward_key)) if graded else None
+        values[score_key] = 0.0 if value is None else value
+    status = "success" if graded else "error"
+    scores = {}
+    for score_key, _ in SCORES:
+        stored = (details.get("scores") or {}).get(score_key) if graded else None
+        value = number((stored or {}).get("value"))
+        scores[score_key] = {"value": values[score_key] * 100 if value is None else value, "stderr": None}
+    row = {
+        "task_id": task_id,
+        "category": CATEGORIES.get(task_id),
+        "status": status,
+        "scores": scores,
+        "extra": {} if graded else {"missing_verdict": True},
+    }
+    return values, row
+
+
+def compute(lines):
+    by_category = {score_key: defaultdict(list) for score_key, _ in SCORES}
+    rows = []
+    for line in lines:
+        values, row = task_row(line["task_id"], line["result"])
+        rows.append(row)
+        if row["category"] is None:
+            continue
+        for score_key, _ in SCORES:
+            by_category[score_key][row["category"]].append(values[score_key])
+    statuses = defaultdict(int)
+    for row in rows:
+        statuses[row["status"]] += 1
+    unattributed = sum(row["category"] is None for row in rows)
+    attributed = bool(by_category["score"])
+    scores = {
+        "score": {
+            "value": macro_mean(by_category["score"]) if attributed else None,
+            "stderr": macro_stderr(by_category["score"], ddof=1) if attributed else None,
+        },
+        "balanced_accuracy": {
+            "value": macro_mean(by_category["balanced_accuracy"]) if attributed else None,
+            "stderr": macro_stderr(by_category["balanced_accuracy"], ddof=0) if attributed else None,
+        },
+    }
+    categories = {
+        category: {
+            "n": len(values),
+            "score": sum(values) / len(values) * 100,
+            "balanced_accuracy": sum(by_category["balanced_accuracy"][category])
+            / len(by_category["balanced_accuracy"][category])
+            * 100,
+        }
+        for category, values in sorted(by_category["score"].items())
+    }
+    metadata = {
+        "score_types": SCORE_TYPES,
+        "primary_population": PRIMARY_POPULATION,
+        "results": {
+            PRIMARY_POPULATION: {
+                "scores": scores,
+                "counts": {"total": len(rows), "by_status": dict(sorted(statuses.items())), "extra": {}},
+                "aggregated_metrics": {"total": {}, "average_per_task": {}},
+                "extra": {"categories": categories, "n_unattributed": unattributed},
+            }
+        },
+        "tasks": rows,
+    }
+    return {"score": scores["score"]["value"], "metadata": metadata}
+
+
+def harbor_task(rewards):
+    """The task's category and its two values (0 to 1), from one Harbor reward map or null."""
+    if rewards is None:
+        return None, None
+    found = defaultdict(dict)
+    for key, value in rewards.items():
+        match = CATEGORY_KEY.match(key)
+        if match:
+            found[match.group(1)][match.group(2)] = value
+    if not found:
+        return None, None
+    if len(found) > 1:
+        raise SystemExit(f"a reward map names more than one category: {sorted(found)}")
+    ((category, values),) = found.items()
+    task_values = {}
+    for score_key, reward_key in SCORES:
+        value = number(values.get(reward_key))
+        task_values[score_key] = 0.0 if value is None else value
+    return category, task_values
+
+
+def compute_harbor(lines):
+    """Harbor's metric output: a flat JSON object of numbers, with the score first."""
+    by_category = {score_key: defaultdict(list) for score_key, _ in SCORES}
+    unattributed = 0
+    for rewards in lines:
+        category, values = harbor_task(rewards)
+        if category is None:
+            unattributed += 1
+            continue
+        for score_key, _ in SCORES:
+            by_category[score_key][category].append(values[score_key])
+    attributed = bool(by_category["score"])
+    output = {
+        "score": macro_mean(by_category["score"]) if attributed else 0.0,
+        "score_stderr": macro_stderr(by_category["score"], ddof=1) if attributed else 0.0,
+        "balanced_accuracy": macro_mean(by_category["balanced_accuracy"]) if attributed else 0.0,
+        "balanced_accuracy_stderr": macro_stderr(by_category["balanced_accuracy"], ddof=0) if attributed else 0.0,
+    }
+    for category in sorted(by_category["score"]):
+        for score_key, _ in SCORES:
+            values = by_category[score_key][category]
+            output[f"category/{category}/{score_key}"] = sum(values) / len(values) * 100
+    output["n_tasks"] = len(lines)
+    output["n_attributed"] = len(lines) - unattributed
+    output["n_unattributed"] = unattributed
+    return output
+
+
+def read_input(path):
+    """The input lines and their mode: "task-results" (Valkyrie) or "harbor" (reward maps or null)."""
+    lines = []
+    with open(path) as stream:
+        for line in stream:
+            if line.strip():
+                lines.append(json.loads(line))
+    task_results = [isinstance(line, dict) and "task_id" in line for line in lines]
+    if all(task_results):
+        return "task-results", lines
+    if any(task_results):
+        raise SystemExit(
+            f"mixed input: {sum(task_results)} task result lines (with task_id) and "
+            f"{len(lines) - sum(task_results)} Harbor reward lines (without); expected one kind"
+        )
+    for line in lines:
+        if line is not None and not isinstance(line, dict):
+            raise SystemExit(f"each input line must be a task result object, a reward map or null, got {line!r}")
+    return "harbor", lines
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-i", "--input-path", required=True)
+    parser.add_argument("-o", "--output-path", required=True)
+    args = parser.parse_args()
+    mode, lines = read_input(args.input_path)
+    output = compute(lines) if mode == "task-results" else compute_harbor(lines)
+    with open(args.output_path, "w") as stream:
+        json.dump(output, stream)
+        stream.write("\n")
+
+
+if __name__ == "__main__":
+    main()

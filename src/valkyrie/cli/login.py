@@ -105,7 +105,7 @@ def whoami(output_format: str) -> None:
     if emit({**identity.model_dump(mode="json"), "tracker": tracker}, output_format):
         return
     where = f"{identity.organization} on {TrackerProfiles.load().describe(tracker)}"
-    credential = {"login": "a login", "access_key": "an access key"}.get(identity.credential)
+    credential = {"login": "a login", "access_key": "the access key in VALKYRIE_API_KEY"}.get(identity.credential)
     if credential is None:
         click.echo(f"{where} (no sign-in needed)")
         return

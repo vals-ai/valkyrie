@@ -22,6 +22,7 @@ from benchmark_service.client import (
 from benchmark_service.inflight import InflightMiddleware
 from benchmark_service.sandbox_recovery import SandboxProviders, run_with_sandbox_recovery
 from benchmark_service.sandbox import (
+    ProviderConfig,
     Checkpoint,
     CheckpointKind,
     ComposeSource,
@@ -82,6 +83,7 @@ from benchmark_service.task_folder import DEFAULT_TASK_DIR, TaskFolder, write_ta
 from benchmark_service.valkyrie_stage import Agents, Exhausted, SlotResult, StageReporter, valkyrie_stage_source
 
 __all__ = [
+    "ProviderConfig",
     "DEFAULT_TASK_DIR",
     "TaskFolder",
     "write_task_folder",

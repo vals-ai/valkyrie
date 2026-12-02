@@ -2,9 +2,9 @@ import asyncio
 import hmac
 import logging
 import os
-from collections.abc import AsyncGenerator
-from datetime import UTC, datetime
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from functools import cache
 from typing import Annotated
 from uuid import UUID, uuid4
@@ -20,7 +20,9 @@ from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import InstrumentedAttribute, Session
 
+from projects.budget_sweep import BudgetSweep
 from projects.cost import router as cost_router
+from projects.cost import run_budget_router
 from projects.database import database_reachable, engine
 from projects.gateway import (
     TIMEOUT_SECONDS,
@@ -28,16 +30,17 @@ from projects.gateway import (
     KeyRequestStatus,
     KeyStatus,
     SecretStore,
+    VerifierOutcome,
     gateway,
     new_secret,
     push_budgets,
     secret_name,
     set_project_archived,
     tracker_copy_name,
-    VerifierOutcome,
     verifier,
 )
 from projects.models import LIVE, LimitRequestStatus, Project, ProjectLimit, ProjectLimitRequest
+from projects.redshift_spend import SETTINGS as REDSHIFT_SETTINGS
 from projects.schemas import (
     Archive,
     GatewayKey,
@@ -55,9 +58,18 @@ from projects.schemas import (
     ProjectsResponse,
     QueuedLimitRequest,
 )
+from projects.tracker_cost import TRACKER_SETTINGS
 
 logger = logging.getLogger(__name__)
 PUSH_INTERVAL_SECONDS = 30
+BUDGET_SWEEP_INTERVAL_SECONDS = 300
+SWEEP_SETTINGS = (
+    *TRACKER_SETTINGS,
+    "MODEL_GATEWAY_URL",
+    "MODEL_GATEWAY_PROJECT_AUTH_KEY",
+    "VALKYRIE_STAGE",
+    *REDSHIFT_SETTINGS,
+)
 
 
 @cache
@@ -70,19 +82,39 @@ def project_service_token() -> str:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
+    sweep = BudgetSweep()
+    sweeper = None
+    missing = [name for name in SWEEP_SETTINGS if not os.environ.get(name)]
+    if missing:
+        logger.info("Limit exceeded sweep disabled: missing %s", ", ".join(missing))
     _ = project_service_token()
-    pusher = asyncio.create_task(push_forever())
-    yield
-    _ = pusher.cancel()
+    if not missing:
+        sweeper = asyncio.create_task(
+            run_periodic_job(sweep.sweep_limit_exceeded, "Limit exceeded sweep", BUDGET_SWEEP_INTERVAL_SECONDS)
+        )
+    pusher = asyncio.create_task(run_periodic_job(push_budgets, "Gateway budget outbox drain"))
+    try:
+        yield
+    finally:
+        _ = pusher.cancel()
+        if sweeper is not None:
+            _ = sweeper.cancel()
+            _ = await asyncio.gather(sweeper, return_exceptions=True)
+            await asyncio.to_thread(sweep.close)
 
 
-async def push_forever() -> None:
+async def run_periodic_job(job: Callable[[Engine], None], label: str, interval: int = PUSH_INTERVAL_SECONDS) -> None:
     while True:
         try:
-            await asyncio.to_thread(push_budgets, engine())
+            running = asyncio.create_task(asyncio.to_thread(job, engine()))
+            try:
+                await asyncio.shield(running)
+            except asyncio.CancelledError:
+                _ = await asyncio.gather(running, return_exceptions=True)
+                raise
         except Exception:
-            logger.exception("Gateway budget outbox drain failed")
-        await asyncio.sleep(PUSH_INTERVAL_SECONDS)
+            logger.exception("%s failed", label)
+        await asyncio.sleep(interval)
 
 
 app = FastAPI(title="Valkyrie project service", lifespan=lifespan)
@@ -487,6 +519,7 @@ def _decide(
 
 
 app.include_router(cost_router, dependencies=[Depends(machine_caller)])
+app.include_router(run_budget_router)
 
 
 @app.get(

@@ -229,12 +229,13 @@ def test_reconcile_reports_a_needed_service_that_stays_down(monkeypatch: pytest.
 
 
 @pytest.mark.description(
-    "Demand counts active hosted runs, unfinished tasks and wakes, and ignores finished runs and custom services."
+    "Demand counts active hosted runs, their unfinished tasks and wakes, and ignores ended runs, their stuck tasks, and custom services."
 )
 def test_demand_counts_hosted_runs_tasks_and_wakes(database_session: Session) -> None:
     engine = cast(Engine, database_session.get_bind())
     hosted = make_benchmark("a2j", session=database_session)
     finished = make_benchmark("a2j", status=BenchmarkStatus.FINISHED, session=database_session)
+    stopped = make_benchmark("a2j", status=BenchmarkStatus.STOPPED, session=database_session)
     custom = make_benchmark("a2j", session=database_session)
     custom.custom_benchmark_service = "https://custom.example"
     database_session.add(custom)
@@ -242,6 +243,7 @@ def test_demand_counts_hosted_runs_tasks_and_wakes(database_session: Session) ->
         (hosted, "t1", TaskStatus.PENDING),
         (hosted, "t2", TaskStatus.EVALUATING),
         (custom, "t3", TaskStatus.IN_PROGRESS),
+        (stopped, "t5", TaskStatus.IN_PROGRESS),
     ]:
         database_session.add(make_task(benchmark, task_id, status=status))
     done = make_task(finished, "t4", status=TaskStatus.FINISHED)

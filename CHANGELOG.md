@@ -1,5 +1,53 @@
 # Changelog
 
+## v2026.12.2
+
+### CLI
+
+- Preserve benchmark-owned metadata when reporting successful dataset rescores.
+- Rename `valk tracker list/add/use/remove` to `valk profile`. The old names still work.
+- Rename `--tracker` to `-p`/`--profile`, and accept it before or after the command.
+- Add `VALKYRIE_PROFILE` to pick a saved profile by name for one shell.
+- Add `--use` to `profile add` to save and select a profile in one step.
+- Warn when an environment variable overrides the profile or login chosen with `profile use`.
+- Report `[verifier] result_file` in `valkyrie dataset check`, since Harbor rejects it.
+- Run `metric.py` on synthetic and `--rewards` Harbor rewards in `valkyrie dataset check`.
+- Check `samples/details.json` in `valkyrie dataset check`, and warn when no sample is given.
+
+### SDK 0.46.0
+
+- Allow filelock 4.x.
+- Add `check_harbor_dataset` and `run_metric` to run `metric.py` on sample Harbor rewards.
+- Add `write_grader_output` to write a grader's `details.json` and `reward.json`.
+- Add an optional `metric_context` object to `TaskEvaluation`.
+
+### Tracker
+
+- Support task results and structured scores in native dataset metrics.
+- Retain declared verifier records for native dataset tasks.
+- Apply up to one hour of confirmed overhead credit to eligible new DEV and BENCH tasks.
+- Block clients that send more than 20,000 requests in 5 minutes from one IP address.
+- Limit each API key or access token to 2,000 requests a minute.
+- Fix Daytona v2 commands failing when the connection drops while the command starts.
+- Price Tavily search credits that agents report, so agents no longer hardcode the rate.
+- Fix Modal tasks failing at start when the task image sets no command.
+- Add a `vals_sandbox` provider that sends sandbox calls to a Vals Sandbox server.
+- Daytona v2 runs above about 128 concurrent sandboxes no longer fail tasks on refused requests.
+- Fix Modal sandboxes reserving twice the requested vCPUs.
+- Fix compose tasks on vals_sandbox that fail to install packages or reach sidecars.
+- Give project Gateway keys to organizations whose Descope tenant has `valsmith: true`.
+- Support access keys managed within a self-hosted deployment.
+- Add OIDC bearer-token sign-in for self-hosted deployments.
+- Reject self-hosted access keys shorter than 32 characters.
+- Load sandbox providers from installed packages.
+- Preserve caller environment values in benchmark-service setup commands.
+- Add `[egress] run_through_proxy` and `run_inspect` settings to `task.toml`.
+- Fix dataset task setup failing when the run passes setup environment variables.
+- Keep artifact collection working after an agent deletes its working directory.
+- Let org admins approve or deny their own org's project limit requests.
+- Start dockerd once more in a compose task when it exits before it is ready.
+- Fix Modal sandboxes getting half the CPUs that a task requests.
+
 ## v2026.11.27
 
 ### SDK 0.45.3

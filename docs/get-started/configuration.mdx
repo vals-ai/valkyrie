@@ -123,31 +123,30 @@ CI runs use your
 [saved benchmark services](/benchmarks/custom-services). To keep CI runs independent of
 those settings, pass `--provider` and `--ignore-custom-services` when starting a run.
 
-## Choose a Tracker
+## Use profiles
 
-Valkyrie connects to Vals AI's hosted service, saved as `vals`, by default. To use
-[your own Tracker](/self-hosting/local-tracker) or another server, save it by name and make
+Valkyrie connects to Vals AI's hosted service, saved as the `vals` profile, by default. To use
+[your own Tracker](/self-hosting/local-tracker) or another server, save it as a profile and make
 it the default:
 
 ```bash
-valkyrie tracker add team https://tracker.example.com
+valk profile add team https://tracker.example.com --use
 
-valkyrie tracker use team
-
-valkyrie login
+valk login
 ```
 
 - `local` is built in as `http://127.0.0.1:8000`.
-- Saved Trackers live in `~/.config/valkyrie/trackers.json` and logins in `~/.config/valkyrie/sessions`. Both move under `XDG_CONFIG_HOME` when it is set.
+- Profiles live in `~/.config/valkyrie/trackers.json` and logins in `~/.config/valkyrie/sessions`. Both move under `XDG_CONFIG_HOME` when it is set.
 - The file holds `{"default": NAME, "trackers": {NAME: URL}}`. A name you set there overrides a built-in, such as `local` on another port.
-- Each Tracker keeps its own login, so switching doesn't sign you out of the others.
-- Use `--tracker NAME` or `--tracker URL` to pick a Tracker for one command.
-- `VALKYRIE_URL` wins over the saved default, and `--tracker` wins over both.
-- `valkyrie whoami` and `valkyrie run start` print the Tracker they used.
+- Each profile keeps its own login, so switching doesn't sign you out of the others.
+- Use `-p NAME` or `--profile URL` to pick a profile for one command, such as `valk run list -p dev`.
+- To pick a profile for one terminal, set `VALKYRIE_PROFILE` to its name.
+- `-p` wins over `VALKYRIE_PROFILE`, then `VALKYRIE_URL`, then the saved default.
+- `valk whoami` and `valk run start` print the Tracker they used.
 
-To see saved Trackers and which ones you are signed in to, run `valkyrie tracker list`.
+To see your profiles and which ones you are signed in to, run `valk profile list`.
 
-An access key works only on the Tracker that issued it. Pass `--tracker` or set
+An access key works only on the Tracker that issued it. Pass `--profile` or set
 `VALKYRIE_URL` beside `VALKYRIE_API_KEY` when the key comes from another Tracker.
 
 ## Configure the Python SDK
@@ -201,6 +200,7 @@ See the [completion reference](/reference/cli/completion#completion).
 | Variable | Effect |
 | --- | --- |
 | `VALKYRIE_API_KEY` | Authenticates every request with this access key instead of a saved login. |
-| `VALKYRIE_URL` | Sends CLI requests to this Tracker URL instead of the `valkyrie tracker use` default. |
+| `VALKYRIE_PROFILE` | Sends CLI requests to this profile name or URL instead of the `valk profile use` default. |
+| `VALKYRIE_URL` | Sends CLI requests to this Tracker URL instead of the `valk profile use` default. |
 | `VALKYRIE_CLI_LOGS` | Show extra CLI logs when set to `true`. |
 | `NO_COLOR` | Disables CLI colors when set. |

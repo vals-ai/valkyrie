@@ -16,7 +16,7 @@ from tracker.clients.model_gateway.tenant import (
     mint_gateway_lease,
     revoke_gateway_lease,
 )
-from tracker.config import AUTH_REQUIRED, PASSKEY_ORGS
+from tracker.config import AUTH_REQUIRED, PASSKEY_ORGS, is_self_hosted_model_gateway
 from tracker.egress import EgressPolicy
 from tracker.exceptions import InvalidSandboxConfigurationError, ModelGatewayConfigurationError
 from tracker.logging import get_logger
@@ -59,8 +59,15 @@ async def validate_gateway_models(
 def scoped_gateway_url(env_vars: dict[str, str], *, attested_model: str | None, org_name: str) -> str | None:
     if not env_vars.get(MODEL_GATEWAY_URL) or not env_vars.get(MODEL_GATEWAY_API_KEY) or not attested_model:
         return None
-    url = validate_service_url_syntax(env_vars[MODEL_GATEWAY_URL])
-    validate_custom_service_destination(url, org_name=org_name, auth_required=AUTH_REQUIRED, restrict_vals_hosts=False)
+    return validate_gateway_destination(env_vars[MODEL_GATEWAY_URL], org_name=org_name)
+
+
+def validate_gateway_destination(value: str, *, org_name: str) -> str:
+    url = validate_service_url_syntax(value)
+    if not is_self_hosted_model_gateway(url):
+        validate_custom_service_destination(
+            url, org_name=org_name, auth_required=AUTH_REQUIRED, restrict_vals_hosts=False
+        )
     return url
 
 
@@ -71,6 +78,7 @@ async def task_scoped_gateway_key(
     run_id: str,
     task_id: str,
     attempt_id: str,
+    requested_model: str | None,
     attested_model: str | None,
     companion_models: str | None,
     identity: dict[str, str],
@@ -78,7 +86,14 @@ async def task_scoped_gateway_key(
     egress: EgressPolicy,
     allow_provider_tools: bool = False,
     rotation: "GatewayTokenRotation | None" = None,
+    is_oracle: bool = False,
 ) -> AsyncGenerator[dict[str, str]]:
+    validate_gateway_model(
+        requested_model=requested_model, attested_model=attested_model, org_name=org_name, is_oracle=is_oracle
+    )
+    if org_name in PASSKEY_ORGS and (not requested_model or is_oracle):
+        yield {name: value for name, value in env_vars.items() if not name.startswith("MODEL_GATEWAY_")}
+        return
     url = scoped_gateway_url(env_vars, attested_model=attested_model, org_name=org_name)
     if url is None or attested_model is None:
         if org_name in PASSKEY_ORGS:
@@ -131,6 +146,15 @@ async def task_scoped_gateway_key(
         await revoke(rotation.lease if rotation is not None and rotation.lease is not None else lease)
 
 
+def validate_gateway_model(
+    *, requested_model: str | None, attested_model: str | None, org_name: str, is_oracle: bool = False
+) -> None:
+    if org_name in PASSKEY_ORGS and requested_model and not is_oracle and not attested_model:
+        raise InvalidSandboxConfigurationError(
+            f"Runs in {org_name} that request a model need tracker-attested inference settings"
+        )
+
+
 @asynccontextmanager
 async def grading_gateway_token(
     env_vars: dict[str, str],
@@ -142,8 +166,7 @@ async def grading_gateway_token(
     identity: dict[str, str],
     org_name: str,
 ) -> AsyncGenerator[ScopedGateway]:
-    url = validate_service_url_syntax(env_vars[MODEL_GATEWAY_URL])
-    validate_custom_service_destination(url, org_name=org_name, auth_required=AUTH_REQUIRED, restrict_vals_hosts=False)
+    url = validate_gateway_destination(env_vars[MODEL_GATEWAY_URL], org_name=org_name)
     async with _gateway_lease(
         url,
         env_vars[MODEL_GATEWAY_API_KEY],
@@ -178,8 +201,7 @@ async def child_gateway_token(
         raise InvalidSandboxConfigurationError(
             f"Child profile {profile!r} names models but the run has no Model Gateway"
         )
-    url = validate_service_url_syntax(env_vars[MODEL_GATEWAY_URL])
-    validate_custom_service_destination(url, org_name=org_name, auth_required=AUTH_REQUIRED, restrict_vals_hosts=False)
+    url = validate_gateway_destination(env_vars[MODEL_GATEWAY_URL], org_name=org_name)
     async with _gateway_lease(
         url,
         env_vars[MODEL_GATEWAY_API_KEY],

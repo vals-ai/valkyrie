@@ -1,7 +1,7 @@
 import asyncio
 import json
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from functools import partial
 from uuid import UUID, uuid4
@@ -9,6 +9,11 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from projects import gateway, main
+from projects.database import engine
+from projects.main import app
+from projects.models import Base, Project, ProjectLimit
+from projects.redshift_spend import SETTINGS as REDSHIFT_SETTINGS
 from sqlalchemy import ScalarResult, Select, create_engine, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.sqlite.pysqlite import SQLiteDialect_pysqlite
@@ -16,11 +21,6 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 from starlette.types import Message
-
-from projects import gateway, main
-from projects.database import engine
-from projects.main import app
-from projects.models import Base, Project, ProjectLimit
 
 ORG = UUID("00000000-0000-0000-0000-0000000000a1")
 TOKEN = {"Authorization": "Bearer project-token"}
@@ -59,6 +59,28 @@ def _set(client: TestClient, project_id: str, limit: str, org: UUID = ORG) -> in
 
 def _accepts(_project: Project, _limit: ProjectLimit) -> None:
     pass
+
+
+@pytest.mark.parametrize("missing", [None, "VALKYRIE_STAGE", "MODEL_GATEWAY_PROJECT_AUTH_KEY", REDSHIFT_SETTINGS[0]])
+@pytest.mark.description("Startup always starts cap delivery and starts the spend sweep only when configured.")
+def test_sweep_requires_upstream_settings(
+    caplog: pytest.LogCaptureFixture,
+    missing: str | None,
+    run_sweep_startup: Callable[[], list[object]],
+) -> None:
+    with caplog.at_level("INFO", logger=main.__name__):
+        jobs = run_sweep_startup()
+    expected: list[object] = [(main.push_budgets, 30)]
+    if missing is None:
+        expected.insert(0, (main.BudgetSweep.sweep_limit_exceeded, 300))
+    assert jobs == expected
+    disabled = [record for record in caplog.records if record.message.startswith("Limit exceeded sweep disabled:")]
+    if missing is None:
+        assert disabled == []
+    else:
+        (record,) = disabled
+        assert record.levelname == "INFO"
+        assert missing in record.message
 
 
 def _refuses(_project: Project, _limit: ProjectLimit) -> None:
@@ -261,32 +283,17 @@ class TestSetLimit:
 
         monkeypatch.delenv("DATABASE_URL", raising=False)
         engine.cache_clear()
-        monkeypatch.setattr(main, "push_budgets", drain)
         monkeypatch.setattr(asyncio, "sleep", wait)
         with pytest.raises(asyncio.CancelledError):
-            asyncio.run(main.push_forever())
+            asyncio.run(main.run_periodic_job(drain, "Gateway budget outbox drain"))
 
         assert outcomes == []
         assert waits == [30, 30, 30]
         assert drains == [(False, engine())] * 3
 
-    @pytest.mark.description("Starting the service starts the outbox loop.")
-    def test_startup_starts_the_loop(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-        started: list[bool] = []
-
-        async def loop() -> None:
-            started.append(True)
-
-        monkeypatch.setattr(main, "push_forever", loop)
-        with client:
-            assert client.get("/health").status_code in (200, 503)
-
-        assert started == [True]
-
     @pytest.mark.description("Stopping the service cancels the outbox loop.")
     def test_shutdown_cancels_the_loop(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("PROJECT_SERVICE_TOKEN", "project-token")
-        monkeypatch.setattr(main, "push_forever", partial(asyncio.sleep, 3600))
 
         async def cycle() -> bool:
             async with main.lifespan(app):

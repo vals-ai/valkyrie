@@ -1,16 +1,18 @@
 import asyncio
+import fnmatch
 import io
 import os
+import posixpath
 import shlex
 import tarfile
 import zipfile
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 from benchmark_service import SandboxNotFoundError
-from benchmark_service.sandbox.types import ExecResult
+from benchmark_service.sandbox.types import ExecResult, SandboxCommandError
 
 from fastapi.testclient import TestClient
 
@@ -92,6 +94,7 @@ class FakeSandbox:
         self.labels: dict[str, str] = {}
         self.files: dict[str, bytes] = dict(files or {})
         self.commands: list[str] = []
+        self.command_envs: list[tuple[str, dict[str, str]]] = []
         self.timeouts: list[float | None] = []
         self.cwds: list[str | None] = []
         self.writes = writes or {}
@@ -121,9 +124,14 @@ class FakeSandbox:
                     directory = tarfile.TarInfo(words[-1])
                     directory.type = tarfile.DIRTYPE
                     archive.addfile(directory)
+                    excluded = [word.removeprefix("--exclude=") for word in words if word.startswith("--exclude=")]
                     for path, content in self.files.items():
-                        if path.startswith(source + "/"):
-                            member = tarfile.TarInfo(path.removeprefix(source.rsplit("/", 1)[0] + "/"))
+                        name = path.removeprefix(source.rsplit("/", 1)[0] + "/")
+                        if path.startswith(source + "/") and not any(
+                            fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(posixpath.basename(name), pattern)
+                            for pattern in excluded
+                        ):
+                            member = tarfile.TarInfo(name)
                             member.size = len(content)
                             archive.addfile(member, io.BytesIO(content))
                 self.files[target] = buffer.getvalue()
@@ -143,6 +151,20 @@ class FakeSandbox:
             return ExecResult(exit_code=self.exit_code, output="stdout of the run")
         return ExecResult(exit_code=0)
 
+    async def command(
+        self,
+        command: str,
+        *,
+        cwd: str | None = None,
+        timeout: float | None = None,
+        env_vars: Mapping[str, str] | None = None,
+    ) -> AsyncIterator[str]:
+        self.command_envs.append((command, dict(env_vars or {})))
+        result = await self.exec(command, cwd=cwd, timeout=timeout)
+        yield result.output
+        if result.exit_code:
+            raise SandboxCommandError(result.exit_code)
+
     async def upload_file(self, remote_path: str, content: bytes) -> None:
         self.files[remote_path] = content
 
@@ -151,8 +173,19 @@ class FakeSandbox:
             raise SandboxNotFoundError(remote_path)
         return self.files[remote_path]
 
-    async def stream_download(self, remote_path: str) -> AsyncIterator[bytes]:
+    async def stream_download(self, remote_path: str) -> AsyncGenerator[bytes, None]:
         yield await self.download_file(remote_path)
+
+
+class CommandSandbox(FakeSandbox):
+    def __init__(self, *, unreadable: tuple[str, ...] = (), **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.unreadable = unreadable
+
+    async def stream_download(self, remote_path: str) -> AsyncGenerator[bytes, None]:
+        if remote_path not in self.files or remote_path in self.unreadable:
+            raise SandboxCommandError(1)
+        yield self.files[remote_path]
 
 
 class ShellSandbox:
@@ -172,7 +205,7 @@ class ShellSandbox:
         output, _ = await asyncio.wait_for(process.communicate(), timeout)
         return ExecResult(exit_code=process.returncode or 0, output=output.decode())
 
-    async def stream_download(self, remote_path: str) -> AsyncIterator[bytes]:
+    async def stream_download(self, remote_path: str) -> AsyncGenerator[bytes, None]:
         yield await asyncio.to_thread(Path(remote_path).read_bytes)
 
     async def upload_file(self, remote_path: str, content: bytes) -> None:
@@ -187,9 +220,11 @@ class OuterSandbox(FakeSandbox):
         output: str = "boom",
         docker_ready: bool = True,
         daemon_running: bool = False,
+        services: str = "",
     ) -> None:
         super().__init__()
         self.daemon_running = daemon_running
+        self.services = services
         self.labels: dict[str, str] = {}
         self.created_at = None
         self.output = output
@@ -206,6 +241,8 @@ class OuterSandbox(FakeSandbox):
             return ExecResult(exit_code=0 if self.docker_ready else 1, output="")
         if self.failing is not None and self.failing in command:
             return ExecResult(exit_code=1, output=self.output)
+        if "config --services" in command:
+            return ExecResult(exit_code=0, output=self.services)
         return ExecResult(exit_code=0, output="")
 
     async def download_file(self, remote_path: str) -> bytes:

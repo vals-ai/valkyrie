@@ -134,7 +134,7 @@ class BrowseScreen(Screen[ResultT]):
         if isinstance(error, ValkyrieAPIError) and error.status_code == 401:
             url = shlex.quote(top_bar.environment.url)
             top_bar.status = ("⚠ not logged in", "warning")
-            message = f"{error}\nLog in with `VALKYRIE_URL={url} valk login`, or set VALKYRIE_API_KEY."
+            message = f"{error}\nLog in with `VALKYRIE_PROFILE={url} valk login`, or set VALKYRIE_API_KEY."
             self.notify(message, title="Not logged in", severity="error")
             return
         top_bar.status = ("⚠ tracker unreachable, retrying", "warning")

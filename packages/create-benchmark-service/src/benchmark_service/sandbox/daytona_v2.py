@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 from urllib.parse import quote
+from uuid import uuid4
 
 import httpx
 from daytona import AsyncDaytona as DaytonaClient
@@ -27,6 +28,7 @@ from daytona.v2 import (
     Image,
     ImageBuildFailedError,
     LifecyclePolicyOptions,
+    NameConflictError,
     NetworkPolicyInput,
     NotFoundError,
     RequestTimeoutError,
@@ -37,12 +39,13 @@ from daytona.v2 import (
 from daytona.v2 import Resources as DaytonaResources
 from daytona.v2 import SandboxLifecycle
 from daytona.v2.daytona import AsyncDaytona as DaytonaV2Client
-from pydantic import BaseModel, Field, field_validator
+from pydantic import Field, field_validator
 from tenacity import RetryCallState, retry, retry_if_exception, stop_before_delay, wait_random_exponential
 
 from benchmark_service.sandbox.created import notify_sandbox_created
 from benchmark_service.sandbox.egress import resolve_allowed_addresses
 from benchmark_service.sandbox.types import (
+    ProviderConfig,
     CHECKPOINT_TIMEOUT_SECONDS,
     Checkpoint,
     CheckpointKind,
@@ -73,6 +76,7 @@ from benchmark_service.sandbox.types import (
 DEFAULT_DAYTONA_V2_API_URL = "https://api.daytona.com"
 MIB_PER_GIB = 1024
 VCPUS_PER_CORE = 2
+MEMORY_GIB_PER_CORE = 8
 _POLL_SECONDS = 1.0
 _LOG_WAIT_SECONDS = 5.0
 _VM_PENDING_SECONDS = 120
@@ -87,6 +91,7 @@ _REJECTED_CODES = frozenset(
 _POLICY_TIMEOUT_SECONDS = 60.0
 _RESERVED_ENV_PREFIX = "DAYTONA_"
 _COMMAND_ENV_LABEL = "cbs-command-env"
+_REGION_LABEL = "cbs-region"
 _COMMAND_ENV_PATH = "/etc/cbs-command-env.json"
 _ALLOWED_RESERVED_ENV = frozenset({"DAYTONA_API_URL", "DAYTONA_OTEL_ENDPOINT", "DAYTONA_DOCKER_START"})
 _OUTPUT_CHANNELS = frozenset({"stdout", "stderr", "pty"})
@@ -109,8 +114,8 @@ _RATE_LIMIT_SECONDS = 300.0
 _backoff = wait_random_exponential(multiplier=1, max=30)
 
 
-class DaytonaV2ProviderConfig(BaseModel):
-    type: Literal["daytona_v2"] = "daytona_v2"
+class DaytonaV2ProviderConfig(ProviderConfig[Literal["daytona_v2"]]):
+    type: Literal["daytona_v2"] = Field(default="daytona_v2", frozen=True)
     prices_sandboxes: ClassVar[bool] = True
     DAYTONA_V2_API_KEY: str
     DAYTONA_V2_API_URL: str = DEFAULT_DAYTONA_V2_API_URL
@@ -193,8 +198,24 @@ def _rate_limited(exc: BaseException) -> bool:
     return isinstance(exc, DaytonaError) and exc.status_code == 429
 
 
+def _unsent(exc: BaseException | None) -> bool:
+    while exc is not None:
+        if isinstance(exc, httpx.LocalProtocolError):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def _held_back(exc: BaseException) -> bool:
+    return _rate_limited(exc) or _unsent(exc)
+
+
 def _rate_limited_or_dropped(exc: BaseException) -> bool:
-    return _rate_limited(exc) or isinstance(exc, DaytonaConnectionError)
+    return _held_back(exc) or isinstance(exc, DaytonaConnectionError)
+
+
+def _rate_limited_or_proxy_forbidden(exc: BaseException) -> bool:
+    return _held_back(exc) or (isinstance(exc, DaytonaError) and exc.status_code == 403 and exc.code is None)
 
 
 def _retry_after(exc: BaseException | None) -> object:
@@ -224,7 +245,7 @@ async def _patient[T](
     call: Callable[[], Awaitable[T]],
     deadline: float | None = None,
     *,
-    retry_on: Callable[[BaseException], bool] = _rate_limited,
+    retry_on: Callable[[BaseException], bool] = _held_back,
 ) -> T:
     budget = _RATE_LIMIT_SECONDS
     if deadline is not None:
@@ -290,6 +311,26 @@ def _exit_code(result: WaitResult) -> int:
     return 128 + signum if signum is not None else -1
 
 
+def _placement(catalog: Mapping[str, Any], requested: str | None) -> tuple[str, str]:
+    """Return the region to create sandboxes in and the narrow region inside it to register images in.
+
+    Daytona refuses to register an image in a region that covers others, so a broad request such as `earth`
+    keeps its price multiplier while images go to the org default region, or else the first one inside it.
+    """
+    default = catalog["default_region_id"]
+    region = requested or default
+    regions = catalog["regions"]
+    covering = {parent for entry in regions for parent in entry["parent_region_ids"]}
+    narrow = [
+        entry["id"]
+        for entry in regions
+        if entry["available"] and entry["id"] not in covering and region in (entry["id"], *entry["parent_region_ids"])
+    ]
+    if not narrow:
+        raise SandboxError(f"Daytona v2 has no available region in {region}")
+    return region, default if default in narrow else narrow[0]
+
+
 def _created_at(sandbox: Mapping[str, Any]) -> datetime | None:
     value = sandbox.get("created_at")
     if not isinstance(value, str):
@@ -332,8 +373,8 @@ async def _wrap(
 # On-demand AMD Zen 5 rates from the https://www.daytona.com/pricing calculator, billed per second while
 # running. Ephemeral disk and the Linux licence are $0. Region multipliers scale every base rate; they come
 # from GET /orgs/{org_id}/billing/region-multipliers for the Vals org, and match
-# https://www.daytona.com/docs/en/regions (us-east-ash-1 at 2.0x). A sandbox's region_id is the region it
-# was placed in, never a broader one it was requested in.
+# https://www.daytona.com/docs/en/regions (us-east-ash-1 at 2.0x). Daytona bills the region the create
+# request named, which `_REGION_LABEL` records. A sandbox's region_id is only where it was placed.
 ZEN5_CORE_USD_PER_HOUR = 0.235
 MEMORY_GIB_USD_PER_HOUR = 0.0162
 PREEMPTIBLE_MULTIPLIER = 0.7
@@ -343,6 +384,7 @@ REGION_MULTIPLIERS: dict[str, float] = {
     "us-east": 1.75,
     "us-east-ash-1": 2.0,
     "us-east-bos-1": 2.0,
+    "us-east-iad-1": 2.0,
 }
 
 
@@ -400,7 +442,7 @@ class DaytonaV2Sandbox(Sandbox):
 
     def cost_usd(self, ended_at: datetime) -> float | None:
         cpu, memory, spot = self._sandbox.cpu, self._sandbox.memory, self._sandbox.spot
-        region = REGION_MULTIPLIERS.get(self._sandbox.region or "")
+        region = REGION_MULTIPLIERS.get((self.labels or {}).get(_REGION_LABEL) or self._sandbox.region or "")
         if self.created_at is None or cpu is None or memory is None or spot is None or region is None:
             return None
         per_hour = (cpu * ZEN5_CORE_USD_PER_HOUR + memory * MEMORY_GIB_USD_PER_HOUR) * region
@@ -422,6 +464,24 @@ class DaytonaV2Sandbox(Sandbox):
                 raise SandboxError(f"{missing_path} not found in sandbox {self.id}") from exc
             raise
 
+    async def _start(
+        self, command: str, cwd: str | None, timeout: float | None, env: Mapping[str, str] | None
+    ) -> AsyncProcessHandle:
+        process = self._sandbox.process
+        tag = uuid4().hex
+        start = partial(process.start, command, cwd=cwd, env=env, execution_timeout=timeout, name=tag, tag=tag)
+        try:
+            return await _patient(start)
+        except DaytonaConnectionError:
+            tagged = partial(process.list, tag=tag)
+            listed = await _patient(tagged, retry_on=_rate_limited_or_dropped)
+            if not listed.items:
+                try:
+                    return await _patient(start)
+                except NameConflictError:
+                    listed = await _patient(tagged, retry_on=_rate_limited_or_dropped)
+            return process.connect(listed.items[0].id)
+
     async def _stream(
         self, command: str, cwd: str | None, timeout: float | None, env: Mapping[str, str] | None
     ) -> AsyncGenerator[str | int, None]:
@@ -431,9 +491,7 @@ class DaytonaV2Sandbox(Sandbox):
         """
         what = f"exec in {self.id}"
         async with self._sandbox_errors(what):
-            handle = await _patient(
-                lambda: self._sandbox.process.start(command, cwd=cwd, env=env, execution_timeout=timeout)
-            )
+            handle = await self._start(command, cwd, timeout, env)
         result: WaitResult | None = None
         try:
             cursor: str | None = None
@@ -572,11 +630,16 @@ class DaytonaV2Sandbox(Sandbox):
 
     async def upload_file(self, remote_path: str, content: bytes) -> None:
         async with self._sandbox_errors(f"upload {remote_path} to {self.id}", remote_path):
-            await _patient(lambda: self._sandbox.fs.write_bytes(remote_path, content))
+            await _patient(
+                lambda: self._sandbox.fs.write_bytes(remote_path, content), retry_on=_rate_limited_or_proxy_forbidden
+            )
 
     async def download_file(self, remote_path: str) -> bytes:
         async with self._sandbox_errors(f"download {remote_path} from {self.id}", remote_path):
-            return await _patient(lambda: self._sandbox.fs.read_bytes(remote_path))
+            return await _patient(
+                lambda: self._sandbox.fs.read_bytes(remote_path),
+                retry_on=lambda exc: _rate_limited_or_dropped(exc) or _rate_limited_or_proxy_forbidden(exc),
+            )
 
 
 async def _stop_process(handle: AsyncProcessHandle) -> None:
@@ -610,12 +673,29 @@ class DaytonaV2SandboxProvider(SandboxProvider):
             headers={"Authorization": f"Bearer {config.DAYTONA_V2_API_KEY}"},
             timeout=60.0,
         )
+        self._regions: tuple[str, str] | None = None
+
+    async def _placement(self, deadline: float) -> tuple[str, str]:
+        if self._regions is None:
+
+            async def fetch() -> httpx.Response:
+                response = await self._http.get("/regions")
+                return response.raise_for_status()
+
+            with _errors("list regions"):
+                data = (await _patient(fetch, deadline)).json()
+            self._regions = _placement(data, self._config.DAYTONA_V2_REGION)
+        return self._regions
 
     async def close(self) -> None:
         try:
             await self._client.close()
         finally:
             await self._http.aclose()
+
+    def fit(self, resources: Resources, *, requires_nested_docker: bool = False) -> Resources:
+        memory_floor = resources.memory * VCPUS_PER_CORE / MEMORY_GIB_PER_CORE
+        return resources.model_copy(update={"vcpu": max(resources.vcpu, memory_floor)})
 
     @property
     def capabilities(self) -> SandboxCapabilities:
@@ -639,8 +719,7 @@ class DaytonaV2SandboxProvider(SandboxProvider):
             except DaytonaError as exc:
                 raise _error(exc, f"delete {checkpoint.ref}") from exc
 
-    async def _image(self, source: SandboxSource, deadline: float) -> str:
-        region = self._config.DAYTONA_V2_REGION
+    async def _image(self, source: SandboxSource, region: str, deadline: float) -> str:
         match source:
             case SnapshotSource(snapshot=snapshot):
                 return snapshot
@@ -696,9 +775,9 @@ class DaytonaV2SandboxProvider(SandboxProvider):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + request.provider_timeout
         self._reject_unsupported(request)
-        region = self._config.DAYTONA_V2_REGION
+        region, image_region = await self._placement(deadline)
         lifecycle = _lifecycle_policy(request.auto_stop_interval)
-        labels = {key: value for key, value in request.labels.items() if key != "name"}
+        labels = {key: value for key, value in request.labels.items() if key != "name"} | {_REGION_LABEL: region}
         command_env: dict[str, str] = {}
         match request.source:
             case Checkpoint(provider="daytona_v2", kind=CheckpointKind.MEMORY, ref=ref):
@@ -723,14 +802,14 @@ class DaytonaV2SandboxProvider(SandboxProvider):
                 )
             case source:
                 restored = False
-                image = await self._image(source, deadline)
+                image = await self._image(source, image_region, deadline)
                 submitted = partial(
                     self._client.create,
                     image,
                     name=_v2_name(request.name),
                     env=_sandbox_env(request.env_vars),
                     labels=labels,
-                    resources=v2_resources(request.resources),
+                    resources=v2_resources(self.fit(request.resources)),
                     spot=self._config.DAYTONA_V2_SPOT,
                     lifecycle_policy=lifecycle,
                     network_policy={"block_all": True} if request.network_block_all else {},

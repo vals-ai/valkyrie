@@ -246,10 +246,31 @@ async def running(
         yield url, cast(SlowBenchmark, app.service)
 
 
+@pytest.mark.description("A retried request completes without releasing another active request's admission.")
 async def test_http_retry_does_not_close_another_active_request(
     running: tuple[str, SlowBenchmark], state: DrainState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     url, service = running
+    loop = asyncio.get_running_loop()
+    completions: dict[str, asyncio.Event] = {}
+    original_admit = DrainState.admit
+    original_complete = DrainState.complete
+
+    def admit(store: DrainState, request_id: str) -> bool:
+        accepted = original_admit(store, request_id)
+        if accepted:
+            completions[request_id] = asyncio.Event()
+
+        return accepted
+
+    def complete(store: DrainState, request_id: str) -> None:
+        original_complete(store, request_id)
+        if request_id in completions:
+            loop.call_soon_threadsafe(completions[request_id].set)
+
+    monkeypatch.setattr(DrainState, "admit", admit)
+    monkeypatch.setattr(DrainState, "complete", complete)
+
     async with BenchmarkServiceClient(url, {}) as client:
         old = asyncio.create_task(client.evaluate_response("task-1", "hold"))
         await asyncio.wait_for(service.started.wait(), 5)
@@ -270,14 +291,20 @@ async def test_http_retry_does_not_close_another_active_request(
         assert service.http_calls == ["hold"]
         configure(state, True, 2)
         assert await asyncio.wait_for(new, 5) == {"response": "new"}
+
+        old_completed, new_completed = completions.values()
+        await asyncio.wait_for(new_completed.wait(), 5)
+
         assert not old.done()
+        assert state.snapshot().in_flight == 1
+
         service.release.set()
         assert await asyncio.wait_for(old, 5) == {"response": "hold"}
         assert service.http_calls == ["hold", "new"]
+
+    await asyncio.wait_for(old_completed.wait(), 5)
     configure(state, False, 3)
-    async with asyncio.timeout(5):
-        while state.snapshot().in_flight:
-            await asyncio.sleep(0.01)
+    assert state.snapshot().in_flight == 0
 
 
 async def test_real_websocket_denial_retries_before_payload_and_preserves_existing_stream(

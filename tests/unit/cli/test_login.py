@@ -147,26 +147,26 @@ def test_login_saves_a_session_and_lists_the_organizations(requests: list[httpx.
 def test_login_is_saved_per_tracker(requests: list[httpx.Request], monkeypatch: pytest.MonkeyPatch) -> None:
     runner = CliRunner()
     monkeypatch.delenv("VALKYRIE_URL")
-    runner.invoke(cli, ["tracker", "add", "test", TRACKER])
-    runner.invoke(cli, ["--tracker", "test", "login"])
+    runner.invoke(cli, ["profile", "add", "test", TRACKER])
+    runner.invoke(cli, ["--profile", "test", "login"])
 
-    whoami = runner.invoke(cli, ["--tracker", "test", "whoami"])
+    whoami = runner.invoke(cli, ["--profile", "test", "whoami"])
     assert whoami.exit_code == 0, whoami.output
     assert whoami.output == f"alice@example.com in acme on test at {TRACKER} (using a login)\n"
 
-    runner.invoke(cli, ["--tracker", "https://other.test", "logout"])
+    runner.invoke(cli, ["--profile", "https://other.test", "logout"])
     assert LoginSession.load(TRACKER) is not None
 
-    logout = runner.invoke(cli, ["--tracker", "test", "logout"])
+    logout = runner.invoke(cli, ["--profile", "test", "logout"])
     assert logout.output == f"Logged out of test at {TRACKER}.\n"
     assert LoginSession.load(TRACKER) is None
 
-    signed_out = runner.invoke(cli, ["--tracker", "test", "whoami"])
+    signed_out = runner.invoke(cli, ["--profile", "test", "whoami"])
     assert signed_out.exit_code == 1
-    assert "try: valkyrie --tracker test login" in signed_out.output
+    assert "try: valkyrie --profile test login" in signed_out.output
 
     monkeypatch.setenv("VALKYRIE_API_KEY", "ci-secret")
-    with_key = runner.invoke(cli, ["--tracker", TRACKER, "whoami", "--json"])
+    with_key = runner.invoke(cli, ["--profile", TRACKER, "whoami", "--json"])
     assert json.loads(with_key.output)["tracker"] == TRACKER
     assert requests[-1].headers["x-api-key"] == "ci-secret"
 

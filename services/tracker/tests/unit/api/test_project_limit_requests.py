@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -15,6 +16,7 @@ from tests.project_service import MockProjectRoutes
 from tests.utils import TEST_ORG_ID
 from tracker.auth import get_current_org, get_current_runner
 from tracker.clients.projects import ProjectServiceClient
+from tracker.config import DESCOPE_ORG_ADMIN_ROLE
 from tracker.database.models import Org, Project, SpendType
 from tracker.exceptions import ProjectLimitRequestDecidedError, ProjectLimitRequestNotFoundError
 
@@ -93,6 +95,10 @@ def _make_platform_admin(descope: MagicMock) -> None:
     descope.mgmt.user.load_by_user_id.return_value["user"]["roleNames"] = ["platform-operator"]
 
 
+def _make_org_admin(descope: MagicMock) -> None:
+    descope.mgmt.user.load_by_user_id.return_value["user"]["userTenants"][0]["roleNames"] = [DESCOPE_ORG_ADMIN_ROLE]
+
+
 def _decide(project: Project, action: str) -> httpx.Response:
     return client.post(f"/projects/by-id/{project.id}/limit-requests/{uuid4()}/{action}", headers=HUMAN)
 
@@ -122,24 +128,45 @@ def test_a_member_lists_raises(
     assert [item["id"] for item in response.json()] == [RECORD["id"]]
 
 
+@pytest.mark.parametrize(
+    "tenants",
+    [[{"tenantId": "default", "roleNames": []}], [{"tenantId": "other-org", "roleNames": [DESCOPE_ORG_ADMIN_ROLE]}]],
+)
 @pytest.mark.parametrize("action", ["approve", "deny"])
-@pytest.mark.description("A member who is not a platform admin cannot approve or deny, and nothing is sent.")
-def test_only_a_platform_admin_decides(
-    database_session: Session, project: Project, descope: MagicMock, limit_requests: LimitRequestRoutes, action: str
+@pytest.mark.description(
+    "A member without the admin role, or an admin of another org, cannot decide, and nothing is sent."
+)
+def test_only_an_admin_of_the_projects_org_decides(
+    database_session: Session,
+    project: Project,
+    descope: MagicMock,
+    limit_requests: LimitRequestRoutes,
+    tenants: list[dict[str, object]],
+    action: str,
 ) -> None:
-    response = _decide(project, action)
+    descope.mgmt.user.load_by_user_id.return_value["user"]["userTenants"] = tenants
+
+    response = client.post(f"/projects/by-id/{project.id}/limit-requests/{uuid4()}/{action}", headers=DASHBOARD_TENANT)
 
     assert response.status_code == 403, response.text
-    assert response.json() == {"detail": "Platform administrator required"}
+    assert response.json() == {
+        "detail": f"Only {DESCOPE_ORG_ADMIN_ROLE}s of default or platform admins can decide a limit request"
+    }
     assert limit_requests.sent == []
 
 
+@pytest.mark.parametrize("promote", [_make_org_admin, _make_platform_admin])
 @pytest.mark.parametrize("action", ["approve", "deny"])
-@pytest.mark.description("A platform admin's decision reaches the project service with their email.")
-def test_a_platform_admin_decision_is_forwarded(
-    database_session: Session, project: Project, descope: MagicMock, limit_requests: LimitRequestRoutes, action: str
+@pytest.mark.description("An org admin's or a platform admin's decision reaches the project service with their email.")
+def test_an_admin_decision_is_forwarded(
+    database_session: Session,
+    project: Project,
+    descope: MagicMock,
+    limit_requests: LimitRequestRoutes,
+    promote: Callable[[MagicMock], None],
+    action: str,
 ) -> None:
-    _make_platform_admin(descope)
+    promote(descope)
 
     response = _decide(project, action)
 

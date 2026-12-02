@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from importlib import import_module
 from typing import Any
 
@@ -19,6 +19,7 @@ class LazyGroup(click.Group):
         self.lazy_commands = dict(lazy_commands)
         self.hidden_commands = dict(hidden_commands or {})
         self.removed_commands = dict(removed_commands or {})
+        self.prepare: Callable[[click.Command], None] | None = None
 
     def list_commands(self, ctx: click.Context) -> list[str]:
         return sorted(self.lazy_commands)
@@ -40,6 +41,14 @@ class LazyGroup(click.Group):
             return None
         module, attribute = target.split(":")
         return getattr(import_module(module), attribute)
+
+    def resolve_command(
+        self, ctx: click.Context, args: list[str]
+    ) -> tuple[str | None, click.Command | None, list[str]]:
+        name, command, rest = super().resolve_command(ctx, args)
+        if command is not None and self.prepare is not None:
+            self.prepare(command)
+        return name, command, rest
 
     def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         names = self.list_commands(ctx)

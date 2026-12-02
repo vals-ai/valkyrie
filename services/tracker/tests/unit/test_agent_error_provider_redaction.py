@@ -66,18 +66,19 @@ async def test_provider_values_are_masked_before_returning_from_sandbox(
     commands: list[str] = []
     outputs: list[str] = []
 
-    async def execute(command: str) -> ExecResult:
+    async def execute(command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
         commands.append(command)
         argv = shlex.split(command)
         assert argv[:4] == ["python3", "-I", "-S", "-c"]
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             *argv[1:],
+            cwd=cwd,
             env=environment,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await process.communicate()
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
         assert stderr == b""
         outputs.append(stdout.decode())
         return ExecResult(exit_code=process.returncode or 0, output=stdout.decode())
@@ -103,16 +104,17 @@ async def test_provider_values_are_masked_before_returning_from_sandbox(
 
 @pytest.mark.description("A sandbox without Python keeps the fallback provider reader.")
 async def test_provider_reader_without_python_retains_fallback(tmp_path: Path) -> None:
-    async def execute(command: str) -> ExecResult:
+    async def execute(command: str, *, cwd: str | None = None, timeout: float | None = None) -> ExecResult:
         process = await asyncio.create_subprocess_exec(
             "/bin/sh",
             "-c",
             command,
+            cwd=cwd,
             env={"PATH": str(tmp_path)},
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _stderr = await process.communicate()
+        stdout, _stderr = await asyncio.wait_for(process.communicate(), timeout)
         assert process.returncode == 127
         assert stdout == b""
         return ExecResult(exit_code=127)

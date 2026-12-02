@@ -26,6 +26,7 @@ from aiohttp import ClientError
 from pydantic import AliasPath, BaseModel, Field
 
 from benchmark_service.sandbox.types import (
+    ProviderConfig,
     DockerfileSource,
     ExecResult,
     ImageSource,
@@ -53,8 +54,8 @@ _CONTROLLED_TAIL_BYTES = 64 * 1024
 _OUTPUT_DRAIN_SECONDS = 5
 
 
-class DockerProviderConfig(BaseModel):
-    type: Literal["docker"] = "docker"
+class DockerProviderConfig(ProviderConfig[Literal["docker"]]):
+    type: Literal["docker"] = Field(default="docker", frozen=True)
 
     def create_provider(self) -> SandboxProvider:
         return DockerSandboxProvider()
@@ -374,15 +375,18 @@ class DockerSandboxProvider(SandboxProvider):
         if process.returncode != 0:
             raise SandboxError(f"Failed to pull Docker image {image}: {output.decode(errors='replace').strip()}")
 
-    def validate_sandbox_config(self, *, requires_nested_docker: bool, resources: Resources) -> None:
+    def fit(self, resources: Resources, *, requires_nested_docker: bool = False) -> Resources:
         if requires_nested_docker:
             raise UnsupportedSandboxConfigError(
                 "This sandbox runs Docker-in-Docker, which the local docker provider cannot run. "
                 'Use the daytona provider or set "runtime": "vm" in the modal provider settings.'
             )
+        return resources
 
     async def create_sandbox(self, request: SandboxCreateRequest) -> Sandbox:
-        self.validate_sandbox_config(requires_nested_docker=request.requires_nested_docker, resources=request.resources)
+        request = request.model_copy(
+            update={"resources": self.fit(request.resources, requires_nested_docker=request.requires_nested_docker)}
+        )
         _reject_unsupported(request)
         loop = asyncio.get_running_loop()
         match request.source:

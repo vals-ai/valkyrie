@@ -5,12 +5,15 @@ import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import ANY
 
 import httpx
 import pytest
 from tenacity import wait_fixed, wait_none
+from daytona.v2._core import error_from_response
 from daytona.v2 import (
     ConflictError,
+    NameConflictError,
     DaytonaError,
     ImageBuildFailedError,
     LogFrame,
@@ -196,6 +199,21 @@ class FakeClient:
         pass
 
 
+REGIONS: dict[str, Any] = {
+    "default_region_id": "us-east-ash-1",
+    "regions": [
+        {"id": "earth", "available": True, "parent_region_ids": []},
+        {"id": "us", "available": True, "parent_region_ids": ["earth"]},
+        {"id": "us-east", "available": True, "parent_region_ids": ["earth", "us"]},
+        {"id": "us-east-ash-1", "available": True, "parent_region_ids": ["earth", "us", "us-east"]},
+        {"id": "us-east-bos-1", "available": True, "parent_region_ids": ["earth", "us", "us-east"]},
+        {"id": "eu", "available": True, "parent_region_ids": ["earth"]},
+        {"id": "eu-central-fra-1", "available": True, "parent_region_ids": ["earth", "eu"]},
+        {"id": "eu-west-dub-1", "available": False, "parent_region_ids": ["earth", "eu"]},
+    ],
+}
+
+
 def _provider(
     monkeypatch: pytest.MonkeyPatch,
     client: FakeClient,
@@ -208,7 +226,12 @@ def _provider(
     return DaytonaV2SandboxProvider(
         DaytonaV2ProviderConfig(DAYTONA_V2_API_KEY="key", DAYTONA_V2_REGION="us", DAYTONA_V2_SPOT=spot),
         transport=httpx.MockTransport(
-            lambda request: httpx.Response(200, json={"labels": labels or {"run": "r1"}, "created_at": created_at})
+            lambda request: httpx.Response(
+                200,
+                json=REGIONS
+                if request.url.path == "/regions"
+                else {"labels": labels or {"run": "r1"}, "created_at": created_at},
+            )
         ),
     )
 
@@ -248,13 +271,23 @@ def no_poll_delay(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("vcpu", "cores", "cores_max"),
-    [(0.25, 0.125, 0.5), (1, 0.5, 0.5), (1.0000000001, 0.50000000005, 1.0), (1.5, 0.75, 1.0), (4, 2, 2.0)],
+    ("vcpu", "memory", "cores", "cores_max"),
+    [
+        (0.25, 2, 0.25, 0.5),
+        (1, 2, 0.5, 0.5),
+        (1.0000000001, 2, 0.50000000005, 1.0),
+        (1.5, 2, 0.75, 1.0),
+        (4, 2, 2, 2.0),
+        (2, 16, 2, 2.0),
+        (2, 10, 1.25, 1.5),
+    ],
 )
-def test_v2_resources_reserves_fractional_cores_and_caps_them(vcpu: float, cores: float, cores_max: float) -> None:
-    resources = v2_resources(Resources(vcpu=vcpu, memory=2, disk=3))
+def test_fit_reserves_fractional_cores_at_least_one_per_8_gib_and_caps_them(
+    monkeypatch: pytest.MonkeyPatch, vcpu: float, memory: int, cores: float, cores_max: float
+) -> None:
+    resources = v2_resources(_provider(monkeypatch, FakeClient()).fit(Resources(vcpu=vcpu, memory=memory, disk=3)))
     assert (resources.cpu, resources.cpu_max) == (cores, cores_max)
-    assert (resources.memory, resources.memory_max, resources.disk) == (2, 2, 3)
+    assert (resources.memory, resources.memory_max, resources.disk) == (memory, memory, 3)
 
 
 def test_config_parses_from_mapping_and_rejects_other_apis() -> None:
@@ -275,13 +308,13 @@ async def test_create_pulls_the_image_and_waits_for_the_started_sandbox(monkeypa
             _request(network_block_all=True, labels={"run": "r1", "name": "agent-sandbox"})
         )
 
-    assert client.images.pulled == [("python:3.13-slim", {"region": "us", "wait": False})]
+    assert client.images.pulled == [("python:3.13-slim", {"region": "us-east-ash-1", "wait": False})]
     _, image, kwargs = client.calls[0]
     assert image == "img-1"
     assert kwargs["env"] == {"A": "1", "DAYTONA_API_URL": "u"}
     assert kwargs["resources"] == v2_resources(Resources(vcpu=1, memory=1, disk=3))
     assert (kwargs["spot"], kwargs["region"], kwargs["idempotency_key"]) == (True, "us", "tts-task-1")
-    assert kwargs["labels"] == {"run": "r1"}
+    assert kwargs["labels"] == {"run": "r1", "cbs-region": "us"}
     assert kwargs["network_policy"] == {"block_all": True}
     assert kwargs["lifecycle_policy"] == {
         "timeout_seconds": 24 * 60 * 60,
@@ -416,7 +449,13 @@ async def test_rate_limited_calls_are_retried(monkeypatch: pytest.MonkeyPatch) -
     assert calls == 9
     monkeypatch.setattr(daytona_v2, "_RATE_LIMIT_SECONDS", 0.05)
 
-    responses = iter([httpx.Response(429, json={"retry_after_seconds": 0}), httpx.Response(200, json={})])
+    responses = iter(
+        [
+            httpx.Response(429, json={"retry_after_seconds": 0}),
+            httpx.Response(200, json={}),
+            httpx.Response(200, json=REGIONS),
+        ]
+    )
     provider._http = httpx.AsyncClient(  # pyright: ignore[reportPrivateUsage]
         base_url="https://api.daytona.com", transport=httpx.MockTransport(lambda request: next(responses))
     )
@@ -426,6 +465,80 @@ async def test_rate_limited_calls_are_retried(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(SandboxConnectionError, match="HTTP 429 RATE_LIMITED"):
         await provider.create_sandbox(_request())
     assert len(client.calls) > 1
+
+
+@pytest.mark.description(
+    "A file transfer that gets the toolbox proxy's bare HTML 403 is retried, and a 403 with an error code is not."
+)
+async def test_proxy_forbidden_file_transfers_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = FakeClient()
+    monkeypatch.setattr(daytona_v2, "_backoff", wait_fixed(0))
+    sandbox = await _provider(monkeypatch, client).get_sandbox("sbx-1")
+    proxy = error_from_response(403, b"<html><title>403 Forbidden</title></html>", content_type="text/html")
+    errors = [proxy, proxy]
+    write = client.sandbox.fs.write_bytes
+
+    async def flaky_write(path: str, content: bytes) -> None:
+        if errors:
+            raise errors.pop()
+        await write(path, content)
+
+    monkeypatch.setattr(client.sandbox.fs, "write_bytes", flaky_write)
+    await sandbox.upload_file("/x", b"1")
+    assert client.sandbox.fs.files["/x"] == b"1"
+
+    errors.append(DaytonaError("x", status_code=403, code="FORBIDDEN"))
+    with pytest.raises(SandboxError, match="403"):
+        await sandbox.upload_file("/y", b"1")
+
+
+@pytest.mark.description(
+    "A request the HTTP/2 client refused to send is retried, and so is a download whose connection the server closed."
+)
+async def test_requests_refused_before_sending_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = FakeClient()
+    monkeypatch.setattr(daytona_v2, "_backoff", wait_fixed(0))
+    sandbox = await _provider(monkeypatch, client).get_sandbox("sbx-1")
+    write = client.sandbox.fs.write_bytes
+    refusals = 2
+
+    async def crowded_write(path: str, content: bytes) -> None:
+        nonlocal refusals
+        if refusals:
+            refusals -= 1
+            try:
+                raise httpx.LocalProtocolError("Max outbound streams is 128, 128 open")
+            except httpx.LocalProtocolError as exc:
+                raise daytona_v2.DaytonaConnectionError("x") from exc
+        await write(path, content)
+
+    monkeypatch.setattr(client.sandbox.fs, "write_bytes", crowded_write)
+    await sandbox.upload_file("/x", b"1")
+    assert client.sandbox.fs.files["/x"] == b"1" and refusals == 0
+
+    read = client.sandbox.fs.read_bytes
+    closed = [daytona_v2.DaytonaConnectionError("ConnectionTerminated last_stream_id:19999")]
+
+    async def closing_read(path: str) -> bytes:
+        if closed:
+            raise closed.pop()
+        return await read(path)
+
+    monkeypatch.setattr(client.sandbox.fs, "read_bytes", closing_read)
+    assert await sandbox.download_file("/x") == b"1" and not closed
+
+    process = client.sandbox.process
+    start = process.start
+    starts = [daytona_v2.DaytonaConnectionError("x")]
+    starts[0].__cause__ = httpx.LocalProtocolError("Max outbound streams is 128, 128 open")
+
+    async def crowded_start(command: str, **kwargs: Any) -> FakeProcess:
+        if starts:
+            raise starts.pop()
+        return await start(command, **kwargs)
+
+    monkeypatch.setattr(process, "start", crowded_start)
+    assert (await sandbox.exec("true")).exit_code == 0 and not starts and len(process.started) == 1
 
 
 @pytest.mark.description(
@@ -492,7 +605,9 @@ async def test_exec_collects_output_and_maps_exit_codes(
     result = await _sandbox(inner).exec("echo hi", cwd="/w", timeout=5)
     assert result.exit_code == exit_code
     assert result.output == ("hi err" if frames else "")
-    assert inner.process.started == [{"command": "echo hi", "cwd": "/w", "env": None, "execution_timeout": 5}]
+    assert inner.process.started == [
+        {"command": "echo hi", "cwd": "/w", "env": None, "execution_timeout": 5, "name": ANY, "tag": ANY}
+    ]
 
 
 @pytest.mark.description("An exec whose log read loses its connection reads the log again instead of failing.")
@@ -512,6 +627,40 @@ async def test_exec_rereads_the_log_after_a_dropped_connection(monkeypatch: pyte
     inner.process = DroppingProcess([_frame("hi")], _wait(0))
     result = await _sandbox(inner).exec("echo hi")
     assert (result.exit_code, result.output) == (0, "hi")
+
+
+@pytest.mark.description("An exec whose start loses its connection runs its command exactly once.")
+@pytest.mark.parametrize(("landed", "restarts"), [("listed", 1), ("live", 2), ("lost", 2)])
+async def test_exec_start_after_a_dropped_connection(
+    monkeypatch: pytest.MonkeyPatch, landed: str, restarts: int
+) -> None:
+    monkeypatch.setattr(daytona_v2, "_backoff", wait_fixed(0))
+
+    class DroppingProcess(FakeProcess):
+        connected: str | None = None
+
+        async def start(self, command: str, **kwargs: Any) -> FakeProcess:
+            await super().start(command, **kwargs)
+            if len(self.started) == 1:
+                raise daytona_v2.DaytonaConnectionError("ConnectionTerminated")
+            if landed == "live":
+                raise NameConflictError("a live process with that name already exists")
+            return self
+
+        async def list(self, *, tag: str) -> SimpleNamespace:
+            found = tag == self.started[0]["tag"] and (landed == "listed" or len(self.started) == 2)
+            return SimpleNamespace(items=[SimpleNamespace(id="p1")] if found else [])
+
+        def connect(self, process: str) -> FakeProcess:
+            self.connected = process
+            return self
+
+    inner = FakeSandbox()
+    inner.process = process = DroppingProcess([_frame("hi")], _wait(0))
+    result = await _sandbox(inner).exec("echo hi")
+    assert (result.exit_code, result.output) == (0, "hi")
+    assert len(process.started) == restarts
+    assert process.connected == (None if landed == "lost" else "p1")
 
 
 async def test_command_streams_output_raises_on_failure_and_stops_when_closed() -> None:
@@ -658,6 +807,35 @@ def test_cost_is_cores_and_memory_over_lifetime() -> None:
     assert earth is not None and math.isclose(earth, on_demand / 2)
 
 
+@pytest.mark.description("A sandbox is priced at the region its create request named, not the one it landed in.")
+def test_cost_uses_the_requested_region() -> None:
+    ended = datetime(2026, 11, 11, 0, 30, tzinfo=UTC)
+    landed = _sandbox(FakeSandbox()).cost_usd(ended)
+    requested = FakeSandbox()
+    requested.labels = {"cbs-region": "earth"}
+    earth = _sandbox(requested).cost_usd(ended)
+    assert landed is not None and earth is not None and math.isclose(earth, landed / 2)
+
+
+@pytest.mark.description("Images go to a narrow region inside the requested one, preferring the org default.")
+@pytest.mark.parametrize(
+    ("requested", "placement"),
+    [
+        (None, ("us-east-ash-1", "us-east-ash-1")),
+        ("earth", ("earth", "us-east-ash-1")),
+        ("us-east-bos-1", ("us-east-bos-1", "us-east-bos-1")),
+        ("eu", ("eu", "eu-central-fra-1")),
+    ],
+)
+def test_placement_registers_images_in_a_narrow_region(requested: str | None, placement: tuple[str, str]) -> None:
+    assert daytona_v2._placement(REGIONS, requested) == placement  # pyright: ignore[reportPrivateUsage]
+
+
+def test_placement_rejects_a_region_with_nothing_available() -> None:
+    with pytest.raises(SandboxError, match="no available region in eu-west-dub-1"):
+        daytona_v2._placement(REGIONS, "eu-west-dub-1")  # pyright: ignore[reportPrivateUsage]
+
+
 @pytest.mark.parametrize("info", [{"cpu": None}, {"spot": None}, {"region": None}, {"region": "eu-central-fra-1"}])
 def test_cost_needs_resources_and_a_known_region(info: dict[str, Any]) -> None:
     assert _sandbox(FakeSandbox(**info)).cost_usd(datetime(2026, 11, 11, 1, tzinfo=UTC)) is None
@@ -681,8 +859,8 @@ def test_has_ended_follows_state(state: str, ended: bool) -> None:
     assert _sandbox(FakeSandbox(state=state)).has_ended is ended
 
 
-def test_only_daytona_v2_is_priced_from_rates_and_it_checkpoints_and_forks(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert priced_provider_types() == ["daytona_v2"]
+def test_daytona_v2_is_priced_from_rates_and_it_checkpoints_and_forks(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert priced_provider_types() == ["daytona_v2", "vals_sandbox"]
     assert _provider(monkeypatch, FakeClient()).capabilities == SandboxCapabilities(
         checkpoints=frozenset(CheckpointKind), fork=True
     )
@@ -789,7 +967,7 @@ async def test_restoring_a_memory_checkpoint_hands_its_env_to_each_command(monke
     sandbox = await _provider(monkeypatch, client).create_sandbox(_request(source=saved))
 
     assert "env" not in client.calls[0][2]
-    assert client.calls[0][2]["labels"] == {"run": "r1", "cbs-command-env": "true"}
+    assert client.calls[0][2]["labels"] == {"run": "r1", "cbs-command-env": "true", "cbs-region": "us"}
     await sandbox.exec("echo hi")
     assert [chunk async for chunk in sandbox.command("echo hi", env_vars={"A": "2", "B": "3"})] == []
     assert [start["env"] for start in client.sandbox.process.started] == [

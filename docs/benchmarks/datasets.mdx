@@ -63,6 +63,19 @@ network_mode = "no-network"
 models = ["openai/gpt-4o"]
 ```
 
+## Route agent traffic through the proxy
+
+| Setting in `task.toml` | Default | Effect |
+| --- | --- | --- |
+| **`egress.run_through_proxy`** | `false` | Route agent traffic through the egress proxy when `true`. |
+| **`egress.run_inspect`** | `[]` | Hostnames that need HTTPS inspection. |
+
+```toml
+[egress]
+run_through_proxy = true
+run_inspect = ["api.example.com"]
+```
+
 ## Push a folder
 
 ```bash

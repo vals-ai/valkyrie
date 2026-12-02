@@ -1,6 +1,6 @@
 [project]
 name = "create-benchmark-service"
-version = "0.79.8"
+version = "0.81.1"
 description = "Framework for building benchmark services"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -65,6 +65,7 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.pytest.ini_options]
+markers = ["description(text): what the test checks"]
 asyncio_mode = "auto"
 testpaths = ["tests"]
 pythonpath = ["."]

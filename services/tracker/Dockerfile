@@ -31,15 +31,9 @@ COPY services/tracker/src ./src
 RUN python -m compileall -q /app/src
 
 FROM python:3.12-slim AS runtime
-# Pick up distro ca-certificates updates (e.g. the eMudhra intermediate CA distrust) before base images refresh.
-RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-
-# The Tracker health check uses curl.
-RUN apt-get update && apt-get install -y \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
 
 COPY services/tracker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh

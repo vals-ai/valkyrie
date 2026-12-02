@@ -11,11 +11,15 @@ from valkyrie.cli.tracker_profiles import TrackerProfiles, checked_url
 
 
 class _ValkyrieCLI(LazyGroup):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.prepare = _add_tracker_option
+
     def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         sections = {
             "Runs": ("run", "agent", "dataset", "benchmark"),
             "Organization": ("project", "secret", "provider", "org", "queue"),
-            "Account": ("tracker", "login", "logout", "whoami", "token"),
+            "Account": ("profile", "tracker", "login", "logout", "whoami", "token"),
             "Browse": ("tui", "completion"),
         }
         for section, names in sections.items():
@@ -42,6 +46,19 @@ class _ValkyrieCLI(LazyGroup):
             raise Failure(message, exit_code=exit_code) from error
 
 
+def _tracker_env(value: str) -> str | None:
+    if not value:
+        return None
+    try:
+        return checked_url(value) if "://" in value else TrackerProfiles.load().resolve(value)
+    except click.BadParameter as error:
+        from valkyrie.cli.display import Failure
+
+        raise Failure(
+            f"VALKYRIE_PROFILE: {error.message}", hint="unset VALKYRIE_PROFILE, or remove it from .env"
+        ) from error
+
+
 def _tracker(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
     if value is None:
         return None
@@ -49,6 +66,26 @@ def _tracker(ctx: click.Context, param: click.Parameter, value: str | None) -> s
         value = checked_url(value)
     ctx.meta["tracker"] = value
     return value if "://" in value else TrackerProfiles.load().resolve(value)
+
+
+def _command_tracker(ctx: click.Context, param: click.Parameter, value: str | None) -> None:
+    if value is not None:
+        os.environ["VALKYRIE_URL"] = _tracker(ctx, param, value) or ""
+
+
+_COMMAND_TRACKER = click.Option(
+    ["-p", "--profile", "command_profile"], callback=_command_tracker, expose_value=False, hidden=True
+)
+
+
+def _add_tracker_option(command: click.Command) -> None:
+    if _COMMAND_TRACKER not in command.params:
+        command.params.append(_COMMAND_TRACKER)
+    if isinstance(command, LazyGroup):
+        command.prepare = _add_tracker_option
+    elif isinstance(command, click.Group):
+        for subcommand in command.commands.values():
+            _add_tracker_option(subcommand)
 
 
 def _version(ctx: click.Context, param: click.Parameter, value: bool) -> None:
@@ -85,7 +122,8 @@ def _version(ctx: click.Context, param: click.Parameter, value: bool) -> None:
             "valkyrie.cli.login:logout",
             "Forget a saved login.",
         ),
-        "tracker": ("valkyrie.cli.tracker:tracker", "Save Trackers by name and choose the default."),
+        "profile": ("valkyrie.cli.profile:profile", "Save Valkyrie URLs by name and choose the default."),
+        "tracker": ("valkyrie.cli.tracker:tracker", "Run a local Tracker."),
         "whoami": ("valkyrie.cli.login:whoami", "Show your Tracker and identity."),
         "token": ("valkyrie.cli.login:token", "Manage access keys."),
         "org": ("valkyrie.cli.org:org", "Manage organizations and members."),
@@ -98,15 +136,16 @@ def _version(ctx: click.Context, param: click.Parameter, value: bool) -> None:
     "--version", is_flag=True, is_eager=True, expose_value=False, callback=_version, help="Show CLI and SDK versions."
 )
 @click.option(
-    "--tracker",
+    "-p",
+    "--profile",
     callback=_tracker,
     metavar="NAME|URL",
-    help="Use this saved Tracker name or URL for this call. Defaults to `VALKYRIE_URL`, then `tracker use`.",
+    help="Use this saved profile name or URL for this call. Defaults to `VALKYRIE_PROFILE`, `VALKYRIE_URL`, then `profile use`.",
 )
 @click.option("-v", "--verbose", is_flag=True, help="Show SDK logs and full tracebacks.")
 @click.option("--no-color", is_flag=True, help="Disable colors. Also honors NO_COLOR.")
 @click.pass_context
-def cli(ctx: click.Context, tracker: str | None, verbose: bool, no_color: bool) -> None:
+def cli(ctx: click.Context, profile: str | None, verbose: bool, no_color: bool) -> None:
     def override(name: str, value: str) -> None:
         previous = os.environ.get(name)
 
@@ -124,9 +163,15 @@ def cli(ctx: click.Context, tracker: str | None, verbose: bool, no_color: bool) 
     if no_color or "NO_COLOR" in os.environ:
         ctx.color = False
     load_cli_environment()
+    ctx.meta["tracker_env"] = next(
+        (name for name in ("VALKYRIE_PROFILE", "VALKYRIE_URL") if os.environ.get(name, "").strip()), None
+    )
     override(
         "VALKYRIE_URL",
-        tracker or os.environ.get("VALKYRIE_URL", "").strip().rstrip("/") or TrackerProfiles.load().resolve(),
+        profile
+        or _tracker_env(os.environ.get("VALKYRIE_PROFILE", "").strip())
+        or os.environ.get("VALKYRIE_URL", "").strip().rstrip("/")
+        or TrackerProfiles.load().resolve(),
     )
 
 

@@ -143,7 +143,9 @@ def _total(values: Iterable[float | None]) -> float | None:
     return sum(present) if present else None
 
 
-def combine_accounting(summaries: Sequence[GenerationAccountingSummary]) -> GenerationAccountingSummary:
+def combine_accounting(
+    summaries: Sequence[GenerationAccountingSummary], *, task_credit_cap_seconds: float | None
+) -> GenerationAccountingSummary:
     revisions = [summary.external_service_credit_revision for summary in summaries]
     return GenerationAccountingSummary(
         accounting_id=next((summary.accounting_id for summary in reversed(summaries) if summary.accounting_id), None),
@@ -152,7 +154,7 @@ def combine_accounting(summaries: Sequence[GenerationAccountingSummary]) -> Gene
             if any(summary.base_generation_allowance_seconds is None for summary in summaries)
             else _total(summary.base_generation_allowance_seconds for summary in summaries)
         ),
-        cumulative_time_credit_cap_seconds=_total(summary.cumulative_time_credit_cap_seconds for summary in summaries),
+        cumulative_time_credit_cap_seconds=task_credit_cap_seconds,
         external_service_overhead_seconds=_total(summary.external_service_overhead_seconds for summary in summaries),
         external_service_credit_applied_seconds=_total(
             summary.external_service_credit_applied_seconds for summary in summaries

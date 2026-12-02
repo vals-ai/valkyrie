@@ -1,0 +1,169 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Test-only mock customer gateway that exposes only POST /v1/responses inside the scale network.
+Parameters:
+  Deployment:
+    Type: String
+    AllowedPattern: '[a-z][a-z0-9-]{2,30}'
+  Owner:
+    Type: String
+    AllowedPattern: '[^@\s]+@[^@\s]+'
+  ExpiresOn:
+    Type: String
+    AllowedPattern: '\d{4}-\d{2}-\d{2}'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  VpcCidr:
+    Type: String
+  ControlSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+  ClusterName:
+    Type: String
+  GatewayAdapterImage:
+    Type: String
+    AllowedPattern: '[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9._/-]+@sha256:[0-9a-f]{64}'
+  RegistryRepositoryPrefix:
+    Type: String
+  MockSecretArn:
+    Type: String
+    AllowedPattern: 'arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+'
+    Description: Secret with JSON field upstream_api_key, the same value the adapter secret holds.
+  MockModels:
+    Type: String
+    Description: Comma-separated upstream model names the mock accepts.
+Resources:
+  MockLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/valkyrie/${Deployment}/responses-mock'
+      RetentionInDays: 7
+  MockSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Mock customer gateway tasks reachable on 8443 only through the mock load balancer.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8443, ToPort: 8443, SourceSecurityGroupId: !Ref MockLoadBalancerSecurityGroup}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
+  MockLoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Mock load balancer reachable on 8443 from inside the VPC and forwarding to mock tasks on 8443.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8443, ToPort: 8443, CidrIp: !Ref VpcCidr}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 8443, ToPort: 8443, CidrIp: !Ref VpcCidr}
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
+  MockLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: network
+      Scheme: internal
+      IpAddressType: ipv4
+      SecurityGroups: [!Ref MockLoadBalancerSecurityGroup]
+      LoadBalancerAttributes:
+        - {Key: load_balancing.cross_zone.enabled, Value: 'true'}
+      SubnetMappings:
+        - SubnetId: !Select [0, !Ref ControlSubnetIds]
+          PrivateIPv4Address: !Select [0, !Split ['/', !Select [7, !Cidr [!Select [1, !Cidr [!Ref VpcCidr, 16, 8]], 16, 1]]]]
+        - SubnetId: !Select [1, !Ref ControlSubnetIds]
+          PrivateIPv4Address: !Select [0, !Split ['/', !Select [7, !Cidr [!Select [2, !Cidr [!Ref VpcCidr, 16, 8]], 16, 1]]]]
+      Tags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:owner, Value: !Ref Owner}
+        - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
+  MockTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Port: 8443
+      Protocol: TCP
+      TargetType: ip
+      HealthCheckProtocol: TCP
+  MockListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref MockLoadBalancer
+      Port: 8443
+      Protocol: TCP
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref MockTargets}
+  MockExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: pull-log-and-mock-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${RegistryRepositoryPrefix}/*'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub '${MockLogGroup.Arn}:*'
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref MockSecretArn
+  MockTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${Deployment}-responses-mock'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !GetAtt MockExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: responses-mock
+          Image: !Ref GatewayAdapterImage
+          Essential: true
+          Command: [mock_upstream.py]
+          PortMappings: [{ContainerPort: 8443, Protocol: tcp}]
+          Environment:
+            - {Name: MOCK_MODELS, Value: !Ref MockModels}
+          Secrets:
+            - {Name: MOCK_API_KEY, ValueFrom: !Sub '${MockSecretArn}:upstream_api_key::'}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref MockLogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: responses-mock}
+  MockService:
+    Type: AWS::ECS::Service
+    DependsOn: [MockListener]
+    Properties:
+      ServiceName: responses-mock
+      Cluster: !Ref ClusterName
+      TaskDefinition: !Ref MockTaskDefinition
+      DesiredCount: 1
+      LaunchType: FARGATE
+      LoadBalancers:
+        - {ContainerName: responses-mock, ContainerPort: 8443, TargetGroupArn: !Ref MockTargets}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref ControlSubnetIds
+          SecurityGroups: [!Ref MockSecurityGroup]
+Outputs:
+  MockUrl:
+    Value: !Sub
+      - 'http://${Address}:8443/v1'
+      - Address: !Select [0, !Split ['/', !Select [7, !Cidr [!Select [1, !Cidr [!Ref VpcCidr, 16, 8]], 16, 1]]]]
+  MockCidr:
+    Value: !Join ['', [!Select [0, !Split ['/', !Select [7, !Cidr [!Select [1, !Cidr [!Ref VpcCidr, 16, 8]], 16, 1]]]], '/32']]

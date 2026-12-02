@@ -301,7 +301,7 @@ async def test_exec_returns_combined_output() -> None:
 
     assert result.exit_code == 3
     assert result.stdout == "outerr"
-    assert inner.commands == [("/bin/sh", "-lc", "{ timeout 10 sh -c boom ; } 2>&1")]
+    assert inner.commands == [("/bin/sh", "-c", "{ timeout 10 sh -c boom ; } 2>&1")]
 
 
 async def test_exec_wraps_modal_errors() -> None:
@@ -787,8 +787,7 @@ async def test_create_sandbox_maps_request(monkeypatch: pytest.MonkeyPatch, requ
 
     assert sandbox.id == "sb-123"
     assert sandbox.name == "task-1"
-    # No entrypoint args: an argless Modal sandbox idles until timeout.
-    assert captured["entrypoint"] == ()
+    assert captured["entrypoint"] == ("sleep", "infinity")
     assert captured["image"] == ("image", "python:3.12")
     assert captured["env"] == {"FOO": "bar"}
     assert captured["tags"] == {"run_id": "r1"}
@@ -814,7 +813,7 @@ async def test_nested_docker_rejection_precedes_connection(
     request = _request(resources=Resources(vcpu=1, memory=2, disk=5, gpu=gpu, gpu_type="T4" if gpu else None))
 
     with pytest.raises(UnsupportedSandboxConfigError) as preflight:
-        provider.validate_sandbox_config(requires_nested_docker=True, resources=request.resources)
+        provider.fit(request.resources, requires_nested_docker=True)
 
     with pytest.raises(UnsupportedSandboxConfigError) as raised:
         await provider.create_sandbox(request.model_copy(update={"requires_nested_docker": True}))
@@ -839,17 +838,15 @@ async def test_nested_docker_rejection_precedes_connection(
         ("vm", 0, True),
     ],
 )
-def test_validate_sandbox_config_allows_supported_requirements(
+def test_fit_allows_supported_requirements(
     monkeypatch: pytest.MonkeyPatch, runtime: str, gpu: int, requires_nested_docker: bool
 ) -> None:
     provider = ModalSandboxProvider(_config().model_copy(update={"runtime": runtime}))
     connect = AsyncMock()
     monkeypatch.setattr(provider, "_connect", connect)
 
-    provider.validate_sandbox_config(
-        requires_nested_docker=requires_nested_docker,
-        resources=Resources(vcpu=1, memory=2, disk=5, gpu=gpu, gpu_type="T4" if gpu else None),
-    )
+    resources = Resources(vcpu=1, memory=2, disk=5, gpu=gpu, gpu_type="T4" if gpu else None)
+    assert provider.fit(resources, requires_nested_docker=requires_nested_docker) == resources
 
     connect.assert_not_called()
 
@@ -1019,7 +1016,10 @@ async def test_create_sandbox_maps_gpu_request(monkeypatch: pytest.MonkeyPatch) 
     assert captured["gpu"] == "H100:2"
 
 
-async def test_create_sandbox_reserves_and_caps_a_fractional_cpu_exactly(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("vcpu", "cores"), [(12, 12), (0.5, 0.5), (0.1, 0.125)])
+async def test_create_sandbox_reserves_and_caps_one_modal_core_per_vcpu(
+    monkeypatch: pytest.MonkeyPatch, vcpu: float, cores: float
+) -> None:
     captured: dict[str, Any] = {}
 
     async def create(*args: str, **kwargs: Any) -> FakeInnerSandbox:
@@ -1028,9 +1028,9 @@ async def test_create_sandbox_reserves_and_caps_a_fractional_cpu_exactly(monkeyp
 
     provider = _provider(monkeypatch, SimpleNamespace(create=_aio(create)))
 
-    await provider.create_sandbox(_request(resources=Resources(vcpu=0.5, memory=8, disk=30)))
+    await provider.create_sandbox(_request(resources=Resources(vcpu=vcpu, memory=8, disk=30)))
 
-    assert captured["cpu"] == (0.5, 0.5)
+    assert captured["cpu"] == (cores, cores)
 
 
 async def test_create_sandbox_asks_modal_for_the_first_acceptable_gpu_type_it_knows_by_its_own_name(

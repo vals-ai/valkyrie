@@ -72,8 +72,8 @@ class TrackerProfiles:
         if value is None:
             from valkyrie.cli.display import Failure, command
 
-            raise Failure(f"The default Tracker {name} is not saved.", hint=command("tracker", "use", "NAME"))
-        raise click.BadParameter(f"unknown Tracker {name}. Use a URL or one of: {known}.")
+            raise Failure(f"The default profile {name} is not saved.", hint=command("profile", "use", "NAME"))
+        raise click.BadParameter(f"unknown profile {name}. Use a URL or one of: {known}.")
 
     def describe(self, url: str) -> str:
         names = [name for name, saved in self.trackers.items() if saved == url]
@@ -84,7 +84,7 @@ class TrackerProfiles:
         if name in self.trackers:
             from valkyrie.cli.display import Failure, command
 
-            raise Failure(f"Tracker {name} already exists.", hint=command("tracker", "remove", name))
+            raise Failure(f"Profile {name} already exists.", hint=command("profile", "remove", name))
         self.saved[name] = url
         self._save()
 
@@ -92,7 +92,7 @@ class TrackerProfiles:
         if name not in self.trackers:
             from valkyrie.cli.display import Failure, command
 
-            raise Failure(f"Unknown Tracker {name}.", hint=command("tracker", "add", name, "URL"))
+            raise Failure(f"Unknown profile {name}.", hint=command("profile", "add", name, "URL"))
         self.default = name
         self._save()
         return self.trackers[name]
@@ -103,9 +103,9 @@ class TrackerProfiles:
         if name in self.built_in:
             raise Failure(f"{name} is built in and can't be removed.")
         if name not in self.saved:
-            raise Failure(f"Unknown Tracker {name}.", hint=command("tracker", "list"))
+            raise Failure(f"Unknown profile {name}.", hint=command("profile", "list"))
         if name == self.default:
-            raise Failure(f"{name} is the default Tracker.", hint=command("tracker", "use", "NAME"))
+            raise Failure(f"{name} is the default profile.", hint=command("profile", "use", "NAME"))
         url = self.saved.pop(name)
         self._save()
         return url
