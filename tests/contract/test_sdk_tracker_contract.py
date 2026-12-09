@@ -500,6 +500,14 @@ MODEL_PAIRS = (
 )
 INTERNAL_ROUTES = {
     ("/access-keys", "get"),
+    ("/admin/access", "get"),
+    ("/admin/overview", "get"),
+    ("/admin/explore", "get"),
+    ("/admin/explore/breakdown", "get"),
+    ("/admin/explore/options", "get"),
+    ("/admin/incidents", "get"),
+    ("/admin/incidents", "post"),
+    ("/admin/incidents/{incident_id}/updates", "post"),
     ("/agents/{name}/contract", "get"),
     ("/secrets/usage", "get"),
     ("/benchmarks/{benchmark_id}/archive", "post"),

@@ -418,6 +418,31 @@ async def test_failed_image_is_a_build_error(
     assert client.calls == []
 
 
+@pytest.mark.description("A dropped connection while Daytona v2 registers or polls an image is retried.")
+async def test_dropped_image_registration_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = FakeClient()
+    pull, get = client.images.pull, client.images.get
+    drops = {"pull": 1, "get": 1}
+
+    async def dropping_pull(image: str, **kwargs: Any) -> SimpleNamespace:
+        if drops["pull"]:
+            drops["pull"] -= 1
+            raise daytona_v2.DaytonaConnectionError("<StreamReset stream_id:7, error_code:2, remote_reset:True>")
+        return await pull(image, **kwargs)
+
+    async def dropping_get(artifact_id: str, **kwargs: Any) -> SimpleNamespace:
+        if drops["get"]:
+            drops["get"] -= 1
+            raise daytona_v2.DaytonaConnectionError("ConnectionTerminated")
+        return await get(artifact_id, **kwargs)
+
+    monkeypatch.setattr(client.images, "pull", dropping_pull)
+    monkeypatch.setattr(client.images, "get", dropping_get)
+    await _provider(monkeypatch, client).create_sandbox(_request())
+    assert drops == {"pull": 0, "get": 0} and len(client.images.pulled) == 1
+    assert client.calls[0][1] == "img-1"
+
+
 async def test_unsupported_features_fail_before_any_api_call(monkeypatch: pytest.MonkeyPatch) -> None:
     client = FakeClient()
     with pytest.raises(SandboxError, match="gpu, volumes"):

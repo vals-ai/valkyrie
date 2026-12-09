@@ -5,6 +5,898 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/admin/access": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Staff Access",
+        "description": "Return whether the signed-in login may open the Valkyrie staff admin page.",
+        "operationId": "staff_access",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StaffAccessResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/overview": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin Overview",
+        "description": "Return fleet-wide users, runs, task latency, failures, and spend across every organization for the last `days` days.",
+        "operationId": "admin_overview",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 90,
+              "minimum": 1,
+              "description": "Number of trailing days to summarize.",
+              "default": 7,
+              "title": "Days"
+            },
+            "description": "Number of trailing days to summarize."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminOverviewResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/explore": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin Explore",
+        "description": "Return fleet time series for a window, with the window before it, filtered by organization, user, agent, model, and dataset.",
+        "operationId": "admin_explore",
+        "parameters": [
+          {
+            "name": "last",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 34560000,
+                  "minimum": 300
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Trailing window in seconds that ends now.",
+              "title": "Last"
+            },
+            "description": "Trailing window in seconds that ends now."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Start of a fixed window. Overrides `last`.",
+              "title": "Start"
+            },
+            "description": "Start of a fixed window. Overrides `last`."
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "End of a fixed window. Defaults to now.",
+              "title": "End"
+            },
+            "description": "End of a fixed window. Defaults to now."
+          },
+          {
+            "name": "organization",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs from these organization IDs.",
+              "title": "Organization"
+            },
+            "description": "Only count runs from these organization IDs."
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs started by these emails.",
+              "title": "User"
+            },
+            "description": "Only count runs started by these emails."
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agents.",
+              "title": "Agent"
+            },
+            "description": "Only count runs of these agents."
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agent models.",
+              "title": "Model"
+            },
+            "description": "Only count runs of these agent models."
+          },
+          {
+            "name": "dataset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these datasets.",
+              "title": "Dataset"
+            },
+            "description": "Only count runs of these datasets."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminExploreResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/explore/breakdown": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin Breakdown",
+        "description": "Return the top organizations, users, agents, models, or datasets in a window by spend and runs.",
+        "operationId": "admin_breakdown",
+        "parameters": [
+          {
+            "name": "dimension",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "organization",
+                "user",
+                "agent",
+                "model",
+                "dataset"
+              ],
+              "type": "string",
+              "description": "What to group runs by.",
+              "default": "organization",
+              "title": "Dimension"
+            },
+            "description": "What to group runs by."
+          },
+          {
+            "name": "last",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 34560000,
+                  "minimum": 300
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Trailing window in seconds that ends now.",
+              "title": "Last"
+            },
+            "description": "Trailing window in seconds that ends now."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Start of a fixed window. Overrides `last`.",
+              "title": "Start"
+            },
+            "description": "Start of a fixed window. Overrides `last`."
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "End of a fixed window. Defaults to now.",
+              "title": "End"
+            },
+            "description": "End of a fixed window. Defaults to now."
+          },
+          {
+            "name": "organization",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs from these organization IDs.",
+              "title": "Organization"
+            },
+            "description": "Only count runs from these organization IDs."
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs started by these emails.",
+              "title": "User"
+            },
+            "description": "Only count runs started by these emails."
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agents.",
+              "title": "Agent"
+            },
+            "description": "Only count runs of these agents."
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agent models.",
+              "title": "Model"
+            },
+            "description": "Only count runs of these agent models."
+          },
+          {
+            "name": "dataset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these datasets.",
+              "title": "Dataset"
+            },
+            "description": "Only count runs of these datasets."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminBreakdownResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/explore/options": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin Explore Options",
+        "description": "List the organizations, users, agents, models, and datasets with runs in a window, busiest first.",
+        "operationId": "admin_explore_options",
+        "parameters": [
+          {
+            "name": "last",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 34560000,
+                  "minimum": 300
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Trailing window in seconds that ends now.",
+              "title": "Last"
+            },
+            "description": "Trailing window in seconds that ends now."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Start of a fixed window. Overrides `last`.",
+              "title": "Start"
+            },
+            "description": "Start of a fixed window. Overrides `last`."
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "End of a fixed window. Defaults to now.",
+              "title": "End"
+            },
+            "description": "End of a fixed window. Defaults to now."
+          },
+          {
+            "name": "organization",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs from these organization IDs.",
+              "title": "Organization"
+            },
+            "description": "Only count runs from these organization IDs."
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs started by these emails.",
+              "title": "User"
+            },
+            "description": "Only count runs started by these emails."
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agents.",
+              "title": "Agent"
+            },
+            "description": "Only count runs of these agents."
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agent models.",
+              "title": "Model"
+            },
+            "description": "Only count runs of these agent models."
+          },
+          {
+            "name": "dataset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these datasets.",
+              "title": "Dataset"
+            },
+            "description": "Only count runs of these datasets."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminExploreOptionsResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/incidents": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "List Incidents",
+        "description": "Return the status.vals.ai services and the most recent incidents with their updates.",
+        "operationId": "list_incidents",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminIncidentsResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          },
+          "503": {
+            "description": "Incident posting is not configured or status.vals.ai is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Create Incident",
+        "description": "Open a public incident on status.vals.ai for the given services. Subscribers are notified unless `notify` is false.",
+        "operationId": "create_incident",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IncidentCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Incident"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          },
+          "503": {
+            "description": "Incident posting is not configured or status.vals.ai is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/incidents/{incident_id}/updates": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Post Incident Update",
+        "description": "Post a public update to an incident on status.vals.ai. Marking every affected service `resolved` closes the incident.",
+        "operationId": "post_incident_update",
+        "parameters": [
+          {
+            "name": "incident_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d+$",
+              "description": "Status report ID on status.vals.ai.",
+              "title": "Incident Id"
+            },
+            "description": "Status report ID on status.vals.ai."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IncidentPost"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Incident"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          },
+          "503": {
+            "description": "Incident posting is not configured or status.vals.ai is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
     "/agents": {
       "get": {
         "summary": "List Agents Endpoint",
@@ -9759,6 +10651,864 @@
         ],
         "title": "AccessKeysResponse"
       },
+      "AdminBreakdownResponse": {
+        "properties": {
+          "generated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Generated At"
+          },
+          "dimension": {
+            "type": "string",
+            "enum": [
+              "organization",
+              "user",
+              "agent",
+              "model",
+              "dataset"
+            ],
+            "title": "Dimension"
+          },
+          "step": {
+            "type": "string",
+            "enum": [
+              "5m",
+              "1h",
+              "1d",
+              "1w"
+            ],
+            "title": "Step"
+          },
+          "buckets": {
+            "items": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "type": "array",
+            "title": "Buckets"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/ExploreBreakdownRow"
+            },
+            "type": "array",
+            "title": "Rows"
+          }
+        },
+        "type": "object",
+        "required": [
+          "generated_at",
+          "dimension",
+          "step",
+          "buckets",
+          "rows"
+        ],
+        "title": "AdminBreakdownResponse"
+      },
+      "AdminBucket": {
+        "properties": {
+          "start": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Start"
+          },
+          "runs_started": {
+            "type": "integer",
+            "title": "Runs Started"
+          },
+          "active_users": {
+            "type": "integer",
+            "title": "Active Users"
+          },
+          "new_users": {
+            "type": "integer",
+            "title": "New Users"
+          },
+          "tasks_finished": {
+            "type": "integer",
+            "title": "Tasks Finished"
+          },
+          "tasks_errored": {
+            "type": "integer",
+            "title": "Tasks Errored"
+          },
+          "task_p90_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task P90 Seconds"
+          },
+          "spend_usd": {
+            "type": "number",
+            "title": "Spend Usd"
+          }
+        },
+        "type": "object",
+        "required": [
+          "start",
+          "runs_started",
+          "active_users",
+          "new_users",
+          "tasks_finished",
+          "tasks_errored",
+          "task_p90_seconds",
+          "spend_usd"
+        ],
+        "title": "AdminBucket"
+      },
+      "AdminCostType": {
+        "properties": {
+          "cost_type": {
+            "type": "string",
+            "title": "Cost Type"
+          },
+          "amount_usd": {
+            "type": "number",
+            "title": "Amount Usd"
+          }
+        },
+        "type": "object",
+        "required": [
+          "cost_type",
+          "amount_usd"
+        ],
+        "title": "AdminCostType"
+      },
+      "AdminExploreOptionsResponse": {
+        "properties": {
+          "organization": {
+            "items": {
+              "$ref": "#/components/schemas/ExploreOption"
+            },
+            "type": "array",
+            "title": "Organization"
+          },
+          "user": {
+            "items": {
+              "$ref": "#/components/schemas/ExploreOption"
+            },
+            "type": "array",
+            "title": "User"
+          },
+          "agent": {
+            "items": {
+              "$ref": "#/components/schemas/ExploreOption"
+            },
+            "type": "array",
+            "title": "Agent"
+          },
+          "model": {
+            "items": {
+              "$ref": "#/components/schemas/ExploreOption"
+            },
+            "type": "array",
+            "title": "Model"
+          },
+          "dataset": {
+            "items": {
+              "$ref": "#/components/schemas/ExploreOption"
+            },
+            "type": "array",
+            "title": "Dataset"
+          }
+        },
+        "type": "object",
+        "required": [
+          "organization",
+          "user",
+          "agent",
+          "model",
+          "dataset"
+        ],
+        "title": "AdminExploreOptionsResponse"
+      },
+      "AdminExploreResponse": {
+        "properties": {
+          "generated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Generated At"
+          },
+          "start": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Start"
+          },
+          "end": {
+            "type": "string",
+            "format": "date-time",
+            "title": "End"
+          },
+          "step": {
+            "type": "string",
+            "enum": [
+              "5m",
+              "1h",
+              "1d",
+              "1w"
+            ],
+            "title": "Step"
+          },
+          "buckets": {
+            "items": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "type": "array",
+            "title": "Buckets"
+          },
+          "previous_start": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Previous Start"
+          },
+          "current": {
+            "$ref": "#/components/schemas/ExploreSeries"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/ExploreSeries"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/ExploreTotals"
+          },
+          "previous_totals": {
+            "$ref": "#/components/schemas/ExploreTotals"
+          },
+          "errors_by_category": {
+            "additionalProperties": {
+              "items": {
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Errors By Category"
+          },
+          "heatmap": {
+            "$ref": "#/components/schemas/ExploreHeatmap"
+          }
+        },
+        "type": "object",
+        "required": [
+          "generated_at",
+          "start",
+          "end",
+          "step",
+          "buckets",
+          "previous_start",
+          "current",
+          "previous",
+          "totals",
+          "previous_totals",
+          "errors_by_category",
+          "heatmap"
+        ],
+        "title": "AdminExploreResponse"
+      },
+      "AdminFailure": {
+        "properties": {
+          "category": {
+            "type": "string",
+            "title": "Category"
+          },
+          "phase": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phase"
+          },
+          "count": {
+            "type": "integer",
+            "title": "Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "category",
+          "phase",
+          "count"
+        ],
+        "title": "AdminFailure"
+      },
+      "AdminIncidentsResponse": {
+        "properties": {
+          "configured": {
+            "type": "boolean",
+            "title": "Configured"
+          },
+          "resources": {
+            "items": {
+              "$ref": "#/components/schemas/StatusPageResource"
+            },
+            "type": "array",
+            "title": "Resources"
+          },
+          "incidents": {
+            "items": {
+              "$ref": "#/components/schemas/Incident"
+            },
+            "type": "array",
+            "title": "Incidents"
+          }
+        },
+        "type": "object",
+        "required": [
+          "configured",
+          "resources",
+          "incidents"
+        ],
+        "title": "AdminIncidentsResponse"
+      },
+      "AdminLive": {
+        "properties": {
+          "runs_in_progress": {
+            "type": "integer",
+            "title": "Runs In Progress"
+          },
+          "tasks_queued": {
+            "type": "integer",
+            "title": "Tasks Queued"
+          },
+          "tasks_running": {
+            "type": "integer",
+            "title": "Tasks Running"
+          },
+          "oldest_queued_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oldest Queued At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "runs_in_progress",
+          "tasks_queued",
+          "tasks_running",
+          "oldest_queued_at"
+        ],
+        "title": "AdminLive"
+      },
+      "AdminMonth": {
+        "properties": {
+          "month_to_date_usd": {
+            "type": "number",
+            "title": "Month To Date Usd"
+          },
+          "previous_month_to_date_usd": {
+            "type": "number",
+            "title": "Previous Month To Date Usd"
+          },
+          "previous_month_usd": {
+            "type": "number",
+            "title": "Previous Month Usd"
+          },
+          "projected_usd": {
+            "type": "number",
+            "title": "Projected Usd"
+          },
+          "days_elapsed": {
+            "type": "integer",
+            "title": "Days Elapsed"
+          },
+          "days_in_month": {
+            "type": "integer",
+            "title": "Days In Month"
+          }
+        },
+        "type": "object",
+        "required": [
+          "month_to_date_usd",
+          "previous_month_to_date_usd",
+          "previous_month_usd",
+          "projected_usd",
+          "days_elapsed",
+          "days_in_month"
+        ],
+        "title": "AdminMonth"
+      },
+      "AdminMover": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "spend_usd": {
+            "type": "number",
+            "title": "Spend Usd"
+          },
+          "previous_spend_usd": {
+            "type": "number",
+            "title": "Previous Spend Usd"
+          },
+          "runs": {
+            "type": "integer",
+            "title": "Runs"
+          },
+          "previous_runs": {
+            "type": "integer",
+            "title": "Previous Runs"
+          },
+          "tasks": {
+            "type": "integer",
+            "title": "Tasks"
+          },
+          "tasks_errored": {
+            "type": "integer",
+            "title": "Tasks Errored"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "spend_usd",
+          "previous_spend_usd",
+          "runs",
+          "previous_runs",
+          "tasks",
+          "tasks_errored"
+        ],
+        "title": "AdminMover"
+      },
+      "AdminOrganization": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "runs": {
+            "type": "integer",
+            "title": "Runs"
+          },
+          "active_users": {
+            "type": "integer",
+            "title": "Active Users"
+          },
+          "tasks": {
+            "type": "integer",
+            "title": "Tasks"
+          },
+          "tasks_errored": {
+            "type": "integer",
+            "title": "Tasks Errored"
+          },
+          "spend_usd": {
+            "type": "number",
+            "title": "Spend Usd"
+          },
+          "last_run_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Run At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "runs",
+          "active_users",
+          "tasks",
+          "tasks_errored",
+          "spend_usd",
+          "last_run_at"
+        ],
+        "title": "AdminOrganization"
+      },
+      "AdminOverviewResponse": {
+        "properties": {
+          "generated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Generated At"
+          },
+          "days": {
+            "type": "integer",
+            "title": "Days"
+          },
+          "live": {
+            "$ref": "#/components/schemas/AdminLive"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/AdminTotals"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/AdminWindow"
+          },
+          "month": {
+            "$ref": "#/components/schemas/AdminMonth"
+          },
+          "task_latency": {
+            "$ref": "#/components/schemas/LatencySummary"
+          },
+          "run_latency": {
+            "$ref": "#/components/schemas/LatencySummary"
+          },
+          "phases": {
+            "items": {
+              "$ref": "#/components/schemas/AdminPhase"
+            },
+            "type": "array",
+            "title": "Phases"
+          },
+          "failures": {
+            "items": {
+              "$ref": "#/components/schemas/AdminFailure"
+            },
+            "type": "array",
+            "title": "Failures"
+          },
+          "spend_by_type": {
+            "items": {
+              "$ref": "#/components/schemas/AdminCostType"
+            },
+            "type": "array",
+            "title": "Spend By Type"
+          },
+          "granularity": {
+            "type": "string",
+            "enum": [
+              "hour",
+              "day"
+            ],
+            "title": "Granularity"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/AdminBucket"
+            },
+            "type": "array",
+            "title": "Series"
+          },
+          "spend_days": {
+            "items": {
+              "$ref": "#/components/schemas/AdminSpendDay"
+            },
+            "type": "array",
+            "title": "Spend Days"
+          },
+          "movers": {
+            "items": {
+              "$ref": "#/components/schemas/AdminMover"
+            },
+            "type": "array",
+            "title": "Movers"
+          },
+          "organizations": {
+            "items": {
+              "$ref": "#/components/schemas/AdminOrganization"
+            },
+            "type": "array",
+            "title": "Organizations"
+          },
+          "users": {
+            "items": {
+              "$ref": "#/components/schemas/AdminUser"
+            },
+            "type": "array",
+            "title": "Users"
+          }
+        },
+        "type": "object",
+        "required": [
+          "generated_at",
+          "days",
+          "live",
+          "totals",
+          "previous",
+          "month",
+          "task_latency",
+          "run_latency",
+          "phases",
+          "failures",
+          "spend_by_type",
+          "granularity",
+          "series",
+          "spend_days",
+          "movers",
+          "organizations",
+          "users"
+        ],
+        "title": "AdminOverviewResponse"
+      },
+      "AdminPhase": {
+        "properties": {
+          "phase": {
+            "type": "string",
+            "title": "Phase"
+          },
+          "p50_seconds": {
+            "type": "number",
+            "title": "P50 Seconds"
+          },
+          "p90_seconds": {
+            "type": "number",
+            "title": "P90 Seconds"
+          },
+          "samples": {
+            "type": "integer",
+            "title": "Samples"
+          }
+        },
+        "type": "object",
+        "required": [
+          "phase",
+          "p50_seconds",
+          "p90_seconds",
+          "samples"
+        ],
+        "title": "AdminPhase"
+      },
+      "AdminSpendCosts": {
+        "properties": {
+          "generation": {
+            "type": "number",
+            "title": "Generation",
+            "default": 0
+          },
+          "search": {
+            "type": "number",
+            "title": "Search",
+            "default": 0
+          },
+          "daytona": {
+            "type": "number",
+            "title": "Daytona",
+            "default": 0
+          },
+          "modal": {
+            "type": "number",
+            "title": "Modal",
+            "default": 0
+          },
+          "compute": {
+            "type": "number",
+            "title": "Compute",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "AdminSpendCosts"
+      },
+      "AdminSpendDay": {
+        "properties": {
+          "date": {
+            "type": "string",
+            "format": "date",
+            "title": "Date"
+          },
+          "costs": {
+            "$ref": "#/components/schemas/AdminSpendCosts"
+          }
+        },
+        "type": "object",
+        "required": [
+          "date",
+          "costs"
+        ],
+        "title": "AdminSpendDay"
+      },
+      "AdminTotals": {
+        "properties": {
+          "users": {
+            "type": "integer",
+            "title": "Users"
+          },
+          "active_users": {
+            "type": "integer",
+            "title": "Active Users"
+          },
+          "new_users": {
+            "type": "integer",
+            "title": "New Users"
+          },
+          "organizations": {
+            "type": "integer",
+            "title": "Organizations"
+          },
+          "active_organizations": {
+            "type": "integer",
+            "title": "Active Organizations"
+          },
+          "new_organizations": {
+            "type": "integer",
+            "title": "New Organizations"
+          },
+          "runs_started": {
+            "type": "integer",
+            "title": "Runs Started"
+          },
+          "runs_finished": {
+            "type": "integer",
+            "title": "Runs Finished"
+          },
+          "runs_errored": {
+            "type": "integer",
+            "title": "Runs Errored"
+          },
+          "runs_stopped": {
+            "type": "integer",
+            "title": "Runs Stopped"
+          },
+          "tasks_started": {
+            "type": "integer",
+            "title": "Tasks Started"
+          },
+          "tasks_finished": {
+            "type": "integer",
+            "title": "Tasks Finished"
+          },
+          "tasks_errored": {
+            "type": "integer",
+            "title": "Tasks Errored"
+          },
+          "spend_usd": {
+            "type": "number",
+            "title": "Spend Usd"
+          }
+        },
+        "type": "object",
+        "required": [
+          "users",
+          "active_users",
+          "new_users",
+          "organizations",
+          "active_organizations",
+          "new_organizations",
+          "runs_started",
+          "runs_finished",
+          "runs_errored",
+          "runs_stopped",
+          "tasks_started",
+          "tasks_finished",
+          "tasks_errored",
+          "spend_usd"
+        ],
+        "title": "AdminTotals"
+      },
+      "AdminUser": {
+        "properties": {
+          "email": {
+            "type": "string",
+            "title": "Email"
+          },
+          "organization": {
+            "type": "string",
+            "title": "Organization"
+          },
+          "runs": {
+            "type": "integer",
+            "title": "Runs"
+          },
+          "spend_usd": {
+            "type": "number",
+            "title": "Spend Usd"
+          },
+          "last_run_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Run At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "email",
+          "organization",
+          "runs",
+          "spend_usd",
+          "last_run_at"
+        ],
+        "title": "AdminUser"
+      },
+      "AdminWindow": {
+        "properties": {
+          "active_users": {
+            "type": "integer",
+            "title": "Active Users"
+          },
+          "new_users": {
+            "type": "integer",
+            "title": "New Users"
+          },
+          "active_organizations": {
+            "type": "integer",
+            "title": "Active Organizations"
+          },
+          "new_organizations": {
+            "type": "integer",
+            "title": "New Organizations"
+          },
+          "runs_started": {
+            "type": "integer",
+            "title": "Runs Started"
+          },
+          "tasks_finished": {
+            "type": "integer",
+            "title": "Tasks Finished"
+          },
+          "tasks_errored": {
+            "type": "integer",
+            "title": "Tasks Errored"
+          },
+          "spend_usd": {
+            "type": "number",
+            "title": "Spend Usd"
+          },
+          "task_p90_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task P90 Seconds"
+          }
+        },
+        "type": "object",
+        "required": [
+          "active_users",
+          "new_users",
+          "active_organizations",
+          "new_organizations",
+          "runs_started",
+          "tasks_finished",
+          "tasks_errored",
+          "spend_usd",
+          "task_p90_seconds"
+        ],
+        "title": "AdminWindow"
+      },
       "AgentContractRequest-Input": {
         "properties": {
           "name": {
@@ -12124,6 +13874,330 @@
         ],
         "title": "ErrorMessage"
       },
+      "ExploreBreakdownRow": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "runs_started": {
+            "type": "integer",
+            "title": "Runs Started"
+          },
+          "runs_errored": {
+            "type": "integer",
+            "title": "Runs Errored"
+          },
+          "active_users": {
+            "type": "integer",
+            "title": "Active Users"
+          },
+          "tasks_finished": {
+            "type": "integer",
+            "title": "Tasks Finished"
+          },
+          "tasks_errored": {
+            "type": "integer",
+            "title": "Tasks Errored"
+          },
+          "spend_usd": {
+            "type": "number",
+            "title": "Spend Usd"
+          },
+          "previous_spend_usd": {
+            "type": "number",
+            "title": "Previous Spend Usd"
+          },
+          "task_p90_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task P90 Seconds"
+          },
+          "task_samples": {
+            "type": "integer",
+            "title": "Task Samples"
+          },
+          "runs_series": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Runs Series"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "label",
+          "runs_started",
+          "runs_errored",
+          "active_users",
+          "tasks_finished",
+          "tasks_errored",
+          "spend_usd",
+          "previous_spend_usd",
+          "task_p90_seconds",
+          "task_samples",
+          "runs_series"
+        ],
+        "title": "ExploreBreakdownRow"
+      },
+      "ExploreHeatmap": {
+        "properties": {
+          "bin_seconds": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Bin Seconds"
+          },
+          "counts": {
+            "items": {
+              "items": {
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "type": "array",
+            "title": "Counts"
+          }
+        },
+        "type": "object",
+        "required": [
+          "bin_seconds",
+          "counts"
+        ],
+        "title": "ExploreHeatmap"
+      },
+      "ExploreOption": {
+        "properties": {
+          "value": {
+            "type": "string",
+            "title": "Value"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "runs": {
+            "type": "integer",
+            "title": "Runs"
+          }
+        },
+        "type": "object",
+        "required": [
+          "value",
+          "label",
+          "runs"
+        ],
+        "title": "ExploreOption"
+      },
+      "ExploreSeries": {
+        "properties": {
+          "runs_started": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Runs Started"
+          },
+          "runs_errored": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Runs Errored"
+          },
+          "active_users": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Active Users"
+          },
+          "tasks_finished": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Tasks Finished"
+          },
+          "tasks_errored": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Tasks Errored"
+          },
+          "task_p50_seconds": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Task P50 Seconds"
+          },
+          "task_p90_seconds": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Task P90 Seconds"
+          },
+          "task_p99_seconds": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Task P99 Seconds"
+          },
+          "task_samples": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Task Samples"
+          },
+          "spend_usd": {
+            "additionalProperties": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Spend Usd"
+          }
+        },
+        "type": "object",
+        "required": [
+          "runs_started",
+          "runs_errored",
+          "active_users",
+          "tasks_finished",
+          "tasks_errored",
+          "task_p50_seconds",
+          "task_p90_seconds",
+          "task_p99_seconds",
+          "task_samples",
+          "spend_usd"
+        ],
+        "title": "ExploreSeries"
+      },
+      "ExploreTotals": {
+        "properties": {
+          "runs_started": {
+            "type": "integer",
+            "title": "Runs Started"
+          },
+          "runs_errored": {
+            "type": "integer",
+            "title": "Runs Errored"
+          },
+          "active_users": {
+            "type": "integer",
+            "title": "Active Users"
+          },
+          "active_organizations": {
+            "type": "integer",
+            "title": "Active Organizations"
+          },
+          "tasks_finished": {
+            "type": "integer",
+            "title": "Tasks Finished"
+          },
+          "tasks_errored": {
+            "type": "integer",
+            "title": "Tasks Errored"
+          },
+          "spend_usd": {
+            "type": "number",
+            "title": "Spend Usd"
+          },
+          "task_p50_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task P50 Seconds"
+          },
+          "task_p90_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task P90 Seconds"
+          },
+          "task_p99_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task P99 Seconds"
+          },
+          "task_samples": {
+            "type": "integer",
+            "title": "Task Samples"
+          }
+        },
+        "type": "object",
+        "required": [
+          "runs_started",
+          "runs_errored",
+          "active_users",
+          "active_organizations",
+          "tasks_finished",
+          "tasks_errored",
+          "spend_usd",
+          "task_p50_seconds",
+          "task_p90_seconds",
+          "task_p99_seconds",
+          "task_samples"
+        ],
+        "title": "ExploreTotals"
+      },
       "FailureCategory": {
         "type": "string",
         "enum": [
@@ -12931,6 +15005,196 @@
         ],
         "title": "IdentityResponse"
       },
+      "Incident": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Starts At"
+          },
+          "ends_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ends At"
+          },
+          "resolved": {
+            "type": "boolean",
+            "title": "Resolved"
+          },
+          "affected": {
+            "items": {
+              "$ref": "#/components/schemas/IncidentResource"
+            },
+            "type": "array",
+            "title": "Affected"
+          },
+          "updates": {
+            "items": {
+              "$ref": "#/components/schemas/IncidentUpdate"
+            },
+            "type": "array",
+            "title": "Updates"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "state",
+          "starts_at",
+          "ends_at",
+          "resolved",
+          "affected",
+          "updates"
+        ],
+        "title": "Incident"
+      },
+      "IncidentCreate": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Message",
+            "description": "Public text shown on status.vals.ai."
+          },
+          "affected": {
+            "items": {
+              "$ref": "#/components/schemas/IncidentResource"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Affected",
+            "description": "Status page services and their new states."
+          },
+          "notify": {
+            "type": "boolean",
+            "title": "Notify",
+            "description": "Whether status page subscribers are notified.",
+            "default": true
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Title",
+            "description": "Public incident title."
+          }
+        },
+        "type": "object",
+        "required": [
+          "message",
+          "affected",
+          "title"
+        ],
+        "title": "IncidentCreate"
+      },
+      "IncidentPost": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Message",
+            "description": "Public text shown on status.vals.ai."
+          },
+          "affected": {
+            "items": {
+              "$ref": "#/components/schemas/IncidentResource"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Affected",
+            "description": "Status page services and their new states."
+          },
+          "notify": {
+            "type": "boolean",
+            "title": "Notify",
+            "description": "Whether status page subscribers are notified.",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "message",
+          "affected"
+        ],
+        "title": "IncidentPost"
+      },
+      "IncidentResource": {
+        "properties": {
+          "resource_id": {
+            "type": "string",
+            "title": "Resource Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "resolved",
+              "degraded",
+              "downtime"
+            ],
+            "title": "Status"
+          }
+        },
+        "type": "object",
+        "required": [
+          "resource_id",
+          "status"
+        ],
+        "title": "IncidentResource"
+      },
+      "IncidentUpdate": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Published At"
+          },
+          "affected": {
+            "items": {
+              "$ref": "#/components/schemas/IncidentResource"
+            },
+            "type": "array",
+            "title": "Affected"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "message",
+          "published_at",
+          "affected"
+        ],
+        "title": "IncidentUpdate"
+      },
       "InviteRequest": {
         "properties": {
           "email": {
@@ -13017,6 +15281,55 @@
           "keys"
         ],
         "title": "JSONWebKeySetResponse"
+      },
+      "LatencySummary": {
+        "properties": {
+          "p50_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P50 Seconds"
+          },
+          "p90_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P90 Seconds"
+          },
+          "p99_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P99 Seconds"
+          },
+          "samples": {
+            "type": "integer",
+            "title": "Samples"
+          }
+        },
+        "type": "object",
+        "required": [
+          "p50_seconds",
+          "p90_seconds",
+          "p99_seconds",
+          "samples"
+        ],
+        "title": "LatencySummary"
       },
       "LaunchBenchmark": {
         "properties": {
@@ -17883,6 +20196,31 @@
         ],
         "title": "SpendType"
       },
+      "StaffAccessResponse": {
+        "properties": {
+          "staff": {
+            "type": "boolean",
+            "title": "Staff"
+          },
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          }
+        },
+        "type": "object",
+        "required": [
+          "staff",
+          "email"
+        ],
+        "title": "StaffAccessResponse"
+      },
       "StartBenchmarkRequest": {
         "properties": {
           "benchmark_name": {
@@ -18291,6 +20629,24 @@
           "s3_bucket_url"
         ],
         "title": "StartBenchmarkResponse"
+      },
+      "StatusPageResource": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "StatusPageResource"
       },
       "StopBenchmarkResponse": {
         "properties": {

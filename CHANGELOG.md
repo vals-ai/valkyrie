@@ -1,5 +1,11 @@
 # Changelog
 
+## v2026.12.8.5
+
+### Tracker
+
+- Retry Daytona v2 image builds when the connection to Daytona drops.
+
 ## v2026.12.8.3
 
 ### Tracker

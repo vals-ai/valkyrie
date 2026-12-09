@@ -33,6 +33,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
 from tracker._lambda import dry_run_lambda, invoke_lambda
+from tracker.api.admin import router as admin_router
+from tracker.api.admin_explore import router as admin_explore_router
+from tracker.api.admin_incidents import router as admin_incidents_router
 from tracker.api.login import router as login_router
 from tracker.api.organizations import router as organizations_router
 from tracker.api.agents import router as agents_router
@@ -444,6 +447,9 @@ if PLATFORM_ORIGINS:
         allow_headers=["Authorization", "X-Api-Key", "X-Valkyrie-Tenant", "Content-Type"],
     )
 
+app.include_router(admin_router)
+app.include_router(admin_explore_router)
+app.include_router(admin_incidents_router)
 app.include_router(agents_router)
 app.include_router(login_router)
 app.include_router(organizations_router)

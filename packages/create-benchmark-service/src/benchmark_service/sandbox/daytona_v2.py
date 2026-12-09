@@ -738,10 +738,11 @@ class DaytonaV2SandboxProvider(SandboxProvider):
                 raise SandboxError(f"Daytona v2 provider does not support {type(source).__name__}")
         loop = asyncio.get_running_loop()
         try:
-            built = await _patient(submitted, deadline)
+            built = await _patient(submitted, deadline, retry_on=_rate_limited_or_dropped)
             built = await _patient(
                 lambda: self._client.images.get(built.id, wait="ready", timeout=max(deadline - loop.time(), 1)),
                 deadline,
+                retry_on=_rate_limited_or_dropped,
             )
         except ImageBuildFailedError as exc:
             raise SandboxBuildError(f"Daytona v2 image failed: {exc}", exc.build_error or str(exc)) from exc
