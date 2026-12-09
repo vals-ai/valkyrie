@@ -1,3 +1,4 @@
+from uuid import UUID
 import shutil
 from collections.abc import AsyncIterator
 
@@ -92,6 +93,8 @@ _NARROW_HEADERS = {"Started", "Progress"}
     default=None,
     help="Comma-separated list of starter emails (e.g., alice@vals.ai,bob@vals.ai). Case-insensitive.",
 )
+@click.option("--group", "group_id", type=UUID, default=None, help="Run group ID whose runs to list.")
+@click.option("--variant", "variant_id", type=UUID, default=None, help="Run group variant ID whose trials to list.")
 @json_option()
 @click.option("--limit", type=click.IntRange(min=1), default=None, help="Maximum number of matching runs to print.")
 @click.option(
@@ -116,6 +119,8 @@ def list_runs(
     status: str | None,
     order_by: str,
     started_by: str | None,
+    group_id: UUID | None,
+    variant_id: UUID | None,
     output_format: str,
     all_runs: bool,
     limit: int | None,
@@ -133,6 +138,8 @@ def list_runs(
         label=label,
         status=[BenchmarkStatus(status)] if status else None,
         started_by=[email.strip() for email in (started_by or "").split(",") if email.strip()] or None,
+        group_id=group_id,
+        variant_id=variant_id,
         order_by=Order(order_by),
     )
 

@@ -33,14 +33,13 @@ Parameters:
     Description: Secret JSON from oidc_issuer.py generate with signing_key, tls_key, tls_cert and client_secret.
   IssuerAddresses:
     Type: CommaDelimitedList
-    Default: '10.82.1.16,10.82.2.16'
     Description: Two fixed private load balancer addresses, one in each control subnet, matching the TLS certificate.
   Audience:
     Type: String
     MinLength: 1
   Subject:
     Type: String
-    Default: applied-dev-proof
+    Default: oidc-proof
   Email:
     Type: String
     AllowedPattern: '[^@\s]+@[^@\s]+'

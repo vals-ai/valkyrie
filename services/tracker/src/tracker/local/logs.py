@@ -125,6 +125,14 @@ class FilesystemLogs:
         except (OSError, ValidationError) as error:
             raise LogProviderError("Failed to read local task logs") from error
 
+    async def tail_task(self, reference: TaskLogReference, *, limit: int) -> LogPage:
+        page = await self.fetch(reference, limit=10_000)
+        events = page.events[-limit:]
+        while page.next_cursor is not None:
+            page = await self.fetch(reference, cursor=page.next_cursor, limit=10_000)
+            events = [*events, *page.events][-limit:]
+        return LogPage(events=events, available=page.available)
+
     async def stream_task(
         self,
         reference: TaskLogReference,

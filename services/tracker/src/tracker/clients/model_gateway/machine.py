@@ -21,6 +21,7 @@ _KEY_PUBLICATION_TIMEOUT_SECONDS = 45
 _KEY_PUBLICATION_POLL_SECONDS = 5
 _RUN_SUMS_BATCH = 1000
 _RUN_SUMS_TIMEOUT_SECONDS = 20
+_RUN_SUMS_CONCURRENCY = 8
 
 logger = logging.getLogger(__name__)
 
@@ -110,11 +111,13 @@ async def wait_for_gateway_to_accept(secret: str, project: Project) -> None:
 class _RunAmount(BaseModel):
     run_id: UUID
     amount_usd: Decimal
+    grading_usd: Decimal | None = None
 
 
 class _KeyAmount(BaseModel):
     run_id: str | None
     amount_usd: Decimal
+    grading_usd: Decimal | None = None
 
 
 class RunSums(BaseModel):
@@ -124,21 +127,34 @@ class RunSums(BaseModel):
 
 
 async def run_sums(run_ids: list[UUID], project_id: UUID | None) -> RunSums:
+    slots = asyncio.Semaphore(_RUN_SUMS_CONCURRENCY)
+
+    async def fetch(client: httpx.AsyncClient, index: int, batch: tuple[UUID, ...]) -> RunSums:
+        async with slots:
+            response = await client.post(
+                f"{_GATEWAY_PATH}/usage/run-sums",
+                json={
+                    "run_ids": [str(run_id) for run_id in batch],
+                    "project_id": str(project_id) if index == 0 and project_id else None,
+                    "project_environment": VALKYRIE_STAGE,
+                },
+                timeout=_RUN_SUMS_TIMEOUT_SECONDS,
+            )
+        _ = response.raise_for_status()
+        return RunSums.model_validate_json(response.content)
+
     try:
         async with gateway_client() as client:
-            bodies: list[RunSums] = []
-            for index, batch in enumerate(list(batched(run_ids, _RUN_SUMS_BATCH)) or [()]):
-                response = await client.post(
-                    f"{_GATEWAY_PATH}/usage/run-sums",
-                    json={
-                        "run_ids": [str(run_id) for run_id in batch],
-                        "project_id": str(project_id) if index == 0 and project_id else None,
-                        "project_environment": VALKYRIE_STAGE,
-                    },
-                    timeout=_RUN_SUMS_TIMEOUT_SECONDS,
-                )
-                _ = response.raise_for_status()
-                bodies.append(RunSums.model_validate_json(response.content))
+            tasks = [
+                asyncio.create_task(fetch(client, index, batch))
+                for index, batch in enumerate(list(batched(run_ids, _RUN_SUMS_BATCH)) or [()])
+            ]
+            try:
+                bodies = await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    _ = task.cancel()
+                _ = await asyncio.gather(*tasks, return_exceptions=True)
     except (httpx.HTTPError, ValueError) as error:
         raise GatewayUnavailableError(str(error)) from error
     return RunSums(

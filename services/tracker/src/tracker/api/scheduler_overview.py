@@ -8,7 +8,7 @@ from benchmark_service import SandboxProvider
 from fastapi import APIRouter, Depends, Query
 from starlette.concurrency import run_in_threadpool
 
-from tracker.auth import get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.aws.resolver import deployment_aws_runtime
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.database.models import Org

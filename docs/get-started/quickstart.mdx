@@ -7,7 +7,7 @@ This quickstart runs Claude Code on one Terminal-Bench task on hosted Valkyrie, 
 
 You need:
 
-- [uv](https://docs.astral.sh/uv/) and a Vals AI account. To request one, email [contact@vals.ai](mailto:contact@vals.ai).
+- [uv](https://docs.astral.sh/uv/) and a Google account to sign in with.
 - A [Modal](https://modal.com) account for task sandboxes.
 - An [Anthropic API key](https://platform.claude.com/settings/keys) for Claude Code.
 
@@ -25,16 +25,10 @@ It installs as `valk`, with the long name `valkyrie`.
 valk login
 ```
 
-If a teammate already set up your organization, join it instead of creating one:
+Your first sign-in creates an organization named after your email address and makes you its admin. To work in a teammate's organization instead:
 
 - If they invited you, run `valk org accept ORG_ID`. See [Join an organization](/get-started/configuration#join-an-organization).
 - If you already belong to it, run `valk org use ORG_ID`.
-
-Otherwise, create one, replacing `my-team` with an unused [organization ID](/get-started/configuration#create-an-organization):
-
-```bash
-valk org create my-team
-```
 
 ## 3. Connect Modal
 

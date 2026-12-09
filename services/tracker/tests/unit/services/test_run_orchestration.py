@@ -13,7 +13,7 @@ from benchmark_service.client import BenchmarkServiceClient
 from sqlmodel import Session, col, select
 
 from tests.utils import TEST_ORG_ID
-from tracker.auth import RequestIdentity
+from tracker.auth.identity import RequestIdentity
 from tracker.database.models import (
     Benchmark,
     ErrorResult,

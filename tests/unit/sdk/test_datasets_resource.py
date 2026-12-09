@@ -35,7 +35,12 @@ _BENCHMARK = {
     "created_at": "2026-10-24T04:20:24.675682+00:00",
     "updated_at": "2026-10-24T04:25:00+00:00",
 }
-_DATASET = {**_BENCHMARK, "name": "verified", "benchmark": "swe-bench"}
+_DATASET = {
+    **_BENCHMARK,
+    "name": "verified",
+    "benchmark": "swe-bench",
+    "id": "12345678-0000-4000-8000-000000000000",
+}
 
 
 @pytest.mark.description(
@@ -93,6 +98,8 @@ async def test_dataset_requests_nest_under_their_benchmark_and_return_typed_mode
 
     expected = DatasetResponse.model_validate(_DATASET)
     assert created == fetched == updated == removed == expected
+    assert fetched.id == UUID("12345678-0000-4000-8000-000000000000")
+    assert DatasetResponse.model_validate({key: val for key, val in _DATASET.items() if key != "id"}).id is None
     assert expected.benchmark == "swe-bench"
     assert listed == DatasetsResponse(datasets=[expected])
     assert [(method, path) for method, path, _ in requests] == [

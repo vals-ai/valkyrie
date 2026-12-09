@@ -5,10 +5,11 @@ import re
 from datetime import UTC, datetime, timezone
 from decimal import Decimal
 from enum import Enum
+import json
 from hashlib import sha256
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TypeAliasType, cast
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from benchmark_service import SandboxSource
 from benchmark_service.client import BenchmarkServiceClient
@@ -36,6 +37,7 @@ from tracker.domain import (
     DatasetUploadStatus,
     DocentReadingStatus,
     FailureCategory,
+    FailurePhase,
     SpendType,
     TaskStatus,
 )
@@ -48,6 +50,7 @@ from tracker.services.datasets.version_ref import MAX_VERSION_TAGS, MAX_VERSION_
 
 if TYPE_CHECKING:
     from tracker.database.models import BenchmarkDefinition, Dataset, Project
+    from tracker.database.models import DatasetVersion as DatasetVersionRow
 from tracker.outbound_security import validate_benchmark_name, validate_service_header_name, validate_service_url_syntax
 
 MAX_OUTPUT_ARTIFACT_BYTES = 250 * 1024 * 1024
@@ -455,6 +458,18 @@ class ProjectLimit(BaseModel):
     reason: str | None = None
 
 
+class ProjectLimitSummary(BaseModel):
+    handle: str
+    limit_dollars: float
+    reason: str | None
+    applied: bool
+    since: datetime
+
+
+class ProjectLimitsResponse(BaseModel):
+    limits: list[ProjectLimitSummary]
+
+
 class ProjectBudget(BaseModel):
     limit_dollars: float | None
     limit_reason: str | None
@@ -462,6 +477,7 @@ class ProjectBudget(BaseModel):
     total_usd: float
     by_type_usd: dict[str, float]
     model_spend_available: bool
+    model_grading_usd: float | None = None
     model_through: datetime | None
 
 
@@ -541,9 +557,12 @@ class ResourceResponse(BaseModel):
 
 
 class BenchmarkDefinitionResponse(ResourceResponse):
+    dataset_count: int
+
     @classmethod
-    def from_row(cls, row: BenchmarkDefinition) -> "BenchmarkDefinitionResponse":
-        return cls.model_validate(row, from_attributes=True)
+    def from_row(cls, row: BenchmarkDefinition, dataset_count: int) -> "BenchmarkDefinitionResponse":
+        resource = ResourceResponse.model_validate(row, from_attributes=True)
+        return cls(**resource.model_dump(), dataset_count=dataset_count)
 
 
 class BenchmarkDefinitionsResponse(BaseModel):
@@ -551,11 +570,15 @@ class BenchmarkDefinitionsResponse(BaseModel):
 
 
 class DatasetResponse(ResourceResponse):
+    id: UUID
     benchmark: str
+    newest_version: DatasetVersionResponse | None = None
 
     @classmethod
-    def from_row(cls, row: Dataset, benchmark: str) -> "DatasetResponse":
-        return cls.model_validate({**row.model_dump(), "benchmark": benchmark})
+    def from_row(
+        cls, row: Dataset, benchmark: str, newest_version: DatasetVersionResponse | None = None
+    ) -> "DatasetResponse":
+        return cls.model_validate({**row.model_dump(), "benchmark": benchmark, "newest_version": newest_version})
 
 
 class DatasetsResponse(BaseModel):
@@ -652,6 +675,21 @@ class DatasetVersionResponse(BaseModel):
     tags: list[str]
     created_by_email: str | None = None
     created_at: UTCDateTime
+
+    @classmethod
+    def from_row(
+        cls, benchmark: str, dataset: str, row: DatasetVersionRow, tags: list[str]
+    ) -> "DatasetVersionResponse":
+        return cls(
+            benchmark=benchmark,
+            dataset=dataset,
+            revision=row.revision,
+            digest=row.digest,
+            task_count=row.task_count,
+            tags=tags,
+            created_by_email=row.created_by_email,
+            created_at=row.created_at,
+        )
 
 
 class DatasetTasksPage(BaseModel):
@@ -850,6 +888,8 @@ class StartBenchmarkResponse(BaseModel):
     executor_artifact_digest: str | None = None
     executor_protocol_version: str | None = None
     project: ProjectResponse | None = None
+    group_id: UUID | None = None
+    variant_id: UUID | None = None
 
 
 class FetchBenchmarkResponse(BaseModel):
@@ -1078,17 +1118,26 @@ class Order(str, Enum):
     DESC = "desc"
 
 
+class RunArchiveResponse(BaseModel):
+    benchmark_id: UUID
+    archived_at: datetime | None
+
+
 class BenchmarkFilters(BaseModel):
     agent_name: list[str] | None = None
     benchmark_name: list[str] | None = None
     model: str | None = None
     dataset: str | None = None
     label: str | None = None
+    q: str | None = None
     status: list[BenchmarkStatus] | None = None
     started_by: list[str] | None = None
     started_after: datetime | None = None
     started_before: datetime | None = None
     project: str | None = None
+    archived: bool | None = None
+    group_id: UUID | None = None
+    variant_id: UUID | None = None
     order_by: Order = Order.DESC
 
 
@@ -1103,6 +1152,7 @@ class BenchmarkTableRow(BaseModel):
     name: str
     agent_name: str
     label: str | None = None
+    archived_at: datetime | None = None
     model: str | None
     executor_release_id: str | None = None
     current_execution_release_id: str | None = None
@@ -1121,6 +1171,8 @@ class BenchmarkTableRow(BaseModel):
     task_state_counts: dict[str, int] = Field(default_factory=dict)
     final_score: float | None = None
     error_message: str | None = None
+    group_id: UUID | None = None
+    variant_id: UUID | None = None
 
     @field_serializer("started_at")
     def _serialize_started_at(self, value: datetime) -> str:
@@ -1153,6 +1205,8 @@ class FetchBenchmarkMetadataResponse(BaseModel):
     regraded_from_run_id: UUID | None = None
     regrade_skipped_task_ids: list[str] | None = None
     project: ProjectResponse | None = None
+    group_id: UUID | None = None
+    variant_id: UUID | None = None
 
 
 class AnalyzeBenchmarkRequest(BaseModel):
@@ -1275,6 +1329,27 @@ class TasksResponse(BaseModel):
     total_count: int
 
 
+class TaskErrorEvent(BaseModel):
+    id: UUID
+    task_id: str
+    task_status: TaskStatus = Field(description="Current task status, even if the task recovered after this error.")
+    attempt_id: str | None = Field(description="Task attempt ID, shared by grading retries on the same attempt.")
+    created_at: UTCDateTime
+    retry_scheduled: bool
+    failed_attempt_number: int | None
+    error_type: str | None
+    cause_code: str | None
+    phase: FailurePhase | None
+    category: FailureCategory | None
+
+
+class RunErrorHistoryPage(BaseModel):
+    benchmark_id: UUID
+    status: BenchmarkStatus
+    events: list[TaskErrorEvent]
+    next_offset: int | None
+
+
 class TaskBreakdown(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -1318,6 +1393,9 @@ class SingleTaskResponse(BaseModel):
 class AgentEntry(BaseModel):
     name: str
     last_modified: str | None = None
+    secret_names: list[str]
+    uploaded_by: str
+    source_url: str | None = None
 
 
 class AgentsResponse(BaseModel):
@@ -1333,6 +1411,9 @@ class AgentDownloadURLResponse(BaseModel):
 class SecretEntry(BaseModel):
     name: str
     reference: str
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    created_by: str | None = None
 
 
 class SecretsResponse(BaseModel):
@@ -1396,6 +1477,8 @@ class TaskArtifactsResponse(BaseModel):
     cloudwatch_url: str | None
     agent_output_url: str | None
     agent_output_expires_in: int | None
+    agent_output_zip_url: str | None = None
+    agent_output_zip_expires_in: int | None = None
 
 
 class SchedulerSummaryResponse(BaseModel):
@@ -1469,3 +1552,194 @@ class SchedulerOverviewResponse(BaseModel):
     active_capped: bool
     waiting_next_offset: int | None = Field(description="Next waiting offset, or null when this list is exhausted.")
     active_next_offset: int | None = Field(description="Next active offset, or null when this list is exhausted.")
+
+
+MAX_LAUNCH_RUNS = 200
+
+
+class LaunchBenchmark(BaseModel):
+    model_config = ConfigDict(json_schema_extra={"description": "A benchmark, or a dataset, that a launch runs."})
+    benchmark_name: str
+    dataset: str | None = None
+    dataset_version: str | None = Field(default=None, min_length=1, max_length=1024)
+    dataset_ref: DatasetRef | None = None
+
+
+class LaunchCell(BaseModel):
+    run_id: UUID
+    benchmark_name: str
+    model: str | None
+    trial: int
+    request: StartBenchmarkRequest
+
+
+class RunGroupLaunchRequest(BaseModel):
+    model_config = ConfigDict(
+        hide_input_in_errors=True,
+        json_schema_extra={
+            "description": "Runs to start in a group: `run` repeated `repeats` times for each benchmark and model."
+        },
+    )
+    launch_id: UUID
+    run: StartBenchmarkRequest
+    benchmarks: list[LaunchBenchmark] = []
+    models: list[NonBlankText] = []
+    repeats: int = Field(default=1, ge=1)
+
+    @model_validator(mode="after")
+    def validate_launch(self) -> Self:
+        if self.run.admission_id is not None:
+            raise ValueError("A launch derives run IDs from `launch_id`, so `run.admission_id` must be unset")
+        if len(self.models) != len(set(self.models)):
+            raise ValueError("Models must be distinct")
+        if len(self.benchmarks or [self.run]) * len(self.models or [None]) * self.repeats > MAX_LAUNCH_RUNS:
+            raise ValueError(f"A launch starts at most {MAX_LAUNCH_RUNS} runs")
+        return self
+
+    @property
+    def digest(self) -> str:
+        return sha256(json.dumps(self.model_dump(mode="json"), sort_keys=True).encode()).hexdigest()
+
+    def cells(self, project: str | None) -> list[LaunchCell]:
+        base = self.run.model_dump(exclude_unset=True)
+        benchmarks = [benchmark.model_dump() for benchmark in self.benchmarks] or [{}]
+        models = self.models or [self.run.contract.model]
+        return [
+            LaunchCell(
+                run_id=uuid5(self.launch_id, f"{index}:{model}:{trial}"),
+                benchmark_name=benchmark.get("benchmark_name", self.run.benchmark_name),
+                model=model,
+                trial=trial,
+                request=StartBenchmarkRequest.model_validate(
+                    {**base, **benchmark, "contract": {**base["contract"], "model": model}, "project": project}
+                ),
+            )
+            for index, benchmark in enumerate(benchmarks)
+            for model in models
+            for trial in range(self.repeats)
+        ]
+
+
+class NewRunGroupRequest(RunGroupLaunchRequest):
+    model_config = ConfigDict(
+        hide_input_in_errors=True,
+        json_schema_extra={"description": "A named group and the first launch of runs into it."},
+    )
+    name: NonBlankText
+
+
+class LaunchOutcome(str, Enum):
+    STARTED = "started"
+    EXISTING = "existing"
+    FAILED = "failed"
+
+
+class LaunchedRun(BaseModel):
+    run_id: UUID
+    benchmark_name: str
+    model: str | None
+    trial: int
+    outcome: LaunchOutcome
+    variant_id: UUID | None = None
+    error: str | None = None
+    start: StartBenchmarkResponse | None = None
+
+
+class RunGroupResponse(BaseModel):
+    id: UUID
+    name: str
+    project_id: UUID
+    created_by_email: str | None
+    created_at: UTCDateTime
+    archived_at: UTCDateTime | None
+    status: BenchmarkStatus | None
+    run_count: int
+    variant_count: int
+    status_counts: dict[BenchmarkStatus, int]
+    cost_usd: float
+    model_spend_available: bool
+    benchmarks: list[str]
+    models: list[str]
+
+
+class RunGroupLaunchResponse(BaseModel):
+    group: RunGroupResponse
+    runs: list[LaunchedRun]
+
+
+class RunGroupsResponse(BaseModel):
+    groups: list[RunGroupResponse]
+    total_count: int
+
+
+class RunVariantRun(BaseModel):
+    id: UUID
+    status: BenchmarkStatus
+    final_score: float | None
+
+
+class RunVariantResponse(BaseModel):
+    id: UUID
+    benchmark_name: str
+    dataset: str | None
+    dataset_version: str | None
+    agent_name: str
+    agent_release_id: str | None
+    model: str | None
+    settings: dict[str, Any]
+    runs: list[RunVariantRun]
+    status_counts: dict[BenchmarkStatus, int]
+    scored_trials: int
+    score_mean: float | None
+    score_stderr: float | None
+    cost_usd: float
+
+
+class RunGroupDetailResponse(RunGroupResponse):
+    variants: list[RunVariantResponse]
+    error_count: int = Field(
+        ge=0, description="Number of distinct error signatures across the run group, before the list limit."
+    )
+    long_running_count: int = Field(
+        ge=0, description="Number of active tasks whose current phase exceeds its usual p90, before the list limit."
+    )
+
+
+class RunGroupError(BaseModel):
+    signature: str
+    message: str
+    phase: FailurePhase | None
+    category: FailureCategory | None
+    task_count: int
+    run_count: int
+    occurrences: int
+    first_seen: UTCDateTime
+    last_seen: UTCDateTime
+
+
+class RunGroupErrorsResponse(BaseModel):
+    errors: list[RunGroupError]
+
+
+class LongRunningTask(BaseModel):
+    run_id: UUID
+    task_id: str
+    benchmark_name: str
+    phase: FailurePhase
+    phase_age_seconds: float
+    usual_p50_seconds: float
+    usual_p90_seconds: float
+
+
+class LongRunningTasksResponse(BaseModel):
+    tasks: list[LongRunningTask]
+
+
+class RunActionResult(BaseModel):
+    run_id: UUID
+    ok: bool
+    detail: str | None = None
+
+
+class RunGroupActionResponse(BaseModel):
+    runs: list[RunActionResult]

@@ -142,6 +142,51 @@ def test_login_saves_a_session_and_lists_the_organizations(requests: list[httpx.
 
 
 @pytest.mark.description(
+    "`login` refreshes the saved session on the next command when it lists an org the token predates."
+)
+@pytest.mark.parametrize(
+    ("tenants", "refreshed"), [({}, True), ({"acme": {}, "beta": {}}, False)], ids=["new", "known"]
+)
+def test_login_refreshes_a_token_missing_a_listed_organization(
+    requests: list[httpx.Request], monkeypatch: pytest.MonkeyPatch, tenants: dict[str, Any], refreshed: bool
+) -> None:
+    claims = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + 600, "tenants": tenants}).encode()).decode()
+    token = f"header.{claims.rstrip('=')}.signature"
+
+    def device_login(tracker_url: str, announce: Callable[[str, str], None]) -> LoginSession:
+        announce("https://login.test/activate", "ABCD-EFGH")
+        return _session(tracker_url, 600).model_copy(update={"access_token": token, "refresh_token": "r-1"})
+
+    monkeypatch.setattr(sdk, "device_login", device_login)
+    runner = CliRunner()
+
+    runner.invoke(cli, ["login"])
+    listed = runner.invoke(cli, ["org", "list"])
+
+    assert listed.exit_code == 0, listed.output
+    assert any(str(request.url) == "https://login.test/v1/auth/refresh" for request in requests) is refreshed
+
+
+@pytest.mark.description(
+    "`org list` refreshes a saved session on the next command when it lists an org the token predates."
+)
+def test_org_list_refreshes_a_token_missing_a_listed_organization(requests: list[httpx.Request]) -> None:
+    claims = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + 600, "tenants": {}}).encode()).decode()
+    _session(TRACKER, 600).model_copy(
+        update={"access_token": f"header.{claims.rstrip('=')}.signature", "refresh_token": "r-1"}
+    ).save()
+    runner = CliRunner()
+
+    first = runner.invoke(cli, ["org", "list"])
+    refreshed_early = any(str(request.url) == "https://login.test/v1/auth/refresh" for request in requests)
+    runner.invoke(cli, ["org", "list"])
+
+    assert first.exit_code == 0, first.output
+    assert not refreshed_early
+    assert any(str(request.url) == "https://login.test/v1/auth/refresh" for request in requests)
+
+
+@pytest.mark.description(
     "A login is saved for the Tracker it was made on, and an access key in the environment is used as `x-api-key`."
 )
 def test_login_is_saved_per_tracker(requests: list[httpx.Request], monkeypatch: pytest.MonkeyPatch) -> None:

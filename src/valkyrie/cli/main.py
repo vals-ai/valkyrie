@@ -17,7 +17,7 @@ class _ValkyrieCLI(LazyGroup):
 
     def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         sections = {
-            "Runs": ("run", "agent", "dataset", "benchmark"),
+            "Runs": ("run", "group", "agent", "dataset", "benchmark"),
             "Organization": ("project", "secret", "provider", "org", "queue"),
             "Account": ("profile", "tracker", "login", "logout", "whoami", "token"),
             "Browse": ("tui", "completion"),
@@ -101,6 +101,7 @@ def _version(ctx: click.Context, param: click.Parameter, value: bool) -> None:
     cls=_ValkyrieCLI,
     lazy_commands={
         "run": ("valkyrie.cli.run:run", "Start, monitor, manage, and retrieve runs."),
+        "group": ("valkyrie.cli.group:group", "Launch, inspect and manage run groups."),
         "agent": ("valkyrie.cli.agent:agent", "Manage agents and releases."),
         "benchmark": (
             "valkyrie.cli.benchmark:benchmark",

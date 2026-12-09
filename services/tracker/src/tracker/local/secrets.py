@@ -5,7 +5,12 @@ from pathlib import Path
 from typing import cast
 
 from benchmark_service import SandboxProviderConfig
-from benchmark_service.sandbox import DaytonaProviderConfig, DaytonaV2ProviderConfig, ModalProviderConfig
+from benchmark_service.sandbox import (
+    DaytonaProviderConfig,
+    DaytonaV2ProviderConfig,
+    ModalProviderConfig,
+    ValsSandboxProviderConfig,
+)
 from dotenv import dotenv_values
 
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
@@ -14,10 +19,10 @@ from tracker.runtime.secrets import SecretValue, sandbox_provider_config_from_se
 
 PROVIDER_SETTING_NAMES = frozenset(
     name
-    for config in (DaytonaProviderConfig, DaytonaV2ProviderConfig, ModalProviderConfig)
+    for config in (DaytonaProviderConfig, DaytonaV2ProviderConfig, ModalProviderConfig, ValsSandboxProviderConfig)
     for name in config.model_fields
     if name.isupper()
-) | frozenset({"agent_token_key", "AGENT_TOKEN_KEY"})
+)
 
 
 GATEWAY_SETTING_NAMES = frozenset({MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL})

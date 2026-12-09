@@ -157,17 +157,35 @@ printed.
 
 See [Monitor runs](/runs/monitor).
 
-## Start several runs at once
+## Start a run group
+
+To compare models or repeat a run, start the runs together as one run group:
 
 ```bash
-valkyrie run start --agent my-agent --benchmark swebench --count 3
+valkyrie run start --agent my-agent --benchmark swebench \
+  --model MODEL_A --model MODEL_B --count 3 \
+  --group-name "swebench model sweep"
 ```
 
-`--count` starts up to 10 identical, independent runs, one after another.
+Replace *`MODEL_A`* and *`MODEL_B`* with the model keys to compare. Each model and each of the `--count` trials becomes its own run, so this command starts 6 runs in one group.
 
-- The Valkyrie CLI stops at the first start that fails, so if one fails, check
-  `valkyrie run list` before you start the rest again.
-- `--follow` can't be combined with `--count`.
+- To start runs in a group without repeating anything, pass `--group-name` alone.
+- To add runs to an existing group, pass `--group GROUP_ID` instead of `--group-name`, where *`GROUP_ID`* is the ID that `valkyrie group list` shows.
+- If some runs fail to start, the others keep running in the group and the command exits with an error.
+- `--follow` can't be combined with a run group. Use `valkyrie group show GROUP_ID` to track it.
+
+Each configuration in a group is a variant, and each run of a variant is a trial. `valkyrie group show` lists every variant with its mean score across trials, its run statuses, and its cost.
+
+```bash
+# Errors across the group, grouped by message
+valkyrie group errors GROUP_ID
+
+# Tasks whose current phase is taking longer than usual
+valkyrie group long-running GROUP_ID
+
+# Stop, retry, or resume every run in the group
+valkyrie group stop GROUP_ID
+```
 
 <Warning>
 

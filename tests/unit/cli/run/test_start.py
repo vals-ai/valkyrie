@@ -2,6 +2,7 @@ import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import httpx
@@ -18,6 +19,7 @@ from tests.unit.cli.factories import make_fetch_response, run_stream, serve_run
 _FIRST_RUN_ID = UUID("00000000-0000-0000-0000-000000000001")
 _SECOND_RUN_ID = UUID("00000000-0000-0000-0000-000000000002")
 _THIRD_RUN_ID = UUID("00000000-0000-0000-0000-000000000003")
+_GROUP_ID = UUID("00000000-0000-0000-0000-0000000000a0")
 _UNKNOWN_OUTCOME = "outcome may be unknown"
 _LOCAL_CONTRACT = """\
 name: local-agent
@@ -138,46 +140,99 @@ def test_connected_start_stays_connected_while_tasks_are_discovered(tracker: Moc
     assert "✓ Run completed!" in result.output
 
 
-@pytest.mark.description(
-    "`run start --count 2` starts two runs from one contract and prints one track command for both IDs."
-)
-def test_counted_start_reuses_one_contract_and_reports_every_run(tracker: MockTracker) -> None:
-    tracker.reply(
-        "POST",
-        "/start-benchmark",
-        _started(_FIRST_RUN_ID),
-        httpx.Response(503, headers={"Retry-After": "0"}, json={"detail": "warming"}),
-        _started(_SECOND_RUN_ID),
+def _launched(*outcomes: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "group": {
+                "id": str(_GROUP_ID),
+                "name": "remote-agent on swebench",
+                "project_id": _GOOGLE_REPORT["id"],
+                "created_by_email": "researcher@vals.ai",
+                "created_at": datetime(2026, 7, 15, 12, 0, tzinfo=timezone.utc).isoformat(),
+                "archived_at": None,
+                "status": "IN_PROGRESS",
+                "run_count": len(outcomes),
+                "variant_count": 1,
+                "status_counts": {"IN_PROGRESS": len(outcomes)},
+                "cost_usd": 0.0,
+                "model_spend_available": True,
+                "benchmarks": ["swebench"],
+                "models": ["model"],
+            },
+            "runs": [
+                {
+                    "run_id": str(run_id),
+                    "benchmark_name": "swebench",
+                    "model": None,
+                    "trial": trial,
+                    "outcome": outcome,
+                    "error": "quota exceeded" if outcome == "failed" else None,
+                }
+                for trial, (run_id, outcome) in enumerate(zip((_FIRST_RUN_ID, _SECOND_RUN_ID), outcomes))
+            ],
+        },
     )
 
-    result = _invoke("-k", "temperature", "1", "--label", "stable", "--count", "2")
 
-    assert result.exit_code == 0, result.output
-    first, unavailable, second = _start_bodies(tracker)
-    assert first == unavailable == second
-    assert first["label"] == "stable"
-    assert first["contract"]["kwargs"] == {"temperature": "1"}
-
-    details, summary = result.output.split("2 / 2 requested runs successfully started.", maxsplit=1)
-    assert str(_FIRST_RUN_ID) in details
-    assert str(_SECOND_RUN_ID) in details
-    assert f"Track progress: valkyrie run show {_FIRST_RUN_ID} {_SECOND_RUN_ID}" in summary
+def _launch_bodies(tracker: MockTracker) -> list[dict[str, Any]]:
+    return [json.loads(request.content) for request in tracker.requested("POST", "/run-groups")]
 
 
 @pytest.mark.description(
-    "A counted start of a local agent uploads it once with `overwrite=false` and starts every run with it."
+    "`run start --count 2` sends one group launch, resends its launch ID after a 503, and fails when a run fails to start."
+)
+def test_counted_start_launches_one_group_and_replays_the_same_launch(tracker: MockTracker) -> None:
+    tracker.reply(
+        "POST",
+        "/run-groups",
+        httpx.Response(503, headers={"Retry-After": "0"}, json={"detail": "warming"}),
+        _launched("started", "failed"),
+    )
+
+    result = _invoke("-k", "temperature", "1", "--label", "stable", "--count", "2", "--model", "a", "--model", "b")
+
+    assert result.exit_code == 1, result.output
+    unavailable, launch = _launch_bodies(tracker)
+    assert unavailable == launch
+    assert not tracker.requested("POST", "/start-benchmark")
+    assert (launch["name"], launch["models"], launch["repeats"]) == ("remote-agent on swebench", ["a", "b"], 2)
+    assert launch["run"]["label"] == "stable"
+    assert launch["run"]["contract"]["kwargs"] == {"temperature": "1"}
+    assert f"valkyrie group show {_GROUP_ID}" in result.output
+    assert "quota exceeded" in result.output
+    assert "1 of 2 runs failed to start" in result.output
+
+
+@pytest.mark.description("`run start --group` adds the runs to that group instead of creating one.")
+def test_start_with_a_group_adds_runs_to_it(tracker: MockTracker) -> None:
+    tracker.reply("POST", f"/run-groups/{_GROUP_ID}/runs", _launched("started"))
+
+    result = _invoke("--group", str(_GROUP_ID))
+
+    assert result.exit_code == 0, result.output
+    (request,) = tracker.requested("POST", f"/run-groups/{_GROUP_ID}/runs")
+    assert "name" not in json.loads(request.content)
+
+
+@pytest.mark.description(
+    "A counted start of a local agent uploads it once with `overwrite=false` and launches every run with it."
 )
 def test_counted_local_start_publishes_once_without_overwriting(tracker: MockTracker, tmp_path: Path) -> None:
     (tmp_path / "contract.yaml").write_text(_LOCAL_CONTRACT)
-    tracker.reply("PUT", "/agents/local-agent", httpx.Response(200, json={"name": "local-agent"}))
-    tracker.reply("POST", "/start-benchmark", _started(_FIRST_RUN_ID), _started(_SECOND_RUN_ID))
+    tracker.reply(
+        "PUT",
+        "/agents/local-agent",
+        httpx.Response(200, json={"name": "local-agent", "secret_names": [], "uploaded_by": "a@b.c"}),
+    )
+    tracker.reply("POST", "/run-groups", _launched("started", "started"))
 
     result = _invoke("-k", "variant", "max", "--count", "2", agent=str(tmp_path))
 
     assert result.exit_code == 0, result.output
     (upload,) = tracker.requested("PUT", "/agents/local-agent")
     assert upload.url.params["overwrite"] == "false"
-    assert [body["contract"]["name"] for body in _start_bodies(tracker)] == ["local-agent", "local-agent"]
+    assert [body["run"]["contract"]["name"] for body in _launch_bodies(tracker)] == ["local-agent"]
 
 
 @pytest.mark.description("A published agent is never replaced, and an invalid contract or kwarg is never uploaded.")
@@ -304,42 +359,34 @@ def test_start_sends_only_the_provider_and_priority_it_was_given(
     assert ("Priority override" in result.output) == ("--priority" in options)
 
 
-@pytest.mark.description(
-    "Stop at the first failed start. Only a failure the server may have acted on is reported as unknown."
-)
+@pytest.mark.description("A failed start is reported, and only a failure the server may have acted on is unknown.")
 @pytest.mark.parametrize(
-    ("count", "confirmed", "failure", "detail", "unknown_outcome"),
+    ("failure", "detail", "unknown_outcome"),
     [
-        (3, 1, httpx.Response(403, json={"detail": "invalid token"}), "invalid token", False),
-        (3, 1, httpx.Response(502, json={"detail": "benchmark unavailable"}), "benchmark unavailable", True),
-        (3, 1, httpx.ConnectError("connection reset"), "connection reset", True),
-        (2, 1, httpx.Response(200, json={"benchmark_id": str(_SECOND_RUN_ID)}), "StartBenchmarkResponse", True),
-        (2, 0, httpx.Response(400, text="plain rejection"), "plain rejection", False),
-        (1, 0, httpx.Response(503, text="tracker unavailable"), "tracker unavailable", True),
+        (httpx.Response(403, json={"detail": "invalid token"}), "invalid token", False),
+        (httpx.Response(502, json={"detail": "benchmark unavailable"}), "benchmark unavailable", True),
+        (httpx.ConnectError("connection reset"), "connection reset", True),
+        (httpx.Response(200, json={"benchmark_id": str(_SECOND_RUN_ID)}), "StartBenchmarkResponse", True),
+        (httpx.Response(400, text="plain rejection"), "plain rejection", False),
+        (httpx.Response(503, text="tracker unavailable"), "tracker unavailable", True),
     ],
-    ids=["authentication", "benchmark-service", "transport", "malformed-success", "first", "single"],
+    ids=["authentication", "benchmark-service", "transport", "malformed-success", "rejected", "unavailable"],
 )
-def test_failure_stops_and_reports_confirmed_progress(
+def test_failed_start_reports_whether_the_outcome_is_unknown(
     tracker: MockTracker,
-    count: int,
-    confirmed: int,
     failure: httpx.Response | Exception,
     detail: str,
     unknown_outcome: bool,
 ) -> None:
-    successes = [_started(run_id) for run_id in (_FIRST_RUN_ID,)[:confirmed]]
-    tracker.reply("POST", "/start-benchmark", *successes, failure, _started(_THIRD_RUN_ID))
+    tracker.reply("POST", "/start-benchmark", failure, _started(_THIRD_RUN_ID))
 
-    result = _invoke(*([] if count == 1 else ["--count", str(count)]))
+    result = _invoke()
 
     assert result.exit_code == 1
-    assert len(_start_bodies(tracker)) == confirmed + 1
+    assert len(_start_bodies(tracker)) == 1
     assert detail in result.output
     assert str(_THIRD_RUN_ID) not in result.output
     assert (_UNKNOWN_OUTCOME in result.output) is unknown_outcome
-    if count > 1:
-        assert f"{confirmed} / {count} requested runs successfully started." in result.output
-    assert (f"valkyrie run show {_FIRST_RUN_ID}" in result.output) is bool(confirmed)
 
 
 @pytest.mark.description("`run start --project` sends the project and prints its spend type, subcategory, and tags.")

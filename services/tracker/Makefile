@@ -34,7 +34,7 @@ install:
 	uv venv --python $(PYTHON_VERSION)
 	@echo "Installing tracker service dependencies..."
 	uv cache clean agentic-harness
-	uv sync --dev
+	uv sync --locked --dev
 
 # --- Docker ---
 build:
@@ -59,6 +59,7 @@ logs:
 tracker-service: build run logs
 local-tracker: export PROJECT_SERVICE_TOKEN := $(or $(PROJECT_SERVICE_TOKEN),$(shell sed -n 's/^PROJECT_SERVICE_TOKEN=//p' .env 2>/dev/null | tail -n 1 | tr -d "\"'"),local-project-token)
 local-tracker: export AWS_REGION ?=
+local-tracker: export PLATFORM_CORS_ORIGINS ?= http://localhost:5173
 local-tracker: export REMOTE_GRADER_KMS_KEY_ID ?=
 local-tracker:
 	@if [ ! -x "$(LOCAL_BIN)/alembic" ]; then \
@@ -67,7 +68,7 @@ local-tracker:
 	fi
 	@: "$${EXECUTOR_BOOTSTRAP_KEY:?Set EXECUTOR_BOOTSTRAP_KEY for local control}"
 	@$(COMPOSE) up -d --wait --quiet-pull postgres projects
-	@DATABASE_URL="$(LOCAL_DATABASE_URL)" "$(LOCAL_BIN)/alembic" upgrade head
+	@DATABASE_URL="$(LOCAL_DATABASE_URL)" TRACKER_LOCAL_CONFIG="$(CONFIG)" "$(LOCAL_BIN)/alembic" upgrade head
 	@set -e; \
 	  if [ -z "$${EXECUTOR_PAYLOAD_LOCAL_KEY+x}" ]; then \
 	    EXECUTOR_PAYLOAD_LOCAL_KEY="$$($(LOCAL_BIN)/python -c 'import base64, os; print(base64.b64encode(os.urandom(32)).decode())')"; \

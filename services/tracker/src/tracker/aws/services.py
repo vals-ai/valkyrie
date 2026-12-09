@@ -4,7 +4,7 @@ from uuid import UUID
 from botocore.config import Config
 
 from tracker import config
-from tracker._lambda import dry_run_lambda, invoke_lambda
+from tracker._lambda import dry_run_lambda, invoke_lambda, send_lambda_event
 from tracker.aws.cloudwatch_logs import (
     CloudWatchBenchmarkLogLocations,
     CloudWatchBenchmarkLogSink,
@@ -15,6 +15,7 @@ from tracker.aws.runtime import AWSResources, AWSRuntime
 from tracker.aws.s3 import S3ArtifactLocations, S3ObjectStore
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.exceptions import TrackerServiceError
+from tracker.logging import get_logger
 from tracker.runtime.services import RuntimeServices
 from tracker.runtime.secrets import resolve_secrets
 from tracker.secret_access import OrgSecretStore
@@ -22,6 +23,9 @@ from tracker.types import FinalViewResponse, OrgContext, StartBenchmarkRequest
 
 
 _COMPLETION_CALLBACK_CONFIG = Config(read_timeout=60, retries={"total_max_attempts": 1})
+_CONVERSION_REQUEST_CONFIG = Config(connect_timeout=3, read_timeout=10, retries={"total_max_attempts": 1})
+
+logger = get_logger(__name__)
 
 
 @dataclass(kw_only=True)
@@ -51,6 +55,28 @@ class CloudRuntimeServices(RuntimeServices):
             payload,
             config=_COMPLETION_CALLBACK_CONFIG,
         )
+
+    async def request_trajectory_conversion(
+        self, archive_key: str, agent: str, model: str | None, task_id: str, attempt_id: str
+    ) -> None:
+        if not config.TRAJECTORY_CONVERTER_FUNCTION or not model:
+            return
+        try:
+            await send_lambda_event(
+                self.aws_runtime.clients,
+                config.TRAJECTORY_CONVERTER_FUNCTION,
+                {
+                    "bucket": self.aws_runtime.resources.s3_bucket,
+                    "archive_key": archive_key,
+                    "agent": agent,
+                    "model": model,
+                    "task_id": task_id,
+                    "attempt_id": attempt_id,
+                },
+                config=_CONVERSION_REQUEST_CONFIG,
+            )
+        except Exception:
+            logger.warning("Failed to request trajectory conversion", extra={"s3_key": archive_key}, exc_info=True)
 
 
 class CloudRuntimeFactory:

@@ -7,7 +7,7 @@ import click
 
 from valkyrie.cli.client import call
 from valkyrie.cli.display import emit, format_table, json_option, Failure, command
-from valkyrie.cli.login import show_organizations
+from valkyrie.cli.login import refresh_for_new_organizations, show_organizations
 
 if TYPE_CHECKING:
     from valkyrie.sdk import LoginSession, ValkyrieClient
@@ -56,7 +56,9 @@ def org() -> None:
 )
 @json_option()
 def org_list(output_format: str) -> None:
+    session = _saved_login()
     listing = _as_login(lambda client: client.account.organizations())
+    refresh_for_new_organizations(session, listing)
     if not emit(listing, output_format):
         show_organizations(listing)
 

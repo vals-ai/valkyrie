@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, PlainValidator
 
 from tracker.api.projects import PROJECT_NOT_FOUND
-from tracker.auth import get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.database.models import Org
 from tracker.database.session import database_call
 from tracker.domain import SandboxResource
@@ -19,7 +19,13 @@ from tracker.exceptions import GatewayUnavailableError
 from tracker.logging import get_logger
 from tracker.repositories.cost import DAYTONA_PROVIDER, CostRepositoryDependency
 from tracker.repositories.project import ProjectRepositoryDependency
-from tracker.services.costs import ProjectModelCosts, as_utc, project_model_spend
+from tracker.services.costs import (
+    ProjectModelCosts,
+    ProjectsModelCosts,
+    as_utc,
+    project_model_spend,
+    projects_model_spend,
+)
 from tracker.types import ErrorMessage
 
 router = APIRouter(prefix="/costs")
@@ -98,6 +104,7 @@ def get_costs_by_email(
 
 class ProjectCostRow(BaseModel):
     month: str
+    cost_type: str | None = None
     vendor: str
     spend_type: str | None
     subcategory: str | None
@@ -129,7 +136,8 @@ def _vendor(provider: str) -> str:
     "/by-project",
     response_model=CostsByProjectResponse,
     description=(
-        "List recorded run costs per month, vendor, and project for costs that ended in the `[start, end)` window.\n"
+        "List recorded run costs per month, cost type, vendor, and project for costs that ended in the `[start, end)`\n"
+        "window.\n"
         "\n"
         "A cost is placed in the UTC month it ended. That is its `usage_end`, else its run's `finished_at`, else its run's\n"
         "`started_at`.\n"
@@ -156,16 +164,16 @@ def get_costs_by_project(
 ) -> CostsByProjectResponse:
     window_start, window_end = _window(start, end)
     run_rows, cost_rows = repository.by_project(org.id, window_start, window_end)
-    grouped: dict[tuple[str, str, str | None], dict[str, Any]] = {}
+    grouped: dict[tuple[str, str, str | None, str], dict[str, Any]] = {}
     for cost in cost_rows:
-        month = as_utc(cost.placed_at).strftime("%Y-%m")
-        key = (month, _vendor(cost.provider), cost.handle)
-        group = grouped.setdefault(key, {"project": cost, "amount_usd": 0.0, "run_ids": set()})
+        key = (cost.month, _vendor(cost.provider), cost.handle, cost.cost_type)
+        group = grouped.setdefault(key, {"project": cost, "amount_usd": 0.0, "run_count": 0})
         group["amount_usd"] += cost.amount_usd
-        group["run_ids"].add(cost.run_id)
+        group["run_count"] += cost.run_count
     rows = [
         ProjectCostRow(
             month=month,
+            cost_type=cost_type,
             vendor=vendor,
             spend_type=getattr(group["project"].spend_type, "value", group["project"].spend_type),
             subcategory=group["project"].subcategory,
@@ -173,10 +181,10 @@ def get_costs_by_project(
             project_name=group["project"].name,
             customer=group["project"].customer,
             amount_usd=group["amount_usd"],
-            run_count=len(group["run_ids"]),
+            run_count=group["run_count"],
         )
-        for (month, vendor, handle), group in sorted(
-            grouped.items(), key=lambda item: (item[0][0], item[0][1], item[0][2] or "")
+        for (month, vendor, handle, cost_type), group in sorted(
+            grouped.items(), key=lambda item: (item[0][0], item[0][1], item[0][2] or "", item[0][3])
         )
     ]
     return CostsByProjectResponse(
@@ -236,6 +244,37 @@ async def get_project_model_costs(
             type(cause).__name__,
             cause.response.status_code if isinstance(cause, httpx.HTTPStatusError) else None,
         )
+        raise HTTPException(status_code=503, detail="The model Gateway is unavailable") from error
+
+
+@router.get(
+    "/model-by-project",
+    response_model=ProjectsModelCosts,
+    description=(
+        "Return each project's model spend from the model Gateway for its runs placed in `[start, end)`.\n"
+        "\n"
+        "A run counts under its newest project link when it finished, or started if it has not finished, in the window.\n"
+        "`through` is the time the Gateway's usage data runs to."
+    ),
+    responses={503: {"model": ErrorMessage, "description": "The model Gateway is unavailable."}},
+)
+async def get_projects_model_costs(
+    repository: CostRepositoryDependency,
+    start: Annotated[
+        WindowBound,
+        Query(description="First UTC date, or timezone-aware ISO-8601 datetime, whose runs are counted."),
+    ],
+    end: Annotated[
+        WindowBound,
+        Query(description="UTC date, or timezone-aware ISO-8601 datetime, at which counting stops (excluded)."),
+    ],
+    org: Org = Depends(get_current_org),
+) -> ProjectsModelCosts:
+    window_start, window_end = _window(start, end)
+    try:
+        return await projects_model_spend(repository, org.id, window_start, window_end)
+    except GatewayUnavailableError as error:
+        logger.warning("Model Gateway is unavailable: %s", type(error.__cause__).__name__)
         raise HTTPException(status_code=503, detail="The model Gateway is unavailable") from error
 
 

@@ -112,14 +112,8 @@ def format_start_benchmark_response(start_benchmark_response: StartBenchmarkResp
         warn(start_benchmark_response.dataset_version_warning)
 
 
-def format_confirmed_start_summary(run_ids: list[UUID], count: int, outcome_unknown: bool = False) -> None:
-    if count > 1:
-        click.echo(err=True)
-        click.echo(f"{len(run_ids)} / {count} requested runs successfully started.", err=True)
-        if run_ids:
-            click.echo(f"Track progress: {command('run', 'show', *map(str, run_ids))}", err=True)
-    if outcome_unknown:
-        warn(f"The latest start request's outcome may be unknown. Verify with `{command('run', 'list')}`.")
+def _warn_unknown_outcome() -> None:
+    warn(f"The latest start request's outcome may be unknown. Verify with `{command('run', 'list')}`.")
 
 
 def _is_folder(path: str) -> bool:
@@ -176,9 +170,10 @@ def _dataset_reference(dataset: str | None, benchmark: str | None) -> HostedData
 @click.option("--agent-sha256", default=None, help="Optional expected SHA-256 of the saved agent ZIP.")
 @click.option(
     "--model",
+    "models",
     type=str,
-    required=False,
-    help="Model key (e.g., openai/gpt-4o).",
+    multiple=True,
+    help="Model key the agent calls. Repeat it to start one run group across several models.",
 )
 @click.option(
     "--benchmark",
@@ -293,14 +288,16 @@ def _dataset_reference(dataset: str | None, benchmark: str | None) -> HostedData
     type=click.IntRange(1, 10),
     default=1,
     show_default=True,
-    help="Number of independent runs to start.",
+    help="Trials to start for each model. More than one starts them together as a run group.",
 )
+@click.option("--group-name", default=None, help="Name of a new run group to start the runs in.")
+@click.option("--group", "group_id", type=UUID, default=None, help="ID of an existing run group to add the runs to.")
 @json_option(stream=True)
 def start(
     agent: str,
     agent_release: str | None,
     agent_sha256: str | None,
-    model: str | None,
+    models: tuple[str, ...],
     benchmark: str | None,
     concurrency: int,
     lambda_function: str | None,
@@ -319,10 +316,16 @@ def start(
     follow: bool,
     monitor: bool,
     count: int,
+    group_name: str | None,
+    group_id: UUID | None,
     output_format: str,
 ) -> None:
-    if count > 1 and follow:
-        raise click.UsageError("--follow cannot be used when --count is greater than 1")
+    if group_name is not None and group_id is not None:
+        raise click.UsageError("--group-name and --group cannot be used together")
+    launch = count > 1 or len(models) > 1 or group_name is not None or group_id is not None
+    if launch and follow:
+        raise click.UsageError("--follow starts one run and cannot be used with a run group")
+    model = models[0] if models else None
     if output_format == "jsonl" and not follow:
         raise click.UsageError("--jsonl requires --follow.")
 
@@ -389,27 +392,78 @@ def start(
         format_agent_start_details(agent, model, secrets, kwargs, dict(headers))
 
         agent_name = await _publish_local_agent(client, agent_dir, model, kwargs) if agent_dir else agent
-        confirmed_run_ids: list[UUID] = []
-        for _ in range(count):
-            click.echo(f"{_CLEAR_LINE}Starting run for: {agent_name}...", nl=False, err=True)
-            try:
-                response = await retry_unavailable(lambda: begin(client, agent_name))
-            except ValkyrieAPIError as error:
-                click.echo(_CLEAR_LINE, nl=False, err=True)
-                fail("Run failed to start!")
-                format_confirmed_start_summary(confirmed_run_ids, count, outcome_unknown=error.status_code >= 500)
-                raise click.ClickException(one_line(str(error.detail))) from error
-            except (ValkyrieSDKError, ValueError):
-                click.echo(_CLEAR_LINE, nl=False, err=True)
-                format_confirmed_start_summary(confirmed_run_ids, count, outcome_unknown=True)
-                raise
-
+        if launch:
+            return await launch_group(client, agent_name, shown_benchmark)
+        click.echo(f"{_CLEAR_LINE}Starting run for: {agent_name}...", nl=False, err=True)
+        try:
+            response = await retry_unavailable(lambda: begin(client, agent_name))
+        except ValkyrieAPIError as error:
             click.echo(_CLEAR_LINE, nl=False, err=True)
-            confirmed_run_ids.append(response.benchmark_id)
-            format_start_benchmark_response(response, follow)
+            fail("Run failed to start!")
+            if error.status_code >= 500:
+                _warn_unknown_outcome()
+            raise click.ClickException(one_line(str(error.detail))) from error
+        except (ValkyrieSDKError, ValueError):
+            click.echo(_CLEAR_LINE, nl=False, err=True)
+            _warn_unknown_outcome()
+            raise
+        click.echo(_CLEAR_LINE, nl=False, err=True)
+        format_start_benchmark_response(response, follow)
+        return [response.benchmark_id]
 
-        format_confirmed_start_summary(confirmed_run_ids, count)
-        return confirmed_run_ids
+    async def launch_group(client: ValkyrieClient, agent_name: str, benchmark_name: str) -> list[UUID]:
+        from uuid import uuid4
+
+        from valkyrie.sdk.models import LaunchBenchmark, LaunchOutcome
+
+        selected_agent = AgentContractRequest(name=agent_name, agent_release=selection) if selection else agent_name
+        run = client.runs.request(
+            selected_agent,
+            benchmark_name,
+            dataset=None if reference else dataset,
+            dataset_version=None if reference else dataset_version,
+            service_headers=dict(headers),
+            ignore_custom_services=ignore_custom_services,
+            monitoring=monitoring,
+            **shared_options,
+        )
+        benchmarks = [LaunchBenchmark(benchmark_name=benchmark_name, dataset_ref=reference)] if reference else []
+        launch_id = uuid4()
+        click.echo(f"Starting {len(models or [model]) * count} runs for: {agent_name}...", err=True)
+        name = group_name or f"{agent_name} on {benchmark_name}"
+        response = await retry_unavailable(
+            lambda: (
+                client.groups.create(
+                    name, run, models=models, benchmarks=benchmarks, repeats=count, launch_id=launch_id
+                )
+                if group_id is None
+                else client.groups.add(
+                    group_id, run, models=models, benchmarks=benchmarks, repeats=count, launch_id=launch_id
+                )
+            )
+        )
+        for launched in response.runs:
+            line = f"{launched.run_id}  {launched.model or ''}  trial {launched.trial + 1}  {launched.outcome.value}"
+            if launched.outcome is LaunchOutcome.FAILED:
+                fail(f"{line}: {one_line(launched.error or '')}")
+            else:
+                click.echo(line, err=True)
+        details(
+            "Run group",
+            [("Group ID", str(response.group.id)), ("Name", response.group.name)],
+            [
+                ("Track progress", command("group", "show", str(response.group.id))),
+                ("Errors", command("group", "errors", str(response.group.id))),
+                ("Stop", command("group", "stop", str(response.group.id))),
+            ],
+            err=True,
+        )
+        failed = sum(launched.outcome is LaunchOutcome.FAILED for launched in response.runs)
+        if failed:
+            raise click.ClickException(
+                f"{failed} of {len(response.runs)} runs failed to start. The others keep running in the group."
+            )
+        return [launched.run_id for launched in response.runs if launched.outcome is not LaunchOutcome.FAILED]
 
     run_ids = call(start_runs)
     emit({"run_ids": run_ids}, output_format)

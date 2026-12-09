@@ -175,6 +175,24 @@ def _collect_announcements(enabled: bool) -> Iterator[list[SandboxCreatedData]]:
         yield announced
 
 
+def verifier_request(
+    task_id: str, config: TaskConfig, source: SandboxSource, env_vars: dict[str, str], labels: dict[str, str]
+) -> SandboxCreateRequest:
+    environment = config.verifier.environment or config.environment
+    policy = stage_egress(config.verifier, environment)
+    return SandboxCreateRequest(
+        source=source.outer if isinstance(source, ComposeSource) else source,
+        requires_nested_docker=isinstance(source, ComposeSource),
+        resources=sandbox_resources(environment, config.environment),
+        name=_sandbox_name(task_id),
+        labels=labels,
+        env_vars=env_vars,
+        auto_stop_interval=int(config.verifier.timeout_sec // 60) + AUTO_STOP_MARGIN_MINUTES,
+        create_timeout=CREATE_TIMEOUT_SEC,
+        network_block_all=policy == [] and not isinstance(source, ComposeSource),
+    )
+
+
 async def _create_sandbox(
     provider: SandboxProvider,
     task_id: str,
@@ -183,24 +201,9 @@ async def _create_sandbox(
     env_vars: dict[str, str],
     labels: dict[str, str],
 ) -> Sandbox:
-    environment = config.verifier.environment or config.environment
-    policy = stage_egress(config.verifier, environment)
-    block_network = policy == [] and not isinstance(source, ComposeSource)
     for attempt in range(1, CREATE_ATTEMPTS + 1):
         try:
-            return await provider.create_sandbox(
-                SandboxCreateRequest(
-                    source=source.outer if isinstance(source, ComposeSource) else source,
-                    requires_nested_docker=isinstance(source, ComposeSource),
-                    resources=sandbox_resources(environment, config.environment),
-                    name=_sandbox_name(task_id),
-                    labels=labels,
-                    env_vars=env_vars,
-                    auto_stop_interval=int(config.verifier.timeout_sec // 60) + AUTO_STOP_MARGIN_MINUTES,
-                    create_timeout=CREATE_TIMEOUT_SEC,
-                    network_block_all=block_network,
-                )
-            )
+            return await provider.create_sandbox(verifier_request(task_id, config, source, env_vars, labels))
         except UnsupportedSandboxConfigError:
             raise
         except SandboxError as error:

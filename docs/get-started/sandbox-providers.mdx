@@ -36,6 +36,10 @@ run in your organization's Daytona or Modal account.
    valkyrie provider set daytona daytona-credentials
    ```
 
+   Valkyrie refuses the secret when its key can't read your Daytona account's sandbox costs, and the error says what to change.
+
+5. If Daytona returns no organization for the key, add `"DAYTONA_ORGANIZATION_ID": "ORGANIZATION_ID"` to `daytona.json` and run both commands again. Replace *`ORGANIZATION_ID`* with the ID from your Daytona organization settings.
+
 ## Set up Modal
 
 1. [Create an API token](https://modal.com/settings/tokens)

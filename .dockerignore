@@ -16,6 +16,7 @@ services/tracker/*
 !services/tracker/Dockerfile.lambda
 !services/tracker/alembic.ini
 !services/tracker/entrypoint.sh
+!services/tracker/health_probe.py
 !services/tracker/main.py
 !services/tracker/pyproject.toml
 !services/tracker/src/

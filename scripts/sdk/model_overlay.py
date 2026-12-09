@@ -11,6 +11,7 @@ class ModelOverlay(TypedDict):
     base: NotRequired[str]
     config: NotRequired[dict[str, str]]
     drop: NotRequired[tuple[str, ...]]
+    optional: NotRequired[tuple[str, ...]]
     fields: NotRequired[dict[str, dict[str, Any]]]
 
 
@@ -44,6 +45,7 @@ MODELS: dict[str, ModelOverlay] = {
     "OrganizationsResponse": {
         "module": "account",
         "doc": "Your login's email, its organizations, and the organizations that invited it.",
+        "drop": ("usage_token",),
     },
     "AgentReleaseSelection": {
         "module": "agents",
@@ -103,6 +105,15 @@ MODELS: dict[str, ModelOverlay] = {
         "fields": {"started_at": {**DATETIME}, "finished_at": {**DATETIME}, "last_log_at": {**DATETIME}},
     },
     "TasksResponse": {"module": "benchmarks", "doc": "Paginated task summaries for one run."},
+    "TaskErrorEvent": {
+        "module": "benchmarks",
+        "doc": "One task failure and whether Valkyrie scheduled an automatic retry.",
+        "fields": {"created_at": {**DATETIME}},
+    },
+    "RunErrorHistoryPage": {
+        "module": "benchmarks",
+        "doc": "One page of task failures for a run, oldest first. `next_offset` is `None` on the last page.",
+    },
     "AWSResources": {
         "module": "config",
         "config": {"frozen": "True"},
@@ -116,7 +127,7 @@ MODELS: dict[str, ModelOverlay] = {
     },
     "ProjectCostRow": {
         "module": "costs",
-        "doc": "Spend in one month for one vendor and project, with the number of runs that incurred it.",
+        "doc": "Spend in one month for one cost type, vendor and project, with the number of runs that incurred it.",
     },
     "ProjectRun": {
         "module": "costs",
@@ -125,8 +136,13 @@ MODELS: dict[str, ModelOverlay] = {
     },
     "CostsByProjectResponse": {
         "module": "costs",
-        "doc": "Spend grouped by month, vendor and project over a time window, with the runs behind it.",
+        "doc": "Spend grouped by month, cost type, vendor and project over a time window, with the runs behind it.",
         "fields": {"start": {**DATETIME}, "end": {**DATETIME}},
+    },
+    "UsageTokenResponse": {
+        "module": "usage",
+        "doc": "A read token for the current organization's Usage API data, and when it expires.",
+        "fields": {"token": {"x-repr": False}, "expires_at": {**DATETIME}},
     },
     "MonthModelCost": {
         "module": "costs",
@@ -156,19 +172,28 @@ MODELS: dict[str, ModelOverlay] = {
         "schema": "BenchmarkDefinitionResponse",
         "referenced": False,
         "fields": {"created_at": {**DATETIME}, "updated_at": {**DATETIME}, "archived_at": {**DATETIME}},
+        "drop": ("dataset_count",),
     },
     "BenchmarkDefinitionResponse": {
         "module": "datasets",
         "doc": "One saved benchmark.",
         "parent": "ResourceResponse",
         "fields": {"created_at": {**DATETIME}, "updated_at": {**DATETIME}, "archived_at": {**DATETIME}},
+        "drop": ("dataset_count",),
     },
     "BenchmarkDefinitionsResponse": {"module": "datasets", "doc": "The organization's active benchmarks, by name."},
     "DatasetResponse": {
         "module": "datasets",
         "doc": "One saved dataset and the name of the benchmark it belongs to.",
         "parent": "ResourceResponse",
-        "fields": {"created_at": {**DATETIME}, "updated_at": {**DATETIME}, "archived_at": {**DATETIME}},
+        "optional": ("id",),
+        "fields": {
+            "created_at": {**DATETIME},
+            "updated_at": {**DATETIME},
+            "archived_at": {**DATETIME},
+            "id": {"replace": {"anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}], "default": None}},
+        },
+        "drop": ("newest_version",),
     },
     "DatasetTaskDownloadResponse": {
         "module": "datasets",
@@ -290,6 +315,7 @@ MODELS: dict[str, ModelOverlay] = {
         "module": "runs",
         "doc": "Summary row returned by the run-list endpoint.",
         "fields": {"task_state_counts": {"default": {}}, "started_at": {**DATETIME}, "finished_at": {**DATETIME}},
+        "drop": ("archived_at",),
     },
     "DatasetVersion": {"module": "runs", "doc": "Exact dataset release saved for a run."},
     "FailureCategory": {"module": "runs", "doc": "Coarse classification of a task or run failure."},
@@ -392,6 +418,7 @@ MODELS: dict[str, ModelOverlay] = {
         "parent": "StatusResponse",
     },
     "TaskStatus": {"module": "runs", "doc": "Lifecycle states for one benchmark task."},
+    "FailurePhase": {"module": "runs", "doc": "Task phase where a failure happened or a task is spending its time."},
     "UpdateBenchmarkConcurrencyRequest": {
         "module": "runs",
         "doc": "A positive concurrency limit for an active run.",
@@ -402,6 +429,70 @@ MODELS: dict[str, ModelOverlay] = {
         "module": "runs",
         "doc": "The run state after changing its concurrency limit.",
     },
+    "LaunchBenchmark": {"module": "groups", "doc": "A benchmark, or a dataset, that a launch runs.", "base": REQUEST},
+    "RunGroupLaunchRequest": {
+        "module": "groups",
+        "doc": "Runs to start in a group: `run` repeated `repeats` times for each benchmark and model.",
+        "config": {"extra": "'forbid'"},
+        "base": REQUEST,
+    },
+    "NewRunGroupRequest": {
+        "module": "groups",
+        "doc": "A named group and the first launch of runs into it.",
+        "config": {"extra": "'forbid'"},
+        "parent": "RunGroupLaunchRequest",
+    },
+    "LaunchOutcome": {
+        "module": "groups",
+        "doc": "Whether a launched run started, already existed, or failed to start.",
+    },
+    "LaunchedRun": {"module": "groups", "doc": "One run of a launch with its trial number and outcome."},
+    "RunGroupResponse": {
+        "module": "groups",
+        "doc": "A run group with its run counts by status and its cost.",
+        "fields": {"created_at": {**DATETIME}, "archived_at": {**DATETIME}},
+    },
+    "RunGroupLaunchResponse": {
+        "module": "groups",
+        "doc": "A run group and the outcome of each run a launch asked for.",
+    },
+    "RunGroupsResponse": {"module": "groups", "doc": "A page of run groups and the total that match the filters."},
+    "RunVariantRun": {"module": "groups", "doc": "One trial in a run group variant, with its status and final score."},
+    "RunVariantResponse": {
+        "module": "groups",
+        "doc": "One configuration in a run group, with its trials, score mean and standard error, and cost.",
+    },
+    "RunGroupDetailResponse": {
+        "module": "groups",
+        "doc": "A run group with each of its variants.",
+        "parent": "RunGroupResponse",
+        "optional": ("error_count", "long_running_count"),
+        "fields": {
+            "error_count": {
+                "type": ["integer", "null"],
+                "default": None,
+                "description": "Number of distinct error signatures before the list limit. None when the server omits the count.",
+            },
+            "long_running_count": {
+                "type": ["integer", "null"],
+                "default": None,
+                "description": "Number of active tasks over their phase p90 before the list limit. None when the server omits the count.",
+            },
+        },
+    },
+    "RunGroupError": {
+        "module": "groups",
+        "doc": "Task errors in a run group that share one signature.",
+        "fields": {"first_seen": {**DATETIME}, "last_seen": {**DATETIME}},
+    },
+    "RunGroupErrorsResponse": {"module": "groups", "doc": "A run group's errors, most frequent first."},
+    "LongRunningTask": {
+        "module": "groups",
+        "doc": "An active task whose current phase is past its usual p90 duration.",
+    },
+    "LongRunningTasksResponse": {"module": "groups", "doc": "A run group's long-running tasks, slowest first."},
+    "RunActionResult": {"module": "groups", "doc": "Whether a group action succeeded for one run."},
+    "RunGroupActionResponse": {"module": "groups", "doc": "The result of a group action for each run it reached."},
     "SchedulerActiveEntryResponse": {
         "module": "scheduler",
         "doc": "One task currently building, running, or evaluating.",

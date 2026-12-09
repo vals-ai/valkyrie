@@ -28,9 +28,10 @@ from tests.unit.services.task_execution_support import (
     make_retrieve_task_response,
 )
 from tests.utils import TEST_ORG_ID, add_sqlite_btrim, inline_database_calls_in
-import tracker.auth as auth_module
+import tracker.auth.descope as auth_descope
+import tracker.auth.keys as auth_keys
 from tracker import sandbox as sandbox_module
-from tracker.auth import RequestIdentity, get_current_org, get_current_runner, get_current_starter
+from tracker.auth.identity import RequestIdentity, get_current_org, get_current_runner, get_current_starter
 from tracker.database.models import (
     ExecutorAdmission,
     ExecutorDispatch,
@@ -60,14 +61,14 @@ from main import app
 @pytest.fixture(autouse=True)
 def membership_database(monkeypatch: pytest.MonkeyPatch) -> None:
     snapshots: dict[tuple[str, str], MembershipSnapshot] = {}
-    origin = datetime.now(UTC) - timedelta(seconds=auth_module.time.monotonic())
+    origin = datetime.now(UTC) - timedelta(seconds=auth_descope.time.monotonic())
 
     def now() -> datetime:
-        return origin + timedelta(seconds=auth_module.time.monotonic())
+        return origin + timedelta(seconds=auth_descope.time.monotonic())
 
     cache = memberships.MembershipCache(
-        auth_module.server_engine,
-        auth_module._load_membership_roles,
+        auth_descope.server_engine,
+        auth_descope._load_membership_roles,
         now=now,
     )
 
@@ -86,7 +87,7 @@ def membership_database(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cache, "_read", read)
     monkeypatch.setattr(cache, "_save", save)
     monkeypatch.setattr(MembershipRepository, "invalidate", invalidate)
-    monkeypatch.setattr(auth_module, "_membership_cache", cache)
+    monkeypatch.setattr(auth_descope, "_membership_cache", cache)
 
 
 @pytest.fixture
@@ -255,7 +256,7 @@ def mock_lambda_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def no_retry_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     for retried in (
-        getattr(auth_module, "_exchange_access_key"),
+        getattr(auth_keys, "_exchange_access_key"),
         getattr(sandbox_module, "upload_agent_artifacts"),
         getattr(sandbox_module, "_run_egress_operation"),
     ):

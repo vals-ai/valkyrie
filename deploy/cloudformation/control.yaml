@@ -1,9 +1,18 @@
 AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::LanguageExtensions
 Description: Customer-owned private Valkyrie control plane on Fargate with Multi-AZ Postgres and encrypted shared storage.
 Parameters:
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ''
   Deployment:
     Type: String
     AllowedPattern: '[a-z][a-z0-9-]{2,30}'
+  TenantBucketScope:
+    Type: String
+    Default: ''
+    AllowedPattern: '(?:[a-f0-9]{16}|\*|)'
+    Description: Tenant bucket hash for customer installs or an asterisk for SaaS installs.
   Owner:
     Type: String
     AllowedPattern: '[^@\s]+@[^@\s]+'
@@ -12,10 +21,35 @@ Parameters:
     AllowedPattern: '\d{4}-\d{2}-\d{2}'
   VpcId:
     Type: AWS::EC2::VPC::Id
+  NetworkMode:
+    Type: String
+    AllowedValues: [managed, imported]
+    Description: Whether the deployment manages the network stack.
   ControlSubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
   ControlSecurityGroupId:
     Type: AWS::EC2::SecurityGroup::Id
+  OwnControlDependencyEgress:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+    Description: Manage egress from the imported control group to this stack's dependencies.
+  TrackerCertificateArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '|arn:aws(?:-[a-z-]+)?:acm:[a-z0-9-]+:[0-9]{12}:certificate/[a-f0-9-]{36}'
+  TrackerHostname:
+    Type: String
+    Default: ''
+    AllowedPattern: '|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+'
+  TrackerPrivateZoneId:
+    Type: String
+    Default: ''
+    AllowedPattern: '|Z[A-Z0-9]+'
+  ValSmithTaskSecurityGroupId:
+    Type: String
+    Default: ''
+    AllowedPattern: '|sg-[a-f0-9]{8,17}'
   ArtifactBucket:
     Type: String
   ArtifactKey:
@@ -42,6 +76,9 @@ Parameters:
     Description: Full ARN of the secret holding the inspection CA as JSON fields cert and key. Proxy mode only.
   VpcCidr:
     Type: String
+  AdditionalVpcCidrs:
+    Type: CommaDelimitedList
+    Default: 0.0.0.0/0
   ModelEgress:
     Type: String
     Default: proxy
@@ -67,6 +104,17 @@ Parameters:
     Type: String
     Default: ''
     Description: Base URL of the customer Responses API gateway, for example https://gateway.internal/v1.
+  ResponsesUpstreamIssuerUrl:
+    Type: String
+    Default: ''
+  ResponsesUpstreamIssuerCidr:
+    Type: String
+    Default: ''
+  ResponsesUpstreamIssuerPort:
+    Type: Number
+    Default: 443
+    MinValue: 1
+    MaxValue: 65535
   CustomerGatewayCidr:
     Type: String
     Default: 0.0.0.0/32
@@ -74,6 +122,18 @@ Parameters:
   CustomerGatewayPort:
     Type: Number
     Default: 443
+  CustomerProxyUrl:
+    Type: String
+    Default: ''
+  CustomerProxyCidr:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^(10\.[0-9.]+/(8|9|[12][0-9]|3[0-2])|172\.(1[6-9]|2[0-9]|3[01])\.[0-9.]+/(1[2-9]|2[0-9]|3[0-2])|192\.168\.[0-9.]+/(1[6-9]|2[0-9]|3[0-2]))$'
+  CustomerProxyPort:
+    Type: Number
+    Default: 3128
+    MinValue: 1
+    MaxValue: 65535
   EndpointSecurityGroupId:
     Type: String
     Default: ''
@@ -93,6 +153,10 @@ Parameters:
   ProxyCidrs:
     Type: CommaDelimitedList
     Default: ','
+  ProxySandboxCidrs:
+    Type: String
+    Default: ''
+    Description: Two comma-separated sandbox subnet CIDRs for an imported network.
   ProxyTaskCount:
     Type: Number
     Default: 2
@@ -101,23 +165,27 @@ Parameters:
   ConfigurationSecretArn:
     Type: String
     AllowedPattern: 'arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+'
-  SandboxClusterArn:
+  InstallIdentityJson:
     Type: String
-  SandboxExecutionRoleArn:
+    Default: legacy
+    Description: The nonsecret shared installation identity object or legacy for local authentication.
+  ValsSandboxSecretArn:
     Type: String
-  SandboxTaskRoleArn:
+    AllowedPattern: 'arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+'
+    Description: ARN of the same-account Vals Sandbox API URL and organization key secret.
+  ValsSandboxSecretVersionId:
     Type: String
     Default: ''
-  SandboxLogGroupName:
+    AllowedPattern: '[^\s]*'
+    Description: Current version ID of the Vals Sandbox secret. Changes roll the control task.
+  ValsSandboxProbeImage:
     Type: String
-  SandboxImageRepositoryArn:
+    AllowedPattern: '[^\s]+@sha256:[0-9a-f]{64}'
+    Description: A mirrored, digest-pinned image with a shell and cat for the Vals Sandbox health probe.
+  ValsSandboxDefaultEgress:
     Type: String
-  SandboxTaskFamilyPrefix:
-    Type: String
-  SandboxProviderConfig:
-    Type: String
-    MaxLength: 4096
-    Description: Non-secret ECS Nitro provider JSON. The agent token key is generated privately on the control task.
+    Default: ''
+    Description: Comma-separated domains and private adapter CIDRs for the initial guest network policy.
   DesiredCount:
     Type: Number
     Default: 1
@@ -152,6 +220,35 @@ Parameters:
     Default: 14
     AllowedValues: [1, 3, 5, 7, 14, 30]
 Rules:
+  CustomerProxyInputs:
+    RuleCondition: !Or
+      - !Not [!Equals [!Ref CustomerProxyUrl, '']]
+      - !Not [!Equals [!Ref CustomerProxyCidr, '']]
+    Assertions:
+      - Assert: !And
+          - !Equals [!Ref ModelEgress, gateway]
+          - !Not [!Equals [!Ref CustomerProxyUrl, '']]
+          - !Not [!Equals [!Ref CustomerProxyCidr, '']]
+        AssertDescription: A customer proxy requires gateway mode, its private CIDR, and its URL.
+  TenantBucketsRequireBoundary:
+    RuleCondition: !Not [!Equals [!Ref TenantBucketScope, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref PermissionsBoundaryArn, '']]
+        AssertDescription: A permissions boundary is required for tenant bucket access.
+  TrackerListenerInputs:
+    RuleCondition: !Or
+      - !Not [!Equals [!Ref TrackerCertificateArn, '']]
+      - !Not [!Equals [!Ref TrackerHostname, '']]
+      - !Not [!Equals [!Ref TrackerPrivateZoneId, '']]
+      - !Not [!Equals [!Ref ValSmithTaskSecurityGroupId, '']]
+    Assertions:
+      - Assert: !And
+          - !Equals [!Ref NetworkMode, imported]
+          - !Not [!Equals [!Ref TrackerCertificateArn, '']]
+          - !Not [!Equals [!Ref TrackerHostname, '']]
+          - !Not [!Equals [!Ref TrackerPrivateZoneId, '']]
+          - !Not [!Equals [!Ref ValSmithTaskSecurityGroupId, '']]
+        AssertDescription: Tracker HTTPS requires imported networking and all listener inputs.
   ControlMemoryFitsCpu:
     RuleCondition: !Not [!Equals [!Ref ControlMemory, '0']]
     Assertions:
@@ -166,13 +263,93 @@ Mappings:
     '4096': {Memory: 30720}
     '8192': {Memory: 32768}
 Conditions:
+  UseTenantBuckets: !Not [!Equals [!Ref TenantBucketScope, '']]
+  UsePermissionsBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, '']]
+  UseTrackerListener: !Not [!Equals [!Ref TrackerCertificateArn, '']]
   AutoControlMemory: !Equals [!Ref ControlMemory, 0]
   OperatorHost: !Equals [!Ref OperatorHostEnabled, 'true']
-  HasSandboxTaskRole: !Not [!Equals [!Ref SandboxTaskRoleArn, '']]
+  OperatorTrackerIngress: !And [!Condition OperatorHost, !Not [!Condition UseTrackerListener]]
   Running: !Equals [!Ref DesiredCount, 1]
   UseProxy: !Equals [!Ref ModelEgress, proxy]
+  HasProxySandboxCidrs: !Not [!Equals [!Ref ProxySandboxCidrs, '']]
   UseGateway: !Equals [!Ref ModelEgress, gateway]
+  UseGatewayCustomerProxy: !And
+    - !Condition UseGateway
+    - !Not [!Equals [!Ref CustomerProxyUrl, '']]
+  UseGatewayDirectEgress: !And [!Condition UseGateway, !Not [!Condition UseGatewayCustomerProxy]]
+  UseSeparateGatewayIssuerEgress: !And
+    - !Condition UseGatewayDirectEgress
+    - !Not [!Equals [!Ref ResponsesUpstreamIssuerUrl, '']]
+    - !Not [!Equals [!Ref ResponsesUpstreamIssuerCidr, '']]
+    - !Not
+      - !And
+        - !Equals [!Ref ResponsesUpstreamIssuerCidr, !Ref CustomerGatewayCidr]
+        - !Equals [!Ref ResponsesUpstreamIssuerPort, !Ref CustomerGatewayPort]
+  HasAdditionalVpcCidrs: !Not [!Equals [!Join ['', !Ref AdditionalVpcCidrs], '0.0.0.0/0']]
+  UseProxyAdditionalVpcCidrs: !And [!Condition UseProxy, !Condition HasAdditionalVpcCidrs]
+  UseGatewayAdditionalVpcCidrs: !And [!Condition UseGateway, !Condition HasAdditionalVpcCidrs]
+  OwnImportedControlDependencyEgress: !And
+    - !Equals [!Ref NetworkMode, imported]
+    - !Equals [!Ref OwnControlDependencyEgress, 'true']
+  OwnControlGatewayEgress: !And [!Condition OwnImportedControlDependencyEgress, !Condition UseGateway]
 Resources:
+  LifecycleControlFileSystemEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: OwnImportedControlDependencyEgress
+    Properties:
+      GroupId: !Ref ControlSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 2049
+      ToPort: 2049
+      DestinationSecurityGroupId: !Ref FileSystemSecurityGroup
+  LifecycleControlDatabaseEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: OwnImportedControlDependencyEgress
+    Properties:
+      GroupId: !Ref ControlSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      DestinationSecurityGroupId: !Ref DatabaseSecurityGroup
+  LifecycleControlGatewayEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: OwnControlGatewayEgress
+    Properties:
+      GroupId: !Ref ControlSecurityGroupId
+      IpProtocol: tcp
+      FromPort: !Ref GatewayPort
+      ToPort: !Ref GatewayPort
+      DestinationSecurityGroupId: !Ref GatewayLoadBalancerSecurityGroup
+  'Fn::ForEach::AdditionalVpcCidrRules':
+    - Cidr
+    - !Ref AdditionalVpcCidrs
+    - 'ProxyLoadBalancerEgress&{Cidr}':
+        Type: AWS::EC2::SecurityGroupEgress
+        Condition: UseProxyAdditionalVpcCidrs
+        Properties:
+          GroupId: !Ref ProxyLoadBalancerSecurityGroup
+          IpProtocol: tcp
+          FromPort: 3128
+          ToPort: 3128
+          CidrIp: !Sub '${Cidr}'
+      'GatewayLoadBalancerIngress&{Cidr}':
+        Type: AWS::EC2::SecurityGroupIngress
+        Condition: UseGatewayAdditionalVpcCidrs
+        Properties:
+          GroupId: !Ref GatewayLoadBalancerSecurityGroup
+          IpProtocol: tcp
+          FromPort: !Ref GatewayPort
+          ToPort: !Ref GatewayPort
+          CidrIp: !Sub '${Cidr}'
+      'GatewayLoadBalancerEgress&{Cidr}':
+        Type: AWS::EC2::SecurityGroupEgress
+        Condition: UseGatewayAdditionalVpcCidrs
+        Properties:
+          GroupId: !Ref GatewayLoadBalancerSecurityGroup
+          IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: !Sub '${Cidr}'
   DataKey:
     Type: AWS::KMS::Key
     DeletionPolicy: Retain
@@ -196,6 +373,7 @@ Resources:
                 kms:EncryptionContext:aws:logs:arn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/valkyrie/${Deployment}/*'
       Tags:
         - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:managed-by, Value: scale}
         - {Key: valkyrie:owner, Value: !Ref Owner}
         - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
   LogGroup:
@@ -218,6 +396,7 @@ Resources:
         ExcludePunctuation: true
       Tags:
         - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:managed-by, Value: scale}
   DatabaseSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -273,6 +452,7 @@ Resources:
       AutoMinorVersionUpgrade: true
       Tags:
         - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:managed-by, Value: scale}
         - {Key: valkyrie:owner, Value: !Ref Owner}
         - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
         - {Key: valkyrie:boundary, Value: data}
@@ -345,6 +525,8 @@ Resources:
   ExecutionRole:
     Type: AWS::IAM::Role
     Properties:
+      Path: !If [UsePermissionsBoundary, !Sub '/valsmith/${Deployment}/', !Ref 'AWS::NoValue']
+      PermissionsBoundary: !If [UsePermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -387,6 +569,8 @@ Resources:
   TaskRole:
     Type: AWS::IAM::Role
     Properties:
+      Path: !If [UsePermissionsBoundary, !Sub '/valsmith/${Deployment}/', !Ref 'AWS::NoValue']
+      PermissionsBoundary: !If [UsePermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -406,7 +590,7 @@ Resources:
                 Resource: !Sub 'arn:${AWS::Partition}:s3:::${ArtifactBucket}/${ArtifactKey}'
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: !Ref ConfigurationSecretArn
+                Resource: [!Ref ConfigurationSecretArn, !Ref ValsSandboxSecretArn]
               - Effect: Allow
                 Action: kms:Decrypt
                 Resource: '*'
@@ -425,76 +609,33 @@ Resources:
               - Effect: Allow
                 Action: [ssmmessages:CreateControlChannel, ssmmessages:CreateDataChannel, ssmmessages:OpenControlChannel, ssmmessages:OpenDataChannel]
                 Resource: '*'
-              - Effect: Allow
-                Action: [ecs:RegisterTaskDefinition, ecs:DescribeTaskDefinition, ecs:DeregisterTaskDefinition, ecs:ListTaskDefinitions]
-                Resource: '*'
-              - Effect: Allow
-                Action: [ecs:RunTask, ecs:StartTask]
-                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${SandboxTaskFamilyPrefix}*'
-                Condition:
-                  ArnEquals:
-                    ecs:cluster: !Ref SandboxClusterArn
-              - Effect: Allow
-                Action: [ecs:StopTask, ecs:DescribeTasks, ecs:ListTasks, ecs:ExecuteCommand, ecs:TagResource, ecs:DescribeContainerInstances]
-                Resource: '*'
-                Condition:
-                  ArnEquals:
-                    ecs:cluster: !Ref SandboxClusterArn
-              - Effect: Allow
-                Action: ecs:TagResource
-                Resource: '*'
-                Condition:
-                  StringEquals:
-                    ecs:CreateAction: [RunTask, RegisterTaskDefinition]
-              - Effect: Allow
-                Action: ecs:DescribeClusters
-                Resource: !Ref SandboxClusterArn
-              - Effect: Allow
-                Action: ecs:DescribeCapacityProviders
-                Resource: '*'
-              - Effect: Allow
-                Action: [ec2:DescribeSecurityGroups, ec2:DescribeSecurityGroupRules, ec2:DescribeNetworkInterfaces, ec2:DescribeSubnets]
-                Resource: '*'
-              - Effect: Allow
-                Action: ec2:CreateSecurityGroup
-                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${VpcId}'
-              - Effect: Allow
-                Action: ec2:CreateSecurityGroup
-                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
-                Condition:
-                  StringEquals:
-                    aws:RequestTag/valkyrie:deployment: !Ref Deployment
-              - Effect: Allow
-                Action: ec2:CreateTags
-                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
-                Condition:
-                  StringEquals:
-                    ec2:CreateAction: CreateSecurityGroup
-                    aws:RequestTag/valkyrie:deployment: !Ref Deployment
-              - Effect: Allow
-                Action: [ec2:AuthorizeSecurityGroupEgress, ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupEgress, ec2:RevokeSecurityGroupIngress, ec2:DeleteSecurityGroup]
-                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
-                Condition:
-                  StringEquals:
-                    aws:ResourceTag/valkyrie:deployment: !Ref Deployment
-                    ec2:Vpc: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${VpcId}'
-                  'Null':
-                    aws:ResourceTag/valkyrie:boundary: 'true'
-              - Effect: Allow
-                Action: iam:PassRole
-                Resource: !If [HasSandboxTaskRole, [!Ref SandboxExecutionRoleArn, !Ref SandboxTaskRoleArn], [!Ref SandboxExecutionRoleArn]]
-                Condition:
-                  StringEquals:
-                    iam:PassedToService: ecs-tasks.amazonaws.com
-              - Effect: Allow
-                Action: [logs:GetLogEvents, logs:FilterLogEvents, logs:DescribeLogStreams]
-                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${SandboxLogGroupName}:*'
-              - Effect: Allow
-                Action: [ecr:DescribeImages, ecr:BatchGetImage]
-                Resource: !Ref SandboxImageRepositoryArn
       Tags:
         - {Key: valkyrie:deployment, Value: !Ref Deployment}
         - {Key: valkyrie:boundary, Value: control}
+  TenantBucketAccess:
+    Type: AWS::IAM::Policy
+    Condition: UseTenantBuckets
+    Properties:
+      PolicyName: tracker-tenant-buckets
+      Roles: [!Ref TaskRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - s3:CreateBucket
+              - s3:GetBucketPolicy
+              - s3:GetBucketTagging
+              - s3:PutBucketABAC
+              - s3:PutBucketCORS
+              - s3:PutBucketPolicy
+              - s3:PutBucketVersioning
+              - s3:PutLifecycleConfiguration
+              - s3:TagResource
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${Deployment}-tenant-${TenantBucketScope}'
+          - Effect: Allow
+            Action: [s3:GetObject, s3:PutObject]
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${Deployment}-tenant-${TenantBucketScope}/*'
   TaskDefinition:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -526,7 +667,23 @@ Resources:
             - {Name: ARTIFACT_KEY, Value: !Ref ArtifactKey}
             - {Name: ARTIFACT_SHA256, Value: !Ref ArtifactSha256}
             - {Name: CONFIGURATION_SECRET_ARN, Value: !Ref ConfigurationSecretArn}
-            - {Name: SANDBOX_PROVIDER_CONFIG, Value: !Ref SandboxProviderConfig}
+            - {Name: TRACKER_INSTALL_IDENTITY, Value: !Ref InstallIdentityJson}
+            - !If
+              - UseTenantBuckets
+              - {Name: AWS_TENANT_BUCKET_PREFIX, Value: !Sub '${Deployment}-tenant'}
+              - !Ref AWS::NoValue
+            - !If
+              - UseTenantBuckets
+              - {Name: AWS_DEPLOYMENT_ACCOUNT_ID, Value: !Ref 'AWS::AccountId'}
+              - !Ref AWS::NoValue
+            - {Name: VALS_SANDBOX_SECRET_ARN, Value: !Ref ValsSandboxSecretArn}
+            - {Name: VALS_SANDBOX_SECRET_VERSION_ID, Value: !Ref ValsSandboxSecretVersionId}
+            - {Name: VALS_SANDBOX_PROBE_IMAGE, Value: !Ref ValsSandboxProbeImage}
+            - {Name: VALS_SANDBOX_DEFAULT_EGRESS, Value: !Ref ValsSandboxDefaultEgress}
+            - !If
+              - UseGatewayCustomerProxy
+              - {Name: CUSTOMER_PROXY_URL, Value: !Ref CustomerProxyUrl}
+              - !Ref AWS::NoValue
             - {Name: DB_HOST, Value: !GetAtt Database.Endpoint.Address}
             - {Name: DB_PORT, Value: !GetAtt Database.Endpoint.Port}
           Secrets:
@@ -581,7 +738,7 @@ Resources:
           LinuxParameters: {InitProcessEnabled: true}
           MountPoints: [{SourceVolume: data, ContainerPath: /srv/valkyrie}]
           HealthCheck:
-            Command: [CMD, curl, -fsS, 'http://127.0.0.1:8002/health']
+            Command: [CMD, python, /app/health_probe.py, '8002']
             Interval: 15
             Timeout: 10
             Retries: 4
@@ -597,12 +754,24 @@ Resources:
             - {ContainerName: projects, Condition: HEALTHY}
             - {ContainerName: control, Condition: HEALTHY}
           EntryPoint: [sh, -c]
-          Command: ['set -a && . /srv/valkyrie/private/tracker.env && set +a && exec python -m tracker.serve --config /srv/valkyrie/private/local.yaml']
-          Environment: !If
-            - UseProxy
-            - - {Name: EGRESS_PROXY_HOSTS, Value: !Join [',', !Ref ProxyAddresses]}
-              - {Name: EGRESS_PROXY_CIDRS, Value: !Join [',', !Ref ProxyCidrs]}
-            - !Ref AWS::NoValue
+          Command:
+            - !If
+              - UseTrackerListener
+              - 'set -a && . /srv/valkyrie/private/tracker.env && set +a && exec python -m tracker.serve --config /srv/valkyrie/private/local.yaml --host 0.0.0.0'
+              - 'set -a && . /srv/valkyrie/private/tracker.env && set +a && exec python -m tracker.serve --config /srv/valkyrie/private/local.yaml'
+          PortMappings: !If [UseTrackerListener, [{ContainerPort: 8000}], !Ref 'AWS::NoValue']
+          Environment:
+            - !If [UseProxy, {Name: EGRESS_PROXY_HOSTS, Value: !Join [',', !Ref ProxyAddresses]}, !Ref 'AWS::NoValue']
+            - !If [UseProxy, {Name: EGRESS_PROXY_CIDRS, Value: !Join [',', !Ref ProxyCidrs]}, !Ref 'AWS::NoValue']
+            - !If [UseTrackerListener, {Name: TRACKER_PRIVATE_HOSTNAME, Value: !Ref TrackerHostname}, !Ref 'AWS::NoValue']
+            - !If
+              - UseTrackerListener
+              - Name: TRACKER_FORWARDED_ALLOW_IPS
+                Value: !If
+                  - HasAdditionalVpcCidrs
+                  - !Join [',', [!Ref VpcCidr, !Join [',', !Ref AdditionalVpcCidrs]]]
+                  - !Ref VpcCidr
+              - !Ref 'AWS::NoValue'
           Secrets: !If
             - UseProxy
             - - {Name: EGRESS_PROXY_CA_CERT, ValueFrom: !Sub '${EgressProxyCaSecretArn}:cert::'}
@@ -610,7 +779,7 @@ Resources:
           LinuxParameters: {InitProcessEnabled: true}
           MountPoints: [{SourceVolume: data, ContainerPath: /srv/valkyrie}]
           HealthCheck:
-            Command: [CMD, curl, -fsS, 'http://127.0.0.1:8000/health']
+            Command: [CMD, python, /app/health_probe.py, '8000']
             Interval: 15
             Timeout: 10
             Retries: 4
@@ -620,6 +789,7 @@ Resources:
             Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: tracker}
       Tags:
         - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:managed-by, Value: scale}
   Service:
     Type: AWS::ECS::Service
     DependsOn: [MountTargetA, MountTargetB]
@@ -628,6 +798,13 @@ Resources:
       Cluster: !Ref Cluster
       TaskDefinition: !Ref TaskDefinition
       DesiredCount: !Ref DesiredCount
+      HealthCheckGracePeriodSeconds: !If [UseTrackerListener, 300, !Ref 'AWS::NoValue']
+      LoadBalancers: !If
+        - UseTrackerListener
+        - - ContainerName: tracker
+            ContainerPort: 8000
+            TargetGroupArn: !Select [0, [!Ref TrackerTargets, !Ref TrackerListener]]
+        - []
       LaunchType: FARGATE
       EnableExecuteCommand: true
       PropagateTags: SERVICE
@@ -644,6 +821,71 @@ Resources:
         - {Key: valkyrie:deployment, Value: !Ref Deployment}
         - {Key: valkyrie:owner, Value: !Ref Owner}
         - {Key: valkyrie:boundary, Value: control}
+  TrackerLoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseTrackerListener
+    Properties:
+      GroupDescription: Private HTTPS for ValSmith tasks.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, SourceSecurityGroupId: !Ref ValSmithTaskSecurityGroupId}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 8000, ToPort: 8000, DestinationSecurityGroupId: !Ref ControlSecurityGroupId}
+  TrackerFromLoadBalancer:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: UseTrackerListener
+    Properties:
+      GroupId: !Ref ControlSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 8000
+      ToPort: 8000
+      SourceSecurityGroupId: !Ref TrackerLoadBalancerSecurityGroup
+  ValSmithToTracker:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: UseTrackerListener
+    Properties:
+      GroupId: !Ref ValSmithTaskSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      DestinationSecurityGroupId: !Ref TrackerLoadBalancerSecurityGroup
+  TrackerLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: UseTrackerListener
+    Properties:
+      Scheme: internal
+      Type: application
+      Subnets: !Ref ControlSubnetIds
+      SecurityGroups: [!Ref TrackerLoadBalancerSecurityGroup]
+  TrackerTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: UseTrackerListener
+    Properties:
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8000
+      HealthCheckPath: /health
+  TrackerListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: UseTrackerListener
+    Properties:
+      LoadBalancerArn: !Ref TrackerLoadBalancer
+      Protocol: HTTPS
+      Port: 443
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{CertificateArn: !Ref TrackerCertificateArn}]
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref TrackerTargets}]
+  TrackerPrivateAlias:
+    Type: AWS::Route53::RecordSet
+    Condition: UseTrackerListener
+    Properties:
+      HostedZoneId: !Ref TrackerPrivateZoneId
+      Name: !Ref TrackerHostname
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt TrackerLoadBalancer.DNSName
+        HostedZoneId: !GetAtt TrackerLoadBalancer.CanonicalHostedZoneID
   ProxyLogGroup:
     Type: AWS::Logs::LogGroup
     Condition: UseProxy
@@ -692,8 +934,14 @@ Resources:
       GroupDescription: Egress proxy load balancer reachable on 3128 only from sandbox subnets.
       VpcId: !Ref VpcId
       SecurityGroupIngress:
-        - {IpProtocol: tcp, FromPort: 3128, ToPort: 3128, CidrIp: !Select [8, !Cidr [!Ref VpcCidr, 16, 8]]}
-        - {IpProtocol: tcp, FromPort: 3128, ToPort: 3128, CidrIp: !Select [9, !Cidr [!Ref VpcCidr, 16, 8]]}
+        - IpProtocol: tcp
+          FromPort: 3128
+          ToPort: 3128
+          CidrIp: !If [HasProxySandboxCidrs, !Select [0, !Split [',', !Ref ProxySandboxCidrs]], !Select [8, !Cidr [!Ref VpcCidr, 16, 8]]]
+        - IpProtocol: tcp
+          FromPort: 3128
+          ToPort: 3128
+          CidrIp: !If [HasProxySandboxCidrs, !Select [1, !Split [',', !Ref ProxySandboxCidrs]], !Select [9, !Cidr [!Ref VpcCidr, 16, 8]]]
       SecurityGroupEgress:
         - {IpProtocol: tcp, FromPort: 3128, ToPort: 3128, CidrIp: !Ref VpcCidr}
       Tags:
@@ -749,6 +997,8 @@ Resources:
     Type: AWS::IAM::Role
     Condition: UseProxy
     Properties:
+      Path: !If [UsePermissionsBoundary, !Sub '/valsmith/${Deployment}/', !Ref 'AWS::NoValue']
+      PermissionsBoundary: !If [UsePermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -789,6 +1039,8 @@ Resources:
     Type: AWS::IAM::Role
     Condition: UseProxy
     Properties:
+      Path: !If [UsePermissionsBoundary, !Sub '/valsmith/${Deployment}/', !Ref 'AWS::NoValue']
+      PermissionsBoundary: !If [UsePermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -848,6 +1100,7 @@ Resources:
             Options: {awslogs-group: !Ref ProxyLogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: egress-proxy}
       Tags:
         - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:managed-by, Value: scale}
   ProxyService:
     Type: AWS::ECS::Service
     Condition: UseProxy
@@ -914,12 +1167,50 @@ Resources:
       SecurityGroupIngress:
         - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref GatewayLoadBalancerSecurityGroup}
       SecurityGroupEgress:
-        - {IpProtocol: tcp, FromPort: !Ref CustomerGatewayPort, ToPort: !Ref CustomerGatewayPort, CidrIp: !Ref CustomerGatewayCidr}
+        - !If
+          - UseGatewayCustomerProxy
+          - {IpProtocol: tcp, FromPort: !Ref CustomerProxyPort, ToPort: !Ref CustomerProxyPort, CidrIp: !Ref CustomerProxyCidr}
+          - {IpProtocol: tcp, FromPort: !Ref CustomerGatewayPort, ToPort: !Ref CustomerGatewayPort, CidrIp: !Ref CustomerGatewayCidr}
+        - !If
+          - UseSeparateGatewayIssuerEgress
+          - {IpProtocol: tcp, FromPort: !Ref ResponsesUpstreamIssuerPort, ToPort: !Ref ResponsesUpstreamIssuerPort, CidrIp: !Ref ResponsesUpstreamIssuerCidr}
+          - !Ref AWS::NoValue
         - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationSecurityGroupId: !Ref EndpointSecurityGroupId}
         - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationPrefixListId: !Ref StoragePrefixListId}
       Tags:
         - {Key: valkyrie:deployment, Value: !Ref Deployment}
         - {Key: valkyrie:boundary, Value: gateway}
+  GatewayFileSystemEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: UseGatewayCustomerProxy
+    Properties:
+      GroupId: !Ref GatewaySecurityGroup
+      IpProtocol: tcp
+      FromPort: 2049
+      ToPort: 2049
+      DestinationSecurityGroupId: !Ref FileSystemSecurityGroup
+  GatewayFileSystemIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: UseGatewayCustomerProxy
+    Properties:
+      GroupId: !Ref FileSystemSecurityGroup
+      IpProtocol: tcp
+      FromPort: 2049
+      ToPort: 2049
+      SourceSecurityGroupId: !Ref GatewaySecurityGroup
+  GatewayProxyAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Condition: UseGatewayCustomerProxy
+    DependsOn: [GatewayFileSystemIngress, GatewayFileSystemEgress]
+    Properties:
+      FileSystemId: !Ref FileSystem
+      PosixUser: {Uid: '65534', Gid: '65534'}
+      RootDirectory:
+        Path: /gateway-proxy
+        CreationInfo: {OwnerUid: '65534', OwnerGid: '65534', Permissions: '755'}
+      AccessPointTags:
+        - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: 'valsmith:deployment', Value: !Ref Deployment}
   GatewayLoadBalancerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Condition: UseGateway
@@ -983,6 +1274,8 @@ Resources:
     Type: AWS::IAM::Role
     Condition: UseGateway
     Properties:
+      Path: !If [UsePermissionsBoundary, !Sub '/valsmith/${Deployment}/', !Ref 'AWS::NoValue']
+      PermissionsBoundary: !If [UsePermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -1019,6 +1312,32 @@ Resources:
                     kms:ViaService: !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
       Tags:
         - {Key: valkyrie:deployment, Value: !Ref Deployment}
+  GatewayProxyTaskRole:
+    Type: AWS::IAM::Role
+    Condition: UseGatewayCustomerProxy
+    Properties:
+      Path: !If [UsePermissionsBoundary, !Sub '/valsmith/${Deployment}/', !Ref 'AWS::NoValue']
+      PermissionsBoundary: !If [UsePermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: mount-proxy-config
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: elasticfilesystem:ClientMount
+                Resource: !GetAtt FileSystem.Arn
+                Condition:
+                  StringEquals:
+                    elasticfilesystem:AccessPointArn: !GetAtt GatewayProxyAccessPoint.Arn
   GatewayTaskDefinition:
     Type: AWS::ECS::TaskDefinition
     Condition: UseGateway
@@ -1030,13 +1349,36 @@ Resources:
       Memory: '2048'
       RuntimePlatform: {OperatingSystemFamily: LINUX, CpuArchitecture: X86_64}
       ExecutionRoleArn: !GetAtt GatewayExecutionRole.Arn
+      TaskRoleArn: !If [UseGatewayCustomerProxy, !GetAtt GatewayProxyTaskRole.Arn, !Ref AWS::NoValue]
+      Volumes: !If
+        - UseGatewayCustomerProxy
+        - - Name: proxy-config
+            EFSVolumeConfiguration:
+              FilesystemId: !Ref FileSystem
+              TransitEncryption: ENABLED
+              AuthorizationConfig: {IAM: ENABLED, AccessPointId: !Ref GatewayProxyAccessPoint}
+        - !Ref AWS::NoValue
       ContainerDefinitions:
         - Name: gateway-adapter
           Image: !Ref GatewayAdapterImage
           Essential: true
+          EntryPoint: !If [UseGatewayCustomerProxy, [sh, -ec], !Ref AWS::NoValue]
+          Command: !If
+            - UseGatewayCustomerProxy
+            - ['set -a; . /srv/valkyrie/private/proxy.env; set +a; export HTTP_PROXY="$CUSTOMER_PROXY_URL" HTTPS_PROXY="$CUSTOMER_PROXY_URL"; exec /opt/responses_gateway/venv/bin/python /opt/responses_gateway/adapter.py']
+            - !Ref AWS::NoValue
+          MountPoints: !If
+            - UseGatewayCustomerProxy
+            - [{SourceVolume: proxy-config, ContainerPath: /srv/valkyrie/private, ReadOnly: true}]
+            - !Ref AWS::NoValue
           PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
           Environment:
             - {Name: RESPONSES_UPSTREAM_URL, Value: !Ref CustomerGatewayUrl}
+            - !If
+              - UseGatewayCustomerProxy
+              - {Name: CUSTOMER_PROXY_URL, Value: !Ref CustomerProxyUrl}
+              - !Ref AWS::NoValue
+            - {Name: RESPONSES_UPSTREAM_ISSUER_URL, Value: !Ref ResponsesUpstreamIssuerUrl}
             - {Name: GATEWAY_MODELS, Value: !Ref GatewayModels}
             - {Name: GATEWAY_PORT, Value: '8080'}
           Secrets:
@@ -1047,10 +1389,11 @@ Resources:
             Options: {awslogs-group: !Ref GatewayLogGroup, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: gateway-adapter}
       Tags:
         - {Key: valkyrie:deployment, Value: !Ref Deployment}
+        - {Key: valkyrie:managed-by, Value: scale}
   GatewayService:
     Type: AWS::ECS::Service
     Condition: UseGateway
-    DependsOn: [GatewayListener]
+    DependsOn: [GatewayListener, Service]
     Properties:
       ServiceName: gateway-adapter
       Cluster: !Ref Cluster
@@ -1088,7 +1431,7 @@ Resources:
         - {Key: valkyrie:boundary, Value: operator}
   ControlFromOperator:
     Type: AWS::EC2::SecurityGroupIngress
-    Condition: OperatorHost
+    Condition: OperatorTrackerIngress
     Properties:
       GroupId: !Ref ControlSecurityGroupId
       Description: Tracker API from the operator host.
@@ -1100,6 +1443,8 @@ Resources:
     Type: AWS::IAM::Role
     Condition: OperatorHost
     Properties:
+      Path: !If [UsePermissionsBoundary, !Sub '/valsmith/${Deployment}/', !Ref 'AWS::NoValue']
+      PermissionsBoundary: !If [UsePermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -1114,6 +1459,7 @@ Resources:
     Type: AWS::IAM::InstanceProfile
     Condition: OperatorHost
     Properties:
+      Path: !If [UsePermissionsBoundary, !Sub '/valsmith/${Deployment}/', !Ref 'AWS::NoValue']
       Roles: [!Ref OperatorRole]
   OperatorInstance:
     Type: AWS::EC2::Instance
@@ -1137,6 +1483,9 @@ Resources:
         - {Key: valkyrie:expires-on, Value: !Ref ExpiresOn}
         - {Key: valkyrie:boundary, Value: operator}
 Outputs:
+  PrivateTrackerUrl:
+    Condition: UseTrackerListener
+    Value: !Sub 'https://${TrackerHostname}'
   ControlClusterName:
     Value: !Ref Cluster
   ControlServiceName:

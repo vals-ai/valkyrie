@@ -17,7 +17,7 @@ from tracker.database.models import (
 from tracker.database.session import database_call, engine
 from tracker.logging import get_logger
 from tracker.runtime.services import RuntimeServices
-from tracker.sandbox import delete_sandbox
+from tracker.sandbox import MODAL_ATTEMPT_TAG, delete_sandbox
 
 logger = get_logger(__name__)
 
@@ -89,8 +89,7 @@ async def capture_stop_sandboxes(
 ) -> list[Sandbox]:
 
     async def capture() -> list[Sandbox]:
-        config = await runtime.get_sandbox_provider_config()
-        async with config.create_provider() as provider:
+        async with (await runtime.get_sandbox_provider_config()).create_provider() as provider:
             return [sandbox async for sandbox in sandbox_generator(benchmark_row, provider, task_ids=task_ids)]
 
     try:
@@ -105,13 +104,42 @@ async def capture_stop_sandboxes(
 RECORDED_SANDBOX_LOOKUPS = 16
 
 
-def recorded_sandbox_ids(benchmark_id: UUID, provider_type: str) -> list[str]:
+def recorded_sandbox_ids(benchmark_id: UUID, provider_type: str, attempt_ids: set[str] | None = None) -> list[str]:
     with Session(engine) as session:
-        return CostRepository(session).sandbox_ids(benchmark_id, provider_type)
+        return CostRepository(session).sandbox_ids(benchmark_id, provider_type, attempt_ids)
 
 
-async def recorded_sandboxes(
-    benchmark_id: UUID, provider_type: str, provider: SandboxProvider, seen: set[str]
+async def cleanup_stopped_attempts(
+    benchmark_row: Benchmark,
+    runtime: RuntimeServices,
+    org: Org,
+    sandbox_ids: set[str],
+    attempt_ids: set[str],
+) -> None:
+    config = await runtime.get_sandbox_provider_config()
+    async with config.create_provider() as provider:
+        sandboxes = [
+            sandbox
+            async for sandbox in sandbox_generator(benchmark_row, provider)
+            if sandbox.id in sandbox_ids or (sandbox.labels or {}).get(MODAL_ATTEMPT_TAG) in attempt_ids
+        ]
+        sandbox_ids = sandbox_ids | set(
+            await database_call(lambda: recorded_sandbox_ids(benchmark_row.id, config.type, attempt_ids))
+        )
+        sandboxes += await lookup_sandboxes(
+            benchmark_row.id, provider, sandbox_ids - {sandbox.id for sandbox in sandboxes}, strict=True
+        )
+    await force_stop_sandboxes(
+        benchmark_row,
+        runtime,
+        org,
+        sandboxes=sandboxes,
+        strict=True,
+    )
+
+
+async def lookup_sandboxes(
+    benchmark_id: UUID, provider: SandboxProvider, ids: set[str], *, strict: bool = False
 ) -> list[Sandbox]:
     lookups = asyncio.Semaphore(RECORDED_SANDBOX_LOOKUPS)
 
@@ -122,6 +150,8 @@ async def recorded_sandboxes(
             except SandboxNotFoundError:
                 return None
             except Exception:
+                if strict:
+                    raise
                 logger.exception("Force stop could not look up recorded sandbox %s", sandbox_id)
                 with sentry_sdk.new_scope() as scope:
                     scope.fingerprint = ["force-stop-sandbox-lookup-failed"]
@@ -130,9 +160,15 @@ async def recorded_sandboxes(
                     sentry_sdk.capture_message(f"Force stop could not look up sandbox {sandbox_id}", level="error")
                 return None
 
-    ids = await database_call(lambda: recorded_sandbox_ids(benchmark_id, provider_type))
-    found = await asyncio.gather(*(lookup(i) for i in ids if i not in seen))
+    found = await asyncio.gather(*(lookup(i) for i in ids))
     return [sandbox for sandbox in found if sandbox is not None]
+
+
+async def recorded_sandboxes(
+    benchmark_id: UUID, provider_type: str, provider: SandboxProvider, seen: set[str]
+) -> list[Sandbox]:
+    ids = set(await database_call(lambda: recorded_sandbox_ids(benchmark_id, provider_type)))
+    return await lookup_sandboxes(benchmark_id, provider, ids - seen)
 
 
 async def force_stop_sandboxes(

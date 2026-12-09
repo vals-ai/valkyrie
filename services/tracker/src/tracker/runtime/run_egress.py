@@ -51,6 +51,7 @@ class RunStageEgress(Protocol):
         *,
         local_hosts: Sequence[str] = (),
         inspect: Sequence[str] = (),
+        strict: bool = False,
     ) -> AbstractAsyncContextManager[RunStageAccess]: ...
 
 
@@ -67,6 +68,7 @@ class SandboxAllowlist:
         *,
         local_hosts: Sequence[str] = (),
         inspect: Sequence[str] = (),
+        strict: bool = False,
     ) -> AsyncGenerator[RunStageAccess]:
         await apply_egress_policy(sandbox, policy)
         yield RunStageAccess()

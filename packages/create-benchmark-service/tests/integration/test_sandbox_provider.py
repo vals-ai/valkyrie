@@ -6,6 +6,7 @@ Requires AWS_PROFILE, TEST_AWS_REGION, TEST_DAYTONA_SECRET_NAME, and TEST_MODAL_
 """
 
 import asyncio
+import json
 import shlex
 import time
 from pathlib import Path
@@ -120,6 +121,60 @@ def _egress_probe_command(allowed_url: str, blocked_url: str | None = None) -> s
         arguments.append(blocked_url)
 
     return shlex.join(["python", "-c", script, *arguments])
+
+
+_OPEN_DNS_PROVIDERS = {
+    "daytona": "Daytona can still reach its sandbox resolver under an address-only rule",
+    "modal": "Modal's sandbox resolver answers any name under an address-only rule",
+    "daytona_v2": "Daytona v2 can still reach public DNS under an address-only rule",
+}
+_LOCKDOWN_PROBE = """
+import json, socket, ssl, struct, sys
+allowed, allowed_name, other, other_name = sys.argv[1:5]
+query = struct.pack(">HHHHHH", 1, 256, 1, 0, 0, 0) + b"\\x04pypi\\x03org\\x00" + struct.pack(">HH", 1, 1)
+def https(address, name):
+    try:
+        with socket.create_connection((address, 443), timeout=5) as stream:
+            with ssl.create_default_context().wrap_socket(stream, server_hostname=name) as tls:
+                tls.sendall(f"HEAD / HTTP/1.1\\r\\nHost: {name}\\r\\nConnection: close\\r\\n\\r\\n".encode())
+                return tls.recv(16).startswith(b"HTTP/")
+    except OSError:
+        return False
+def resolves(name):
+    try:
+        socket.gethostbyname(name)
+        return True
+    except OSError:
+        return False
+def answered(server, transport):
+    try:
+        if transport == "tcp":
+            with socket.create_connection((server, 53), timeout=5) as stream:
+                stream.sendall(struct.pack(">H", len(query)) + query)
+                reply = stream.recv(514)[2:]
+        else:
+            datagram = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            datagram.settimeout(5)
+            datagram.sendto(query, (server, 53))
+            reply = datagram.recvfrom(512)[0]
+    except OSError:
+        return False
+    return len(reply) >= 12 and struct.unpack(">H", reply[6:8])[0] > 0
+servers = [line.split()[1] for line in open("/etc/resolv.conf") if line.startswith("nameserver")]
+result = {
+    "allowed": https(allowed, allowed_name),
+    "other_address": https(other, other_name),
+    "resolves": [name for name in ("pypi.org", "www.wikipedia.org") if resolves(name)],
+    "dns_answers": [
+        f"{transport}:{server}"
+        for server in dict.fromkeys([*servers, "8.8.8.8", "1.1.1.1"])
+        for transport in ("udp", "tcp")
+        if answered(server, transport)
+    ],
+}
+print(json.dumps(result))
+raise SystemExit(0 if result["allowed"] else 1)
+"""
 
 
 async def _wait_until_listed(provider: SandboxProvider, query: SandboxQuery, sandbox_id: str) -> Sandbox:
@@ -793,6 +848,73 @@ class TestSandboxProviderIntegration:
             result = await sandbox.exec("sleep 420 && echo survived", timeout=600)
             assert result.exit_code == 0, result.output
             assert "survived" in result.stdout
+        finally:
+            await sandbox_provider.delete_sandbox(sandbox.id)
+
+    @pytest.mark.parametrize("provider_type", ["daytona"], indirect=True)
+    async def test_a_background_process_outlives_the_exec_that_started_it(
+        self, sandbox_provider: SandboxProvider
+    ) -> None:
+        """A process `exec` starts in the background is still running after later `exec` calls."""
+        sandbox = await sandbox_provider.create_sandbox(
+            SandboxCreateRequest(
+                source=ImageSource(image=_TEST_IMAGE),
+                resources=_TEST_RESOURCES,
+                name=f"cbs-background-test-{uuid4().hex[:10]}",
+                labels={"test": "background"},
+                env_vars={},
+                auto_stop_interval=10,
+                create_timeout=360,
+            )
+        )
+        try:
+            started = await sandbox.exec("sleep 300 > /dev/null 2>&1 < /dev/null & echo $! > /var/run/background.pid")
+            assert started.exit_code == 0, started.output
+
+            result = await sandbox.exec(
+                "sleep 2 && state=$(cut -d' ' -f3 /proc/$(cat /var/run/background.pid)/stat) && [ \"$state\" != Z ] && echo alive"
+            )
+            assert (result.exit_code, result.stdout.strip()) == (0, "alive"), result.output
+        finally:
+            await sandbox_provider.delete_sandbox(sandbox.id)
+
+    async def test_a_sandbox_limited_to_one_address_has_no_other_way_out(
+        self, sandbox_provider: SandboxProvider, provider_type: str
+    ) -> None:
+        """A sandbox allowed one address, or none, can't resolve names, get DNS answers, or reach other addresses."""
+        sandbox_name = f"cbs-provider-lockdown-{uuid4().hex[:10]}"
+        request = SandboxCreateRequest(
+            source=ImageSource(image=_TEST_IMAGE),
+            resources=_TEST_RESOURCES,
+            name=sandbox_name,
+            labels={"ProviderIntegrationTest": sandbox_name},
+            env_vars={},
+            auto_stop_interval=10,
+            create_timeout=360,
+        )
+        resolve = 'import socket, sys; print(" ".join(socket.gethostbyname(name) for name in sys.argv[1:]))'
+
+        sandbox = await sandbox_provider.create_sandbox(request)
+        try:
+            addresses = await sandbox.exec(shlex.join(["python", "-c", resolve, "example.com", "www.python.org"]))
+            allowed, other = addresses.stdout.split()
+            await sandbox.modify_egress_rules([f"{allowed}/32"])
+            probe = await _exec_until_success(
+                sandbox, shlex.join(["python", "-c", _LOCKDOWN_PROBE, allowed, "example.com", other, "www.python.org"])
+            )
+            await sandbox.block_all_egress()
+            blocked = await sandbox.exec(
+                shlex.join(["python", "-c", _LOCKDOWN_PROBE, allowed, "example.com", other, "www.python.org"])
+            )
+            results = [json.loads(run.stdout.strip().splitlines()[-1]) for run in (probe, blocked)]
+            assert [(result["allowed"], result["other_address"]) for result in results] == [
+                (True, False),
+                (False, False),
+            ]
+            dns = [(result["resolves"], result["dns_answers"]) for result in results]
+            if provider_type in _OPEN_DNS_PROVIDERS and dns != [([], [])] * 2:
+                pytest.xfail(f"{_OPEN_DNS_PROVIDERS[provider_type]}: {dns}")
+            assert dns == [([], [])] * 2
         finally:
             await sandbox_provider.delete_sandbox(sandbox.id)
 

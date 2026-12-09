@@ -75,7 +75,7 @@ from tracker.repositories.scheduler import SchedulerRepository
 from tracker.secret_access import tenant_secret_prefix
 from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.repositories.sandbox_build_reservation import SandboxBuildReservationRepository
-from tracker.auth import RequestIdentity
+from tracker.auth.identity import RequestIdentity
 from tracker.aws.runtime import AWSRuntime
 from tracker.aws.services import CloudRuntimeFactory
 from tracker.runtime.run_egress import ScopedGateway

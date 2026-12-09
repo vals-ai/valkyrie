@@ -1,5 +1,7 @@
+import io
 import os
 import subprocess
+import zipfile
 import traceback
 from collections.abc import Generator
 from typing import Protocol
@@ -22,6 +24,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from testcontainers.postgres import PostgresContainer
 
 import tracker.config as tracker_config
+from tracker.local import config as tracker_local_config
 from tests.project_service import MockProjectRoutes
 from executor_protocol import ExecutorDispatchStatus
 from tracker.database.models import (
@@ -76,6 +79,68 @@ _UNIQUE_PROJECT_NAME_PREDECESSOR = "3222f9e0a6ce"
 _DROP_PROJECT_REVISION = "f1d3b5a7c9e2"
 _DROP_PROJECT_PREDECESSOR = "d3e4f5a6b7c8"
 _PRE_PROJECT_COPY_REVISION = "a4c70e9d133f"
+
+
+@pytest.mark.description("Access-key usage upgrades and reverses without changing the parent schema.")
+def test_access_key_usage_migration_round_trip(migration_database_url: str) -> None:
+    result = _run_alembic(migration_database_url, "upgrade", "c4d8e2f6a1b9")
+    assert result.returncode == 0, result.stderr
+    engine = create_engine(migration_database_url)
+    try:
+        before = _schema_snapshot(engine)
+        result = _run_alembic(migration_database_url, "upgrade", "head")
+        assert result.returncode == 0, result.stderr
+        assert "access_key_usage" in inspect(engine).get_table_names()
+        downgrade = _run_alembic(migration_database_url, "downgrade", "c4d8e2f6a1b9")
+        assert downgrade.returncode == 0, downgrade.stderr
+        assert "access_key_usage" not in inspect(engine).get_table_names()
+        assert _schema_snapshot(engine) == before
+        upgrade = _run_alembic(migration_database_url, "upgrade", "head")
+        assert upgrade.returncode == 0, upgrade.stderr
+        assert "access_key_usage" in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.description("The access key listing table upgrades and reverses without changing the parent schema.")
+def test_access_key_listing_migration_round_trip(migration_database_url: str) -> None:
+    result = _run_alembic(migration_database_url, "upgrade", "b8d4f2a6c9e3")
+    assert result.returncode == 0, result.stderr
+    engine = create_engine(migration_database_url)
+    try:
+        before = _schema_snapshot(engine)
+        result = _run_alembic(migration_database_url, "upgrade", "head")
+        assert result.returncode == 0, result.stderr
+        assert "access_key_listing" in inspect(engine).get_table_names()
+        downgrade = _run_alembic(migration_database_url, "downgrade", "b8d4f2a6c9e3")
+        assert downgrade.returncode == 0, downgrade.stderr
+        assert _schema_snapshot(engine) == before
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.description("Wallet cleanup jobs upgrade and downgrade with a cascading run foreign key.")
+def test_wallet_stop_cleanup_migration_round_trip(migration_database_url: str) -> None:
+    result = _run_alembic(migration_database_url, "upgrade", "e9f5a2c7d6b1")
+    assert result.returncode == 0, result.stderr
+    engine = create_engine(migration_database_url)
+    try:
+        inspector = inspect(engine)
+        assert "wallet_stop_cleanup" in inspector.get_table_names()
+        columns = {column["name"]: column for column in inspector.get_columns("wallet_stop_cleanup")}
+        assert not columns["attempt_ids"]["nullable"]
+        assert not columns["sandbox_ids"]["nullable"]
+        assert any(
+            index["column_names"] == ["attempted_at", "id"] for index in inspector.get_indexes("wallet_stop_cleanup")
+        )
+        foreign_key = inspector.get_foreign_keys("wallet_stop_cleanup")[0]
+        assert foreign_key["referred_table"] == "benchmark"
+        assert foreign_key["options"]["ondelete"] == "CASCADE"
+        result = _run_alembic(migration_database_url, "downgrade", "9c7e4b2a6d10")
+        assert result.returncode == 0, result.stderr
+        assert "wallet_stop_cleanup" not in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.description("The upload migration stores jobs and reverses without changing existing dataset versions.")
@@ -2236,4 +2301,167 @@ def test_cost_columns_migration_is_additive(migration_database_url: str) -> None
         assert old_target.rowcount == 0
     assert _project_sums(engine) == totals
     assert "resource" not in {column["name"] for column in inspect(engine).get_columns("run_cost")}
+    engine.dispose()
+
+
+@pytest.mark.description(
+    (
+        "The agent library backfill records each stored agent and credits it to the org's billing contact.\n"
+        "\n"
+        "Test cases:\n"
+        "- An org without a billing contact credits its name, never an inviter's user ID."
+    )
+)
+def test_agent_library_backfill_migration(migration_database_url: str, tmp_path: Path) -> None:
+    upgrade = _run_alembic(migration_database_url, "upgrade", "c4e9a1f7b2d5")
+    assert upgrade.returncode == 0, upgrade.stderr
+    engine = create_engine(migration_database_url)
+    orgs = {name: uuid4() for name in ("billed", "invited", "bare")}
+    contract = "name: demo\ninstall_cmd: 'true'\nrun_cmd: 'echo {problem_statement_path}'\nsecrets:\n  B: b\n  A: a\n"
+    with engine.begin() as connection:
+        for name, org_id in orgs.items():
+            connection.execute(text("INSERT INTO org (id, name) VALUES (:id, :name)"), {"id": org_id, "name": name})
+            agents = tmp_path / "orgs" / str(org_id) / "objects/agents"
+            agents.mkdir(parents=True)
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, "w") as archive:
+                archive.writestr("demo/contract.yaml", contract)
+            (agents / "demo.zip").write_bytes(stream.getvalue())
+        connection.execute(
+            text("INSERT INTO org_billing_contact (org_id, email, started_at) VALUES (:id, 'billing@a.test', now())"),
+            {"id": orgs["billed"]},
+        )
+        for organization, inviter, age in (("billed", "U-x", 3), ("invited", "U-late", 1)):
+            connection.execute(
+                text(
+                    "INSERT INTO organization_invite (organization, email, invited_by, created_at) "
+                    "VALUES (:organization, :email, :inviter, now() - make_interval(days => :age))"
+                ),
+                {"organization": organization, "email": f"{age}@new.test", "inviter": inviter, "age": age},
+            )
+        connection.execute(
+            text(
+                "INSERT INTO organization_invite (organization, email, invited_by, created_at) "
+                "VALUES ('invited', 'first@new.test', 'U-first', now() - interval '5 days')"
+            )
+        )
+
+    with patch.object(tracker_local_config, "resources", LocalResources(data_root=tmp_path)):
+        upgrade = _run_alembic(migration_database_url, "upgrade", "e7a2c9d4f1b6")
+    assert upgrade.returncode == 0, upgrade.stderr
+
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text("SELECT org_id, name, secret_names, uploaded_by_email FROM agent_library_entry")
+        ).all()
+    assert sorted((str(org_id), name, secrets, uploader) for org_id, name, secrets, uploader in rows) == sorted(
+        [
+            (str(orgs["billed"]), "demo", ["A", "B"], "billing@a.test"),
+            (str(orgs["invited"]), "demo", ["A", "B"], "invited"),
+            (str(orgs["bare"]), "demo", ["A", "B"], "bare"),
+        ]
+    )
+
+
+@pytest.mark.description(
+    (
+        "The agent library timestamp migration records each stored agent's last-modified time.\n"
+        "\n"
+        "Test cases:\n"
+        "- A stored agent without a record is recorded with its contract's secret names.\n"
+        "- A record whose ZIP is gone is removed."
+    )
+)
+def test_agent_library_last_modified_migration(migration_database_url: str, tmp_path: Path) -> None:
+    upgrade = _run_alembic(migration_database_url, "upgrade", "a6c3e8f1d2b4")
+    assert upgrade.returncode == 0, upgrade.stderr
+    engine = create_engine(migration_database_url)
+    org_id = uuid4()
+    agents = tmp_path / "orgs" / str(org_id) / "objects/agents"
+    agents.mkdir(parents=True)
+    contract = "name: {name}\ninstall_cmd: 'true'\nrun_cmd: 'echo {{problem_statement_path}}'\nsecrets:\n  A: a\n"
+    for name in ("recorded", "unrecorded"):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            archive.writestr(f"{name}/contract.yaml", contract.format(name=name))
+        (agents / f"{name}.zip").write_bytes(stream.getvalue())
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO org (id, name) VALUES (:id, 'acme')"), {"id": org_id})
+        for name in ("recorded", "deleted"):
+            connection.execute(
+                text(
+                    "INSERT INTO agent_library_entry (org_id, name, secret_names, uploaded_by_email) "
+                    "VALUES (:org_id, :name, '[]', 'dev@a.test')"
+                ),
+                {"org_id": org_id, "name": name},
+            )
+
+    with patch.object(tracker_local_config, "resources", LocalResources(data_root=tmp_path)):
+        upgrade = _run_alembic(migration_database_url, "upgrade", "b8d4f2a6c9e3")
+    assert upgrade.returncode == 0, upgrade.stderr
+
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text("SELECT name, secret_names, uploaded_by_email, last_modified FROM agent_library_entry")
+        ).all()
+    assert sorted(
+        (name, secrets, uploader, last_modified is not None) for name, secrets, uploader, last_modified in rows
+    ) == [
+        ("recorded", [], "dev@a.test", True),
+        ("unrecorded", ["A"], "acme", True),
+    ]
+    engine.dispose()
+
+
+@pytest.mark.description(
+    (
+        "The billing contact backfill gives each existing org its first run starter as contact, billed from now.\n"
+        "\n"
+        "Test cases:\n"
+        "- An org that already has a contact keeps it.\n"
+        "- An org with no runs, a ValSmith org and a shared-secret org get no contact."
+    )
+)
+def test_billing_contact_backfill_migration(migration_database_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tracker_config, "AWS_SHARED_SECRET_TENANTS", "vals-internal")
+    upgrade = _run_alembic(migration_database_url, "upgrade", "b5d2e8f4a7c1")
+    assert upgrade.returncode == 0, upgrade.stderr
+    engine = create_engine(migration_database_url)
+    names = ("customer", "billed", "idle", "vals-smith-prod-gh-7", "vals-internal")
+    orgs = {name: uuid4() for name in names}
+    before = datetime.now(UTC)
+    with engine.begin() as connection:
+        for name, org_id in orgs.items():
+            connection.execute(text("INSERT INTO org (id, name) VALUES (:id, :name)"), {"id": org_id, "name": name})
+        connection.execute(
+            text("INSERT INTO org_billing_contact (org_id, email, started_at) VALUES (:id, 'billing@a.test', :at)"),
+            {"id": orgs["billed"], "at": before - timedelta(days=30)},
+        )
+        runs = [
+            ("customer", "late@a.test", 1),
+            ("customer", "first@a.test", 5),
+            ("customer", None, 9),
+            ("billed", "starter@a.test", 2),
+            ("vals-smith-prod-gh-7", "smith@a.test", 2),
+            ("vals-internal", "dev@vals.test", 2),
+        ]
+        for name, email, age in runs:
+            connection.execute(
+                text(
+                    "INSERT INTO benchmark (id, org_id, name, started_at, status, started_by_email) "
+                    "VALUES (:id, :org_id, 'run', :started_at, 'IN_PROGRESS', :email)"
+                ),
+                {"id": uuid4(), "org_id": orgs[name], "started_at": before - timedelta(days=age), "email": email},
+            )
+
+    upgrade = _run_alembic(migration_database_url, "upgrade", "f4c8a2d6e1b9")
+    assert upgrade.returncode == 0, upgrade.stderr
+
+    with engine.connect() as connection:
+        rows = connection.execute(text("SELECT org_id, email, started_at FROM org_billing_contact")).all()
+    contacts = {org_id: (email, started_at) for org_id, email, started_at in rows}
+    assert set(contacts) == {orgs["customer"], orgs["billed"]}
+    assert contacts[orgs["customer"]][0] == "first@a.test"
+    assert contacts[orgs["customer"]][1] >= before
+    assert contacts[orgs["billed"]] == ("billing@a.test", before - timedelta(days=30))
     engine.dispose()

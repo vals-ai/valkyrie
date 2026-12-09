@@ -1,9 +1,11 @@
 import json
 from pathlib import Path
+from unittest.mock import patch
 
+import httpx
 import pytest
 
-from tracker.auth_oidc import load_oidc_auth
+from tracker.auth.oidc import load_install_oidc_auth, load_oidc_auth
 
 
 @pytest.fixture
@@ -67,3 +69,58 @@ class TestOIDCSettings:
 
         assert result is not None
         assert result.issuer == oidc_settings["issuer"]
+
+
+class TestInstallJWKSProxy:
+    @pytest.fixture
+    def install_settings(self, tmp_path: Path) -> tuple[str, str]:
+        keys = tmp_path / "auth.json"
+        keys.write_text(json.dumps({"organization": "customer", "keys": []}))
+
+        return (
+            json.dumps(
+                {
+                    "issuer": "https://identity.customer.example/",
+                    "jwks_url": "https://identity.customer.example/jwks",
+                    "token_url": "https://identity.customer.example/token",
+                    "audience": "https://tracker.customer.example",
+                    "client_id": "users",
+                    "organization": "customer",
+                    "tenant_claim": "tenant",
+                    "member_group": "members",
+                    "service_client_id": "valsmith",
+                    "service_client_secret_arn": "service-secret",
+                }
+            ),
+            str(keys),
+        )
+
+    @pytest.mark.description(
+        "Installation signing keys use the explicit CONNECT proxy instead of the environment proxy."
+    )
+    def test_explicit_proxy(self, install_settings: tuple[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
+        jwks_url = "https://identity.customer.example/jwks"
+        proxy_url = "http://proxy.customer.internal:3128"
+        monkeypatch.setenv("HTTPS_PROXY", "http://wrong-proxy.customer.internal:3128")
+        verifier = load_install_oidc_auth(
+            *install_settings,
+            jwks_proxy=proxy_url,
+        )
+        payload = {"keys": [{"kty": "oct", "kid": "fixture", "k": "dGVzdA"}]}
+
+        with patch("tracker.auth.oidc.httpx.get", autospec=True) as get:
+            get.return_value = httpx.Response(200, request=httpx.Request("GET", jwks_url), json=payload)
+            key = verifier.jwks.get_signing_key("fixture")
+
+        assert key.key == b"test"
+        assert get.call_args.args == (jwks_url,)
+        assert get.call_args.kwargs["proxy"] == proxy_url
+        assert get.call_args.kwargs["trust_env"] is False
+
+    @pytest.mark.parametrize("port", ["not-a-port", "65536", "0", ""])
+    @pytest.mark.description("Installation OIDC rejects an invalid signing-key proxy port before serving requests.")
+    def test_invalid_port_fails_at_startup(self, install_settings: tuple[str, str], port: str) -> None:
+        proxy_url = f"http://proxy.customer.internal:{port}"
+
+        with pytest.raises(ValueError, match="TRACKER_INSTALL_JWKS_PROXY requires a valid HTTP CONNECT proxy URL"):
+            load_install_oidc_auth(*install_settings, jwks_proxy=proxy_url)

@@ -49,3 +49,6 @@ COPY --from=source /app /app
 FROM runtime AS server
 COPY --from=server-deps /app/.venv /app/.venv
 COPY --from=source /app /app
+COPY --from=build-base /bin/uv /bin/uv
+COPY services/tracker/health_probe.py /app/health_probe.py
+EXPOSE 8000

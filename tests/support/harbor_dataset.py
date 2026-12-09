@@ -22,6 +22,7 @@ def make_task(**overrides: object) -> HarborTask:
         "environment_files": {"conductor/conductor.json": '{"condition": "both"}\n'},
         "metadata": {"benchmark": "a2j"},
         "agent_timeout_sec": 10800.0,
+        "agent_network_mode": "no-network",
         "verifier": Verifier(
             image=GRADER,
             command="a2j-grade --generation /logs/artifacts/generation.json",
@@ -29,7 +30,7 @@ def make_task(**overrides: object) -> HarborTask:
             env={"MODEL_GATEWAY_URL": "${MODEL_GATEWAY_URL:-}"},
         ),
     }
-    return HarborTask.model_validate(fields | overrides)
+    return HarborTask.model_validate({k: v for k, v in (fields | overrides).items() if k in HarborTask.model_fields})
 
 
 def save_sample(root: Path, score_types: Mapping[str, ScoreType] = SCORE_TYPES) -> Path:

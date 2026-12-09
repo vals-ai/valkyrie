@@ -3,6 +3,8 @@ from __future__ import annotations
 import ipaddress
 from urllib.parse import urlparse
 
+UNMATCHABLE_DOMAINS = ("blocked.invalid",)
+
 
 def _parse_ipv4_network(value: str) -> ipaddress.IPv4Network | None:
     try:

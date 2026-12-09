@@ -13,7 +13,7 @@ from tests.integration.live_dataset import LIVE_DATASET_NAME, LIVE_DATASET_TASK_
 from tests.utils import TEST_ORG_ID
 from tracker.clients.dataset_tasks import DatasetTaskService
 from tracker.services.datasets.ref import LocalDataset
-from tracker.auth import RequestIdentity
+from tracker.auth.identity import RequestIdentity
 from tracker.aws.runtime import AWSRuntime
 from tracker.aws.s3 import copy_agent_to_benchmark, delete_from_s3, get_benchmark_contract_s3_key
 from tracker.database.models import (

@@ -1,10 +1,11 @@
+import zipfile
 from pathlib import Path
 
 import pytest
 
 from tracker.services.datasets.config import TaskConfig
 from tracker.services.datasets.folder import SandboxKind, sandbox_kind
-from tracker.services.datasets.validate import TaskReport, validate_task
+from tracker.services.datasets.validate import TaskReport, validate_archive, validate_task
 
 MINIMAL = """
 schema_version = "1.4"
@@ -173,6 +174,26 @@ class TestSteps:
         (task / "steps" / "second" / "instruction.md").unlink()
 
         assert validate_task(task).errors == ("steps/second/instruction.md is missing",)
+
+    @pytest.mark.description(
+        "A task-level `workdir/` is refused on a task with steps, in a folder and in a stored archive."
+    )
+    def test_a_task_level_workdir_is_refused_on_a_task_with_steps(self, tmp_path: Path) -> None:
+        plain = write_task(tmp_path / "plain", WITH_IMAGE, files={"workdir/setup.sh": "true"})
+        stepped = steps_task(tmp_path / "steps", files={"workdir/setup.sh": "true"})
+        archive_path = tmp_path / "steps.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            for path in sorted(stepped.rglob("*")):
+                if path.is_file():
+                    archive.write(path, path.relative_to(stepped).as_posix())
+        expected = "workdir/ is for a task without steps. A step's files go in steps/<name>/workdir/"
+
+        with zipfile.ZipFile(archive_path) as archive:
+            stored = validate_archive(archive)
+
+        assert validate_task(plain).ok, problems(validate_task(plain))
+        assert validate_task(stepped).errors == (expected,)
+        assert stored.errors == (expected,)
 
     @pytest.mark.description("A step may bring its own tests or share the tasks.")
     def test_a_step_may_bring_its_own_tests_or_share_the_tasks(self, tmp_path: Path) -> None:

@@ -74,7 +74,9 @@ def benchmark_response(
         regraded_from_run_id=benchmark_row.arguments.regraded_from_run_id,
         regrade_skipped_task_ids=benchmark_row.arguments.regrade_skipped_task_ids,
         final_score=benchmark_row.final_evaluation.final_score if benchmark_row.final_evaluation else None,
-        error_message=benchmark_row.error_message if benchmark_row.status == BenchmarkStatus.ERROR else None,
+        error_message=benchmark_row.error_message
+        if benchmark_row.status in (BenchmarkStatus.ERROR, BenchmarkStatus.STOPPED)
+        else None,
     )
 
 
@@ -145,6 +147,11 @@ def fetch_evaluation_results(benchmark_id: UUID, session: Session, org_id: UUID)
         result_data["agent_caused_exit_reason"] = exit_reason
         if task_breakdown is not None:
             result_data["task_breakdown"] = task_breakdown.model_dump()
+        elif isinstance(benchmark_breakdown := result_data.get("task_breakdown"), dict):
+            benchmark_breakdown = benchmark_breakdown.copy()
+            benchmark_breakdown.pop("generation_elapsed_seconds", None)
+            benchmark_breakdown.pop("external_service_credit_applied_seconds", None)
+            result_data["task_breakdown"] = benchmark_breakdown
         task_history = histories.get(task_row_id, [])
         result_data["attempts"] = len(task_history) + 1
         if task_history:
@@ -237,7 +244,7 @@ async def stream_benchmark_results(
     *,
     storage_bucket: str | None,
 ) -> AsyncGenerator[str]:
-    EVENT_COMPLETE = "event: complete\n\n"
+    EVENT_COMPLETE = "event: complete\ndata: {}\n\n"
     EVENT_ERROR = "event: error\ndata:"
     DATA_PREFIX = "data:"
     DISCONNECT = "event: disconnect\n\n"
@@ -291,10 +298,16 @@ def fetch_filtered_benchmark_rows(
 
     repository = BenchmarkRepository(session)
     project_id = None if request.project is None else ProjectRepository(session).resolve(org.id, request.project).id
+    search_projects = _search_projects(ProjectRepository(session), org.id, request.q)
     if request.cursor is not None:
         after = decode_cursor(request.cursor) if request.cursor else None
         benchmark_rows = repository.list_filtered(
-            request, org.id, limit=request.limit + 1, after=after, project_id=project_id
+            request,
+            org.id,
+            limit=request.limit + 1,
+            after=after,
+            project_id=project_id,
+            search_projects=search_projects,
         )
 
         next_cursor: str | None = None
@@ -305,16 +318,34 @@ def fetch_filtered_benchmark_rows(
 
         return benchmark_rows, None, next_cursor
 
-    total_count = repository.count_filtered(request, org.id, project_id=project_id)
+    total_count = repository.count_filtered(request, org.id, project_id=project_id, search_projects=search_projects)
 
     if not total_count:
         return [], 0, None
 
     benchmark_rows = repository.list_filtered(
-        request, org.id, limit=request.limit, offset=request.offset, project_id=project_id
+        request,
+        org.id,
+        limit=request.limit,
+        offset=request.offset,
+        project_id=project_id,
+        search_projects=search_projects,
     )
 
     return benchmark_rows, total_count, None
+
+
+def _search_projects(projects: ProjectRepository, org_id: UUID, q: str | None) -> dict[str, list[UUID]]:
+    if not (terms := (q or "").split()):
+        return {}
+    try:
+        rows = projects.list_all(org_id, include_archived=True)
+    except ProjectServiceUnavailableError:
+        return {}
+    return {
+        term: [row.id for row in rows if term.lower() in row.handle.lower() or term.lower() in row.name.lower()]
+        for term in terms
+    }
 
 
 def _task_subsets(repository: BenchmarkRepository, org_id: UUID, benchmarks: Sequence[Benchmark]) -> dict[UUID, bool]:
@@ -368,6 +399,7 @@ def build_benchmark_table_rows(
                 name=b.name,
                 agent_name=b.arguments.contract.name,
                 label=b.label,
+                archived_at=b.archived_at,
                 model=b.arguments.contract.model,
                 dataset=arguments.dataset or "default",
                 dataset_version=dataset_version.id if dataset_version is not None else None,
@@ -385,6 +417,8 @@ def build_benchmark_table_rows(
                 finished_tasks=sum(counts.get(status, 0) for status in _FINISHED_STATUSES),
                 task_state_counts={k.value: v for k, v in counts.items()},
                 final_score=b.final_evaluation.final_score if b.final_evaluation else None,
+                group_id=b.group_id,
+                variant_id=b.variant_id,
             )
         )
     if not project_ids:

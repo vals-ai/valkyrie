@@ -201,7 +201,7 @@ async def test_postgres_control_fences_claim_ack_finish_and_sibling(
     assert ack.acknowledged
     assert (await owner.call("ack_dispatch", AckDispatchRequest(ref=_ref(first)), AckDispatchResponse)).acknowledged
     postgres_session.expire_all()
-    assert postgres_session.get(ExecutorDispatchPayload, first.id) is None
+    assert postgres_session.get(ExecutorDispatchPayload, first.id) is not None
     assert postgres_session.get(ExecutorDispatchPayload, sibling.id) is not None
     finish = await owner.call(
         "finish_dispatch", FinishDispatchRequest(ref=_ref(first), succeeded=True), FinishDispatchResponse
@@ -223,6 +223,8 @@ async def test_postgres_control_fences_claim_ack_finish_and_sibling(
     assert postgres_session.get(ExecutorDispatch, first.id).status == ExecutorDispatchStatus.FINISHED
     assert postgres_session.get(ExecutorDispatch, sibling.id).status == ExecutorDispatchStatus.FAILED
     assert postgres_session.get(Task, task.id).status == TaskStatus.ERROR
+    assert postgres_session.get(ExecutorDispatchPayload, first.id) is None
+    assert postgres_session.get(ExecutorDispatchPayload, sibling.id) is None
     assert postgres_session.get(Task, newer_task.id).status == TaskStatus.ERROR
     assert postgres_session.get(Benchmark, benchmark.id).status == BenchmarkStatus.ERROR
 
@@ -427,7 +429,7 @@ async def test_concurrent_claimants_have_one_payload_and_owner(
     owner = first if claims[0].claimed else rival
     assert (await owner.call("ack_dispatch", AckDispatchRequest(ref=_ref(dispatch)), AckDispatchResponse)).acknowledged
     postgres_session.expire_all()
-    assert postgres_session.get(ExecutorDispatchPayload, dispatch.id) is None
+    assert postgres_session.get(ExecutorDispatchPayload, dispatch.id) is not None
 
 
 @pytest.mark.asyncio
@@ -582,4 +584,4 @@ async def test_stop_and_claim_have_one_owner(
     assert postgres_session.get(Benchmark, benchmark.id).status == (
         BenchmarkStatus.STOPPING if claim_first else BenchmarkStatus.STOPPED
     )
-    assert postgres_session.get(ExecutorDispatchPayload, dispatch.id) is None
+    assert (postgres_session.get(ExecutorDispatchPayload, dispatch.id) is not None) == claim_first

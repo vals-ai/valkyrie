@@ -19,6 +19,7 @@ from valkyrie.sdk.models._generated.runs import (
     BenchmarkTableRow,
     DatasetVersion,
     FailureCategory,
+    FailurePhase,
     FetchBenchmarkMetadataResponse,
     FetchBenchmarksResponse,
     FilterOptionsResponse,
@@ -59,6 +60,7 @@ __all__ = [
     "DatasetVersion",
     "DocentReadingStatus",
     "FailureCategory",
+    "FailurePhase",
     "FetchBenchmarkMetadataResponse",
     "FetchBenchmarkResponse",
     "FetchBenchmarksRequest",
@@ -113,6 +115,8 @@ class FetchBenchmarksRequest(BaseModel):
     started_after: datetime | None = None
     started_before: datetime | None = None
     project: str | None = None
+    group_id: UUID | None = None
+    variant_id: UUID | None = None
     order_by: Order = Order.DESC
     cursor: str | None = None
     limit: int = Field(default=50, ge=1, le=500)

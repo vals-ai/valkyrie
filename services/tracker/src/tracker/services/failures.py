@@ -24,6 +24,7 @@ from tracker.services.datasets.steps import StepSetupError
 from tracker.domain import SANDBOX_REJECTED_CAUSE, FailureCategory, FailurePhase
 from tracker.exceptions import (
     AgentRunFailedError,
+    ControlledGenerationTerminationUnconfirmedError,
     CloudWatchError,
     EpisodeOrchestratorFailedError,
     LambdaError,
@@ -41,6 +42,13 @@ from tracker.exceptions import (
 )
 
 PRE_AGENT_PHASES = frozenset({FailurePhase.ADMISSION, FailurePhase.SANDBOX, FailurePhase.SETUP})
+AUTO_RETRY_LIMIT = 3
+
+_NO_RETRY_SIGNATURES = (
+    "byte transfer limit",
+    "VerifierTimeoutError",
+    "without tool_result blocks",
+)
 
 
 _DOCKER_NOT_READY_SIGNATURES = (
@@ -61,6 +69,7 @@ _INFRASTRUCTURE_ERRORS = (
 class Disposition(str, Enum):
     RECREATE_SANDBOX = "recreate_sandbox"
     RESUME_EVALUATION = "resume_evaluation"
+    REQUEUE = "requeue"
     TERMINAL = "terminal"
 
 
@@ -235,7 +244,10 @@ def _benchmark_service_request(
     exc: BenchmarkServiceError, message: str, category: FailureCategory, phase: FailurePhase | None
 ) -> Failure:
     if isinstance(exc, BenchmarkServiceUnauthenticatedError) or is_rejected_request(exc.status_code):
-        return Failure(exc, message, category, "benchmark_service", "request", phase, transient=False)
+        status_cause = f"http_{exc.status_code}" if exc.status_code is not None else None
+        return Failure(
+            exc, message, category, "benchmark_service", "request", phase, cause_code=status_cause, transient=False
+        )
     if any(signature in message for signature in _DOCKER_NOT_READY_SIGNATURES):
         return Failure(
             exc, message, category, "sandbox_provider", "setup", phase, cause_code="docker_not_ready", transient=True
@@ -243,15 +255,36 @@ def _benchmark_service_request(
     return Failure(exc, message, category, "benchmark_service", "request", phase)
 
 
-def decide(failure: Failure) -> Disposition:
+def _never_retried(failure: Failure) -> bool:
+    if isinstance(
+        failure.exc, (AgentRunFailedError, OutputArtifactError, ControlledGenerationTerminationUnconfirmedError)
+    ):
+        return True
+    if isinstance(failure.exc, BenchmarkServiceError) and failure.exc.status_code == 429:
+        return True
+    text = str(failure.exc)
+    return any(signature in text for signature in _NO_RETRY_SIGNATURES)
+
+
+def has_identifiable_cause(failure: Failure) -> bool:
+    return failure.cause_code is not None or not isinstance(failure.exc, BenchmarkServiceError)
+
+
+def decide(failure: Failure, *, prior_retries: int = 0, same_cause_last_run: bool = False) -> Disposition:
+    if same_cause_last_run or prior_retries >= AUTO_RETRY_LIMIT or _never_retried(failure):
+        return Disposition.TERMINAL
     if isinstance(failure.exc, (SandboxSetupError, SandboxDNSResolutionError)):
         return Disposition.RECREATE_SANDBOX
     if failure.phase in PRE_AGENT_PHASES and (
         failure.transient or (failure.transient is None and failure.category is FailureCategory.BENCHMARK_SERVICE)
     ):
         return Disposition.RECREATE_SANDBOX
-    if not failure.transient:
-        return Disposition.TERMINAL
     if failure.phase is FailurePhase.EVALUATION:
-        return Disposition.RESUME_EVALUATION
+        if failure.transient or (failure.transient is None and isinstance(failure.exc, BenchmarkServiceError)):
+            return Disposition.RESUME_EVALUATION
+        return Disposition.TERMINAL
+    if failure.phase is FailurePhase.AGENT and (
+        failure.transient or (failure.transient is None and failure.category is FailureCategory.INFRASTRUCTURE)
+    ):
+        return Disposition.REQUEUE
     return Disposition.TERMINAL

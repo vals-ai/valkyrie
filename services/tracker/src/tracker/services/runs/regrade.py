@@ -7,7 +7,7 @@ from uuid import UUID
 
 from benchmark_service.schemas import DatasetVersion
 
-from tracker.auth import RequestIdentity
+from tracker.auth.identity import RequestIdentity
 from tracker.aws.runtime import AWSResources
 from tracker.clients.dataset_tasks import dataset_service
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL

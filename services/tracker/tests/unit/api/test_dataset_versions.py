@@ -18,7 +18,7 @@ from main import app
 from tests.unit.datasets.support import TASK, archive_digest_of, publish_version, zip_bytes
 from tests.utils import TEST_ORG_ID
 from tracker import config
-from tracker.auth import get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.database.models import Org
 from tracker.database.session import get_session
 from tracker.clients import archive as archive_client
@@ -318,6 +318,24 @@ class TestVersions:
         assert len(_blob_files(datasets_root)) == len(before) + 1
         listed = _client.get(f"{_BASE}/versions").json()["versions"]
         assert [(version["revision"], version["tags"]) for version in listed] == [(2, ["latest"]), (1, [])]
+
+    @pytest.mark.description(
+        "The dataset list carries each dataset's newest revision and its tags, or null before any."
+    )
+    def test_the_dataset_list_carries_each_datasets_newest_revision(self) -> None:
+        _client.post(_DATASETS, json={"name": "empty"})
+        publish_version(_client, _BASE, {"task-a": _archive("a")})
+        publish_version(_client, _BASE, {"task-a": _archive("changed"), "task-b": _archive("b")})
+        publish_version(_client, _BASE, {"task-a": _archive("a")})
+
+        newest = {row["name"]: row["newest_version"] for row in _client.get(_DATASETS).json()["datasets"]}
+
+        assert newest["empty"] is None
+        assert (newest["verified"]["revision"], newest["verified"]["task_count"], newest["verified"]["tags"]) == (
+            2,
+            2,
+            [],
+        )
 
     @pytest.mark.description("Going back to earlier tasks returns the earlier revision and moves latest.")
     def test_going_back_to_earlier_tasks_returns_the_earlier_revision_and_moves_latest(self) -> None:

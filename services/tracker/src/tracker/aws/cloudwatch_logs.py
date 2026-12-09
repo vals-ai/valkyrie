@@ -42,6 +42,7 @@ _R = TypeVar("_R")
 
 
 _MAX_FILTER_REQUESTS_PER_PAGE = 10
+_LITERAL_FILTER_TERM = re.compile(r'[^"\\\x00-\x1f]{1,1022}')
 
 
 def benchmark_log_group_name(log_group: str, benchmark_id: str) -> str:
@@ -221,6 +222,8 @@ class CloudWatchLogProvider(LogProvider):
             request["endTime"] = _epoch_milliseconds(end_time)
         if cursor is not None:
             request["nextToken"] = cursor
+        if query is not None and _LITERAL_FILTER_TERM.fullmatch(query):
+            request["filterPattern"] = f'"{query}"'
 
         response = await self._request("filter_log_events", request)
         if response is None and stream_names and len(stream_names) > 1:
@@ -251,6 +254,38 @@ class CloudWatchLogProvider(LogProvider):
             requests += 1
         events.sort(key=_event_sort_key)
         return LogPage(events=events, next_cursor=next_cursor)
+
+    async def tail_task(self, reference: TaskLogReference, *, limit: int) -> LogPage:
+        log_group_name = benchmark_log_group_name(self._log_group, str(reference.run_id))
+        for stream_name in _task_log_stream_names(reference):
+            request: dict[str, Any] = {
+                "logGroupName": log_group_name,
+                "logStreamName": stream_name,
+                "startFromHead": False,
+                "limit": limit,
+            }
+            response = await self._request("get_log_events", request)
+            if response is None:
+                continue
+            events: list[LogEvent] = []
+            while True:
+                raw_events = response.get("events", [])
+                page = _parse_events(
+                    raw_events, task_id=reference.task_id, identity_namespace=response.get("nextForwardToken")
+                )
+                events = [*page, *events]
+                token = response.get("nextBackwardToken")
+                if len(events) >= limit or not raw_events or not isinstance(token, str):
+                    break
+                if token == request.get("nextToken"):
+                    break
+                request = {**request, "nextToken": token, "limit": limit - len(events)}
+                next_response = await self._request("get_log_events", request)
+                if next_response is None:
+                    break
+                response = next_response
+            return LogPage(events=sorted(events, key=_event_sort_key)[-limit:])
+        return LogPage(events=[], available=False)
 
     async def stream_task(
         self,

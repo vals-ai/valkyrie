@@ -95,8 +95,10 @@ from tracker.types import (
     ProjectResponse,
     ProjectsResponse,
     StopBenchmarkResponse,
+    RunErrorHistoryPage,
     TaskArtifactsResponse,
     TaskBreakdown,
+    TaskErrorEvent,
     TasksResponse,
     TaskSummary,
 )
@@ -192,8 +194,10 @@ from valkyrie.sdk.models import (
     ProjectResponse as SDKProjectResponse,
     ProjectsResponse as SDKProjectsResponse,
     StopBenchmarkResponse as SDKStopBenchmarkResponse,
+    RunErrorHistoryPage as SDKRunErrorHistoryPage,
     TaskArtifactsResponse as SDKTaskArtifactsResponse,
     TaskBreakdown as SDKTaskBreakdown,
+    TaskErrorEvent as SDKTaskErrorEvent,
     TaskIDsResponse as SDKTaskIDsResponse,
     TasksResponse as SDKTasksResponse,
     TaskSummary as SDKTaskSummary,
@@ -206,6 +210,21 @@ ROUTES = (
     ("/benchmarks/{benchmark_id}/shed", "post", "benchmark_id"),
     ("/benchmarks/{benchmark_id}/project", "post", "benchmark_id"),
     ("/projects", "post", ""),
+    ("/run-groups", "post", ""),
+    (
+        "/run-groups",
+        "get",
+        "project name created_by status created_after created_before include_archived archived limit offset order_by include_model_spend",
+    ),
+    ("/run-groups/{group_id}", "get", "group_id include_model_spend"),
+    ("/run-groups/{group_id}/runs", "post", "group_id"),
+    ("/run-groups/{group_id}/errors", "get", "group_id limit"),
+    ("/run-groups/{group_id}/long-running", "get", "group_id limit"),
+    ("/run-groups/{group_id}/stop", "post", "group_id force"),
+    ("/run-groups/{group_id}/retry", "post", "group_id"),
+    ("/run-groups/{group_id}/resume", "post", "group_id"),
+    ("/run-groups/{group_id}/archive", "post", "group_id"),
+    ("/run-groups/{group_id}/restore", "post", "group_id"),
     ("/projects", "get", "include_archived"),
     ("/projects/{handle}", "get", "handle"),
     ("/projects/{handle}", "put", "handle"),
@@ -244,7 +263,7 @@ ROUTES = (
     (
         "/fetch-benchmarks",
         "get",
-        "agent_name benchmark_name model dataset label status started_by started_after started_before project order_by cursor limit offset",
+        "agent_name benchmark_name model dataset label q status started_by started_after started_before project archived group_id variant_id order_by cursor limit offset",
     ),
     ("/retrieve-results", "get", "benchmark_id s3 task_ids"),
     ("/preview-results", "get", "benchmark_id task_ids"),
@@ -255,6 +274,7 @@ ROUTES = (
     ("/benchmarks/status", "get", "ids"),
     ("/scheduler/overview", "get", "waiting_limit active_limit waiting_offset active_offset include_capacity"),
     ("/benchmarks/{benchmark_id}", "get", "benchmark_id"),
+    ("/benchmarks/{benchmark_id}/error-history", "get", "benchmark_id limit offset"),
     (
         "/benchmarks/{benchmark_id}/tasks",
         "get",
@@ -273,11 +293,12 @@ ROUTES = (
         "benchmark_id task_id query start_time end_time",
     ),
     ("/costs/by-project", "get", "start end"),
+    ("/usage-tokens", "post", ""),
     ("/costs/project-model", "get", "project start end"),
     ("/benchmarks/{benchmark_id}/costs", "get", "benchmark_id"),
     ("/agents", "get", ""),
     ("/agents/{name}/download-url", "get", "name download"),
-    ("/agents/{name}", "put", "name overwrite"),
+    ("/agents/{name}", "put", "name source_url overwrite"),
     ("/agents/{name}", "delete", "name"),
     ("/secrets", "get", ""),
     ("/secrets/{name}", "put", "name"),
@@ -305,7 +326,7 @@ ROUTES = (
     ("/analyze-benchmark/{benchmark_id}", "post", "benchmark_id"),
     ("/check-results-exist", "get", "benchmark_id"),
     ("/fetch-benchmark-metadata/{benchmark_id}", "get", "benchmark_id"),
-    ("/fetch-run-outputs/{benchmark_id}", "get", "benchmark_id task_ids"),
+    ("/fetch-run-outputs/{benchmark_id}", "get", "benchmark_id task_ids include_zip_outputs"),
 )
 RESPONSE_MODELS = {
     ("/benchmarks/filter-options", "get"): "FilterOptionsResponse",
@@ -318,6 +339,7 @@ RESPONSE_MODELS = {
     ("/benchmarks/status", "get"): "BenchmarkStatusResponse",
     ("/scheduler/overview", "get"): "SchedulerOverviewResponse",
     ("/benchmarks/{benchmark_id}", "get"): "SingleBenchmarkResponse",
+    ("/benchmarks/{benchmark_id}/error-history", "get"): "RunErrorHistoryPage",
     ("/benchmarks/{benchmark_id}/tasks", "get"): "TasksResponse",
     ("/benchmarks/{benchmark_id}/tasks/{task_id}", "get"): "SingleTaskResponse",
     ("/benchmarks/{benchmark_id}/tasks/{task_id}/artifacts", "get"): "TaskArtifactsResponse",
@@ -351,6 +373,7 @@ RESPONSE_MODELS = {
     ("/projects/{handle}", "get"): "ProjectResponse",
     ("/projects/{handle}", "put"): "ProjectResponse",
     ("/costs/by-project", "get"): "CostsByProjectResponse",
+    ("/usage-tokens", "post"): "UsageTokenResponse",
     ("/costs/project-model", "get"): "ProjectModelCosts",
     ("/benchmarks/{benchmark_id}/costs", "get"): "RunCosts",
     ("/projects/{handle}/budget", "get"): "ProjectBudget",
@@ -455,6 +478,8 @@ MODEL_PAIRS = (
     (SchedulerSummaryResponse, SDKSchedulerSummaryResponse),
     (SchedulerWaitingEntryResponse, SDKSchedulerWaitingEntryResponse),
     (SingleBenchmarkResponse, SDKSingleBenchmarkResponse),
+    (RunErrorHistoryPage, SDKRunErrorHistoryPage),
+    (TaskErrorEvent, SDKTaskErrorEvent),
     (TaskSummary, SDKTaskSummary),
     (TasksResponse, SDKTasksResponse),
     (TaskBreakdown, SDKTaskBreakdown),
@@ -474,6 +499,11 @@ MODEL_PAIRS = (
     (FetchBenchmarkMetadataResponse, SDKFetchBenchmarkMetadataResponse),
 )
 INTERNAL_ROUTES = {
+    ("/access-keys", "get"),
+    ("/agents/{name}/contract", "get"),
+    ("/secrets/usage", "get"),
+    ("/benchmarks/{benchmark_id}/archive", "post"),
+    ("/benchmarks/{benchmark_id}/restore", "post"),
     ("/v1/benchmarks/{benchmark}/datasets/{name}/uploads", "get"),
     ("/v1/benchmarks/{benchmark}/datasets/{name}/uploads/{upload_id}", "put"),
     ("/v1/benchmarks/{benchmark}/datasets/{name}/uploads/{upload_id}", "get"),
@@ -491,16 +521,25 @@ INTERNAL_ROUTES = {
     ("/benchmarks/{benchmark_id}/tasks/{task_id}/native-output/files", "get"),
     ("/benchmarks/{benchmark_id}/tasks/{task_id}/native-output/file", "get"),
     ("/costs/by-email", "get"),
+    ("/costs/model-by-project", "get"),
     ("/costs/project-daytona", "get"),
     ("/costs/daytona-unmatched", "get"),
     ("/costs/sandbox-rows", "get"),
     ("/costs/project-sandbox", "get"),
     ("/costs/runs/{run_id}/reported", "post"),
+    ("/costs/runs/{run_id}", "get"),
+    ("/costs/runs/{run_id}/attempts/{attempt_id}", "get"),
+    ("/costs/month-to-date", "get"),
+    ("/billing/org", "get"),
+    ("/billing/org", "post"),
     ("/projects/{handle}/archive", "post"),
     ("/projects/{handle}/unarchive", "post"),
+    ("/project-limits", "get"),
     ("/auth/cli", "get"),
     ("/aws-runtime", "get"),
     ("/health", "get"),
+    ("/.well-known/openid-configuration", "get"),
+    ("/.well-known/jwks.json", "get"),
     ("/secrets", "get"),
     ("/secrets/{name}", "put"),
     ("/secrets/{name}", "delete"),
@@ -526,9 +565,21 @@ TRACKER_ONLY_FIELDS: dict[type[BaseModel], set[str]] = {
         "service_auth_secret_name",
     },
     FetchBenchmarkTasksRequest: {"custom_benchmark_service"},
+    FetchBenchmarksRequest: {"q", "archived"},
+    BenchmarkTableRow: {"archived_at"},
+    BenchmarkDefinitionResponse: {"dataset_count"},
+    DatasetResponse: {"newest_version"},
+    OrganizationsResponse: {"usage_token"},
 }
 
-SDK_OPTIONAL_FIELDS: dict[type[BaseModel], set[str]] = {StartBenchmarkRequest: {"sandbox_provider"}}
+TRACKER_ONLY_NESTED_FIELDS: dict[type[BaseModel], dict[str, Any]] = {
+    FetchBenchmarksResponse: {"benchmarks": {"__all__": {"archived_at"}}},
+}
+
+SDK_OPTIONAL_FIELDS: dict[type[BaseModel], set[str]] = {
+    DatasetResponse: {"id"},
+    StartBenchmarkRequest: {"sandbox_provider"},
+}
 
 SDK_OMITTED_EMPTY_FIELDS: dict[type[BaseModel], dict[str, set[str]]] = {
     FinalViewResponse: {"benchmark_arguments": {"agent_attempts"}},
@@ -570,7 +621,7 @@ def test_sdk_and_tracker_accept_canonical_fixture(
 
     assert isinstance(tracker_value, tracker_model)
     assert isinstance(sdk_value, sdk_model)
-    tracker_only = TRACKER_ONLY_FIELDS.get(tracker_model, set())
+    tracker_only = TRACKER_ONLY_NESTED_FIELDS.get(tracker_model) or TRACKER_ONLY_FIELDS.get(tracker_model, set())
     assert tracker_value.model_dump(mode="json", warnings=False, exclude=tracker_only) == payload
     sdk_omitted = SDK_OMITTED_EMPTY_FIELDS.get(tracker_model, {})
     assert sdk_value.model_dump(mode="json", exclude=sdk_omitted) == payload
@@ -593,7 +644,8 @@ def test_sdk_and_tracker_wire_models_have_the_same_fields(
     }
     assert tracker_properties.keys() == sdk_properties.keys()
     assert (
-        set(tracker_schema.get("required", [])) & tracker_properties.keys()
+        set(tracker_schema.get("required", []))
+        & tracker_properties.keys() - SDK_OPTIONAL_FIELDS.get(tracker_model, set())
         == set(sdk_schema.get("required", [])) & sdk_properties.keys()
     )
 
@@ -732,7 +784,7 @@ def test_tracker_routes_match_the_sdk_http_contract() -> None:
     for path, method, _names in ROUTES:
         expected_methods.setdefault(path, set()).add(method)
     for path, methods in expected_methods.items():
-        assert set(schema["paths"][path]) == methods
+        assert set(schema["paths"][path]) == methods | {method for route, method in INTERNAL_ROUTES if route == path}
 
     for path, method, names in ROUTES:
         operation = schema["paths"][path][method]
@@ -740,6 +792,12 @@ def test_tracker_routes_match_the_sdk_http_contract() -> None:
         if path in ("/benchmarks/{benchmark_id}/logs", "/benchmarks/{benchmark_id}/logs/stream"):
             assert ("expected_attempt_id", "query") in actual_parameters
             actual_parameters.remove(("expected_attempt_id", "query"))
+        if path == "/benchmarks/{benchmark_id}/logs":
+            assert ("tail", "query") in actual_parameters
+            actual_parameters.remove(("tail", "query"))
+        if path == "/orgs" and method == "get":
+            assert ("include_usage_token", "query") in actual_parameters
+            actual_parameters.remove(("include_usage_token", "query"))
         expected_parameters = {(name, "path" if f"{{{name}}}" in path else "query") for name in names.split()}
         assert actual_parameters == expected_parameters
 
@@ -848,7 +906,12 @@ def test_tracker_routes_match_the_sdk_http_contract() -> None:
     for (path, method), model in RESPONSE_MODELS.items():
         response = schema["paths"][path][method]["responses"]["200"]["content"]["application/json"]["schema"]
         assert response == {"$ref": f"#/components/schemas/{model}"}
-    assert schema["paths"]["/fetch-benchmark"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] == {}
+    fetch_content = schema["paths"]["/fetch-benchmark"]["get"]["responses"]["200"]["content"]
+    assert (
+        fetch_content["application/json"]["schema"]
+        == fetch_content["text/event-stream"]["schema"]
+        == {"$ref": "#/components/schemas/FetchBenchmarkResponse"}
+    )
     result_schema = schema["paths"]["/retrieve-results"]["get"]["responses"]["200"]["content"]["application/json"][
         "schema"
     ]

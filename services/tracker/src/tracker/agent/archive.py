@@ -5,14 +5,14 @@ from typing import BinaryIO
 import yaml
 
 from tracker import config
-from tracker.agent.schemas import AgentContract
+from tracker.agent.schemas import AgentContract, AgentContractSummary
 
 
 class ArchiveLimitError(ValueError):
     pass
 
 
-def validate_agent_archive(stream: BinaryIO, name: str) -> None:
+def validate_agent_archive(stream: BinaryIO, name: str) -> AgentContract:
     with zipfile.ZipFile(stream) as archive:
         members = archive.infolist()
         if len(members) > config.AGENT_ARCHIVE_MAX_ENTRIES:
@@ -43,11 +43,14 @@ def validate_agent_archive(stream: BinaryIO, name: str) -> None:
             if any(paths.get("/".join(parts[:index])) is False for index in range(1, len(parts))):
                 raise ValueError("Agent archive contains conflicting file and directory paths")
 
-        contract_members = [
-            member
-            for member in members
-            if member.filename in {f"{name}/contract.yaml", f"{name}/contract.yml"} and not member.is_dir()
-        ]
+        contract_members = sorted(
+            (
+                member
+                for member in members
+                if member.filename in {f"{name}/contract.yaml", f"{name}/contract.yml"} and not member.is_dir()
+            ),
+            key=lambda member: member.filename.endswith("contract.yaml"),
+        )
         if not contract_members:
             raise ValueError("Agent archive must contain contract.yaml or contract.yml under its named root")
 
@@ -58,7 +61,21 @@ def validate_agent_archive(stream: BinaryIO, name: str) -> None:
                     expanded_bytes += len(chunk)
                     if expanded_bytes > config.AGENT_ARCHIVE_MAX_EXPANDED_BYTES:
                         raise ArchiveLimitError("Agent archive exceeds AGENT_ARCHIVE_MAX_EXPANDED_BYTES")
-        for member in contract_members:
-            AgentContract.model_validate(yaml.safe_load(archive.read(member)))
+        contracts = [AgentContract.model_validate(yaml.safe_load(archive.read(member))) for member in contract_members]
 
     stream.seek(0)
+    return contracts[-1]
+
+
+def read_agent_contract(stream: BinaryIO, name: str) -> AgentContractSummary:
+    with zipfile.ZipFile(stream) as archive:
+        members = {member.filename for member in archive.infolist() if not member.is_dir()}
+        path = next((path for path in (f"{name}/contract.yaml", f"{name}/contract.yml") if path in members), None)
+        if path is None:
+            raise ValueError("Agent archive must contain contract.yaml or contract.yml under its named root")
+        contract = AgentContract.model_validate(yaml.safe_load(archive.read(path)))
+    return AgentContractSummary(
+        name=contract.name,
+        parameters={**contract.defaults, **contract.kwargs},
+        secrets=contract.secrets,
+    )

@@ -8,7 +8,7 @@ from sqlmodel import Session
 
 from main import app
 from tests.utils import TEST_ORG_ID, inline_database_calls_in
-from tracker.auth import get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.database.models import DEFAULT_ORG_NAME, Org
 from tracker.database.session import get_session
 from tracker import config

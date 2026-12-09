@@ -15,7 +15,7 @@ from sqlalchemy.pool import QueuePool
 from sqlmodel import Session, create_engine
 
 import main
-import tracker.auth as auth
+import tracker.auth.descope as auth_descope
 import tracker.database.session as session_module
 from tracker.exceptions import MembershipUnavailableError
 from tracker.repositories.membership import MembershipRepository
@@ -54,7 +54,7 @@ async def test_cold_refresh_pool_isolation(postgres_engine: Engine, monkeypatch:
         raise RateLimitException(429)
 
     async def load_roles(user_id: str) -> dict[str, tuple[str, ...]]:
-        return await auth._descope_call(load, user_id)
+        return await auth_descope.run_in_executor(load, user_id)
 
     cache = MembershipCache(postgres_engine, load_roles)
     acquire = cache._refresh_slots.acquire

@@ -48,6 +48,16 @@ async def invoke_lambda(
         raise LambdaError(f"Failed to invoke lambda function '{function_name}': {e}") from e
 
 
+async def send_lambda_event(
+    client_provider: AWSClientProvider, function_name: str, payload: dict[str, Any], config: Config
+) -> None:
+    try:
+        async with client_provider.lambda_client(config) as client:
+            await client.invoke(FunctionName=function_name, InvocationType="Event", Payload=json.dumps(payload))
+    except ClientError as e:
+        raise LambdaError(f"Failed to send an event to lambda function '{function_name}': {e}") from e
+
+
 async def dry_run_lambda(client_provider: AWSClientProvider, function_name: str) -> None:
     try:
         async with client_provider.lambda_client() as client:

@@ -39,6 +39,7 @@ def test_error_result_provenance_schema_matches_metadata(postgres_engine: Engine
         "failed_attempt_number",
         "attempt_started_at",
         "sandbox_source",
+        "attempt_id",
     }
     metadata_columns = {column.name for column in metadata_table.columns}
     actual_columns = {column["name"]: column for column in inspector.get_columns("errorresult")}

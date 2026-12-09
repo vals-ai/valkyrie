@@ -15,10 +15,43 @@ from valkyrie.sdk.models import (
     FetchBenchmarksResponse,
     FinalViewResponse,
     OutputArtifact,
+    RunGroupDetailResponse,
     StartBenchmarkRequest,
 )
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "sdk_api"
+
+
+@pytest.mark.description(
+    "Group details accept older responses without diagnostic counts and retain counts from newer servers."
+)
+@pytest.mark.parametrize(
+    "counts", [{}, {"error_count": 0, "long_running_count": 0}, {"error_count": 202, "long_running_count": 201}]
+)
+def test_group_detail_counts_remain_backwards_compatible(counts: dict[str, int]) -> None:
+    detail = RunGroupDetailResponse.model_validate(
+        {
+            "id": "19810000-1111-4444-8888-000000000001",
+            "name": "group",
+            "project_id": "19810000-1111-4444-8888-000000000003",
+            "created_at": "2026-12-06T00:00:00Z",
+            "created_by_email": "user@example.com",
+            "archived_at": None,
+            "status": None,
+            "run_count": 0,
+            "variant_count": 0,
+            "status_counts": {},
+            "cost_usd": 0,
+            "model_spend_available": True,
+            "benchmarks": [],
+            "models": [],
+            "variants": [],
+            **counts,
+        }
+    )
+
+    assert detail.error_count == counts.get("error_count")
+    assert detail.long_running_count == counts.get("long_running_count")
 
 
 def load_fixture(name: str) -> dict[str, object]:

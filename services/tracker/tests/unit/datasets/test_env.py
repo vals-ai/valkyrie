@@ -306,7 +306,7 @@ async def test_missing_json_field_reports_fix_and_honors_default() -> None:
 @pytest.mark.description("A local Docker task resolves its region from its secrets file.")
 async def test_local_docker_task_resolves_region(tmp_path: Path) -> None:
     source = tmp_path / "run.env"
-    source.write_text("REGION=us-east-1\nagent_token_key=private\n")
+    source.write_text("REGION=us-east-1\nVALS_SANDBOX_API_KEY=private\n")
     request = cast(
         Any,
         SimpleNamespace(properties=LocalResources(data_root=tmp_path, secrets_file=source), sandbox_provider="docker"),

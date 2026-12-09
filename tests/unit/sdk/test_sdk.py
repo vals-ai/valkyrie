@@ -1,5 +1,6 @@
 import json
 from decimal import Decimal
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any, assert_type
 from uuid import uuid4
@@ -7,6 +8,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from tests.unit.sdk.conftest import SDKConfigFactory
 from valkyrie.sdk import (
     AgentContractRequest,
     FetchBenchmarksRequest,
@@ -757,3 +759,23 @@ async def test_projects_reject_normalized_path_segments_before_request(make_clie
             await client.projects.delete(handle)
 
     assert requests == []
+
+
+@pytest.mark.description(
+    "Requests carry `valkyrie-sdk/<version>` in `User-Agent`, after the caller's `user_agent` token when one is given."
+)
+@pytest.mark.parametrize(
+    ("user_agent", "prefix"), [(None, "valkyrie-sdk/"), ("valkyrie-cli/1.0", "valkyrie-cli/1.0 valkyrie-sdk/")]
+)
+async def test_requests_identify_the_client(user_agent: str | None, prefix: str, sdk_config: SDKConfigFactory) -> None:
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers["User-Agent"])
+        return httpx.Response(204)
+
+    transport = httpx.MockTransport(handler)
+    async with ValkyrieClient(sdk_config(), transport=transport, user_agent=user_agent) as client:
+        await client.request_no_content("GET", "/projects")
+
+    assert sent == [f"{prefix}{version('valkyrie-sdk')}"]

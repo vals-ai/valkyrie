@@ -2,7 +2,8 @@ from __future__ import annotations
 from valkyrie.sdk.models._base import ResponseModel, UTCDateTime
 from uuid import UUID
 from . import runs
-from typing import Any
+from typing import Annotated, Any
+from pydantic import Field
 
 
 class TaskArtifactsResponse(ResponseModel):
@@ -11,6 +12,8 @@ class TaskArtifactsResponse(ResponseModel):
     cloudwatch_url: str | None
     agent_output_url: str | None
     agent_output_expires_in: int | None
+    agent_output_zip_url: str | None = None
+    agent_output_zip_expires_in: int | None = None
 
 
 class TaskBreakdown(ResponseModel):
@@ -109,3 +112,34 @@ class TasksResponse(ResponseModel):
 
     tasks: list[TaskSummary]
     total_count: int
+
+
+class TaskErrorEvent(ResponseModel):
+    """One task failure and whether Valkyrie scheduled an automatic retry."""
+
+    id: UUID
+    task_id: str
+    task_status: Annotated[
+        runs.TaskStatus,
+        Field(description="Current task status, even if the task recovered after this error."),
+    ]
+    attempt_id: Annotated[
+        str | None,
+        Field(description="Task attempt ID, shared by grading retries on the same attempt."),
+    ]
+    created_at: UTCDateTime
+    retry_scheduled: bool
+    failed_attempt_number: int | None
+    error_type: str | None
+    cause_code: str | None
+    phase: runs.FailurePhase | None
+    category: runs.FailureCategory | None
+
+
+class RunErrorHistoryPage(ResponseModel):
+    """One page of task failures for a run, oldest first. `next_offset` is `None` on the last page."""
+
+    benchmark_id: UUID
+    status: runs.BenchmarkStatus
+    events: list[TaskErrorEvent]
+    next_offset: int | None

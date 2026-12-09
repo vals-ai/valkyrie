@@ -9,13 +9,14 @@ from cryptography import x509
 
 from services.responses_gateway.oidc_issuer import KEY_ID, IssuerSettings, create_issuer_app, generate
 
-ISSUER = "https://10.82.1.16"
+_ISSUER_ADDRESSES = ["192.0.2.16", "198.51.100.16"]
+ISSUER = f"https://{_ISSUER_ADDRESSES[0]}"
 CLIENT = "c" * 40
 
 
 @pytest.fixture(scope="module")
 def material() -> dict[str, str]:
-    return generate(["10.82.1.16", "10.82.2.16"])
+    return generate(_ISSUER_ADDRESSES)
 
 
 def settings(material: dict[str, str]) -> IssuerSettings:
@@ -54,7 +55,7 @@ async def test_token_verifies_against_jwks(material: dict[str, str]) -> None:
         issuer=ISSUER,
         options={"require": ["exp", "iat", "iss", "aud", "sub"], "verify_exp": False, "verify_iat": False},
     )
-    assert claims["sub"] == "applied-dev-proof"
+    assert claims["sub"] == "oidc-proof"
     assert claims["exp"] - claims["iat"] == 900
     assert claims["scope"].split() == ["valkyrie"]
     assert claims["ext"] == {"email": "proof@example.com", "email_verified": True}
@@ -74,7 +75,7 @@ async def test_token_requires_client_secret(material: dict[str, str]) -> None:
 def test_generated_certificate_chains_to_ca(material: dict[str, str], tmp_path: Path) -> None:
     certificate = x509.load_pem_x509_certificate(material["tls_cert"].encode())
     names = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-    assert [str(address) for address in names.get_values_for_type(x509.IPAddress)] == ["10.82.1.16", "10.82.2.16"]
+    assert [str(address) for address in names.get_values_for_type(x509.IPAddress)] == _ISSUER_ADDRESSES
     ca = tmp_path / "ca.pem"
     ca.write_text(material["ca_cert"])
     chain = tmp_path / "tls.pem"

@@ -2,10 +2,8 @@ import http.client
 import json
 import os
 import urllib.request
-from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
-from functools import partial
 from typing import Annotated
 from uuid import UUID
 
@@ -19,16 +17,16 @@ from sqlalchemy.orm import Session
 from projects.database import engine
 from projects.gateway import registry_gateway
 from projects.models import LIVE, Project, ProjectLimit
-from projects.redshift_spend import SETTINGS as REDSHIFT_SETTINGS
-from projects.redshift_spend import READER_SETTINGS, RedshiftSpend, SpendRow
 from projects.spend_upstreams import SpendUnavailable
 from projects.tracker_cost import TrackerEnvironmentMismatch, TrackerRun, tracker
+from projects.usage_spend import READER_SETTINGS, AggregateRow, usage_spend
+from projects.usage_spend import SETTINGS as USAGE_SETTINGS
 
 GATEWAY_RUN_LIMIT = 1000
 TRACKER_LINKED_RUN_LIMIT = 128
 UPSTREAM_TIMEOUT_SECONDS = 20
-UPSTREAM_SETTINGS = ("TRACKER_URL", "MODEL_GATEWAY_URL", "PROJECT_SERVICE_TOKEN")
-ModelSpendReader = Callable[[list[str]], tuple[datetime, list[SpendRow]]]
+LEGACY_SETTINGS = ("TRACKER_URL", "MODEL_GATEWAY_URL", "PROJECT_SERVICE_TOKEN", "MODEL_GATEWAY_MACHINE_API_KEY")
+SpendRow = tuple[str, str | None, Decimal, Decimal]
 
 router = APIRouter()
 run_budget_router = APIRouter()
@@ -122,26 +120,6 @@ def _legacy_spend(project_id: UUID, environment: str, run_ids: list[str]) -> tup
     return min(batch.through for batch in batches), spend
 
 
-def _select_spend_reader(org_id: UUID, project_id: UUID, environment: str) -> ModelSpendReader:
-    legacy_stage = os.environ.get("VALKYRIE_STAGE") in ("bench", "prod")
-    legacy = legacy_stage and not any(os.environ.get(name) for name in READER_SETTINGS)
-    model_settings = (
-        ("MODEL_GATEWAY_MACHINE_API_KEY",) if legacy else ("MODEL_GATEWAY_PROJECT_AUTH_KEY", *REDSHIFT_SETTINGS)
-    )
-    if not all(os.environ.get(name) for name in (*UPSTREAM_SETTINGS, *model_settings)):
-        raise HTTPException(status_code=503, detail="Project spend sources are not configured")
-    if legacy:
-        return partial(_legacy_spend, project_id, environment)
-    reader = RedshiftSpend()
-    through = reader.watermark()
-    ignored = registry_gateway().ignored_cost_models()
-
-    def read(run_ids: list[str]) -> tuple[datetime, list[SpendRow]]:
-        return through, list(reader.sums(org_id, project_id, environment, run_ids, ignored, through))
-
-    return read
-
-
 def _tracker_totals(runs: list[TrackerRun]) -> tuple[Decimal, dict[str, Decimal]]:
     total = sum((run.cost_usd for run in runs), Decimal(0))
     by_type: dict[str, Decimal] = {}
@@ -151,11 +129,11 @@ def _tracker_totals(runs: list[TrackerRun]) -> tuple[Decimal, dict[str, Decimal]
     return total, by_type
 
 
-def _read_project_cost(org_id: UUID, project_id: UUID, environment: str, read_spend: ModelSpendReader) -> ProjectCost:
+def _read_legacy_project_cost(org_id: UUID, project_id: UUID, environment: str) -> ProjectCost:
     tracker_client = tracker()
     runs = tracker_client.run_costs(org_id, project_id, environment)
     run_ids = list(dict.fromkeys(run.run_id.lower() for run in runs))
-    through, spend = read_spend(run_ids)
+    through, spend = _legacy_spend(project_id, environment, run_ids)
     linked = set(run_ids)
     candidates = {run for scope, run, _, _ in spend if scope == "project" and run is not None}
     remaining = sorted(candidates - linked)
@@ -179,6 +157,57 @@ def _read_project_cost(org_id: UUID, project_id: UUID, environment: str, read_sp
     )
 
 
+def _cost_from_usage(
+    org_id: UUID, project_id: UUID, environment: str, through: datetime, rows: list[AggregateRow]
+) -> ProjectCost:
+    tracker_total = run_model = key_model = grading = Decimal(0)
+    by_type: dict[str, Decimal] = {}
+    for row in rows:
+        if row.cost is None:
+            continue
+        if row.source == "tracker":
+            tracker_total += row.cost
+            if row.cost_category:
+                by_type[row.cost_category] = by_type.get(row.cost_category, Decimal(0)) + row.cost
+        elif row.source == "gateway":
+            if row.attribution == "run":
+                run_model += row.cost
+            elif row.attribution == "key":
+                key_model += row.cost
+            else:
+                continue
+            if row.cost_category == "evaluation":
+                grading += row.cost
+    model = run_model + key_model
+    return ProjectCost(
+        org_id=org_id,
+        project_id=project_id,
+        environment=environment,
+        tracker_usd=tracker_total,
+        tracker_by_type_usd=by_type,
+        model_usd=model,
+        run_model_usd=run_model,
+        key_model_usd=key_model,
+        grading_model_usd=grading,
+        total_usd=tracker_total + model,
+        through=through,
+    )
+
+
+def _read_project_cost(org_id: UUID, project_id: UUID, environment: str, created_at: datetime) -> ProjectCost:
+    stage = os.environ.get("VALKYRIE_STAGE")
+    legacy = stage in ("bench", "prod") and not any(os.environ.get(name) for name in READER_SETTINGS)
+    required = LEGACY_SETTINGS if legacy else USAGE_SETTINGS
+    if not all(os.environ.get(name) for name in required):
+        raise HTTPException(status_code=503, detail="Project spend sources are not configured")
+    if legacy:
+        return _read_legacy_project_cost(org_id, project_id, environment)
+    if stage and environment != stage:
+        raise HTTPException(status_code=409, detail="Tracker serves another environment")
+    through, rows = usage_spend().project_cost(org_id, project_id, created_at)
+    return _cost_from_usage(org_id, project_id, environment, through, rows)
+
+
 @router.get(
     "/orgs/{org_id}/projects/{project_id}/cost",
     description="Return a project's all-time Tracker run costs and model costs through the export watermark.",
@@ -191,11 +220,13 @@ def project_cost(
     org_id: UUID, project_id: UUID, environment: str, bound: Annotated[Engine, Depends(engine)]
 ) -> ProjectCost:
     with Session(bound) as session:
-        if session.scalar(select(Project.id).where(Project.id == project_id, Project.org_id == org_id, LIVE)) is None:
+        created_at = session.scalar(
+            select(Project.created_at).where(Project.id == project_id, Project.org_id == org_id, LIVE)
+        )
+        if created_at is None:
             raise HTTPException(status_code=404, detail="Project not found")
     try:
-        read_spend = _select_spend_reader(org_id, project_id, environment)
-        return _read_project_cost(org_id, project_id, environment, read_spend)
+        return _read_project_cost(org_id, project_id, environment, created_at)
     except TrackerEnvironmentMismatch as error:
         raise HTTPException(status_code=409, detail="Tracker serves another environment") from error
     except (BotoCoreError, ClientError, httpx.HTTPError, httpx.InvalidURL, SpendUnavailable) as error:

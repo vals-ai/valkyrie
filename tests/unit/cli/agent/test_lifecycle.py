@@ -14,7 +14,13 @@ from tests.unit.cli.conftest import MockTracker
 @pytest.mark.parametrize("arguments", [["--all"], ["--json"], ["--all", "--json"]])
 def test_list_without_paging(tracker: MockTracker, cli_runner: CliRunner, count: int, arguments: list[str]) -> None:
     agents = [
-        {"name": f"agent-{index}", "last_modified": "2026-07-17T12:00:00+00:00" if index else None}
+        {
+            "name": f"agent-{index}",
+            "last_modified": "2026-07-17T12:00:00+00:00" if index else None,
+            "secret_names": [],
+            "uploaded_by": "a@b.c",
+            "source_url": None,
+        }
         for index in range(count)
     ]
     tracker.reply("GET", "/agents", httpx.Response(200, json={"agents": agents}))
@@ -36,7 +42,7 @@ def test_list_without_paging(tracker: MockTracker, cli_runner: CliRunner, count:
     "`agent list` exits 1 with the bad timestamp in the message when a timestamp cannot be parsed."
 )
 def test_list_reports_a_malformed_timestamp_without_a_traceback(tracker: MockTracker, cli_runner: CliRunner) -> None:
-    agents = [{"name": "agent", "last_modified": "yesterday"}]
+    agents = [{"name": "agent", "last_modified": "yesterday", "secret_names": [], "uploaded_by": "a@b.c"}]
     tracker.reply("GET", "/agents", httpx.Response(200, json={"agents": agents}))
 
     result = cli_runner.invoke(agent, ["list", "--all"])
@@ -47,7 +53,13 @@ def test_list_reports_a_malformed_timestamp_without_a_traceback(tracker: MockTra
 
 @pytest.mark.description("`agent remove` asks first, and `--yes` removes without a prompt so scripts can run it.")
 def test_remove_asks_unless_yes(tracker: MockTracker, cli_runner: CliRunner) -> None:
-    tracker.reply("DELETE", "/agents/my-agent", httpx.Response(200, json={"name": "my-agent", "last_modified": None}))
+    tracker.reply(
+        "DELETE",
+        "/agents/my-agent",
+        httpx.Response(
+            200, json={"name": "my-agent", "last_modified": None, "secret_names": [], "uploaded_by": "a@b.c"}
+        ),
+    )
 
     declined = cli_runner.invoke(agent, ["remove", "my-agent"], input="n\n")
     confirmed = cli_runner.invoke(agent, ["remove", "my-agent", "--yes"])

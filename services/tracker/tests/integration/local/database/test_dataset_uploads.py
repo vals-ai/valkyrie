@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
 from main import app
-from tracker.auth import RequestIdentity, get_current_identity, get_current_org, get_current_starter
+from tracker.auth.identity import RequestIdentity, get_current_identity, get_current_org, get_current_starter
 from tracker.database.models import BenchmarkDefinition, Dataset, DatasetUpload, Org
 from tracker.database.session import get_session
 from tracker.domain import DatasetUploadStatus

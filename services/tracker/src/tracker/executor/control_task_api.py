@@ -150,7 +150,12 @@ def read_task(
     return complete_response(
         session,
         TaskReadResponse(
-            task=_state(task),
+            task=_state(task).model_copy(
+                update={
+                    "auto_retries": BenchmarkRepository(session).count_auto_retries(task.id),
+                    "last_run_causes": BenchmarkRepository(session).last_run_failure_causes(benchmark, task.task_id),
+                }
+            ),
             benchmark=BenchmarkState(
                 name=benchmark.name,
                 started_by_email=benchmark.started_by_email,
@@ -442,8 +447,13 @@ def write_task_search_costs(
     benchmark = _owner(session, invocation, body.ref, shared=True)
     task = _task(session, benchmark, body.attempt)
     attempt_id = queued_sandbox_name(task.id, task.started_at).removeprefix("queued-")
+    if body.rollout:
+        attempt_id = f"{attempt_id}:rollout-{body.rollout}"
     CostRepository(session).add_search_costs(
-        benchmark_id=benchmark.id, attempt_id=search_cost_source_id(attempt_id, body.step_name), charges=body.charges
+        benchmark_id=benchmark.id,
+        attempt_id=search_cost_source_id(attempt_id, body.step_name),
+        charges=body.charges,
+        run_attempt_id=attempt_id,
     )
     session.commit()
     return complete_response(session, TaskDecision(accepted=True))
@@ -533,6 +543,7 @@ def fail_task(
             retry_scheduled=body.retry_scheduled,
             failed_attempt_number=body.failed_attempt_number,
             sandbox_source=failure.sandbox_source,
+            attempt_id=attempt_id_for(task),
         )
     )
     if not body.retry_scheduled:
@@ -691,6 +702,7 @@ def grant_egress_policy(
             domains=body.domains,
             expires_at=body.expires_at,
             inspect_domains=body.inspect_domains,
+            held_domains=body.held_domains,
             gateway_url=body.gateway_url,
         ),
     )

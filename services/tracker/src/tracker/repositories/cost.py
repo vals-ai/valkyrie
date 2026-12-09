@@ -7,20 +7,22 @@ from uuid import UUID, uuid4
 
 from dataclasses import dataclass
 
-from sqlalchemy import JSON, ColumnElement, case, delete, extract, func, or_, type_coerce, update
+from sqlalchemy import JSON, ColumnElement, case, delete, extract, func, literal, or_, text, tuple_, type_coerce, update
 from sqlalchemy import DateTime, Numeric, String, Uuid, cast as sql_cast, column, values
 from sqlalchemy.dialects.postgresql import insert
 from fastapi import Depends
 from sqlmodel import Session, col, select
 
 from tracker.database.session import get_session
-from tracker.domain import SandboxResource
+from tracker.domain import FailureCategory, SandboxResource
 from tracker.search_cost import SearchCharge, attempt_totals
 from tracker.repositories.project import ProjectRepository
 from tracker.database.models import (
     FINISHED_BENCHMARK_STATUSES,
     Benchmark,
+    Org,
     BenchmarkStatus,
+    ErrorResult,
     ExecutorDispatch,
     Project,
     RunCost,
@@ -80,10 +82,11 @@ class RunProjectRow(NamedTuple):
 
 
 class PlacedCostRow(NamedTuple):
-    run_id: UUID
+    month: str
+    cost_type: str
     provider: str
     amount_usd: float
-    placed_at: datetime
+    run_count: int
     handle: str | None
     name: str | None
     spend_type: Any
@@ -135,6 +138,31 @@ class RunResourceCostRow(NamedTuple):
     amount_usd: float
 
 
+class RunCostChange(NamedTuple):
+    run_id: UUID
+    org_id: UUID
+    updated_at: datetime
+    id: UUID
+    cost_type: str
+    provider: str
+    resource: str | None
+    amount_usd: float
+    quantity: float | None
+    unit: str | None
+    placed_at: datetime
+
+
+class UnmatchedSandboxCostChange(NamedTuple):
+    org_id: UUID
+    secret_name: str
+    provider: str
+    hour: datetime
+    amount_usd: float
+    sandboxes: int
+    unpriced_sandboxes: int
+    updated_at: datetime
+
+
 def _counted() -> ColumnElement[bool]:
     return col(RunCost.cost_type).in_(PROJECT_COST_TYPES) | col(RunCost.reporter).is_not(None)
 
@@ -152,6 +180,21 @@ class SandboxAccountUse(NamedTuple):
     org_id: UUID
     secret_name: str
     last_finished_at: datetime | None
+
+
+class FinishedRun(NamedTuple):
+    id: UUID
+    name: str
+    started_at: datetime
+    finished_at: datetime | None
+    arguments: dict[str, Any]
+
+
+class InfrastructureFailure(NamedTuple):
+    run_id: UUID
+    task_row_id: UUID
+    failed_at: datetime
+    attempt_id: str | None
 
 
 @dataclass(frozen=True)
@@ -192,6 +235,14 @@ def _labels(projects: dict[UUID, Project], project_id: UUID | None) -> tuple[Any
     return (project.handle, project.name, project.spend_type, project.subcategory, project.customer)
 
 
+def _utc_month_starts(start: datetime, end: datetime) -> list[datetime]:
+    month = start.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    starts = [month]
+    while (month := (month + timedelta(days=32)).replace(day=1)) < end:
+        starts.append(month)
+    return starts
+
+
 def _placed_at() -> Any:
     return func.coalesce(col(RunCost.usage_end), col(Benchmark.finished_at), col(Benchmark.started_at))
 
@@ -217,20 +268,23 @@ class CostRepository:
     def __init__(self, session: Session = Depends(get_session)) -> None:
         self._session = session
 
-    def sandbox_ids(self, benchmark_id: UUID, provider_type: str) -> list[str]:
-        return list(
-            self._session.exec(
-                select(SandboxRecord.sandbox_id).where(
-                    SandboxRecord.benchmark_id == benchmark_id, SandboxRecord.provider == provider_type
-                )
-            )
+    def sandbox_ids(self, benchmark_id: UUID, provider_type: str, attempt_ids: set[str] | None = None) -> list[str]:
+        statement = select(SandboxRecord.sandbox_id).where(
+            SandboxRecord.benchmark_id == benchmark_id, SandboxRecord.provider == provider_type
         )
+        if attempt_ids is not None:
+            statement = statement.where(col(SandboxRecord.attempt_id).in_(attempt_ids))
+        return list(self._session.exec(statement))
 
     def _projects(self, org_id: UUID) -> dict[UUID, Project]:
         return {project.id: project for project in ProjectRepository(self._session).list_all(org_id, True, True)}
 
     def _current_projects(self, org_id: UUID, *filters: Any) -> Any:
         return self._latest_project_links(Benchmark.org_id == org_id, *filters)
+
+    def _project_links(self, org_id: UUID, project_id: UUID) -> Any:
+        linked = select(col(RunProject.benchmark_id)).where(RunProject.project_id == project_id)
+        return self._current_projects(org_id, col(RunProject.benchmark_id).in_(linked))
 
     def _latest_project_links(self, *filters: Any) -> Any:
         ranked = (
@@ -296,12 +350,18 @@ class CostRepository:
             .where(or_(alive_in_window, col(Benchmark.id).in_(runs_with_costs)))
             .order_by(col(Benchmark.started_at), col(Benchmark.id))
         )
+        months = _utc_month_starts(start, end)
+        month = case(
+            *[(placed_at < boundary, index) for index, boundary in enumerate([*months[1:], end])],
+            else_=len(months) - 1,
+        )
         costs_statement = (
             cast(Any, select)(
-                col(RunCost.benchmark_id).label("run_id"),
+                month.label("month"),
+                col(RunCost.cost_type).label("cost_type"),
                 col(RunCost.provider).label("provider"),
-                col(RunCost.amount_usd).label("amount_usd"),
-                placed_at.label("placed_at"),
+                func.sum(col(RunCost.amount_usd)).label("amount_usd"),
+                func.count(func.distinct(col(RunCost.benchmark_id))).label("run_count"),
                 current.c.project_id.label("project_id"),
             )
             .join(Benchmark, col(Benchmark.id) == col(RunCost.benchmark_id))
@@ -309,6 +369,7 @@ class CostRepository:
             .where(Benchmark.org_id == org_id)
             .where(placed_at >= start)
             .where(placed_at < end)
+            .group_by(month, col(RunCost.cost_type), col(RunCost.provider), current.c.project_id)
         )
         projects = self._projects(org_id)
         runs = cast(Any, self._session.exec(runs_statement)).all()
@@ -317,7 +378,12 @@ class CostRepository:
             [RunProjectRow(row.run_id, row.started_at, *_labels(projects, row.project_id)) for row in runs],
             [
                 PlacedCostRow(
-                    row.run_id, row.provider, row.amount_usd, row.placed_at, *_labels(projects, row.project_id)
+                    months[row.month].strftime("%Y-%m"),
+                    row.cost_type,
+                    row.provider,
+                    row.amount_usd,
+                    row.run_count,
+                    *_labels(projects, row.project_id),
                 )
                 for row in costs
             ],
@@ -429,7 +495,7 @@ class CostRepository:
         return [ProjectSandboxTotalRow(*row) for row in rows if row.project_id in projects]
 
     def project_run_costs(self, org_id: UUID, project_id: UUID) -> Sequence[ProjectRunCostRow]:
-        current = self._current_projects(org_id)
+        current = self._project_links(org_id, project_id)
         statement = (
             cast(Any, select)(
                 current.c.benchmark_id.label("run_id"),
@@ -486,7 +552,7 @@ class CostRepository:
         return [RunResourceCostRow(*row) for row in cast(Any, self._session.exec(statement)).all()]
 
     def project_runs(self, org_id: UUID, project_id: UUID, start: datetime, end: datetime) -> dict[UUID, datetime]:
-        current = self._current_projects(org_id)
+        current = self._project_links(org_id, project_id)
         placed_at = func.coalesce(col(Benchmark.finished_at), col(Benchmark.started_at))
         return dict(
             self._session.exec(
@@ -498,7 +564,28 @@ class CostRepository:
             ).all()
         )
 
+    def projects_runs(self, org_id: UUID, start: datetime, end: datetime) -> dict[UUID, tuple[str, datetime]]:
+        current = self._current_projects(org_id)
+        placed_at = func.coalesce(col(Benchmark.finished_at), col(Benchmark.started_at))
+        rows = self._session.exec(
+            select(col(Benchmark.id), current.c.project_id, placed_at)
+            .select_from(current)
+            .join(Benchmark, col(Benchmark.id) == current.c.benchmark_id)
+            .where(placed_at >= start, placed_at < end)
+            .order_by(placed_at, col(Benchmark.id))
+        ).all()
+        projects = self._projects(org_id)
+        return {
+            run_id: (projects[project_id].handle, run_placed_at)
+            for run_id, project_id, run_placed_at in rows
+            if project_id in projects
+        }
+
     def rollback(self) -> None:
+        self._session.rollback()
+
+    def end_read(self) -> None:
+        self._session.expunge_all()
         self._session.rollback()
 
     def linked_run_ids(self, org_id: UUID, run_ids: list[UUID]) -> list[UUID]:
@@ -545,7 +632,9 @@ class CostRepository:
 
     def _add_resource_costs(self, rows: list[dict[str, Any]]) -> int:
         written = 0
-        for batch in batched(rows, _SANDBOX_HOUR_COST_BATCH):
+        now = datetime.now(UTC)
+        stamped = [{"updated_at": now, **row} for row in rows]
+        for batch in batched(stamped, _SANDBOX_HOUR_COST_BATCH):
             result = self._session.exec(
                 insert(RunCost)
                 .values(list(batch))
@@ -578,6 +667,7 @@ class CostRepository:
                 provider=provider,
                 amount_usd=amount_usd,
                 usage_end=usage_end,
+                updated_at=datetime.now(UTC),
             )
             .on_conflict_do_nothing(
                 index_elements=["provider", "source_id", "resource"],
@@ -597,12 +687,17 @@ class CostRepository:
             provider=provider,
             amount_usd=amount_usd,
             usage_end=usage_end,
+            updated_at=datetime.now(UTC),
         )
         result = self._session.exec(
             statement.on_conflict_do_update(
                 index_elements=["provider", "source_id", "resource"],
                 index_where=col(RunCost.cost_type) == SANDBOX_COST_TYPE,
-                set_={"amount_usd": statement.excluded.amount_usd, "usage_end": statement.excluded.usage_end},
+                set_={
+                    "amount_usd": statement.excluded.amount_usd,
+                    "usage_end": statement.excluded.usage_end,
+                    "updated_at": statement.excluded.updated_at,
+                },
                 where=col(RunCost.usage_end) < statement.excluded.usage_end,
             )
         )
@@ -633,7 +728,9 @@ class CostRepository:
         ]
         return self._add_resource_costs(rows) > 0
 
-    def add_search_costs(self, *, benchmark_id: UUID, attempt_id: str, charges: list[SearchCharge]) -> int:
+    def add_search_costs(
+        self, *, benchmark_id: UUID, attempt_id: str, charges: list[SearchCharge], run_attempt_id: str | None = None
+    ) -> int:
         totals = attempt_totals(charges, attempt_id)
         if not totals:
             return 0
@@ -646,12 +743,14 @@ class CostRepository:
                         "id": uuid4(),
                         "benchmark_id": benchmark_id,
                         "cost_type": SEARCH_COST_TYPE,
+                        "attempt_id": run_attempt_id,
                         "source_id": charge.source_id,
                         "provider": charge.provider,
                         "amount_usd": float(charge.amount_usd),
                         "quantity": None if charge.credits is None else float(charge.credits),
                         "unit": None if charge.credits is None else SEARCH_CREDIT_UNIT,
                         "usage_end": saved_at,
+                        "updated_at": saved_at,
                     }
                     for charge in totals
                 ]
@@ -669,19 +768,61 @@ class CostRepository:
         ).first()
 
     def upsert_reported_costs(self, rows: Sequence[dict[str, Any]]) -> int:
-        statement = insert(RunCost).values([{"id": uuid4(), **row} for row in rows])
+        now = datetime.now(UTC)
+        statement = insert(RunCost).values([{"id": uuid4(), "updated_at": now, **row} for row in rows])
         result = self._session.exec(
             statement.on_conflict_do_update(
                 index_elements=["benchmark_id", "attempt_id", "provider", "source_id", "cost_type"],
                 index_where=col(RunCost.reporter).is_not(None),
                 set_={
                     column: statement.excluded[column]
-                    for column in ("amount_usd", "quantity", "unit", "usage_end", "reporter")
+                    for column in ("amount_usd", "quantity", "unit", "usage_end", "reporter", "updated_at")
                 },
             )
         )
         self._session.commit()
         return result.rowcount
+
+    def cost_changes(self, after: tuple[datetime, UUID] | None, before: datetime, limit: int) -> list[RunCostChange]:
+        settled_run_update = case((col(Benchmark.updated_at) < before, col(Benchmark.updated_at)))
+        run_updates = (
+            cast(Any, select)(
+                col(RunCost.benchmark_id).label("run_id"),
+                later_of(func.max(col(RunCost.updated_at)), settled_run_update).label("updated_at"),
+            )
+            .join(Benchmark, col(Benchmark.id) == col(RunCost.benchmark_id))
+            .where(_counted(), col(RunCost.updated_at) < before)
+            .group_by(col(RunCost.benchmark_id), col(Benchmark.updated_at))
+        ).subquery()
+        page_query = (
+            cast(Any, select)(run_updates.c.run_id, run_updates.c.updated_at)
+            .order_by(run_updates.c.updated_at, run_updates.c.run_id)
+            .limit(limit)
+        )
+        if after is not None:
+            page_query = page_query.where(
+                tuple_(run_updates.c.updated_at, run_updates.c.run_id) > tuple_(literal(after[0]), literal(after[1]))
+            )
+        page = page_query.subquery()
+        query = (
+            cast(Any, select)(
+                page.c.run_id,
+                col(Benchmark.org_id),
+                page.c.updated_at,
+                col(RunCost.id),
+                col(RunCost.cost_type),
+                col(RunCost.provider),
+                col(RunCost.resource),
+                col(RunCost.amount_usd),
+                col(RunCost.quantity),
+                col(RunCost.unit),
+                _placed_at(),
+            )
+            .join(RunCost, (col(RunCost.benchmark_id) == page.c.run_id) & _counted())
+            .join(Benchmark, col(Benchmark.id) == page.c.run_id)
+            .order_by(page.c.updated_at, page.c.run_id, col(RunCost.id))
+        )
+        return [RunCostChange(*row) for row in cast(Any, self._session.exec(query)).all()]
 
     def modal_runs_to_price(self) -> list[Benchmark]:
         used_modal = select(SandboxRecord.benchmark_id).where(col(SandboxRecord.provider) == MODAL_PROVIDER)
@@ -711,6 +852,13 @@ class CostRepository:
         for run, finish in rows:
             runs.append(run.model_copy(update={"finished_at": finish}))
         return runs
+
+    def modal_runs_in_progress(self) -> list[Benchmark]:
+        used_modal = select(SandboxRecord.benchmark_id).where(col(SandboxRecord.provider) == MODAL_PROVIDER)
+        statement = select(Benchmark).where(
+            col(Benchmark.id).in_(used_modal), col(Benchmark.status).not_in(FINISHED_BENCHMARK_STATUSES)
+        )
+        return list(self._session.exec(statement).all())
 
     def priced_source_ids(self, provider: str, source_ids: list[str]) -> set[str]:
         if not source_ids:
@@ -844,9 +992,45 @@ class CostRepository:
                 amount_usd=sum(entry.total_price for entry in priced),
                 sandboxes=len(usage),
                 unpriced_sandboxes=len(usage) - len(priced),
+                updated_at=datetime.now(UTC),
             )
             .on_conflict_do_nothing(index_elements=["org_id", "secret_name", "hour"])
         )
+
+    def unmatched_cost_changes(
+        self, after: tuple[datetime, UUID, str, datetime] | None, before: datetime, limit: int
+    ) -> list[UnmatchedSandboxCostChange]:
+        query = (
+            cast(Any, select)(
+                col(SandboxUnmatchedUsage.org_id),
+                col(SandboxUnmatchedUsage.secret_name),
+                literal(DAYTONA_PROVIDER),
+                col(SandboxUnmatchedUsage.hour),
+                col(SandboxUnmatchedUsage.amount_usd),
+                col(SandboxUnmatchedUsage.sandboxes),
+                col(SandboxUnmatchedUsage.unpriced_sandboxes),
+                col(SandboxUnmatchedUsage.updated_at),
+            )
+            .where(col(SandboxUnmatchedUsage.updated_at) < before)
+            .order_by(
+                col(SandboxUnmatchedUsage.updated_at),
+                col(SandboxUnmatchedUsage.org_id),
+                col(SandboxUnmatchedUsage.secret_name),
+                col(SandboxUnmatchedUsage.hour),
+            )
+            .limit(limit)
+        )
+        if after is not None:
+            query = query.where(
+                tuple_(
+                    col(SandboxUnmatchedUsage.updated_at),
+                    col(SandboxUnmatchedUsage.org_id),
+                    col(SandboxUnmatchedUsage.secret_name),
+                    col(SandboxUnmatchedUsage.hour),
+                )
+                > tuple_(literal(after[0]), literal(after[1]), literal(after[2]), literal(after[3]))
+            )
+        return [UnmatchedSandboxCostChange(*row) for row in cast(Any, self._session.exec(query)).all()]
 
     def unmatched_usage(self, org_id: UUID, start: datetime, end: datetime) -> tuple[float, int]:
         total_usd, unpriced_sandboxes = self._session.exec(
@@ -860,6 +1044,78 @@ class CostRepository:
             )
         ).one()
         return float(total_usd), int(unpriced_sandboxes)
+
+    def _finished_runs(self, *filters: Any) -> list[FinishedRun]:
+        last_active_at = _run_last_active_at()
+        finished = col(Benchmark.status).in_(FINISHED_BENCHMARK_STATUSES)
+        statement = cast(Any, select)(
+            col(Benchmark.id),
+            col(Benchmark.name),
+            col(Benchmark.started_at),
+            case((finished, last_active_at), else_=None),
+            type_coerce(col(Benchmark.arguments), JSON),
+        ).where(*filters)
+        rows = cast(Sequence[tuple[Any, ...]], self._session.exec(statement.order_by(last_active_at)).all())
+        return [FinishedRun(*row) for row in rows]
+
+    def org_run(self, org_id: UUID, run_id: UUID) -> FinishedRun | None:
+        runs = self._finished_runs(col(Benchmark.org_id) == org_id, col(Benchmark.id) == run_id)
+        return runs[0] if runs else None
+
+    def runs_active_since(self, org_id: UUID, since: datetime) -> list[FinishedRun]:
+        return self._finished_runs(col(Benchmark.org_id) == org_id, _run_last_active_at() >= since)
+
+    def runs_to_charge(self, org_id: UUID, billed_from: datetime, active_since: datetime) -> list[FinishedRun]:
+        return self._finished_runs(
+            col(Benchmark.org_id) == org_id,
+            col(Benchmark.started_at) >= billed_from,
+            or_(col(Benchmark.status).not_in(FINISHED_BENCHMARK_STATUSES), _run_last_active_at() >= active_since),
+        )
+
+    def runs_with_orgs(self, run_ids: Sequence[UUID]) -> list[tuple[FinishedRun, Org]]:
+        orgs = dict(
+            cast(
+                Sequence[tuple[UUID, Org]],
+                self._session.exec(
+                    select(Benchmark.id, Org)
+                    .join(Org, col(Org.id) == col(Benchmark.org_id))
+                    .where(col(Benchmark.id).in_(run_ids))
+                ).all(),
+            )
+        )
+        return [(finished, orgs[finished.id]) for finished in self._finished_runs(col(Benchmark.id).in_(run_ids))]
+
+    def cost_rows(self, run_ids: Sequence[UUID]) -> list[RunCost]:
+        return list(self._session.exec(select(RunCost).where(col(RunCost.benchmark_id).in_(run_ids))).all())
+
+    def infrastructure_failures(self, run_ids: Sequence[UUID]) -> list[InfrastructureFailure]:
+        statement = (
+            cast(Any, select)(
+                col(Task.benchmark), col(ErrorResult.task), col(ErrorResult.created_at), col(ErrorResult.attempt_id)
+            )
+            .join(Task, col(Task.id) == col(ErrorResult.task))
+            .where(col(Task.benchmark).in_(run_ids), col(ErrorResult.category) == FailureCategory.INFRASTRUCTURE)
+        )
+        rows = cast(Sequence[tuple[UUID, UUID, datetime, str | None]], self._session.exec(statement).all())
+        return [
+            InfrastructureFailure(run_id=run_id, task_row_id=task, failed_at=at, attempt_id=attempt)
+            for run_id, task, at, attempt in rows
+        ]
+
+    def limit_statement_time(self, seconds: int) -> None:
+        self._session.exec(text(f"SET statement_timeout = {seconds * 1000}"))
+
+    def run_has_attempt(self, run_id: UUID, attempt_id: str) -> bool:
+        priced = select(RunCost.id).where(col(RunCost.benchmark_id) == run_id, col(RunCost.attempt_id) == attempt_id)
+        sandboxes = select(SandboxRecord.sandbox_id).where(
+            col(SandboxRecord.benchmark_id) == run_id, col(SandboxRecord.attempt_id) == attempt_id
+        )
+        failed = (
+            select(ErrorResult.id)
+            .join(Task, col(Task.id) == col(ErrorResult.task))
+            .where(col(Task.benchmark) == run_id, col(ErrorResult.attempt_id) == attempt_id)
+        )
+        return any(self._session.exec(query.limit(1)).first() is not None for query in (priced, sandboxes, failed))
 
 
 CostRepositoryDependency = Annotated[CostRepository, Depends(CostRepository)]

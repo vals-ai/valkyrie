@@ -96,6 +96,9 @@ class ProjectServiceClient:
         path = f"/orgs/{org_id}/projects/{project_id}/limit"
         _ = self._client.put(path, json=limit.model_dump(mode="json")).raise_for_status()
 
+    def limits(self, org_id: UUID) -> list[dict[str, Any]]:
+        return self._client.get(f"/orgs/{org_id}/limits").raise_for_status().json()["limits"]
+
     def limit(self, org_id: UUID, project_id: UUID) -> dict[str, Any]:
         response = self._client.get(f"/orgs/{org_id}/projects/{project_id}/limit")
         return response.raise_for_status().json()
@@ -151,6 +154,9 @@ class ProjectServiceClient:
             return [Project.model_validate(row | {"org_id": org_id}) for row in rows]
         except (KeyError, TypeError, ValueError) as error:
             raise ProjectServiceUnavailableError("Project service returned an invalid project list") from error
+
+    def catalog(self) -> list[dict[str, Any]]:
+        return self._client.get("/projects").raise_for_status().json()["projects"]
 
     def get(self, org_id: UUID, project_id: UUID) -> Project | None:
         response = self._client.get(f"/orgs/{org_id}/projects/{project_id}")

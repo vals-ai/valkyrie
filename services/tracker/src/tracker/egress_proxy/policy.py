@@ -23,6 +23,7 @@ def policy_row(proxy: RunEgressProxy, benchmark_id: UUID, expires_at: datetime) 
         domains=sorted(proxy.domains) if proxy.domains is not None else None,
         expires_at=expires_at,
         inspect_domains=sorted(proxy.inspect_domains),
+        held_domains=sorted(proxy.held_domains),
         gateway_url=proxy.gateway_url,
     )
 

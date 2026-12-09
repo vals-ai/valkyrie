@@ -12,14 +12,16 @@ from uuid import uuid4
 
 import pytest
 from descope.exceptions import AuthException, RateLimitException
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from jwt import InvalidAudienceError, InvalidSignatureError
 from requests.exceptions import ReadTimeout
 from sqlmodel import Session, select
 
-import tracker.auth as auth_module
-from tracker.auth import (
-    _exchange_and_normalize_access_key,
+import tracker.auth.descope as auth_descope
+import tracker.auth.identity as auth_identity
+import tracker.auth.keys as auth_keys
+from tracker.auth.keys import exchange_and_normalize_access_key
+from tracker.auth.identity import (
     LOGIN_REQUIRED,
     NO_ORGANIZATION,
     NOT_A_MEMBER,
@@ -49,28 +51,28 @@ def inline_identity_database(monkeypatch: pytest.MonkeyPatch) -> None:
     async def inline(work: Any) -> Any:
         return work()
 
-    monkeypatch.setattr(auth_module, "database_call", inline)
+    monkeypatch.setattr(auth_identity, "database_call", inline)
 
 
 @pytest.fixture(autouse=True)
 def reset_access_key_state() -> Generator[None, None, None]:
-    auth_module._exchange_and_normalize_access_key.cache_clear()
-    auth_module._live_user_cache.clear()
-    auth_module._project_roles_cache.clear()
-    auth_module._valsmith_tenant_cache.clear()
+    auth_keys.exchange_and_normalize_access_key.cache_clear()
+    auth_descope._live_user_cache.clear()
+    auth_descope._project_roles_cache.clear()
+    auth_descope._valsmith_tenant_cache.clear()
     yield
-    auth_module._exchange_and_normalize_access_key.cache_clear()
-    auth_module._live_user_cache.clear()
-    auth_module._project_roles_cache.clear()
-    auth_module._valsmith_tenant_cache.clear()
+    auth_keys.exchange_and_normalize_access_key.cache_clear()
+    auth_descope._live_user_cache.clear()
+    auth_descope._project_roles_cache.clear()
+    auth_descope._valsmith_tenant_cache.clear()
 
 
 @pytest.fixture
 def mock_descope() -> Generator[MagicMock, None, None]:
     mock_client = MagicMock()
     with (
-        patch("tracker.auth._descope_client", mock_client),
-        patch("tracker.auth._descope_user_client", mock_client),
+        patch("tracker.auth.descope.client", mock_client),
+        patch("tracker.auth.descope.user_client", mock_client),
     ):
         yield mock_client
 
@@ -121,7 +123,7 @@ class TestDescopeIdentityResolution:
         mock_descope.exchange_access_key.return_value = response
 
         with pytest.raises(HTTPException) as exc_info:
-            _exchange_and_normalize_access_key("run-key")
+            exchange_and_normalize_access_key("run-key")
 
         assert exc_info.value.status_code == 401
 
@@ -163,22 +165,22 @@ class TestDescopeIdentityResolution:
         load = mock_descope.mgmt.user.load_by_user_id
         load.side_effect = user if isinstance(user, Exception) else None
         load.return_value = {"user": user}
-        monkeypatch.setattr(auth_module, "AUTH_REQUIRED", True)
+        monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
         request = MagicMock(headers=headers)
 
-        with patch("tracker.auth.DESCOPE_MANAGEMENT_KEY", "" if user is None else "mgmt-key"):
+        with patch("tracker.auth.descope.DESCOPE_MANAGEMENT_KEY", "" if user is None else "mgmt-key"):
             if status is None:
-                assert (await auth_module._get_credentials(request)).user_id == "U-alice"
+                assert (await auth_identity._get_credentials(request)).user_id == "U-alice"
                 return
             with pytest.raises(HTTPException) as exc_info:
-                await auth_module._get_credentials(request)
+                await auth_identity._get_credentials(request)
         assert exc_info.value.status_code == status
 
     @pytest.mark.description("Exchanging a valid access key returns its tenant name and access key ID.")
     def test_valid_api_key_resolves_identity(self, mock_descope: MagicMock) -> None:
         mock_descope.exchange_access_key.return_value = descope_access_key_response()
 
-        identity = _exchange_and_normalize_access_key("valid-key")
+        identity = exchange_and_normalize_access_key("valid-key")
         assert identity.tenant_name == "test-tenant"
         assert identity.access_key_id == "K2abc"
 
@@ -188,7 +190,7 @@ class TestDescopeIdentityResolution:
     ) -> None:
         mock_descope.exchange_access_key.return_value = descope_access_key_response()
 
-        identity = _exchange_and_normalize_access_key("valid-key")
+        identity = exchange_and_normalize_access_key("valid-key")
         org = OrganizationRepository(empty_database_session).get_by_name(identity.tenant_name)
         assert org is not None
         assert org.id == test_org.id
@@ -201,10 +203,10 @@ class TestDescopeIdentityResolution:
         mock_descope.exchange_access_key.side_effect = AuthException(
             status_code=401, error_message=f"Rejected {secret}"
         )
-        monkeypatch.setattr(auth_module.logger, "handlers", [caplog.handler])
+        monkeypatch.setattr(auth_keys.logger, "handlers", [caplog.handler])
 
         with pytest.raises(HTTPException) as exc_info:
-            _exchange_and_normalize_access_key(secret)
+            exchange_and_normalize_access_key(secret)
 
         assert exc_info.value.status_code == 401
         assert exc_info.value.detail == "Invalid API key"
@@ -228,15 +230,67 @@ class TestDescopeIdentityResolution:
     async def test_requires_exactly_one_credential(
         self, empty_database_session: Session, headers: dict[str, str], detail: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("tracker.auth.AUTH_REQUIRED", True)
+        monkeypatch.setattr("tracker.auth.identity.AUTH_REQUIRED", True)
         request = MagicMock()
         request.headers = headers
+        request.cookies = {}
 
         with pytest.raises(HTTPException) as exc_info:
-            (await get_current_identity((await auth_module._get_credentials(request)), empty_database_session))
+            (await get_current_identity((await auth_identity._get_credentials(request)), empty_database_session))
 
         assert exc_info.value.status_code == 401
         assert exc_info.value.detail == detail
+
+    @pytest.mark.description(
+        "A browser session cookie authenticates like a session. Writes need an allowed origin or a same-origin fetch."
+    )
+    @pytest.mark.parametrize(
+        ("method", "origin", "fetch_site", "header", "query", "status"),
+        [
+            ("GET", None, None, "test-tenant", None, 200),
+            ("GET", None, None, None, "test-tenant", 200),
+            ("POST", "https://dev.valkyrie.vals.ai", "same-site", "test-tenant", None, 200),
+            ("POST", "https://valkyrie-git-branch-vals-ai.vercel.app", "same-origin", "test-tenant", None, 200),
+            ("POST", None, None, "test-tenant", None, 403),
+            ("POST", "https://dev.valkyrie.vals.ai.evil.example", "cross-site", "test-tenant", None, 403),
+            ("POST", "https://valkyrie-git-branch-vals-ai.vercel.app", "cross-site", "test-tenant", None, 403),
+            ("GET", None, None, "other-tenant", None, 403),
+            ("GET", None, None, "test-tenant", "other-tenant", 400),
+        ],
+    )
+    async def test_browser_cookie(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        method: str,
+        origin: str | None,
+        fetch_site: str | None,
+        header: str | None,
+        query: str | None,
+        status: int,
+    ) -> None:
+        monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+        monkeypatch.setattr(auth_identity.config, "PLATFORM_ORIGINS", frozenset({"https://dev.valkyrie.vals.ai"}))
+        validate = MagicMock(return_value={"sub": "user", "tenants": {"test-tenant": {}, "second": {}}})
+        monkeypatch.setattr(auth_descope, "validate_bearer", validate)
+        headers = [(b"cookie", b"DS=browser-session")]
+        if header:
+            headers.append((b"x-valkyrie-tenant", header.encode()))
+        if origin:
+            headers.append((b"origin", origin.encode()))
+        if fetch_site:
+            headers.append((b"sec-fetch-site", fetch_site.encode()))
+        query_string = f"tenant={query}".encode() if query else b""
+        request = Request({"type": "http", "method": method, "headers": headers, "query_string": query_string})
+        if status != 200:
+            with pytest.raises(HTTPException) as failure:
+                await auth_identity._get_credentials(request)
+            assert failure.value.status_code == status
+            if status != 403 or method == "POST":
+                validate.assert_not_called()
+        else:
+            identity = await auth_identity._get_credentials(request)
+            assert identity is not None and identity.tenant_name == "test-tenant"
+            validate.assert_called_once_with("browser-session")
 
     @pytest.mark.description("An org missing from the database resolves to no identity.")
     def test_org_not_in_db_returns_none(self, empty_database_session: Session) -> None:
@@ -250,7 +304,7 @@ class TestDescopeIdentityResolution:
             name="Alice Smith",
         )
 
-        identity = _exchange_and_normalize_access_key("valid-key")
+        identity = exchange_and_normalize_access_key("valid-key")
         assert identity.tenant_name == "test-tenant"
         assert identity.access_key_id == "K2abc"
         assert identity.email == "alice@vals.ai"
@@ -260,7 +314,7 @@ class TestDescopeIdentityResolution:
     def test_access_key_missing_email_returns_none(self, mock_descope: MagicMock) -> None:
         mock_descope.exchange_access_key.return_value = descope_access_key_response()
 
-        identity = _exchange_and_normalize_access_key("valid-key")
+        identity = exchange_and_normalize_access_key("valid-key")
         assert identity.access_key_id == "K2abc"
         assert identity.email is None
         assert identity.name is None
@@ -269,7 +323,7 @@ class TestDescopeIdentityResolution:
     def test_access_key_missing_name_returns_none(self, mock_descope: MagicMock) -> None:
         mock_descope.exchange_access_key.return_value = descope_access_key_response(email="alice@vals.ai")
 
-        identity = _exchange_and_normalize_access_key("valid-key")
+        identity = exchange_and_normalize_access_key("valid-key")
         assert identity.email == "alice@vals.ai"
         assert identity.name is None
 
@@ -277,7 +331,7 @@ class TestDescopeIdentityResolution:
     def test_access_key_whitespace_only_email_treated_as_missing(self, mock_descope: MagicMock) -> None:
         mock_descope.exchange_access_key.return_value = descope_access_key_response(email="   ")
 
-        identity = _exchange_and_normalize_access_key("valid-key")
+        identity = exchange_and_normalize_access_key("valid-key")
         assert identity.email is None
 
     @pytest.mark.description("An access key must belong to exactly one tenant.")
@@ -292,7 +346,7 @@ class TestDescopeIdentityResolution:
         }
 
         with pytest.raises(HTTPException) as exc_info:
-            _exchange_and_normalize_access_key("invalid-tenant-key")
+            exchange_and_normalize_access_key("invalid-tenant-key")
 
         assert exc_info.value.status_code == 400
 
@@ -311,7 +365,7 @@ class TestDescopeIdentityResolution:
             descope_access_key_response(),
         ]
 
-        identity = _exchange_and_normalize_access_key("some-key")
+        identity = exchange_and_normalize_access_key("some-key")
 
         assert identity.tenant_name == "test-tenant"
         assert mock_descope.exchange_access_key.call_count == 2
@@ -330,9 +384,9 @@ class TestDescopeIdentityResolution:
             "HTTPSConnectionPool(host='api.descope.com', port=443): Read timed out. (read timeout=60)"
         )
 
-        with patch("tracker.auth.logger.warning") as log_warning:
+        with patch("tracker.auth.keys.logger.warning") as log_warning:
             with pytest.raises(HTTPException) as exc_info:
-                _exchange_and_normalize_access_key("some-key")
+                exchange_and_normalize_access_key("some-key")
 
         assert exc_info.value.status_code == 503
         assert exc_info.value.detail == "Auth service unavailable"
@@ -344,19 +398,19 @@ class TestDescopeIdentityResolution:
 
 class TestAccessKeyCache:
     def setup_method(self) -> None:
-        auth_module._exchange_and_normalize_access_key.cache_clear()
+        auth_keys.exchange_and_normalize_access_key.cache_clear()
 
     def teardown_method(self) -> None:
-        auth_module._exchange_and_normalize_access_key.cache_clear()
+        auth_keys.exchange_and_normalize_access_key.cache_clear()
 
     @pytest.mark.description(
         "A cached key expires at the earlier of the cache TTL or its own expiry minus skew, measured on the monotonic clock."
     )
     def test_cache_deadline_uses_monotonic_clock_ttl_and_expiry_skew(self) -> None:
-        assert auth_module._cache_deadline(10000.0, wall_now=100.0, monotonic_now=500.0) == 560.0
-        assert auth_module._cache_deadline(150.0, wall_now=100.0, monotonic_now=500.0) == 549.0
-        assert auth_module._cache_deadline(105.0, wall_now=100.0, monotonic_now=500.0) == 504.0
-        assert auth_module._cache_deadline(101.0, wall_now=100.0, monotonic_now=500.0) == 500.0
+        assert auth_keys._cache_deadline(10000.0, wall_now=100.0, monotonic_now=500.0) == 560.0
+        assert auth_keys._cache_deadline(150.0, wall_now=100.0, monotonic_now=500.0) == 549.0
+        assert auth_keys._cache_deadline(105.0, wall_now=100.0, monotonic_now=500.0) == 504.0
+        assert auth_keys._cache_deadline(101.0, wall_now=100.0, monotonic_now=500.0) == 500.0
 
     @pytest.mark.description("A key whose expiry is unsafe is not cached.")
     @pytest.mark.parametrize(
@@ -367,14 +421,14 @@ class TestAccessKeyCache:
         if expires_at is None:
             del response["sessionToken"]["exp"]  # type: ignore[index]
         mock_descope.exchange_access_key.return_value = response
-        _exchange_and_normalize_access_key("uncached-key")
-        _exchange_and_normalize_access_key("uncached-key")
+        exchange_and_normalize_access_key("uncached-key")
+        exchange_and_normalize_access_key("uncached-key")
         assert mock_descope.exchange_access_key.call_count == 2
 
     @pytest.mark.description("A cached key needs only one exchange.")
     def test_warm_key_uses_one_exchange(self, mock_descope: MagicMock) -> None:
         mock_descope.exchange_access_key.return_value = descope_access_key_response()
-        assert _exchange_and_normalize_access_key("warm-key") == _exchange_and_normalize_access_key("warm-key")
+        assert exchange_and_normalize_access_key("warm-key") == exchange_and_normalize_access_key("warm-key")
         assert mock_descope.exchange_access_key.call_count == 1
 
     @pytest.mark.description("Concurrent requests with the same key share one exchange.")
@@ -388,7 +442,7 @@ class TestAccessKeyCache:
 
         mock_descope.exchange_access_key.side_effect = exchange
         with ThreadPoolExecutor(max_workers=8) as pool:
-            results = [pool.submit(_exchange_and_normalize_access_key, "shared-key") for _ in range(8)]
+            results = [pool.submit(exchange_and_normalize_access_key, "shared-key") for _ in range(8)]
             assert started.wait(timeout=2)
             release.set()
             identities = [result.result(timeout=2) for result in results]
@@ -405,7 +459,7 @@ class TestAccessKeyCache:
 
         mock_descope.exchange_access_key.side_effect = exchange
         with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(_exchange_and_normalize_access_key, key) for key in ("a", "b")]
+            futures = [pool.submit(exchange_and_normalize_access_key, key) for key in ("a", "b")]
             identities = [future.result(timeout=2) for future in futures]
         assert {identity.access_key_id for identity in identities} == {"id-a", "id-b"}
 
@@ -416,18 +470,18 @@ class TestAccessKeyCache:
             descope_access_key_response(),
         ]
         with pytest.raises(HTTPException) as exc_info:
-            _exchange_and_normalize_access_key("retry-key")
+            exchange_and_normalize_access_key("retry-key")
         assert exc_info.value.status_code == 401
-        assert _exchange_and_normalize_access_key("retry-key").access_key_id == "K2abc"
+        assert exchange_and_normalize_access_key("retry-key").access_key_id == "K2abc"
         assert mock_descope.exchange_access_key.call_count == 2
 
     @pytest.mark.description("The key cache does not keep raw credentials.")
     def test_cache_keys_do_not_retain_raw_credentials(self, mock_descope: MagicMock) -> None:
         raw_key = "raw-access-key-secret"
         mock_descope.exchange_access_key.return_value = descope_access_key_response()
-        _exchange_and_normalize_access_key(raw_key)
-        assert raw_key not in repr(auth_module._access_key_cache)
-        assert auth_module._access_key_digest(raw_key) != raw_key.encode()
+        exchange_and_normalize_access_key(raw_key)
+        assert raw_key not in repr(auth_keys._access_key_cache)
+        assert auth_keys._access_key_digest(raw_key) != raw_key.encode()
 
 
 @pytest.mark.description("Starter and organization dependencies across hosting modes.")
@@ -440,10 +494,10 @@ class TestCurrentStarterResolution:
         empty_database_session.add(Org(id=uuid4(), name=DEFAULT_ORG_NAME))
         empty_database_session.commit()
 
-        monkeypatch.setattr("tracker.auth.AUTH_REQUIRED", False)
+        monkeypatch.setattr("tracker.auth.identity.AUTH_REQUIRED", False)
 
         identity = get_current_starter(
-            (await get_current_identity((await auth_module._get_credentials(MagicMock())), empty_database_session))
+            (await get_current_identity((await auth_identity._get_credentials(MagicMock())), empty_database_session))
         )
 
         assert isinstance(identity, RequestIdentity)
@@ -469,7 +523,7 @@ class TestCurrentStarterResolution:
         token_profile: dict[str, Any],
         headers: dict[str, str],
     ) -> None:
-        monkeypatch.setattr("tracker.auth.AUTH_REQUIRED", True)
+        monkeypatch.setattr("tracker.auth.identity.AUTH_REQUIRED", True)
         mock_descope.exchange_access_key.return_value = descope_access_key_response(user_id="U-alice", **token_profile)
         mock_descope.validate_session.return_value = {"sub": "U-alice", "tenants": {test_org.name: {}}, **token_profile}
         mock_descope.mgmt.user.load_by_user_id.return_value = {"user": {"email": "alice@vals.ai", "name": "Alice"}}
@@ -477,7 +531,7 @@ class TestCurrentStarterResolution:
         mock_request.headers = headers
 
         identity = await get_current_identity(
-            (await auth_module._get_credentials(mock_request)), empty_database_session
+            (await auth_identity._get_credentials(mock_request)), empty_database_session
         )
         mock_descope.mgmt.user.load_by_user_id.assert_not_called()
         starter = get_current_starter(identity)
@@ -496,7 +550,7 @@ class TestCurrentStarterResolution:
         test_org: Org,
     ) -> None:
         mock_descope.mgmt.user.load_by_user_id.side_effect = ConnectionError("descope down")
-        monkeypatch.setattr(auth_module.logger, "handlers", [caplog.handler])
+        monkeypatch.setattr(auth_descope.logger, "handlers", [caplog.handler])
         identity = RequestIdentity(org=test_org, user_id="U-alice")
 
         starter = get_current_starter(identity)
@@ -530,30 +584,30 @@ class TestValsmithTenant:
         tenant: dict[str, object] | AuthException,
         expected: bool,
     ) -> None:
-        monkeypatch.setattr(auth_module, "DESCOPE_MANAGEMENT_KEY", "management-key")
+        monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "management-key")
         load = mock_descope.mgmt.tenant.load
         if isinstance(tenant, AuthException):
             load.side_effect = tenant
         else:
             load.return_value = tenant
 
-        assert auth_module.valsmith_tenant("customer-org") is expected
+        assert auth_descope.valsmith_tenant("customer-org") is expected
 
         load.assert_called_once_with("customer-org")
 
     @pytest.mark.description("A tenant lookup is cached, and a failed lookup is a 503 that the next call retries.")
     def test_caches_results_but_not_failures(self, mock_descope: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(auth_module, "DESCOPE_MANAGEMENT_KEY", "management-key")
+        monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "management-key")
         load = mock_descope.mgmt.tenant.load
         load.side_effect = [AuthException(503), {"customAttributes": {"valsmith": True}}]
 
         with pytest.raises(HTTPException) as raised:
-            auth_module.valsmith_tenant("customer-org")
+            auth_descope.valsmith_tenant("customer-org")
 
         assert raised.value.status_code == 503
 
-        assert auth_module.valsmith_tenant("customer-org")
-        assert auth_module.valsmith_tenant("customer-org")
+        assert auth_descope.valsmith_tenant("customer-org")
+        assert auth_descope.valsmith_tenant("customer-org")
         assert load.call_count == 2
 
 
@@ -562,22 +616,22 @@ class TestLiveUser:
     async def test_membership_cache_and_expiry(
         self, mock_descope: MagicMock, clock: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(auth_module, "DESCOPE_MANAGEMENT_KEY", "management-key")
+        monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "management-key")
         lookup = mock_descope.mgmt.user.load_by_user_id
         lookup.return_value = {"user": {"userTenants": [{"tenantId": "org"}]}}
 
-        results = await asyncio.gather(*(auth_module._is_member("U-alice", "org") for _ in range(25)))
+        results = await asyncio.gather(*(auth_descope.is_member("U-alice", "org") for _ in range(25)))
 
         assert results == [True] * 25
-        assert not await auth_module._is_member("U-alice", "another-org")
+        assert not await auth_descope.is_member("U-alice", "another-org")
         clock.monotonic.return_value = 4.999
-        assert await auth_module._is_member("U-alice", "org")
+        assert await auth_descope.is_member("U-alice", "org")
         lookup.assert_called_once_with("U-alice")
 
         lookup.return_value = {"user": {"userTenants": []}}
         clock.monotonic.return_value = 60.0
 
-        assert not await auth_module._is_member("U-alice", "org")
+        assert not await auth_descope.is_member("U-alice", "org")
         assert lookup.call_count == 2
 
     @pytest.mark.description("Membership checks reject missing users and fail closed when the provider is unavailable.")
@@ -585,7 +639,7 @@ class TestLiveUser:
     async def test_membership_missing_or_unavailable(
         self, mock_descope: MagicMock, monkeypatch: pytest.MonkeyPatch, user: dict[str, Any] | None | AuthException
     ) -> None:
-        monkeypatch.setattr(auth_module, "DESCOPE_MANAGEMENT_KEY", "management-key")
+        monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "management-key")
         lookup = mock_descope.mgmt.user.load_by_user_id
         if isinstance(user, AuthException):
             lookup.side_effect = user
@@ -594,11 +648,11 @@ class TestLiveUser:
 
         if isinstance(user, AuthException):
             with pytest.raises(HTTPException) as raised:
-                await auth_module._is_member("U-alice", "org")
+                await auth_descope.is_member("U-alice", "org")
 
             assert raised.value.status_code == 503
         else:
-            assert not await auth_module._is_member("U-alice", "org")
+            assert not await auth_descope.is_member("U-alice", "org")
 
     @pytest.fixture(autouse=True)
     def clock(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
@@ -609,9 +663,9 @@ class TestLiveUser:
             clock.monotonic.return_value += delay
 
         clock.sleep = AsyncMock(side_effect=sleep)
-        monkeypatch.setattr(auth_module.asyncio, "sleep", clock.sleep)
-        monkeypatch.setattr(auth_module, "time", clock)
-        monkeypatch.setattr(auth_module.random, "uniform", lambda _low, high: high)
+        monkeypatch.setattr(auth_descope.asyncio, "sleep", clock.sleep)
+        monkeypatch.setattr(auth_descope, "time", clock)
+        monkeypatch.setattr(auth_descope.random, "uniform", lambda _low, high: high)
         return clock
 
     @pytest.mark.asyncio
@@ -624,7 +678,7 @@ class TestLiveUser:
         lookup = mock_descope.mgmt.user.load_by_user_id
         lookup.side_effect = [error, {"user": {"name": "Alice"}}]
 
-        assert (await auth_module._live_user("U-alice")) == {"name": "Alice"}
+        assert (await auth_descope.live_user("U-alice")) == {"name": "Alice"}
 
         assert lookup.call_count == 2
         lookup.assert_called_with("U-alice")
@@ -638,7 +692,7 @@ class TestLiveUser:
         lookup.side_effect = error
 
         with pytest.raises(HTTPException) as raised:
-            (await auth_module._live_user("U-alice"))
+            (await auth_descope.live_user("U-alice"))
 
         assert (raised.value.status_code, raised.value.detail) == (503, "Auth service unavailable")
         assert raised.value.__cause__ is error
@@ -655,10 +709,10 @@ class TestLiveUser:
         lookup.side_effect = AuthException(status) if status is not None else ReadTimeout()
 
         if status in (400, 404):
-            assert (await auth_module._live_user("U-alice")) is None
+            assert (await auth_descope.live_user("U-alice")) is None
         else:
             with pytest.raises(HTTPException) as raised:
-                (await auth_module._live_user("U-alice"))
+                (await auth_descope.live_user("U-alice"))
             assert (raised.value.status_code, raised.value.detail) == (503, "Auth service unavailable")
 
         lookup.assert_called_once_with("U-alice")
@@ -674,7 +728,7 @@ class TestLiveUser:
             {"user": {}},
         ]
 
-        assert (await auth_module._live_user("U-alice")) == {}
+        assert (await auth_descope.live_user("U-alice")) == {}
 
         assert lookup.call_count == 2
         clock.sleep.assert_called_once_with(float(retry_after))
@@ -686,7 +740,7 @@ class TestLiveUser:
         lookup.side_effect = RateLimitException(429, rate_limit_parameters={"Retry-After": 20})
 
         with pytest.raises(HTTPException, match="Auth service unavailable"):
-            (await auth_module._live_user("U-alice"))
+            (await auth_descope.live_user("U-alice"))
 
         lookup.assert_called_once_with("U-alice")
         clock.sleep.assert_not_called()
@@ -700,7 +754,7 @@ class TestLiveUser:
             {"user": {}},
         ]
 
-        assert (await auth_module._live_user("U-alice")) == {}
+        assert (await auth_descope.live_user("U-alice")) == {}
 
         clock.sleep.assert_called_once_with(0.5)
 
@@ -715,7 +769,7 @@ class TestLiveUser:
         lookup.side_effect = rate_limit
 
         with pytest.raises(HTTPException, match="Auth service unavailable"):
-            (await auth_module._live_user("U-alice"))
+            (await auth_descope.live_user("U-alice"))
 
         assert lookup.call_count == 3
         assert clock.monotonic.return_value == 13.5
@@ -726,13 +780,13 @@ class TestLiveUser:
         lookup = mock_descope.mgmt.user.load_by_user_id
         lookup.side_effect = [{"user": {"name": "Alice"}}, {"user": {"name": "Updated"}}]
 
-        assert (await auth_module._cached_run_owner_user("U-alice")) == {"name": "Alice"}
+        assert (await auth_descope.cached_run_owner_user("U-alice")) == {"name": "Alice"}
         clock.monotonic.return_value = 4.999
-        assert (await auth_module._cached_run_owner_user("U-alice")) == {"name": "Alice"}
+        assert (await auth_descope.cached_run_owner_user("U-alice")) == {"name": "Alice"}
         lookup.assert_called_once_with("U-alice")
 
         clock.monotonic.return_value = 5.0
-        assert (await auth_module._cached_run_owner_user("U-alice")) == {"name": "Updated"}
+        assert (await auth_descope.cached_run_owner_user("U-alice")) == {"name": "Updated"}
         assert lookup.call_count == 2
 
     @pytest.mark.asyncio
@@ -752,7 +806,7 @@ class TestLiveUser:
             return {"user": {"name": "Alice"}}
 
         mock_descope.mgmt.user.load_by_user_id.side_effect = lookup
-        tasks = [asyncio.create_task(auth_module._cached_run_owner_user("U-alice")) for _ in range(8)]
+        tasks = [asyncio.create_task(auth_descope.cached_run_owner_user("U-alice")) for _ in range(8)]
         try:
             assert await asyncio.to_thread(started.wait, 5)
         finally:
@@ -771,18 +825,18 @@ class TestLiveUser:
     async def test_failed_refresh(self, mock_descope: MagicMock, clock: MagicMock, error: Exception) -> None:
         lookup = mock_descope.mgmt.user.load_by_user_id
         lookup.side_effect = [{"user": {"name": "Alice"}}]
-        assert (await auth_module._cached_run_owner_user("U-alice")) == {"name": "Alice"}
+        assert (await auth_descope.cached_run_owner_user("U-alice")) == {"name": "Alice"}
 
         clock.monotonic.return_value = 5.0
         lookup.side_effect = error
         if isinstance(error, AuthException) and error.status_code == 404:
-            assert (await auth_module._cached_run_owner_user("U-alice")) is None
+            assert (await auth_descope.cached_run_owner_user("U-alice")) is None
         else:
             with pytest.raises(HTTPException, match="Auth service unavailable"):
-                (await auth_module._cached_run_owner_user("U-alice"))
+                (await auth_descope.cached_run_owner_user("U-alice"))
 
         lookup.side_effect = [{"user": {"name": "Updated"}}]
-        assert (await auth_module._cached_run_owner_user("U-alice")) == {"name": "Updated"}
+        assert (await auth_descope.cached_run_owner_user("U-alice")) == {"name": "Updated"}
 
     @pytest.mark.asyncio
     @pytest.mark.description("The user cache isolates users, Descope projects and management clients.")
@@ -790,33 +844,33 @@ class TestLiveUser:
         lookup = mock_descope.mgmt.user.load_by_user_id
         lookup.return_value = {"user": {}}
 
-        (await auth_module._cached_run_owner_user("U-alice"))
-        (await auth_module._cached_run_owner_user("U-bob"))
-        monkeypatch.setattr(auth_module, "DESCOPE_PROJECT_ID", "other-project")
-        (await auth_module._cached_run_owner_user("U-alice"))
+        (await auth_descope.cached_run_owner_user("U-alice"))
+        (await auth_descope.cached_run_owner_user("U-bob"))
+        monkeypatch.setattr(auth_descope, "DESCOPE_PROJECT_ID", "other-project")
+        (await auth_descope.cached_run_owner_user("U-alice"))
 
         assert lookup.call_count == 3
 
         other_client = MagicMock()
         other_client.mgmt.user.load_by_user_id.return_value = {"user": {"name": "Other"}}
-        monkeypatch.setattr(auth_module, "_descope_user_client", other_client)
+        monkeypatch.setattr(auth_descope, "user_client", other_client)
 
-        assert (await auth_module._cached_run_owner_user("U-alice")) == {"name": "Other"}
+        assert (await auth_descope.cached_run_owner_user("U-alice")) == {"name": "Other"}
         other_client.mgmt.user.load_by_user_id.assert_called_once_with("U-alice")
 
     @pytest.mark.asyncio
     @pytest.mark.description("The user cache evicts older entries at capacity and expired entries on the next insert.")
     async def test_cache_bounded(self, mock_descope: MagicMock, clock: MagicMock) -> None:
         mock_descope.mgmt.user.load_by_user_id.return_value = {"user": {}}
-        for index in range(auth_module._USER_LOOKUP_CACHE_MAX_SIZE + 1):
-            (await auth_module._cached_run_owner_user(f"U-{index}"))
+        for index in range(auth_descope._USER_LOOKUP_CACHE_MAX_SIZE + 1):
+            (await auth_descope.cached_run_owner_user(f"U-{index}"))
 
-        assert len(auth_module._live_user_cache) == auth_module._USER_LOOKUP_CACHE_MAX_SIZE
+        assert len(auth_descope._live_user_cache) == auth_descope._USER_LOOKUP_CACHE_MAX_SIZE
 
         clock.monotonic.return_value = 5.0
-        (await auth_module._cached_run_owner_user("U-next"))
+        (await auth_descope.cached_run_owner_user("U-next"))
 
-        assert len(auth_module._live_user_cache) == 1
+        assert len(auth_descope._live_user_cache) == 1
 
     @pytest.mark.asyncio
     @pytest.mark.description("Login lookups bypass run-owner data cached before a Descope membership change.")
@@ -825,8 +879,8 @@ class TestLiveUser:
         new = {**old, "userTenants": [{"tenantId": "new-org"}]}
         mock_descope.mgmt.user.load_by_user_id.side_effect = [{"user": old}, {"user": new}]
         mock_descope.validate_session.return_value = {"sub": "U-alice"}
-        with patch.object(auth_module, "DESCOPE_MANAGEMENT_KEY", "management-key"):
-            assert (await auth_module._cached_run_owner_user("U-alice")) == old
+        with patch.object(auth_descope, "DESCOPE_MANAGEMENT_KEY", "management-key"):
+            assert (await auth_descope.cached_run_owner_user("U-alice")) == old
 
             login = await get_current_login(MagicMock(headers={"authorization": "Bearer login"}))
 
@@ -846,25 +900,25 @@ class TestLiveUser:
 
         lookup = mock_descope.mgmt.user.load_by_user_id
         lookup.side_effect = load
-        future = asyncio.create_task(auth_module._cached_run_owner_user("U-alice"))
+        future = asyncio.create_task(auth_descope.cached_run_owner_user("U-alice"))
         try:
             assert await asyncio.to_thread(started.wait, 5)
-            auth_module.invalidate_user_cache("U-alice")
+            auth_descope.invalidate_user_cache("U-alice")
             lookup.side_effect = [{"user": {"name": "New"}}]
-            assert await auth_module._cached_run_owner_user("U-alice") == {"name": "New"}
+            assert await auth_descope.cached_run_owner_user("U-alice") == {"name": "New"}
         finally:
             release.set()
         assert await future == {"name": "Old"}
 
-        assert (await auth_module._cached_run_owner_user("U-alice")) == {"name": "New"}
+        assert (await auth_descope.cached_run_owner_user("U-alice")) == {"name": "New"}
         assert lookup.call_count == 2
 
 
 class TestCurrentRunnerResolution:
     @pytest.fixture(autouse=True)
     def hosted(self, mock_descope: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(auth_module, "AUTH_REQUIRED", True)
-        monkeypatch.setattr(auth_module, "DESCOPE_MANAGEMENT_KEY", "management-key")
+        monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+        monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "management-key")
         mock_descope.validate_session.return_value = {"sub": "U-alice", "tenants": {"test-tenant": {}}}
         response = descope_access_key_response(user_id="U-alice")
         token = response["sessionToken"]
@@ -874,6 +928,65 @@ class TestCurrentRunnerResolution:
         mock_descope.mgmt.user.load_by_user_id.return_value = {
             "user": {"email": "alice@vals.ai", "userTenants": [{"tenantId": "test-tenant", "roleNames": []}]}
         }
+
+    @pytest.mark.asyncio
+    @pytest.mark.description("Only successfully authenticated hosted user keys record activity in their organization.")
+    @pytest.mark.parametrize(
+        ("transport", "kind"),
+        [
+            ("x-api-key", "user"),
+            ("authorization", "user"),
+            ("authorization", "session"),
+            ("x-api-key", "run"),
+            ("authorization", "run"),
+            ("x-api-key", "self-hosted"),
+        ],
+    )
+    async def test_authentication_records_only_user_key_activity(
+        self,
+        mock_descope: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        empty_database_session: Session,
+        test_org: Org,
+        transport: str,
+        kind: str,
+    ) -> None:
+        claims: dict[str, Any] = {"sub": "K2abc", "tenants": {test_org.name: {}}, "exp": time.time() + 60}
+        if kind == "user":
+            claims.update(user_id="U-alice", valkyrie_user_key=True)
+        elif kind == "run":
+            claims.update(user_id="U-alice", valkyrie_run_key=True)
+        else:
+            claims["sub"] = "U-alice"
+        mock_descope.validate_session.return_value = claims
+        mock_descope.exchange_access_key.return_value = {"tenants": {test_org.name: {}}, "sessionToken": claims}
+        if kind == "self-hosted":
+            keys = MagicMock(organization=test_org.name)
+            keys.authenticate.return_value = MagicMock(id="local-key", email="alice@vals.ai", read_only=False)
+            monkeypatch.setattr(auth_identity.config, "SELF_HOSTED_AUTH_FILE", "local-fixture.json")
+            monkeypatch.setattr(auth_identity, "load_self_hosted_keys", lambda _path: keys)
+        record = MagicMock()
+        monkeypatch.setattr(auth_identity.access_key_usage, "record", record)
+        request = MagicMock(headers={transport: "Bearer local-token" if transport == "authorization" else "local-key"})
+
+        for _ in range(2):
+            if kind == "run":
+                with pytest.raises(HTTPException) as error:
+                    await auth_identity._get_credentials(request)
+                assert error.value.status_code == 401
+            else:
+                identity = await get_current_identity(
+                    await auth_identity._get_credentials(request), empty_database_session
+                )
+                assert identity.org.id == test_org.id
+
+        if kind == "user":
+            assert record.call_count == 2
+            record.assert_called_with(test_org.name, "K2abc")
+            if transport == "x-api-key":
+                mock_descope.exchange_access_key.assert_called_once()
+        else:
+            record.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.description("Bound credentials resolve to the same live user.")
@@ -906,7 +1019,7 @@ class TestCurrentRunnerResolution:
                 ),
             }
         identity = await get_current_identity(
-            (await auth_module._get_credentials(MagicMock(headers=headers))), empty_database_session
+            (await auth_identity._get_credentials(MagicMock(headers=headers))), empty_database_session
         )
         runner = await get_current_runner(identity)
 
@@ -943,7 +1056,7 @@ class TestCurrentRunnerResolution:
             }
         }
         identity = await get_current_identity(
-            (await auth_module._get_credentials(MagicMock(headers={"authorization": "Bearer login-token"}))),
+            (await auth_identity._get_credentials(MagicMock(headers={"authorization": "Bearer login-token"}))),
             empty_database_session,
         )
         if denied:
@@ -973,7 +1086,7 @@ class TestCurrentRunnerResolution:
             await get_current_runner(
                 (
                     await get_current_identity(
-                        (await auth_module._get_credentials(MagicMock(headers=headers))), empty_database_session
+                        (await auth_identity._get_credentials(MagicMock(headers=headers))), empty_database_session
                     )
                 )
             )
@@ -984,7 +1097,7 @@ class TestCurrentRunnerResolution:
                 await get_current_runner(
                     (
                         await get_current_identity(
-                            (await auth_module._get_credentials(MagicMock(headers=headers))), empty_database_session
+                            (await auth_identity._get_credentials(MagicMock(headers=headers))), empty_database_session
                         )
                     )
                 )
@@ -995,7 +1108,7 @@ class TestCurrentRunnerResolution:
             await get_current_runner(
                 (
                     await get_current_identity(
-                        (await auth_module._get_credentials(MagicMock(headers=headers))), empty_database_session
+                        (await auth_identity._get_credentials(MagicMock(headers=headers))), empty_database_session
                     )
                 )
             )
@@ -1014,7 +1127,7 @@ class TestCurrentRunnerResolution:
         mock_descope.exchange_access_key.return_value = descope_access_key_response()
         mock_descope.mgmt.access_key.load.return_value = {"key": {"id": "K2abc"}}
         identity = await get_current_identity(
-            (await auth_module._get_credentials(MagicMock(headers={"x-api-key": "console-key"}))),
+            (await auth_identity._get_credentials(MagicMock(headers={"x-api-key": "console-key"}))),
             empty_database_session,
         )
 
@@ -1057,7 +1170,7 @@ class TestCurrentRunnerResolution:
         else:
             mock_descope.mgmt.access_key.load.return_value = key_lookup
         identity = await get_current_identity(
-            (await auth_module._get_credentials(MagicMock(headers=headers))), empty_database_session
+            (await auth_identity._get_credentials(MagicMock(headers=headers))), empty_database_session
         )
 
         if expected_status is not None:
@@ -1091,7 +1204,8 @@ class TestCurrentRunnerResolution:
         clock = MagicMock()
         clock.monotonic.return_value = 0.0
         clock.time.side_effect = time.time
-        monkeypatch.setattr(auth_module, "time", clock)
+        monkeypatch.setattr(auth_keys, "time", clock)
+        monkeypatch.setattr(auth_descope, "time", clock)
         mock_descope.exchange_access_key.return_value = descope_access_key_response()
         mock_descope.validate_session.return_value = {"sub": "K2abc", "tenants": {test_org.name: {}}}
         denied_user = {"user": {"roleNames": ["valkyrie-no-start"], "userTenants": [{"tenantId": test_org.name}]}}
@@ -1107,7 +1221,7 @@ class TestCurrentRunnerResolution:
         mock_descope.mgmt.user.load_by_user_id.side_effect = users
         mock_descope.mgmt.access_key.load.return_value = {"key": {"id": "K2abc", "boundUserId": "U-alice"}}
         identity = await get_current_identity(
-            (await auth_module._get_credentials(MagicMock(headers=headers))), empty_database_session
+            (await auth_identity._get_credentials(MagicMock(headers=headers))), empty_database_session
         )
 
         with pytest.raises(HTTPException) as exc_info:
@@ -1138,9 +1252,9 @@ class TestCurrentRunnerResolution:
         empty_database_session: Session,
         test_org: Org,
     ) -> None:
-        monkeypatch.setattr(auth_module, "DESCOPE_MANAGEMENT_KEY", "")
+        monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "")
         identity = await get_current_identity(
-            (await auth_module._get_credentials(MagicMock(headers={"authorization": "Bearer login-token"}))),
+            (await auth_identity._get_credentials(MagicMock(headers={"authorization": "Bearer login-token"}))),
             empty_database_session,
         )
         assert identity.org.id == test_org.id
@@ -1154,7 +1268,7 @@ class TestCurrentRunnerResolution:
 class TestMissingOrganization:
     @pytest.fixture(autouse=True)
     def hosted(self, monkeypatch: pytest.MonkeyPatch, mock_descope: MagicMock) -> None:
-        monkeypatch.setattr("tracker.auth.AUTH_REQUIRED", True)
+        monkeypatch.setattr("tracker.auth.identity.AUTH_REQUIRED", True)
         mock_descope.exchange_access_key.return_value = descope_access_key_response(tenant="unknown-tenant")
         mock_descope.validate_session.return_value = {"tenants": {"unknown-tenant": {}}}
 
@@ -1169,11 +1283,11 @@ class TestMissingOrganization:
         request = MagicMock()
         request.headers = headers
 
-        org = (await get_current_identity((await auth_module._get_credentials(request)), empty_database_session)).org
+        org = (await get_current_identity((await auth_identity._get_credentials(request)), empty_database_session)).org
 
         assert org.name == "unknown-tenant"
         assert (
-            await get_current_identity((await auth_module._get_credentials(request)), empty_database_session)
+            await get_current_identity((await auth_identity._get_credentials(request)), empty_database_session)
         ).org.id == org.id
         assert len(empty_database_session.exec(select(Org).where(Org.name == "unknown-tenant")).all()) == 1
 
@@ -1182,7 +1296,7 @@ class TestMissingOrganization:
 class TestOrganizationStorage:
     @pytest.fixture(autouse=True)
     def hosted(self, monkeypatch: pytest.MonkeyPatch, mock_descope: MagicMock, test_org: Org) -> None:
-        monkeypatch.setattr("tracker.auth.AUTH_REQUIRED", True)
+        monkeypatch.setattr("tracker.auth.identity.AUTH_REQUIRED", True)
         mock_descope.exchange_access_key.return_value = descope_access_key_response(tenant=test_org.name)
         mock_descope.validate_session.return_value = {"tenants": {test_org.name: {}}}
 
@@ -1199,11 +1313,11 @@ class TestOrganizationStorage:
         headers: dict[str, str],
     ) -> None:
         ensure = MagicMock()
-        monkeypatch.setattr("tracker.auth.ensure_managed_org_bucket", ensure)
+        monkeypatch.setattr("tracker.auth.identity.ensure_managed_org_bucket", ensure)
         request = MagicMock()
         request.headers = headers
 
-        org = (await get_current_identity((await auth_module._get_credentials(request)), empty_database_session)).org
+        org = (await get_current_identity((await auth_identity._get_credentials(request)), empty_database_session)).org
 
         assert org.id == test_org.id
         ensure.assert_called_once_with(empty_database_session, org)
@@ -1214,14 +1328,14 @@ class TestOrganizationStorage:
         self, monkeypatch: pytest.MonkeyPatch, empty_database_session: Session
     ) -> None:
         monkeypatch.setattr(
-            "tracker.auth.ensure_managed_org_bucket",
+            "tracker.auth.identity.ensure_managed_org_bucket",
             MagicMock(side_effect=TenantBucketError("Could not create the organization bucket valkyrie-secret")),
         )
         request = MagicMock()
         request.headers = {"x-api-key": "valid-key"}
 
         with pytest.raises(HTTPException) as exc_info:
-            (await get_current_identity((await auth_module._get_credentials(request)), empty_database_session))
+            (await get_current_identity((await auth_identity._get_credentials(request)), empty_database_session))
 
         assert exc_info.value.status_code == 503
         assert "valkyrie-secret" not in exc_info.value.detail
@@ -1233,7 +1347,7 @@ class TestOrganizationStorage:
 class TestReadOnlyAccessKeys:
     @pytest.fixture(autouse=True)
     def hosted(self, monkeypatch: pytest.MonkeyPatch, mock_descope: MagicMock, test_org: Org) -> None:
-        monkeypatch.setattr("tracker.auth.AUTH_REQUIRED", True)
+        monkeypatch.setattr("tracker.auth.identity.AUTH_REQUIRED", True)
         response = descope_access_key_response(tenant=test_org.name)
         token = response["sessionToken"]
         assert isinstance(token, dict)
@@ -1256,7 +1370,7 @@ class TestReadOnlyAccessKeys:
         self, empty_database_session: Session, test_org: Org, headers: dict[str, str], method: str
     ) -> None:
         identity = await get_current_identity(
-            (await auth_module._get_credentials(MagicMock(headers=headers, method=method))), empty_database_session
+            (await auth_identity._get_credentials(MagicMock(headers=headers, method=method))), empty_database_session
         )
 
         assert identity.org.id == test_org.id
@@ -1273,12 +1387,27 @@ class TestReadOnlyAccessKeys:
         with pytest.raises(HTTPException) as exc_info:
             (
                 await get_current_identity(
-                    (await auth_module._get_credentials(MagicMock(headers=headers, method=method))),
+                    (await auth_identity._get_credentials(MagicMock(headers=headers, method=method))),
                     empty_database_session,
                 )
             )
 
         assert (exc_info.value.status_code, exc_info.value.detail) == (403, "This access key is read-only")
+
+    @pytest.mark.asyncio
+    @pytest.mark.description("`POST /usage-tokens` is allowed, since minting a read token is a read.")
+    @pytest.mark.parametrize(
+        "headers", [{"x-api-key": "read-key"}, {"authorization": "Bearer exchanged-key"}], ids=["api-key", "bearer"]
+    )
+    async def test_usage_tokens_are_allowed(
+        self, empty_database_session: Session, test_org: Org, headers: dict[str, str]
+    ) -> None:
+        request = MagicMock(headers=headers, method="POST")
+        request.url.path = "/usage-tokens"
+
+        identity = await get_current_identity((await auth_identity._get_credentials(request)), empty_database_session)
+
+        assert identity.org.id == test_org.id
 
     @pytest.mark.asyncio
     @pytest.mark.description("A session token with the read-only claim nested in its custom claims cannot write.")
@@ -1293,7 +1422,7 @@ class TestReadOnlyAccessKeys:
         request = MagicMock(headers={"authorization": "Bearer exchanged-key"}, method="POST")
 
         with pytest.raises(HTTPException) as exc_info:
-            (await get_current_identity((await auth_module._get_credentials(request)), empty_database_session))
+            (await get_current_identity((await auth_identity._get_credentials(request)), empty_database_session))
 
         assert exc_info.value.status_code == 403
 
@@ -1301,7 +1430,7 @@ class TestReadOnlyAccessKeys:
 class TestLoginSessions:
     @pytest.fixture(autouse=True)
     def hosted(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("tracker.auth.AUTH_REQUIRED", True)
+        monkeypatch.setattr("tracker.auth.identity.AUTH_REQUIRED", True)
 
     def _request(self, **headers: str) -> MagicMock:
         request = MagicMock()
@@ -1322,7 +1451,11 @@ class TestLoginSessions:
         mock_descope.validate_session.return_value = {"sub": "U-alice"}
 
         with pytest.raises(HTTPException) as exc_info:
-            (await get_current_identity((await auth_module._get_credentials(self._request())), empty_database_session))
+            (
+                await get_current_identity(
+                    (await auth_identity._get_credentials(self._request())), empty_database_session
+                )
+            )
 
         assert exc_info.value.status_code == 400
         assert ("valkyrie org create ORGANIZATION" in exc_info.value.detail) is enabled
@@ -1347,7 +1480,11 @@ class TestLoginSessions:
         mock_descope.validate_session.side_effect = [validate_session]
 
         with pytest.raises(HTTPException) as exc_info:
-            (await get_current_identity((await auth_module._get_credentials(self._request())), empty_database_session))
+            (
+                await get_current_identity(
+                    (await auth_identity._get_credentials(self._request())), empty_database_session
+                )
+            )
 
         assert (exc_info.value.status_code, exc_info.value.detail) == (401, "Invalid session")
 
@@ -1377,14 +1514,14 @@ class TestLoginSessions:
         if isinstance(expected, str):
             assert (
                 await get_current_identity(
-                    (await auth_module._get_credentials(self._request(**headers))), empty_database_session
+                    (await auth_identity._get_credentials(self._request(**headers))), empty_database_session
                 )
             ).org.name == expected
         else:
             with pytest.raises(HTTPException) as exc_info:
                 (
                     await get_current_identity(
-                        (await auth_module._get_credentials(self._request(**headers))), empty_database_session
+                        (await auth_identity._get_credentials(self._request(**headers))), empty_database_session
                     )
                 )
             assert (exc_info.value.status_code, exc_info.value.detail) == expected
@@ -1398,8 +1535,8 @@ class TestCliLoginTokens:
     async def test_tokens_issued_to_the_cli_client_are_accepted(
         self, mock_descope: MagicMock, test_org: Org, empty_database_session: Session, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("tracker.auth.AUTH_REQUIRED", True)
-        monkeypatch.setattr("tracker.auth.DESCOPE_CLI_CLIENT_ID", "cli-client")
+        monkeypatch.setattr("tracker.auth.identity.AUTH_REQUIRED", True)
+        monkeypatch.setattr("tracker.auth.descope.DESCOPE_CLI_CLIENT_ID", "cli-client")
         claims = {"sub": "U-alice", "tenants": {test_org.name: {}}}
 
         def validate(token: str, audience: str | None = None) -> dict[str, Any]:
@@ -1412,20 +1549,20 @@ class TestCliLoginTokens:
         request.headers = {"authorization": "Bearer cli-token"}
 
         assert (
-            await get_current_identity((await auth_module._get_credentials(request)), empty_database_session)
+            await get_current_identity((await auth_identity._get_credentials(request)), empty_database_session)
         ).user_id == "U-alice"
 
     @pytest.mark.description("A bearer token issued to any other audience returns 401.")
     def test_tokens_for_neither_the_project_nor_the_cli_client_are_rejected(
         self, mock_descope: MagicMock, empty_database_session: Session, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("tracker.auth.DESCOPE_CLI_CLIENT_ID", "cli-client")
+        monkeypatch.setattr("tracker.auth.descope.DESCOPE_CLI_CLIENT_ID", "cli-client")
         mock_descope.validate_session.side_effect = InvalidAudienceError("Audience doesn't match")
         warning = MagicMock()
-        monkeypatch.setattr(auth_module.logger, "warning", warning)
+        monkeypatch.setattr(auth_descope.logger, "warning", warning)
 
         with pytest.raises(HTTPException) as exc_info:
-            auth_module._validate_bearer("other-token")
+            auth_descope.validate_bearer("other-token")
 
         assert exc_info.value.status_code == 401
         warning.assert_called_once_with("Descope session validation failed: %s", "InvalidAudienceError")
@@ -1434,13 +1571,13 @@ class TestCliLoginTokens:
     def test_rejected_session_logs_the_descope_reason(
         self, mock_descope: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("tracker.auth.DESCOPE_CLI_CLIENT_ID", None)
+        monkeypatch.setattr("tracker.auth.descope.DESCOPE_CLI_CLIENT_ID", None)
         mock_descope.validate_session.side_effect = AuthException(401, "invalid token", "Signature has expired")
         warning = MagicMock()
-        monkeypatch.setattr(auth_module.logger, "warning", warning)
+        monkeypatch.setattr(auth_descope.logger, "warning", warning)
 
         with pytest.raises(HTTPException):
-            auth_module._validate_bearer("expired-token")
+            auth_descope.validate_bearer("expired-token")
 
         warning.assert_called_once_with("Descope session validation failed: %s", "Signature has expired")
 
@@ -1448,7 +1585,7 @@ class TestCliLoginTokens:
 class TestCurrentLogin:
     @pytest.fixture(autouse=True)
     def management(self, mock_descope: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("tracker.auth.DESCOPE_MANAGEMENT_KEY", "management-key")
+        monkeypatch.setattr("tracker.auth.descope.DESCOPE_MANAGEMENT_KEY", "management-key")
         mock_descope.validate_session.return_value = {"sub": "U-alice", "dct": "second"}
 
     @pytest.mark.asyncio
@@ -1490,7 +1627,7 @@ class TestCurrentLogin:
     async def test_a_tracker_without_a_management_key_has_no_logins(
         self, mock_descope: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("tracker.auth.DESCOPE_MANAGEMENT_KEY", "")
+        monkeypatch.setattr("tracker.auth.descope.DESCOPE_MANAGEMENT_KEY", "")
 
         with pytest.raises(HTTPException) as exc_info:
             (await get_current_login(MagicMock(headers={"authorization": "Bearer session"})))
@@ -1510,18 +1647,20 @@ async def test_auth_disabled_runner_preserves_default_org_passkey_policy(
 ) -> None:
     empty_database_session.add(Org(id=uuid4(), name=DEFAULT_ORG_NAME))
     empty_database_session.commit()
-    monkeypatch.setattr(auth_module, "AUTH_REQUIRED", False)
-    monkeypatch.setattr(auth_module, "PASSKEY_ORGS", frozenset({DEFAULT_ORG_NAME}) if requires_passkey else frozenset())
-    credentials = await auth_module._get_credentials(MagicMock(headers={}))
+    monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", False)
+    monkeypatch.setattr(
+        auth_identity, "PASSKEY_ORGS", frozenset({DEFAULT_ORG_NAME}) if requires_passkey else frozenset()
+    )
+    credentials = await auth_identity._get_credentials(MagicMock(headers={}))
     assert credentials is None
 
     if requires_passkey:
         with pytest.raises(HTTPException) as exc_info:
-            await auth_module.get_current_runner(credentials, empty_database_session)
+            await auth_identity.get_current_runner(credentials, empty_database_session)
         assert exc_info.value.status_code == 403
         assert exc_info.value.detail == f"Runs in {DEFAULT_ORG_NAME} need a passkey `valkyrie login`"
     else:
-        identity = await auth_module.get_current_runner(credentials, empty_database_session)
+        identity = await auth_identity.get_current_runner(credentials, empty_database_session)
         assert identity.org.name == DEFAULT_ORG_NAME
         assert identity.user_id is None
         assert not identity.passkey
@@ -1549,9 +1688,9 @@ async def test_passkey_org_runs_need_a_passkey_session(
     claims: dict[str, Any],
     allowed: bool,
 ) -> None:
-    monkeypatch.setattr(auth_module, "AUTH_REQUIRED", True)
-    monkeypatch.setattr(auth_module, "DESCOPE_MANAGEMENT_KEY", "management-key")
-    monkeypatch.setattr(auth_module, "PASSKEY_ORGS", frozenset({"passkey-org"}))
+    monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "management-key")
+    monkeypatch.setattr(auth_identity, "PASSKEY_ORGS", frozenset({"passkey-org"}))
     org = Org(id=uuid4(), name="passkey-org")
     empty_database_session.add(org)
     empty_database_session.commit()
@@ -1559,7 +1698,7 @@ async def test_passkey_org_runs_need_a_passkey_session(
     mock_descope.exchange_access_key.return_value = descope_access_key_response(user_id="U-alice", tenant=org.name)
     mock_descope.mgmt.user.load_by_user_id.return_value = {"user": {"email": "alice@vals.ai"}}
     identity = await get_current_identity(
-        (await auth_module._get_credentials(MagicMock(headers=headers))), empty_database_session
+        (await auth_identity._get_credentials(MagicMock(headers=headers))), empty_database_session
     )
 
     if allowed:

@@ -113,6 +113,7 @@ async def test_retrieve_task_accepts_legacy_shape(
         "run_through_proxy": False,
         "sandbox_local_hosts": [],
         "run_inspect": [],
+        "strict": False,
         "children": {},
     }
 
@@ -157,6 +158,7 @@ async def test_retrieve_task_accepts_explicit_egress_policies(
         "run_through_proxy": True,
         "sandbox_local_hosts": ["api", "supabase-kong.local"],
         "run_inspect": [],
+        "strict": False,
         "children": {},
     }
     mock_http.request = AsyncMock(return_value=_mock_response(json_data=payload))
@@ -198,6 +200,7 @@ def test_benchmark_egress_plan_serializes_explicit_stage_policies(
         "run_through_proxy": False,
         "sandbox_local_hosts": [],
         "run_inspect": [],
+        "strict": False,
         "children": {},
     }
 

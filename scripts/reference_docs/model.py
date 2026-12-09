@@ -64,6 +64,7 @@ STATIC_REDIRECTS = [
 
 GUIDE_LINKS = {
     "run": "/runs/start",
+    "group": "/runs/start#start-a-run-group",
     "agent": "/agents/manage-agents",
     "benchmark": "/benchmarks/custom-services",
     "dataset": "/benchmarks/datasets",
@@ -82,6 +83,7 @@ GUIDE_LINKS = {
 
 CLI_CARDS = {
     "run": ("play", "starting, monitoring, managing, and retrieving runs"),
+    "group": ("layers", "launching run groups and comparing their variants"),
     "agent": ("package", "installing, uploading, listing, downloading, and removing agent bundles"),
     "benchmark": (
         "flask-conical",
@@ -106,6 +108,7 @@ CLI_TITLES = {"tui": "TUI"}
 RESOURCE_CARDS = {
     "ArtifactsResource": ("Artifacts", "folder", "listing and downloading run artifact paths"),
     "RunsResource": ("Runs", "play", "starting, inspecting, streaming, controlling, and retrying runs"),
+    "GroupsResource": ("Run groups", "layers", "launching run groups, reading their rollups, and acting on their runs"),
     "BenchmarksResource": ("Benchmarks", "flask-conical", "retrieving benchmark status, tasks, and artifacts"),
     "AgentsResource": ("Agents", "package", "installing, uploading, listing, downloading, and removing agent bundles"),
     "BenchmarkServicesResource": (
@@ -125,6 +128,7 @@ RESOURCE_CARDS = {
         "choosing your default provider and saving benchmark service URLs",
     ),
     "AccountResource": ("Account", "user-round", "checking who you are, and managing access keys and organizations"),
+    "UsageResource": ("Usage", "chart-column", "reading spend and cost rollups from the Usage API with usage tokens"),
     "BenchmarkDefinitionsResource": (
         "Benchmark definitions",
         "book-open",
@@ -142,6 +146,7 @@ TYPE_CARDS = {
     "Artifacts": ("folder", "run artifact metadata and temporary download links"),
     "Agents": ("package", "uploaded agent bundles and download URLs"),
     "Runs": ("play", "run requests, responses, and lifecycle enums"),
+    "Groups": ("layers", "run group launches, variants, rollups, and group actions"),
     "Benchmarks": ("flask-conical", "benchmark, task, artifact, and status responses"),
     "Services": ("server", "benchmark service catalog and health responses"),
     "Config": ("sliders-horizontal", "validated SDK configuration and field aliases"),
@@ -152,6 +157,7 @@ TYPE_CARDS = {
     "Secrets": ("key-round", "stored secret names and references"),
     "Settings": ("sliders-horizontal", "sandbox provider mappings and saved run settings"),
     "Account": ("user-round", "your identity, access keys, organizations, and members"),
+    "Usage": ("chart-column", "usage tokens and Usage API view answers"),
     "Login": ("log-in", "saved browser logins and their refresh"),
 }
 

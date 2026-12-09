@@ -1,15 +1,11 @@
 import pytest
 
-from unittest.mock import AsyncMock
-
 from fastapi.testclient import TestClient
-from pytest import MonkeyPatch, mark
+from pytest import mark
 
 
-@pytest.mark.description("Listing agents returns nothing when the bucket is empty.")
-def test_agents_empty_when_bucket_empty(client: TestClient, monkeypatch: MonkeyPatch) -> None:
-    monkeypatch.setattr("tracker.api.agents.list_agents", AsyncMock(return_value=[]))
-
+@pytest.mark.description("Listing agents returns nothing when the org has no recorded agents.")
+def test_agents_empty_when_none_recorded(client: TestClient) -> None:
     response = client.get(
         "/agents",
         headers={"X-Api-Key": "fake"},

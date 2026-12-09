@@ -167,6 +167,38 @@ async def test_run_fetch_filters_cloudwatch_metacharacters_as_literal_substrings
     assert page.next_cursor == "next-page"
 
 
+@pytest.mark.description(
+    "A query without quotes, backslashes or control characters is sent as a quoted filter and still matched locally."
+)
+async def test_run_fetch_sends_literal_query_to_cloudwatch_as_a_quoted_filter() -> None:
+    logs_client = MockLogsClient(
+        [
+            {
+                "events": [
+                    {"timestamp": 1_000, "message": '{"message": "step 3 failed: *timeout*"}'},
+                    {"timestamp": 2_000, "message": '{"message": "retrying"}'},
+                ],
+            }
+        ]
+    )
+
+    page = await _provider(logs_client).fetch(RunLogReference(run_id=uuid4()), query="failed: *timeout*")
+
+    assert [event.message for event in page.events] == ["step 3 failed: *timeout*"]
+    assert logs_client.filter_requests[0]["filterPattern"] == '"failed: *timeout*"'
+
+
+@pytest.mark.description("A query longer than the CloudWatch filter pattern limit is matched only locally.")
+async def test_run_fetch_matches_overlong_query_locally() -> None:
+    query = "x" * 1_023
+    logs_client = MockLogsClient([{"events": [{"timestamp": 1_000, "message": f"prefix {query}"}]}])
+
+    page = await _provider(logs_client).fetch(RunLogReference(run_id=uuid4()), query=query)
+
+    assert [event.message for event in page.events] == [f"prefix {query}"]
+    assert "filterPattern" not in logs_client.filter_requests[0]
+
+
 @pytest.mark.description("Colliding legacy names must remain aggregate-only while canonical names stay distinct.")
 async def test_collision_resistant_names_do_not_attribute_ambiguous_legacy_stream() -> None:
     run_id = uuid4()
@@ -322,6 +354,52 @@ async def test_task_fetch_reads_existing_stream_when_other_name_is_absent(availa
         assert logs_client.filter_requests[2]["logStreamNames"] == [
             _legacy_task_log_stream_name(reference.task_id, reference.started_at)
         ]
+
+
+@pytest.mark.description("A task tail reads the newest lines of whichever stream name exists, oldest first.")
+async def test_task_tail_reads_newest_lines_of_existing_stream() -> None:
+    reference = TaskLogReference(
+        run_id=uuid4(), task_id="task:one", started_at=datetime(2026, 1, 1, tzinfo=timezone.utc), siblings=()
+    )
+    missing = ClientError({"Error": {"Code": "ResourceNotFoundException"}}, "GetLogEvents")
+    found = {
+        "events": [{"timestamp": 2_000, "message": "newest"}, {"timestamp": 1_000, "message": "older"}],
+        "nextForwardToken": "f/1",
+    }
+    logs_client = MockLogsClient([missing, found])
+
+    page = await _provider(logs_client).tail_task(reference, limit=2)
+
+    assert [event.message for event in page.events] == ["older", "newest"]
+    assert page.next_cursor is None
+    assert [request["logStreamName"] for request in logs_client.get_requests] == [
+        task_log_stream_name(reference.task_id, reference.started_at),
+        _legacy_task_log_stream_name(reference.task_id, reference.started_at),
+    ]
+    assert all(not request["startFromHead"] and request["limit"] == 2 for request in logs_client.get_requests)
+    assert not logs_client.filter_requests
+
+
+@pytest.mark.description("A task tail keeps reading older pages when CloudWatch returns fewer lines than the limit.")
+async def test_task_tail_reads_older_pages_until_the_limit() -> None:
+    reference = TaskLogReference(
+        run_id=uuid4(), task_id="task", started_at=datetime(2026, 1, 1, tzinfo=timezone.utc), siblings=()
+    )
+    logs_client = MockLogsClient(
+        [
+            {"events": [{"timestamp": 3_000, "message": "third"}], "nextBackwardToken": "b/2"},
+            {"events": [{"timestamp": 2_000, "message": "second"}], "nextBackwardToken": "b/1"},
+            {"events": [{"timestamp": 1_000, "message": "first"}], "nextBackwardToken": "b/0"},
+        ]
+    )
+
+    page = await _provider(logs_client).tail_task(reference, limit=2)
+
+    assert [event.message for event in page.events] == ["second", "third"]
+    assert [(request.get("nextToken"), request["limit"]) for request in logs_client.get_requests] == [
+        (None, 2),
+        ("b/2", 1),
+    ]
 
 
 @pytest.mark.description("Follow mode must emit a repeated event once and retain AWS failures as provider causes.")

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from conftest import RecordedModel
 
-from vals_grading import Check, CheckJudge, GradingCase, UnsupportedCheckError
+from vals_grading import Check, CheckJudge, GradingCase, GradingResult, UnsupportedCheckError
 from vals_grading.judge import AUTO_EVAL_FEEDBACK_PROMPT, CHUNK_TOKENS, REQUERY_PROMPT
 
 PASS = '{"explanation":"meets it","result":1}'
@@ -48,7 +48,7 @@ async def test_saved_case_and_prompt_compatibility() -> None:
         (["no json", "Answer: 1"], 1, False),
         (["no json", "0"], 0, False),
         (["no json", "no digits", "1"], 1, False),
-        (["no json", "7", "maybe"], 0, False),
+        (["no json", "7", "maybe"], 0, True),
         (["no json", "no digits", "  "], 0, True),
         ([RuntimeError("unavailable")], 0, True),
         (["null"], 0, True),
@@ -70,6 +70,24 @@ async def test_parse_fallback_and_failures(replies: list[str | BaseException], s
         )
 
 
+@pytest.mark.parametrize(("last", "shown"), [("maybe", "'maybe'"), ("  ", "''")])
+async def test_unscored_requery_is_a_flagged_zero(last: str, shown: str) -> None:
+    result = await CheckJudge(RecordedModel([PASS, "The answer cites the rule", "7", last])).grade_test(
+        case(weights=(1, 1)), "Answer", {}
+    )
+    unscored = result.check_results[1]
+    assert (unscored.auto_eval, unscored.eval_error) == (0, True)
+    assert unscored.feedback == (
+        f"Error evaluating  check: Judge gave no 0 or 1 after a requery: {shown}\n\n"
+        "Judge's first reply:\nThe answer cites the rule"
+    )
+    assert (result.pass_percentage, result.pass_percentage_with_weight, result.low_confidence_percentage) == (
+        0.5,
+        0.5,
+        1,
+    )
+
+
 @pytest.mark.parametrize(
     ("weights", "replies", "percentages"),
     [
@@ -84,6 +102,26 @@ async def test_weighted_scoring(
 ) -> None:
     result = await CheckJudge(RecordedModel(replies)).grade_test(case(weights=weights), "Answer", {})
     assert (result.pass_percentage, result.pass_percentage_with_weight, result.low_confidence_percentage) == percentages
+
+
+@pytest.mark.parametrize(
+    ("prompt", "weights", "replies", "complete"),
+    [
+        ("{{criteria}}", (1, 1), [PASS, FAIL], True),
+        ("{{criteria}}", (1, 1), [PASS, RuntimeError("unavailable")], False),
+        ("{{criteria}}", (1, 1), [RuntimeError("unavailable"), PASS], False),
+        ("{{criteria}}", (1, 1), [PASS, "no json", "no digits", "  "], False),
+        ("{{context.input.missing}}", (1, 1), [], False),
+        ("{{criteria}}", (), [], True),
+    ],
+)
+async def test_complete_reports_whether_any_check_errored(
+    prompt: str, weights: tuple[float, ...], replies: list[str | BaseException], complete: bool
+) -> None:
+    result = await CheckJudge(RecordedModel(replies)).grade_test(case(prompt, weights=weights), "Answer", {})
+    assert result.complete is complete
+    assert "complete" not in result.model_dump()
+    assert GradingResult.model_validate_json(result.model_dump_json()).complete is complete
 
 
 @pytest.mark.parametrize(

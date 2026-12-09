@@ -15,7 +15,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from services.tracker import main as tracker_main
 from services.tracker.tests.project_service import MockProjectRoutes
 from services.tracker.tests.utils import add_sqlite_btrim
-from tracker.auth import get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.clients.projects import ProjectServiceClient
 from executor_protocol import SUPPORTED_PROTOCOL_VERSION
 from tracker.database.models import (

@@ -735,6 +735,7 @@ async def test_egress_rule_updates_replace_outbound_policy() -> None:
 
     Test cases:
     - Hostnames, including `*.` wildcards, become domain rules rather than resolved addresses.
+    - An address-only rule keeps domain filtering on with an unmatchable domain.
     - Deny-all uses empty provider allowlists without overloading modify_egress_rules([]).
     - Clearing egress rules allows every IPv4 address and every domain.
     """
@@ -746,6 +747,13 @@ async def test_egress_rule_updates_replace_outbound_policy() -> None:
     assert inner.outbound_policies[-1] == {
         "outbound_cidr_allowlist": ["203.0.113.10/32"],
         "outbound_domain_allowlist": ["api.openai.com", "*.cursor.sh"],
+    }
+
+    await sandbox.modify_egress_rules(["203.0.113.10"])
+
+    assert inner.outbound_policies[-1] == {
+        "outbound_cidr_allowlist": ["203.0.113.10/32"],
+        "outbound_domain_allowlist": ["blocked.invalid"],
     }
 
     with pytest.raises(ValueError, match="allowed addresses cannot be empty"):

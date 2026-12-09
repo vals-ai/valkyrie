@@ -15,7 +15,13 @@ def client() -> TestClient:
     async def echo_size(request: Request) -> dict[str, int]:
         return {"bytes": len(await request.body())}
 
-    for path in ("/start-benchmark", "/retry-or-resume-benchmark/run-1", "/other"):
+    for path in (
+        "/start-benchmark",
+        "/retry-or-resume-benchmark/run-1",
+        "/run-groups",
+        "/run-groups/group-1/runs",
+        "/other",
+    ):
         app.add_api_route(path, echo_size, methods=["POST"])
     return TestClient(app)
 
@@ -28,7 +34,9 @@ def _chunks(total: int) -> Iterator[bytes]:
 
 
 @pytest.mark.description("A run request of exactly `MAX_RUN_REQUEST_BYTES` returns 200, and one byte more returns 413.")
-@pytest.mark.parametrize("path", ["/start-benchmark", "/retry-or-resume-benchmark/run-1"])
+@pytest.mark.parametrize(
+    "path", ["/start-benchmark", "/retry-or-resume-benchmark/run-1", "/run-groups", "/run-groups/group-1/runs"]
+)
 def test_run_request_at_limit_passes_and_one_byte_over_is_rejected(client: TestClient, path: str) -> None:
     accepted = client.post(path, content=b"x" * MAX_RUN_REQUEST_BYTES)
     rejected = client.post(path, content=b"x" * (MAX_RUN_REQUEST_BYTES + 1))

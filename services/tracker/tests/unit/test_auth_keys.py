@@ -9,9 +9,9 @@ from fastapi import HTTPException
 import pytest
 from starlette.requests import Request
 
-from tracker import auth
-from tracker.auth import _authorize_runner as authorize_runner
-from tracker.auth import _get_credentials as get_credentials
+import tracker.auth.identity as auth_identity
+from tracker.auth.identity import _authorize_runner as authorize_runner
+from tracker.auth.identity import _get_credentials as get_credentials
 
 KEY = "customer-key" * 3
 REPLACEMENT_KEY = "replacement-key" * 3
@@ -34,16 +34,17 @@ def auth_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             }
         )
     )
-    monkeypatch.setattr(auth, "AUTH_REQUIRED", True)
-    monkeypatch.setattr(auth.config, "SELF_HOSTED_AUTH_FILE", str(path))
+    monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(auth_identity.config, "SELF_HOSTED_AUTH_FILE", str(path))
     return path
 
 
-def _request(headers: dict[str, str], method: str = "GET") -> Request:
+def _request(headers: dict[str, str], method: str = "GET", path: str = "/runs") -> Request:
     return Request(
         {
             "type": "http",
             "method": method,
+            "path": path,
             "headers": [(name.encode(), value.encode()) for name, value in headers.items()],
         }
     )
@@ -86,6 +87,31 @@ class TestSelfHostedKeys:
         assert result.returncode != 0
         assert "FileNotFoundError" in result.stderr if content is None else "ValidationError" in result.stderr
 
+    @pytest.mark.parametrize("identity", [None, "", "{}", "legacy"])
+    @pytest.mark.description(
+        "A missing or invalid installation identity stops Tracker instead of falling back to local auth."
+    )
+    def test_install_identity_requires_valid_json(self, auth_file: Path, identity: str | None) -> None:
+        environment = dict(
+            os.environ,
+            SELF_HOSTED_AUTH_FILE=str(auth_file),
+            AUTH_REQUIRED="true",
+            DESCOPE_PROJECT_ID="",
+            DESCOPE_MANAGEMENT_KEY="",
+            TRACKER_INSTALL_IDENTITY_REQUIRED="true",
+        )
+        environment.pop("TRACKER_INSTALL_IDENTITY", None)
+        if identity is not None:
+            environment["TRACKER_INSTALL_IDENTITY"] = identity
+        result = subprocess.run(
+            [sys.executable, "-c", "import tracker.config"], env=environment, capture_output=True, text=True
+        )
+        if identity == "legacy":
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode != 0
+            assert ("TRACKER_INSTALL_IDENTITY is missing" if identity is None else "ValidationError") in result.stderr
+
     @pytest.mark.description("A configured key binds a run to its customer organization and owner.")
     async def test_owner(self, auth_file: Path) -> None:
         credentials = await get_credentials(_request({"x-api-key": KEY}))
@@ -122,7 +148,9 @@ class TestSelfHostedKeys:
         assert error.value.status_code == 401
         assert await get_credentials(_request({"x-api-key": REPLACEMENT_KEY})) is not None
 
-    @pytest.mark.description("Read-only local keys cannot start runs or change resources.")
+    @pytest.mark.description(
+        "Read-only local keys cannot start runs or change resources, but they can mint usage tokens."
+    )
     async def test_read_only(self, auth_file: Path) -> None:
         values = json.loads(auth_file.read_text())
         values["keys"][0]["read_only"] = True
@@ -131,6 +159,7 @@ class TestSelfHostedKeys:
         with pytest.raises(HTTPException) as error:
             await get_credentials(_request({"x-api-key": KEY}, "POST"))
         assert error.value.status_code == 403
+        assert await get_credentials(_request({"x-api-key": KEY}, "POST", "/usage-tokens")) is not None
 
     @pytest.mark.description("Revoking the last customer-local access key denies all requests.")
     async def test_last_key_revocation(self, auth_file: Path) -> None:

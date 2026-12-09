@@ -88,6 +88,9 @@ class LogProvider(Protocol):
     ) -> LogPage:
         raise NotImplementedError
 
+    async def tail_task(self, reference: TaskLogReference, *, limit: int) -> LogPage:
+        raise NotImplementedError
+
     def stream_task(
         self,
         reference: TaskLogReference,

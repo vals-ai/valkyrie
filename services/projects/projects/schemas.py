@@ -81,6 +81,23 @@ class ProjectsResponse(BaseModel):
     projects: list[ProjectResponse]
 
 
+class CatalogProject(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    org_id: UUID
+    handle: str
+    name: str
+    spend_type: SpendType
+    created_at: UTCDateTime
+    archived_at: UTCDateTime | None
+    deleted_at: UTCDateTime | None
+
+
+class ProjectCatalog(BaseModel):
+    projects: list[CatalogProject]
+
+
 class LimitInput(BaseModel):
     limit_dollars: Decimal = Field(gt=0)
     reason: str | None = None
@@ -91,6 +108,18 @@ class LimitRecord(BaseModel):
     reason: str | None
     applied: bool
     updated_at: UTCDateTime | None
+
+
+class OrgLimit(BaseModel):
+    handle: str
+    limit_dollars: Decimal
+    reason: str | None
+    applied: bool
+    since: UTCDateTime
+
+
+class OrgLimits(BaseModel):
+    limits: list[OrgLimit]
 
 
 class LimitRequestInput(BaseModel):

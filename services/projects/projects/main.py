@@ -40,9 +40,9 @@ from projects.gateway import (
     verifier,
 )
 from projects.models import LIVE, LimitRequestStatus, Project, ProjectLimit, ProjectLimitRequest
-from projects.redshift_spend import SETTINGS as REDSHIFT_SETTINGS
 from projects.schemas import (
     Archive,
+    CatalogProject,
     GatewayKey,
     GatewayKeySecret,
     GatewayRequest,
@@ -51,6 +51,9 @@ from projects.schemas import (
     LimitRecord,
     LimitRequestInput,
     LimitRequestRecord,
+    OrgLimit,
+    OrgLimits,
+    ProjectCatalog,
     ProjectChanges,
     ProjectCopy,
     ProjectRecord,
@@ -58,17 +61,15 @@ from projects.schemas import (
     ProjectsResponse,
     QueuedLimitRequest,
 )
-from projects.tracker_cost import TRACKER_SETTINGS
+from projects.usage_spend import SETTINGS as USAGE_SETTINGS
 
 logger = logging.getLogger(__name__)
 PUSH_INTERVAL_SECONDS = 30
 BUDGET_SWEEP_INTERVAL_SECONDS = 300
 SWEEP_SETTINGS = (
-    *TRACKER_SETTINGS,
     "MODEL_GATEWAY_URL",
     "MODEL_GATEWAY_PROJECT_AUTH_KEY",
-    "VALKYRIE_STAGE",
-    *REDSHIFT_SETTINGS,
+    *USAGE_SETTINGS,
 )
 
 
@@ -191,6 +192,17 @@ def list_projects(
         return _list(session, org_id, include_archived, include_deleted)
 
 
+@app.get(
+    "/projects",
+    dependencies=[Depends(machine_caller)],
+    description="List every project in every org by org ID and handle, archived and deleted ones included.",
+)
+def project_catalog(bound: Annotated[Engine, Depends(engine)]) -> ProjectCatalog:
+    with Session(bound) as session:
+        rows = session.scalars(select(Project).order_by(Project.org_id, Project.handle, Project.created_at))
+        return ProjectCatalog(projects=[CatalogProject.model_validate(row) for row in rows])
+
+
 def _project(session: Session, org_id: UUID, project_id: UUID, lock: bool = False) -> Project:
     query = select(Project).where(Project.id == project_id, Project.org_id == org_id, LIVE)
     project = session.scalar(query.with_for_update() if lock else query)
@@ -291,7 +303,7 @@ def _send_archived(project: Project, archived: bool) -> None:
     "/orgs/{org_id}/projects/{project_id}/delete",
     status_code=204,
     dependencies=[Depends(machine_caller)],
-    description="Mark a project deleted, which hides it from every route and frees its handle and name for a new project. "
+    description="Mark a project deleted, which hides it from every route but `GET /projects` and frees its handle and name for a new project. "
     "Returns 404 when the org has no live project with that ID.",
 )
 def delete_project(org_id: UUID, project_id: UUID, bound: Annotated[Engine, Depends(engine)]) -> None:
@@ -376,6 +388,34 @@ def get_limit(org_id: UUID, project_id: UUID, bound: Annotated[Engine, Depends(e
         reason=row.reason,
         applied=row.gateway_confirmed_limit == row.limit_dollars,
         updated_at=row.updated_at,
+    )
+
+
+@app.get(
+    "/orgs/{org_id}/limits",
+    dependencies=[Depends(machine_caller)],
+    description="List the limits on an org's projects by handle, archived ones included, each with the time its spend starts counting.",
+)
+def list_limits(org_id: UUID, bound: Annotated[Engine, Depends(engine)]) -> OrgLimits:
+    query = (
+        select(Project.handle, Project.created_at, ProjectLimit)
+        .join(ProjectLimit, ProjectLimit.project_id == Project.id)
+        .where(Project.org_id == org_id, LIVE)
+        .order_by(Project.handle)
+    )
+    with Session(bound) as session:
+        rows = session.execute(query).all()
+    return OrgLimits(
+        limits=[
+            OrgLimit(
+                handle=handle,
+                limit_dollars=row.limit_dollars,
+                reason=row.reason,
+                applied=row.gateway_confirmed_limit == row.limit_dollars,
+                since=since,
+            )
+            for handle, since, row in rows
+        ]
     )
 
 

@@ -59,6 +59,8 @@ _HEADER_CREDENTIAL = re.compile(
 )
 _SENSITIVE_NAME = re.compile(r"KEY|SECRET|TOKEN(?!S)|PASSWORD|CREDENTIAL|AUTH", re.IGNORECASE)
 _AGENT_ONLY_KEYS = ("mcp_servers", "skills_dir")
+_GATEWAY_ENV = ("MODEL_GATEWAY_URL", "MODEL_GATEWAY_API_KEY")
+_NETWORK_MODES = ("no-network", "allowlist", "public")
 _RESERVED_METADATA = ("valkyrie", "category", "tags")
 _DATASET_FILES = (METRIC_FILE, SCORE_TYPES_FILE, HARBOR_JOB_FILE)
 
@@ -165,13 +167,18 @@ class Verifier(_Model):
     `tests/Dockerfile` is `FROM image` with `files` copied to `/tests`, so the agent never sees
     them. `tests/test.sh` execs `command`, which writes `/logs/verifier/reward.json` and a
     `TaskEvaluation` to `/logs/verifier/details.json`. `env` values are `task.toml` references such
-    as `"${MODEL_GATEWAY_URL:-}"`, which Valkyrie and Harbor resolve at verification time.
+    as `"${JUDGE_REGION:-}"`, which Valkyrie and Harbor resolve at verification time.
+
+    `models` are the Model Gateway models the grader calls. Valkyrie gives the grader a token for
+    only those models as `MODEL_GATEWAY_API_KEY`, with `MODEL_GATEWAY_URL`, so `env` must not set
+    either name. For plain Harbor, `harbor.yaml` passes both from the shell that runs `harbor run`.
     """
 
     image: str
     command: str
     files: dict[str, bytes | str] = Field(default_factory=dict[str, bytes | str])
     env: dict[str, str] = Field(default_factory=dict[str, str])
+    models: list[str] = Field(default_factory=list[str])
     timeout_sec: float = Field(default=1800.0, gt=0)
     cpus: float = Field(default=1.0, gt=0)
     memory_mb: int = Field(default=1024, gt=0)
@@ -182,6 +189,12 @@ class Verifier(_Model):
         _require_pinned(self.image)
         if not self.command.strip() or "\n" in self.command:
             raise ValueError("The verifier command must be one non-empty line")
+        if any(not model or model != model.strip() for model in self.models):
+            raise ValueError(f"Model names must be non-empty with no surrounding spaces: {self.models!r}")
+        if len(set(self.models)) != len(self.models):
+            raise ValueError(f"Duplicate verifier models: {self.models!r}")
+        if self.models and (gateway := [name for name in _GATEWAY_ENV if name in self.env]):
+            raise ValueError(f"Valkyrie sets {', '.join(gateway)} for the listed models, so env must not set them")
         return self
 
 
@@ -200,6 +213,9 @@ class HarborTask(_Model):
     in the agent sandbox. `skills_dir` is the absolute path of the task's skills folder in the agent
     sandbox. On Tracker, the agent command uses `{mcp_config_path}` to load the server configuration
     and `{skills_dir}` to locate the skills.
+
+    `agent_network_mode` becomes `[agent].network_mode`. Leaving it unset gives the agent the open
+    internet, so `dataset_problems` reports it. `agent_allowed_hosts` needs `"allowlist"`.
     """
 
     task_id: str
@@ -213,6 +229,8 @@ class HarborTask(_Model):
     environment_files: dict[str, bytes | str] = Field(default_factory=dict[str, bytes | str])
     metadata: dict[str, TomlValue] = Field(default_factory=dict[str, TomlValue])
     agent_timeout_sec: float | None = Field(default=None, gt=0)
+    agent_network_mode: Literal["no-network", "allowlist", "public"] | None = None
+    agent_allowed_hosts: list[str] = Field(default_factory=list[str])
     artifacts: list[str] = Field(default_factory=list[str])
     solution: str | None = None
     files: dict[str, bytes | str] = Field(default_factory=dict[str, bytes | str])
@@ -235,6 +253,10 @@ class HarborTask(_Model):
             _require_pinned(self.environment_image)
             if self.environment_files:
                 raise ValueError("environment_files need environment_dockerfile")
+        if self.agent_allowed_hosts and self.agent_network_mode != "allowlist":
+            raise ValueError("agent_allowed_hosts need agent_network_mode='allowlist'")
+        if urls := [host for host in self.agent_allowed_hosts if "://" in host]:
+            raise ValueError(f"agent_allowed_hosts must be hostnames, not URLs: {urls}")
         servers = [server.name for server in self.mcp_servers]
         if len(set(servers)) != len(servers):
             raise ValueError(f"Duplicate MCP server names: {sorted({n for n in servers if servers.count(n) > 1})}")
@@ -262,6 +284,11 @@ class HarborTask(_Model):
             **({"docker_image": self.environment_image} if self.environment_image else {}),
             **({"skills_dir": self.skills_dir} if self.skills_dir is not None else {}),
         }
+        agent: dict[str, TomlValue] = {
+            **({"timeout_sec": self.agent_timeout_sec} if self.agent_timeout_sec is not None else {}),
+            **({"network_mode": self.agent_network_mode} if self.agent_network_mode is not None else {}),
+            **({"allowed_hosts": list(self.agent_allowed_hosts)} if self.agent_allowed_hosts else {}),
+        }
         if self.mcp_servers:
             environment["mcp_servers"] = [
                 {"name": server.name, "transport": server.transport}
@@ -273,11 +300,12 @@ class HarborTask(_Model):
             "task": {"name": self.name},
             **({"artifacts": list(self.artifacts)} if self.artifacts else {}),
             "metadata": metadata,
-            **({"agent": {"timeout_sec": self.agent_timeout_sec}} if self.agent_timeout_sec is not None else {}),
+            **({"agent": agent} if agent else {}),
             **({"environment": environment} if environment else {}),
             "verifier": {
                 "environment_mode": "separate",
                 "timeout_sec": verifier.timeout_sec,
+                **({"models": list(verifier.models)} if verifier.models else {}),
                 "environment": {
                     "cpus": verifier.cpus,
                     "memory_mb": verifier.memory_mb,
@@ -353,9 +381,16 @@ def write_dataset(
     (root / SCORE_TYPES_FILE).write_text(
         json.dumps({key: value.model_dump(exclude_none=True) for key, value in score_types.items()}, indent=2) + "\n"
     )
-    (root / HARBOR_JOB_FILE).write_text(
-        "datasets:\n  - path: .\nmetrics:\n  - type: uv-script\n    kwargs:\n      script_path: metric.py\n"
-    )
+    job = "datasets:\n  - path: .\nmetrics:\n  - type: uv-script\n    kwargs:\n      script_path: metric.py\n"
+    if any(task.verifier.models for task in tasks):
+        if passthrough := sorted(
+            task.task_id for task in tasks if any(name in task.verifier.env for name in _GATEWAY_ENV)
+        ):
+            raise ValueError(
+                f"List verifier models instead of Gateway env on every task that calls the Gateway: {passthrough}"
+            )
+        job += "verifier:\n  env:\n" + "".join(f'    {name}: "${{{name}}}"\n' for name in _GATEWAY_ENV)
+    (root / HARBOR_JOB_FILE).write_text(job)
     return task_ids
 
 
@@ -369,7 +404,8 @@ def write_grader_output(
     Raises `ValueError` and writes nothing when `rewards` is empty or holds a value that is not a
     finite number, when `evaluation` is not a valid `TaskEvaluation`, or when its `details.json`
     breaks the rules in `valkyrie.sdk.grader_output`, such as a non-finite score or the Tracker's
-    size limit. Each file is replaced whole, so a reader never sees a partial file.
+    size limit. Each file is replaced whole, so a reader never sees a partial file. Both files are
+    readable by any user, so Harbor can read them when the grader runs as root.
     """
     problems = reward_problems(dict(rewards))
     if problems:
@@ -389,6 +425,7 @@ def write_grader_output(
         for name, text in contents.items():
             handle, temp = tempfile.mkstemp(dir=output_dir, prefix=f".{name}.")
             staged[name] = Path(temp)
+            os.fchmod(handle, 0o644)
             with os.fdopen(handle, "w") as file:
                 file.write(text)
         for name, temp in staged.items():
@@ -566,6 +603,19 @@ def _check_task(task_id: str, task_dir: Path) -> _TaskFindings:
     verifier_image = _table(verifier, "environment").get("docker_image")
     if verifier_image is not None and not _PINNED_IMAGE.fullmatch(str(verifier_image)):
         problems.append(f"{task_id}: [verifier.environment].docker_image must be pinned by digest")
+    models = verifier.get("models", [])
+    names = cast(list[object], models) if isinstance(models, list) else None
+    if names is None or not all(isinstance(name, str) and name and name == name.strip() for name in names):
+        problems.append(f"{task_id}: [verifier].models must be a list of model names with no surrounding spaces")
+    elif len(set(names)) != len(names):
+        problems.append(f"{task_id}: [verifier].models lists a model more than once")
+    elif models:
+        problems.extend(
+            f"{task_id}: [verifier].env can't set {name}, which Valkyrie sets for [verifier].models"
+            for name in _GATEWAY_ENV
+            if name in _table(verifier, "env")
+        )
+    problems.extend(_network_problems(task_id, config))
     problems.extend(_agent_input_problems(task_id, config))
     test_script = task_dir / "tests/test.sh"
     if not test_script.is_file() or not os.access(test_script, os.X_OK):
@@ -668,6 +718,27 @@ def _check_metric(
         return _MetricFindings(warnings=warnings)
     reason = run_uv_script(script, sample_rewards, timeout_sec, script.parent)
     return _MetricFindings(problems=[f"{run} on the sample rewards {reason}"] if reason else [], warnings=warnings)
+
+
+def _network_problems(task_id: str, config: Mapping[str, Any]) -> list[str]:
+    tables = {"[agent]": _table(config, "agent"), "[environment]": _table(config, "environment")}
+    problems: list[str] = []
+    if all(table.get("network_mode") is None for table in tables.values()):
+        problems.append(
+            f"{task_id}: set [agent].network_mode or [environment].network_mode, or the agent gets the open internet"
+        )
+    for label, table in tables.items():
+        mode = table.get("network_mode")
+        if mode is not None and mode not in _NETWORK_MODES:
+            problems.append(f"{task_id}: {label}.network_mode must be one of {', '.join(_NETWORK_MODES)}, got {mode!r}")
+        hosts = table.get("allowed_hosts")
+        if hosts and mode != "allowlist":
+            problems.append(f"{task_id}: {label}.allowed_hosts needs network_mode = 'allowlist'")
+        if isinstance(hosts, list) and any(
+            not isinstance(host, str) or "://" in host for host in cast(list[object], hosts)
+        ):
+            problems.append(f"{task_id}: {label}.allowed_hosts must be hostnames, not URLs")
+    return problems
 
 
 def _agent_input_problems(task_id: str, config: Mapping[str, Any]) -> list[str]:

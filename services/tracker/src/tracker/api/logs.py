@@ -21,7 +21,7 @@ from tracker.api.dependencies import (
     RunBenchmarkDependency,
     load_task_for_benchmark_or_404,
 )
-from tracker.auth import get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.database.models import Benchmark, Org, TaskStatus
 from tracker.database.session import database_call, get_session
 from tracker.observability.sentry import capture_exception
@@ -291,7 +291,11 @@ def get_monitor_tasks(
 @router.get(
     "/{benchmark_id}/logs",
     response_model=LogPageResponse,
-    description="Return one page of logs for a run or one of its tasks.",
+    description=(
+        "Return one page of logs for a run or one of its tasks.\n"
+        "\n"
+        "With `tail`, return the task's newest `limit` lines instead of paging from the start."
+    ),
 )
 async def get_logs(
     filters: LogFiltersDependency,
@@ -299,9 +303,19 @@ async def get_logs(
     runtime: RunRuntimeDependency,
     cursor: str | None = None,
     limit: int = Query(default=1_000, ge=1, le=10_000),
+    tail: bool = False,
 ) -> LogPageResponse:
+    if tail and (
+        not isinstance(reference, TaskLogReference)
+        or cursor is not None
+        or any(value is not None for value in filters.values())
+    ):
+        raise HTTPException(status_code=422, detail="tail needs task_id and no cursor, query, start_time or end_time")
     try:
-        page = await runtime.log_reader.fetch(reference, **filters, cursor=cursor, limit=limit)
+        if tail and isinstance(reference, TaskLogReference):
+            page = await runtime.log_reader.tail_task(reference, limit=limit)
+        else:
+            page = await runtime.log_reader.fetch(reference, **filters, cursor=cursor, limit=limit)
     except LogProviderError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
     if isinstance(reference, TaskLogReference) and reference.strict_attempt and not page.available:
@@ -309,7 +323,16 @@ async def get_logs(
     return LogPageResponse.model_validate(page, from_attributes=True)
 
 
-@router.get("/{benchmark_id}/logs/stream", description="Stream a task's current log stream as server-sent events.")
+@router.get(
+    "/{benchmark_id}/logs/stream",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "content": {"text/event-stream": {"schema": {"$ref": "#/components/schemas/LogEventResponse"}}},
+        }
+    },
+    description="Stream a task's current log stream as server-sent events.",
+)
 async def stream_task_logs(
     filters: LogFiltersDependency,
     reference: TaskLogReferenceDependency,

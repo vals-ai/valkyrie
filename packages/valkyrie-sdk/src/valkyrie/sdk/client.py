@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator, AsyncIterable
 from contextlib import asynccontextmanager
+from importlib.metadata import version
 from types import TracebackType
 from typing import Any, BinaryIO, TypeVar
 
@@ -20,11 +21,13 @@ from valkyrie.sdk.resources.benchmarks import BenchmarksResource
 from valkyrie.sdk.resources.costs import CostsResource
 from valkyrie.sdk.resources.datasets import BenchmarkDefinitionsResource, DatasetsResource
 from valkyrie.sdk.resources.logs import LogsResource
+from valkyrie.sdk.resources.groups import GroupsResource
 from valkyrie.sdk.resources.projects import ProjectsResource
 from valkyrie.sdk.resources.runs import RunsResource
 from valkyrie.sdk.resources.scheduler import SchedulerResource
 from valkyrie.sdk.resources.secrets import SecretsResource
 from valkyrie.sdk.resources.settings import ProvidersResource, SettingsResource
+from valkyrie.sdk.resources.usage import UsageResource
 from valkyrie.sdk.resources.services import BenchmarkServicesResource
 
 ResponseModel = TypeVar("ResponseModel", bound=BaseModel)
@@ -34,7 +37,8 @@ class ValkyrieClient:
     """Async client for Valkyrie API resources; without a config it uses `ValkyrieConfig()`.
 
     `auth` replaces the credential the config picks, for example `SessionAuth` to act as a saved login while
-    `VALKYRIE_API_KEY` is set.
+    `VALKYRIE_API_KEY` is set. `user_agent` is a product token such as `my-tool/1.0` that goes before
+    `valkyrie-sdk/<version>` in the `User-Agent` header.
     """
 
     def __init__(
@@ -44,6 +48,7 @@ class ValkyrieClient:
         timeout: float | httpx.Timeout = 120,
         transport: httpx.AsyncBaseTransport | None = None,
         auth: httpx.Auth | None = None,
+        user_agent: str | None = None,
     ) -> None:
         self.config = config or ValkyrieConfig()
         self._timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout)
@@ -52,8 +57,10 @@ class ValkyrieClient:
             timeout=self._timeout,
             auth=auth or self.config.http_auth(),
             transport=transport,
+            headers={"User-Agent": " ".join(filter(None, (user_agent, f"valkyrie-sdk/{version('valkyrie-sdk')}")))},
         )
         self.runs = RunsResource(self)
+        self.groups = GroupsResource(self)
         self.logs = LogsResource(self)
         self.benchmarks = BenchmarksResource(self)
         self.agents = AgentsResource(self)
@@ -68,6 +75,7 @@ class ValkyrieClient:
         self.benchmark_definitions = BenchmarkDefinitionsResource(self)
         self.datasets = DatasetsResource(self)
         self.account = AccountResource(self)
+        self.usage = UsageResource(self)
 
     async def __aenter__(self) -> ValkyrieClient:
         return self
@@ -99,6 +107,22 @@ class ValkyrieClient:
         response = await self._send(method, path, params=params, json=json, content=content, headers=headers)
         return model.model_validate(response.json())
 
+    async def request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: Any = None,
+        headers: dict[str, str] | None = None,
+        credentials: bool = True,
+    ) -> Any:
+        """Send a request and return its JSON body.
+
+        `credentials=False` leaves out the Tracker credential, for a `url` on another Vals service.
+        """
+        response = await self._send(method, url, json=json, headers=headers, credentials=credentials)
+        return response.json()
+
     async def request_no_content(self, method: str, path: str, *, json: Any = None) -> None:
         """Send a request whose success response has no body."""
         await self._send(method, path, json=json)
@@ -112,6 +136,7 @@ class ValkyrieClient:
         json: Any = None,
         content: AsyncIterable[bytes] | None = None,
         headers: dict[str, str] | None = None,
+        credentials: bool = True,
     ) -> httpx.Response:
         try:
             response = await self._client.request(
@@ -121,6 +146,7 @@ class ValkyrieClient:
                 json=json,
                 content=content,
                 headers=headers,
+                auth=httpx.USE_CLIENT_DEFAULT if credentials else None,
             )
         except httpx.HTTPError as exc:
             raise ValkyrieTransportError(f"Valkyrie request failed: {exc}") from exc

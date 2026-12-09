@@ -1,10 +1,10 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from opentelemetry import trace
 
-from tracker.auth import get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.aws.resolver import (
     resolve_org_aws_runtime,
     resolve_run_aws_runtime,
@@ -32,8 +32,13 @@ TrackedBenchmarkId = Annotated[UUID, Depends(bind_benchmark_id)]
 def get_run_benchmark(
     benchmark_id: TrackedBenchmarkId,
     repository: BenchmarkRepositoryDependency,
+    request: Request,
     org: Org = Depends(get_current_org),
 ) -> Benchmark:
+    if (acceptance := getattr(request.state, "install_acceptance", None)) is not None:
+        if (run := repository.get_for_creator(org.id, benchmark_id, acceptance.user_id)) is None:
+            raise HTTPException(status_code=403, detail="The acceptance client did not create this run")
+        return run
     return assert_org(repository.get(org.id, benchmark_id), org)
 
 

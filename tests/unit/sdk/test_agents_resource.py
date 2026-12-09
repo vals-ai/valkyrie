@@ -109,7 +109,7 @@ class TestAgentsResource:
     @pytest.mark.description("`client.agents.list` returns agent models with their names.")
     async def test_list_returns_typed_agents(self, make_client: ClientFactory) -> None:
         def listing(_request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, json={"agents": [{"name": "demo"}]})
+            return httpx.Response(200, json={"agents": [{"name": "demo", "secret_names": [], "uploaded_by": "a@b.c"}]})
 
         async with make_client(listing) as client:
             response = await client.agents.list()
@@ -184,7 +184,7 @@ class TestAgentsResource:
         assert list(tmp_path.iterdir()) == []
 
     @pytest.mark.description(
-        "Installing a repo subfolder pushes it under the given alias and leaves its contract file unchanged."
+        "Installing a repo subfolder pushes it under the given alias with an escaped source URL and an unchanged contract."
     )
     async def test_install_subfolder_pushes_override_without_rewriting_contract(
         self,
@@ -193,7 +193,7 @@ class TestAgentsResource:
     ) -> None:
         async def git(_repository: Path | None, *arguments: str) -> str:
             if arguments[0] == "clone":
-                folder = Path(arguments[-1]) / "agents" / "demo"
+                folder = Path(arguments[-1]) / "agents" / "my demo#1"
                 folder.mkdir(parents=True)
                 (folder / "contract.yaml").write_text(_CONTRACT)
             return "refs/remotes/origin/main\n" if arguments[0] == "for-each-ref" else ""
@@ -201,16 +201,19 @@ class TestAgentsResource:
         def upload(request: httpx.Request) -> httpx.Response:
             assert request.method == "PUT"
             assert request.url.path == "/agents/alias"
+            assert (
+                request.url.params["source_url"] == "https://github.com/example/agents/tree/main/agents/my%20demo%231"
+            )
             assert request.headers["content-type"] == "application/zip"
             with zipfile.ZipFile(io.BytesIO(request.content)) as archive:
                 assert archive.read("alias/contract.yaml").decode() == _CONTRACT
 
-            return httpx.Response(200, json={"name": "alias"})
+            return httpx.Response(200, json={"name": "alias", "secret_names": [], "uploaded_by": "a@b.c"})
 
         monkeypatch.setattr(github_download, "_run_git_command", git)
         async with make_client(upload) as client:
             response = await client.agents.install(
-                "https://github.com/example/agents/tree/main/agents/demo", name="alias"
+                "https://github.com/example/agents/tree/main/agents/my demo#1", name="alias"
             )
 
         assert response.name == "alias"
@@ -258,7 +261,7 @@ class TestAgentsResource:
 
         def upload(request: httpx.Request) -> httpx.Response:
             assert dict(request.url.params) == {"overwrite": str(overwrite).lower()}
-            return httpx.Response(200, json={"name": "demo"})
+            return httpx.Response(200, json={"name": "demo", "secret_names": [], "uploaded_by": "a@b.c"})
 
         async with make_client(upload) as client:
             await client.agents.push(tmp_path, overwrite=overwrite)
@@ -381,7 +384,7 @@ class TestAgentsResource:
         def upload(request: httpx.Request) -> httpx.Response:
             with zipfile.ZipFile(io.BytesIO(request.content)) as archive:
                 uploads.append(archive.namelist())
-            return httpx.Response(200, json={"name": "demo"})
+            return httpx.Response(200, json={"name": "demo", "secret_names": [], "uploaded_by": "a@b.c"})
 
         monkeypatch.setattr(github_download, "_run_git_command", git)
         url = "https://github.com/example/registry"
@@ -513,7 +516,7 @@ class TestAgentsResource:
         def upload(request: httpx.Request) -> httpx.Response:
             with zipfile.ZipFile(io.BytesIO(request.content)) as archive:
                 uploads.append(archive.namelist())
-            return httpx.Response(200, json={"name": "demo"})
+            return httpx.Response(200, json={"name": "demo", "secret_names": [], "uploaded_by": "a@b.c"})
 
         monkeypatch.setattr(github_download, "_run_git_command", git)
 

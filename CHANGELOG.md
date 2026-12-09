@@ -1,5 +1,113 @@
 # Changelog
 
+## v2026.12.8
+
+### CLI
+
+- Add `--search` to `valkyrie run list`.
+- Start `run start --count` and repeated `--model` as one run group.
+- Add `valk group` commands to list, inspect and act on run groups.
+- Add `--group` and `--variant` filters to `valk run list`.
+- Unpack `agent_output.zip` in `valkyrie run download` when a task has one.
+- Use Valkyrie right after `valkyrie login` without running `valkyrie org create`.
+- Show earlier task failures with `valk run errors --history --json`.
+
+### SDK 0.51.5
+
+- Include a task's `workdir/` folder when a dataset is pushed.
+- Add `runs.archive()` and `runs.restore()` to hide finished runs from run lists.
+- Add a `q` filter to run lists that matches every word against run fields.
+- Add `client.groups` to launch, list, inspect, stop, retry, resume, archive and restore run groups.
+- Add `group_id` and `variant_id` to runs and to run list filters.
+- Add a `user_agent` option to `ValkyrieClient` and send `valkyrie-sdk/<version>` by default.
+- Unpack nested task ZIPs when downloading run output.
+- Add grading spend fields to `RunCosts`, `MonthModelCost`, `ProjectModelCosts` and `ProjectBudget`.
+- Add `models` to Harbor `Verifier` to give the grader a token for only the listed models.
+- Add `agent_network_mode` and `agent_allowed_hosts` to `HarborTask`.
+- Report Harbor tasks with no agent network policy in `dataset_problems`.
+- Add `client.usage` to read your org's spend from the Usage API with short-lived tokens.
+- Expose organization project requirements in identity responses.
+- Expose diagnostic counts on run-group details.
+- Add `secret_names`, `uploaded_by` and `source_url` to `AgentEntry`.
+- List task failures with `client.benchmarks.error_history`.
+- Add `created_at`, `updated_at` and `created_by` to `SecretEntry`.
+
+### Tracker
+
+- Build Dockerfile sources on the Vals Sandbox provider.
+- Retry a rate-limited file upload or command start on Vals Sandbox.
+- Start the separate verifier image build at task setup on Vals Sandbox.
+- Run Docker Compose tasks on the Vals Sandbox provider.
+- Omit unmeasured generation timing from run result exports.
+- Copy a task's `workdir/` folder into the working directory before the healthcheck runs.
+- Fail a `daytona_v2` run up front when its benchmark service is too old to use that provider.
+- Add run archive and restore, and an `archived` filter on run lists.
+- Add a `q` text search to run lists.
+- Accept Descope session cookies from allowed browser origins.
+- Add run groups that launch several models and repeats together and roll up their results.
+- Match run search words against the run's group name.
+- Restore file transfers and commands for private Sandbox deployments.
+- Automatically retry infra and grader errors, up to 3 times per task.
+- Save agent_output.zip alongside agent_output.tar.gz for tasks and steps.
+- Rerun a benchmark's tasks on a new executor when its executor stops mid-run.
+- Replace a Vals Sandbox sandbox that fails to start for a platform reason, up to 3 times.
+- Add `agent_output_zip_url` to task artifacts when a task's output has a zip copy.
+- Add `include_zip_outputs` to run output downloads to leave out zip copies.
+- Report grading spend beside model spend on run costs, project model costs and budgets.
+- Fix Daytona v0 exec hanging and retrying commands that run longer than 350 seconds.
+- Accept install-issued OIDC access tokens in customer deployments.
+- Add `POST /usage-tokens` to get a 15-minute read token for your org's usage data.
+- Fix self-hosted Trackers rejecting Daytona and Modal sandbox providers.
+- Add per-run, per-attempt and month-to-date cost breakdown routes.
+- Refuse to start or resume runs while the organization's prepaid balance is $0.
+- Stop an organization's running runs when its prepaid balance reaches $0.
+- Add `tail` to task log reads to return a task's newest lines in one request.
+- Compress large API responses for clients that accept gzip.
+- Load the project costs report faster for long date ranges.
+- Load the runs-list filter options faster.
+- Speed up project budgets and run cost totals for projects with many runs.
+- Load model spend for all projects on the Projects page in one request.
+- Include total error-signature and long-running task counts in run-group details.
+- Add opt-in strict egress for supported sandbox tasks.
+- Explain when Valkyrie stops a run because its balance is empty.
+- Keep task pages complete when tasks share the same sort values.
+- Add search, useful filters and pagination to Members, Secrets and API Keys.
+- Show secret usage and API-key creator, creation time, last use and permissions.
+- Display missing table values as a left-aligned dash across Valkyrie platform views.
+- Keep table heights stable so pagination and controls below tables do not shift.
+- Report a missing Daytona sandbox file by its path, not as a lost sandbox.
+- Return each agent's secret names, uploader email and GitHub source from `GET /agents`.
+- Show API keys on Settings by the start of the auth key and find them by pasting it.
+- Keep tables and pagination steady while switching pages, filters, or date periods.
+- Return an agent's contract parameters and secret names from its contract route.
+- Prefill New Run agent parameters, required markers and defaults from the agent contract.
+- Search projects, benchmarks, datasets, versions and agents when starting a run.
+- Refuse a Daytona secret that can't read sandbox costs, with the fix in the error.
+- Create an organization named after your email the first time you sign in.
+- Add `GET /project-limits` to list project limits and when their spend starts counting.
+- Charge runs that cost under a cent instead of billing them $0.
+- Add an `order_by` parameter to list run groups oldest or newest first.
+- Open the organization you last used at sign-in instead of asking you to choose one.
+- Load the agents list faster for organizations with many agents.
+- Add `include_model_spend` to run-group list and detail to skip model spend.
+- Load the Secrets list faster.
+- Return run log search results faster.
+- Return each benchmark's active dataset count in benchmark responses.
+- Rename the "Preview New Run" buttons to "New Run".
+- Load the API Keys settings page faster.
+- Keep Valkyrie tables visible across loading and empty states.
+- Standardize empty spend views and refresh controls in Valkyrie.
+- Add default agents to the agent library of each new organization.
+- Fix projects created with a budget showing no spending limit.
+- List recorded failures even for tasks that later succeeded.
+- Fix phone layouts for dialogs, tables, filters, the New Run form and dataset previews.
+- Allow runs on your own model and sandbox keys to start when your balance is empty.
+- Show who created each secret and when it was created and last updated.
+- Show Usage & Credits in the console for every existing organization.
+- Cancel the wait for a failed agent's archive command after 10 minutes.
+- Refuse organization IDs that match Valkyrie's own URL paths, such as `assets`.
+- Remove inherited Gateway settings from the oracle agent’s task environment.
+
 ## v2026.12.2
 
 ### CLI

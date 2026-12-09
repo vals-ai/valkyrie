@@ -17,6 +17,7 @@ from tracker.domain import AgentCausedExitReason
 from tracker.egress import combine_run_egress_policies
 from tracker.external_service_gateway import ExternalServiceDeadlineController
 from tracker.generation_plan import GenerationPlan
+from tracker.runtime.artifacts import AGENT_OUTPUT, zip_output_key
 from tracker.runtime.storage import ObjectStore
 from tracker.sandbox import (
     SandboxCreationState,
@@ -126,9 +127,9 @@ def _archive_store(uploads: list[tuple[str, bytes]]) -> Mock:
 
 
 def _archived_file(uploads: list[tuple[str, bytes]], key: str, path: str) -> bytes:
-    assert len(uploads) == 1
-    assert uploads[0][0] == key
-    with tarfile.open(fileobj=io.BytesIO(uploads[0][1]), mode="r:gz") as archive:
+    archives = dict(uploads)
+    assert archives.keys() == {key, zip_output_key(key)}
+    with tarfile.open(fileobj=io.BytesIO(archives[key]), mode="r:gz") as archive:
         member = next(member for member in archive if member.name.endswith(path))
         extracted = archive.extractfile(member)
         assert extracted is not None
@@ -329,7 +330,7 @@ async def test_controlled_compose_agent_output_and_evaluation(
         _archive_store(uploads),
         plan,
         deadline_controller=ExternalServiceDeadlineController(base_allowance_seconds=plan.allowance_seconds),
-        agent_output_s3_key="controlled/normal",
+        agent_output_s3_key=f"controlled/normal/{AGENT_OUTPUT}",
         log_line=lambda text: logs.append(text + "\n"),
     )
 
@@ -337,7 +338,7 @@ async def test_controlled_compose_agent_output_and_evaluation(
     assert elapsed >= 0
     assert any("controlled-output" in message for message in logs)
     assert await sandbox.download_file("/workspace/controlled-result.txt") == b"controlled-result"
-    assert _archived_file(uploads, "controlled/normal", "controlled-result.txt") == b"controlled-result"
+    assert _archived_file(uploads, f"controlled/normal/{AGENT_OUTPUT}", "controlled-result.txt") == b"controlled-result"
 
     evaluation = await sandbox.exec(
         "test -s /workspace/controlled-result.txt && printf '{\"score\":1}' > /workspace/controlled-evaluation.json",
@@ -397,7 +398,7 @@ async def test_controlled_compose_deadline_stops_only_agent_group(
             _archive_store(uploads),
             plan,
             deadline_controller=ExternalServiceDeadlineController(base_allowance_seconds=plan.allowance_seconds),
-            agent_output_s3_key="controlled/deadline",
+            agent_output_s3_key=f"controlled/deadline/{AGENT_OUTPUT}",
             log_line=lambda text: record_output(text + "\n"),
         )
     )
@@ -423,7 +424,7 @@ async def test_controlled_compose_deadline_stops_only_agent_group(
         timeout=30,
     )
     assert stopped.exit_code == 0
-    assert _archived_file(uploads, "controlled/deadline", "controlled-agent.pid").strip().isdigit()
+    assert _archived_file(uploads, f"controlled/deadline/{AGENT_OUTPUT}", "controlled-agent.pid").strip().isdigit()
 
     for service, original_id in service_ids.items():
         current = await outer_sandbox.exec(f"{compose_command} ps -q {service}", timeout=30)

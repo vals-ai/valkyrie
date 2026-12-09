@@ -1,4 +1,4 @@
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 from uuid import UUID
@@ -36,8 +36,11 @@ from tracker.executor.release_control import (
 )
 from tracker.remote_grader import attempt_id_for
 from tracker.repositories.remote_grader import RemoteGraderRepository
+from tracker.repositories.scheduler import SchedulerRepository
+from tracker.services.failures import AUTO_RETRY_LIMIT
 from tracker.executor.control_queue import is_reserved_queue_pool_id, reserved_queue_pool_id
 
+REQUEUED_AWAITING_LAUNCH = "ExecutorRequeued"
 DISPATCH_CLAIM_WINDOW = timedelta(seconds=DEFAULT_EXECUTOR_DISPATCH_CLAIM_TIMEOUT_SECONDS)
 _ACTIVE_DISPATCH_STATUSES = (
     ExecutorDispatchStatus.QUEUED,
@@ -236,19 +239,56 @@ def _terminalize_dispatch_tasks(
     task_ids: list[str],
     error: _DispatchError,
     finished_at: datetime,
-) -> bool:
+    auto_retry: bool = False,
+    retry_attempt_at: datetime | None = None,
+) -> tuple[bool, bool]:
     siblings = ExecutorDispatchRepository(session).list_active_siblings(benchmark.id, dispatch.id)
     created_at = _as_utc_naive(dispatch.created_at)
     repository = BenchmarkRepository(session)
+    requeued = False
     for task in repository.lock_runnable_tasks(benchmark, task_ids, dispatch.created_at):
         owned_evaluation = task.status == TaskStatus.EVALUATING and _as_utc_naive(task.started_at) == created_at
         if not owned_evaluation and any(_runs_attempt(sibling, task) for sibling in siblings):
             continue
-        repository.save(ErrorResult(org_id=task.org_id, task=task.id, **asdict(error)))
+        if auto_retry and task.status == TaskStatus.PENDING:
+            requeued = True
+            continue
+        prior_retries = repository.count_auto_retries(task.id) if auto_retry else 0
+        retry = auto_retry and prior_retries < AUTO_RETRY_LIMIT
+        message = error.error_message
+        if auto_retry and not retry:
+            message = f"Automatic retry limit ({AUTO_RETRY_LIMIT}) exhausted. {message}"
+        repository.save(
+            ErrorResult(
+                org_id=task.org_id,
+                task=task.id,
+                attempt_id=attempt_id_for(task),
+                error_message=message,
+                producer=error.producer,
+                operation=error.operation,
+                error_type=error.error_type,
+                category=error.category,
+                cause_code=error.cause_code,
+                retry_scheduled=retry,
+                failed_attempt_number=prior_retries + 1 if auto_retry else None,
+            )
+        )
+        RemoteGraderRepository(session).close_attempt(task.id, attempt_id_for(task))
+        if retry:
+            assert retry_attempt_at is not None
+            if task.status != TaskStatus.EVALUATING or task.eval_resume_state is None:
+                task.status = TaskStatus.PENDING
+            task.started_at = retry_attempt_at
+            task.last_log_at = None
+            task.build_phase_dispatch_id = None
+            task.build_phase_token = None
+            task.evaluation_phase_dispatch_id = None
+            task.evaluation_phase_token = None
+            requeued = True
+            continue
         task.status = TaskStatus.ERROR
         task.finished_at = finished_at
-        RemoteGraderRepository(session).close_attempt(task.id, attempt_id_for(task))
-    return bool(siblings)
+    return bool(siblings), requeued
 
 
 def record_dispatch_failure(
@@ -268,7 +308,95 @@ def record_dispatch_failure(
     expired_before: datetime | None = None,
     ecs_task_arn: str | None = None,
     claim_expired_before: datetime | None = None,
+    auto_retry: bool = False,
 ) -> bool:
+    return (
+        _record_dispatch_stop(
+            session,
+            benchmark_id=benchmark_id,
+            dispatch_id=dispatch_id,
+            task_ids=task_ids,
+            error=_DispatchError(error_message, producer, operation, error_type, category, cause_code),
+            failure_reason=failure_reason,
+            dispatch_status=dispatch_status,
+            expired_before=expired_before,
+            ecs_task_arn=ecs_task_arn,
+            claim_expired_before=claim_expired_before,
+            auto_retry=auto_retry,
+            relaunch=False,
+        )
+        is not DispatchStop.UNCHANGED
+    )
+
+
+def awaits_relaunch(session: Session, benchmark: Benchmark, dispatch_id: UUID) -> bool:
+    if benchmark.status != BenchmarkStatus.IN_PROGRESS:
+        return False
+    dispatch = ExecutorDispatchRepository(session).lock(
+        dispatch_id, benchmark_id=benchmark.id, status=ExecutorDispatchStatus.RUNNING
+    )
+    return (
+        dispatch is not None
+        and dispatch.ecs_task_arn is not None
+        and dispatch.relaunch_count < AUTO_RETRY_LIMIT
+        and ExecutorDispatchRepository(session).payload(dispatch.id) is not None
+    )
+
+
+class DispatchStop(Enum):
+    UNCHANGED = "unchanged"
+    FAILED = "failed"
+    RELAUNCH = "relaunch"
+
+
+def requeue_stopped_dispatch(
+    session: Session,
+    *,
+    benchmark_id: UUID,
+    dispatch_id: UUID,
+    task_ids: list[str],
+    stopped_task_arn: str,
+    error_message: str,
+    error_type: str,
+) -> DispatchStop:
+    return _record_dispatch_stop(
+        session,
+        benchmark_id=benchmark_id,
+        dispatch_id=dispatch_id,
+        task_ids=task_ids,
+        error=_DispatchError(
+            error_message,
+            "executor_dispatch",
+            "dispatch_reconciliation",
+            error_type,
+            FailureCategory.INFRASTRUCTURE,
+            "ECS_TASK_STOPPED",
+        ),
+        failure_reason="ECS_TASK_STOPPED",
+        dispatch_status=ExecutorDispatchStatus.RUNNING,
+        expired_before=None,
+        ecs_task_arn=stopped_task_arn,
+        claim_expired_before=None,
+        auto_retry=True,
+        relaunch=True,
+    )
+
+
+def _record_dispatch_stop(
+    session: Session,
+    *,
+    benchmark_id: UUID,
+    dispatch_id: UUID,
+    task_ids: list[str],
+    error: _DispatchError,
+    failure_reason: str | None,
+    dispatch_status: ExecutorDispatchStatus,
+    expired_before: datetime | None,
+    ecs_task_arn: str | None,
+    claim_expired_before: datetime | None,
+    auto_retry: bool,
+    relaunch: bool,
+) -> DispatchStop:
     benchmark = BenchmarkRepository(session).lock_by_id(benchmark_id)
     dispatch = ExecutorDispatchRepository(session).lock(
         dispatch_id,
@@ -279,30 +407,68 @@ def record_dispatch_failure(
         ecs_task_arn=ecs_task_arn,
     )
     if dispatch is None:
-        return False
+        return DispatchStop.UNCHANGED
+    if relaunch and ExecutorDispatchRepository(session).payload(dispatch.id) is None:
+        relaunch = False
+        auto_retry = False
 
     now = datetime.now(ZoneInfo("UTC"))
-    sibling_active = _terminalize_dispatch_tasks(
+    retry_attempt_at = max(_as_utc_naive(now), _as_utc_naive(dispatch.created_at) + timedelta(microseconds=1))
+    unfinished = bool(BenchmarkRepository(session).lock_runnable_tasks(benchmark, task_ids, dispatch.created_at))
+    sibling_active, requeued = _terminalize_dispatch_tasks(
         session,
         benchmark=benchmark,
         dispatch=dispatch,
         task_ids=task_ids,
-        error=_DispatchError(error_message, producer, operation, error_type, category, cause_code),
+        error=error,
         finished_at=now,
+        auto_retry=auto_retry
+        and benchmark.status == BenchmarkStatus.IN_PROGRESS
+        and (not relaunch or dispatch.relaunch_count < AUTO_RETRY_LIMIT),
+        retry_attempt_at=retry_attempt_at,
     )
+    finalize_only = (
+        relaunch
+        and not unfinished
+        and not sibling_active
+        and benchmark.status == BenchmarkStatus.IN_PROGRESS
+        and dispatch.relaunch_count < AUTO_RETRY_LIMIT
+    )
+    if relaunch and (requeued or finalize_only):
+        SchedulerRepository(session).handoff_dispatch_phases(dispatch.id)
+        if dispatch.assigned_task_ids is not None:
+            created_at = _as_utc_naive(dispatch.created_at)
+            moved = {
+                task.task_id
+                for task in BenchmarkRepository(session).list_tasks_by_id_for_benchmark(
+                    benchmark.id, dispatch.assigned_task_ids
+                )
+                if created_at < _as_utc_naive(task.started_at) != retry_attempt_at
+            }
+            dispatch.assigned_task_ids = [task_id for task_id in dispatch.assigned_task_ids if task_id not in moved]
+        dispatch.created_at = retry_attempt_at
+        dispatch.last_relaunch_reason = REQUEUED_AWAITING_LAUNCH
+        dispatch.status = ExecutorDispatchStatus.QUEUED
+        dispatch.ecs_task_arn = None
+        dispatch.invocation_key_digest = None
+        dispatch.claim_receipt_at = None
+        dispatch.lease_expires_at = None
+        dispatch.claim_deadline_at = now + DISPATCH_CLAIM_WINDOW
+        return DispatchStop.RELAUNCH
     dispatch.status = ExecutorDispatchStatus.FAILED
     dispatch.finished_at = now
     if failure_reason is not None:
         dispatch.failure_reason = failure_reason
-    if not sibling_active:
+    ExecutorDispatchRepository(session).delete_payload(dispatch.id)
+    if not sibling_active and not requeued:
         if benchmark.status == BenchmarkStatus.IN_PROGRESS:
             benchmark.status = BenchmarkStatus.ERROR
             benchmark.finished_at = now
-            benchmark.error_message = error_message
+            benchmark.error_message = error.error_message
         elif benchmark.status == BenchmarkStatus.STOPPING:
             benchmark.status = BenchmarkStatus.STOPPED
             benchmark.finished_at = now
-    return True
+    return DispatchStop.FAILED
 
 
 def resolve_enqueue_failure(
@@ -335,7 +501,8 @@ def resolve_enqueue_failure(
     dispatch.status = ExecutorDispatchStatus.FAILED
     dispatch.finished_at = now
     dispatch.failure_reason = error_message
-    sibling_active = _terminalize_dispatch_tasks(
+    ExecutorDispatchRepository(session).delete_payload(dispatch.id)
+    sibling_active, _requeued = _terminalize_dispatch_tasks(
         session, benchmark=benchmark, dispatch=dispatch, task_ids=task_ids, error=error, finished_at=now
     )
     if benchmark.status == BenchmarkStatus.IN_PROGRESS and not sibling_active:

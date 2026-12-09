@@ -22,6 +22,13 @@ response = subprocess.check_output(
     ]
 )
 configuration = json.loads(json.loads(response)["SecretString"])
+sandbox = configuration.get("vals_sandbox")
+if not isinstance(sandbox, dict) or set(sandbox) != {"VALS_SANDBOX_API_URL", "VALS_SANDBOX_API_KEY"}:
+    raise ValueError(
+        "Update the customer configuration secret before replacing the node. "
+        "Add vals_sandbox.VALS_SANDBOX_API_URL and vals_sandbox.VALS_SANDBOX_API_KEY, preserve auth, "
+        "and remove the legacy daytona block."
+    )
 
 
 def write(name: str, value: str) -> None:
@@ -42,9 +49,8 @@ project_token = retained("project-token", secrets.token_hex(32))
 bootstrap_key = retained("executor-bootstrap-key", secrets.token_hex(32))
 payload_key = retained("executor-payload-key", base64.b64encode(secrets.token_bytes(32)).decode())
 write("auth.json", json.dumps(configuration["auth"]))
-write(
-    "sandbox.env", "\n".join(f"{name}={json.dumps(value)}" for name, value in configuration["daytona"].items()) + "\n"
-)
+write("sandbox.env", "")
+write("sandbox-provider.json", json.dumps({**sandbox, "type": "vals_sandbox"}))
 write("local.yaml", "data_root: /srv/valkyrie/data\nsecrets_file: /srv/valkyrie/private/sandbox.env\n")
 environment = {
     "DATABASE_URL": f"postgresql://tracker:{password}@127.0.0.1:5432/tracker",
@@ -59,7 +65,7 @@ environment = {
     "AWS_REGION": os.environ["AWS_REGION"],
     "AWS_DEFAULT_REGION": os.environ["AWS_REGION"],
     "SANDBOX_QUEUE_ENABLED": "false",
-    "DAYTONA_HAPPY_EYEBALLS_DELAY": "none",
+    "SANDBOX_PROVIDER_FILE": "/srv/valkyrie/private/sandbox-provider.json",
     "SENTRY_DSN": "",
     "BENCHMARK_CATALOG_URL": "",
 }

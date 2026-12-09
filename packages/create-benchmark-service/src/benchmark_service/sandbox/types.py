@@ -307,7 +307,7 @@ class MissingSandboxConfigError(ValueError):
 
 
 class SandboxError(Exception):
-    pass
+    cause_code: str | None = None
 
 
 class UnsupportedSandboxConfigError(SandboxError):
@@ -515,6 +515,10 @@ class SandboxProvider(ABC):
         return None
 
     async def get_capacity_domains(self) -> list[SandboxCapacityDomain] | None:
+        return None
+
+    async def prepare_image(self, request: SandboxCreateRequest) -> None:
+        """Start the image build that a later `create_sandbox(request)` needs, and return before the build ends."""
         return None
 
     @abstractmethod

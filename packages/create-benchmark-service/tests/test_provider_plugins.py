@@ -82,6 +82,28 @@ class TestProviderPlugins:
         with pytest.raises(ValueError, match="Unknown sandbox provider"):
             sandbox_provider_config_from_mapping({"type": "not-installed"})
 
+    @pytest.mark.description(
+        "A leftover provider registration does not block available providers in a reused environment."
+    )
+    def test_stale_provider_registration(self, plugin: list[EntryPoint]) -> None:
+        plugin.insert(
+            0,
+            EntryPoint(
+                name="retired",
+                value="missing_sandbox_provider:RetiredProviderConfig",
+                group="benchmark_service.sandbox_providers",
+            ),
+        )
+
+        assert isinstance(sandbox_provider_config_from_mapping({"type": "docker"}), sandbox.DockerProviderConfig)
+        assert isinstance(
+            sandbox_provider_config_from_mapping(
+                {"type": "example", "token": "test-token", "endpoint": "http://example.invalid"}
+            ),
+            ExampleProviderConfig,
+        )
+        assert sandbox.priced_provider_types() == ["daytona_v2", "vals_sandbox"]
+
 
 @pytest.mark.description("An installed extension cannot replace a built-in provider.")
 def test_duplicate_provider_is_rejected(plugin: list[EntryPoint]) -> None:

@@ -10,7 +10,7 @@ from pathspec.pattern import Pattern
 
 DIGEST_PREFIX = "sha256:"
 TASK_FILES = ("task.toml", "instruction.md", "README.md", "trajectory.json")
-TASK_FOLDERS = ("environment", "tests", "solution", "steps")
+TASK_FOLDERS = ("environment", "tests", "solution", "steps", "workdir")
 ROOT_IGNORE_FILE = ".gitignore"
 DEFAULT_IGNORES = ("__pycache__/", "*.pyc", ".DS_Store", "*.swp", "*.swo", "*~")
 IGNORE_FILE = ".harborignore"

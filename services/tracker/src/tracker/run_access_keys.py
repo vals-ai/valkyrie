@@ -15,7 +15,8 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy import Connection, Engine
 from sqlmodel import Session
 
-from tracker.auth import BENCHMARK_SERVICE_API_KEY_HEADER, RUN_KEY_CLAIM, descope_access_keys
+from tracker.auth.keys import BENCHMARK_SERVICE_API_KEY_HEADER
+from tracker.auth.descope import KeyClaim, descope_access_keys
 from tracker.config import AUTH_REQUIRED, RUN_ACCESS_KEY_TTL_SECONDS, BenchmarkServiceDestination
 from tracker.database.models import Org
 from tracker.database.session import get_session
@@ -95,7 +96,7 @@ def _create(access_keys: AccessKey, org: Org, issued: list[IssuedRunKey], *, ttl
                 name="Valkyrie run",
                 expire_time=int(time.time()) + ttl_seconds,
                 key_tenants=[AssociatedTenant(org.name)],
-                custom_claims={RUN_KEY_CLAIM: True},
+                custom_claims={KeyClaim.RUN: True},
                 description="Lets hosted benchmark services accept one Valkyrie run",
             ),
         )

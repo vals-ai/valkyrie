@@ -1022,3 +1022,8 @@ async def test_delete_checkpoint_waits_out_conflicts_and_ignores_missing(monkeyp
     client.images.delete_errors = [NotFoundError("gone", status_code=404)]
     await provider.delete_checkpoint(Checkpoint(provider="daytona_v2", kind=CheckpointKind.FILES, ref="img-1"))
     assert client.images.deleted == []
+
+
+@pytest.mark.description("Daytona V2 and Vals Sandbox are registered as priced providers.")
+def test_priced_providers_are_registered() -> None:
+    assert priced_provider_types() == ["daytona_v2", "vals_sandbox"]

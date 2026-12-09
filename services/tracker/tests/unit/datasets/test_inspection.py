@@ -34,13 +34,35 @@ async def test_inspection_reads_only_selected_ranges(tmp_path: Path, monkeypatch
     assert sum(length for _, length in ranges) < 100_000
 
 
+@pytest.mark.description("Previewing a file in a small archive reads storage once.")
+async def test_small_archive_preview_reads_storage_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = FilesystemObjectStore(tmp_path / "objects", tmp_path / "staging")
+    content = zip_bytes({"instruction.md": b"Do this. " * 2000, "task.toml": b"schema_version = '1.4'"})
+    await store.put_bytes("task.zip", content)
+    ranges: list[tuple[int, int]] = []
+    get_range = store.get_range
+
+    async def record_range(key: str, start: int, length: int) -> bytes:
+        ranges.append((start, length))
+
+        return await get_range(key, start, length)
+
+    monkeypatch.setattr(store, "get_range", record_range)
+    preview = await inspect_archive(store, "task.zip", len(content), partial(file_preview, path="instruction.md"))
+
+    assert preview.content == "Do this. " * 2000
+    assert ranges == [(0, len(content))]
+
+
 @pytest.mark.description("An inspection that exhausts its byte or request budget refuses further storage reads.")
-@pytest.mark.parametrize("budget", ["MAX_ARCHIVE_READ_BYTES", "MAX_ARCHIVE_READ_REQUESTS"])
-async def test_inspection_enforces_read_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: str) -> None:
+@pytest.mark.parametrize(("budget", "value"), [("MAX_ARCHIVE_READ_BYTES", 1), ("MAX_ARCHIVE_READ_REQUESTS", 0)])
+async def test_inspection_enforces_read_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: str, value: int
+) -> None:
     store = FilesystemObjectStore(tmp_path / "objects", tmp_path / "staging")
     content = zip_bytes({"instruction.md": b"Do this."})
     await store.put_bytes("task.zip", content)
-    monkeypatch.setattr(archive_client, budget, 1)
+    monkeypatch.setattr(archive_client, budget, value)
 
     with pytest.raises(ArchiveReadLimitError):
         await inspect_archive(store, "task.zip", len(content), partial(files_page, cursor=None, limit=100))

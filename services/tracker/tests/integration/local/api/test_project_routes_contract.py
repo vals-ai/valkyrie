@@ -7,7 +7,7 @@ from sqlmodel import Session
 
 from main import app
 from tests.utils import TEST_ORG_ID
-from tracker.auth import RequestIdentity, get_current_starter
+from tracker.auth.identity import RequestIdentity, get_current_starter
 from tracker.database.models import Org
 
 _EMAIL = "alice@vals.ai"

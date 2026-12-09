@@ -52,6 +52,8 @@ class TaskState(BaseModel):
     credited_wall_deadline_at: datetime | None
     build_phase: PhaseRef | None
     evaluation_phase: PhaseRef | None
+    auto_retries: int = 0
+    last_run_causes: list[str] = Field(default_factory=list)
 
     @property
     def ref(self) -> AttemptRef:
@@ -195,6 +197,7 @@ class TaskSearchCostsRequest(BaseModel):
     attempt: AttemptRef
     charges: list[SearchCharge]
     step_name: str | None = None
+    rollout: int = 0
 
 
 class TaskBreakdownRequest(BaseModel):
@@ -237,6 +240,7 @@ class EgressGrantRequest(BaseModel):
     domains: list[str] | None
     expires_at: datetime
     inspect_domains: list[str]
+    held_domains: list[str] = []
     gateway_url: str | None
 
 
@@ -257,7 +261,7 @@ class TaskControl:
         self._active: dict[UUID, AttemptPhaseSnapshot] = {}
         self._last_logs: dict[UUID, TaskLastLog] = {}
         self._accounting: dict[UUID, TaskAccountingRequest] = {}
-        self._search_costs: dict[tuple[UUID, str | None], TaskSearchCostsRequest] = {}
+        self._search_costs: dict[tuple[UUID, str | None, int], TaskSearchCostsRequest] = {}
         self._checkpoints: dict[UUID, TaskResumeRequest] = {}
         self._checkpoint_locks: dict[UUID, asyncio.Lock] = {}
         self._invalidated: set[UUID] = set()
@@ -431,6 +435,7 @@ class TaskControl:
                 domains=sorted(proxy.domains) if proxy.domains is not None else None,
                 expires_at=attempt.expires_at,
                 inspect_domains=sorted(proxy.inspect_domains),
+                held_domains=sorted(proxy.held_domains),
                 gateway_url=proxy.gateway_url,
             ),
             EgressGrantResponse,
@@ -463,7 +468,7 @@ class TaskControl:
             del self._accounting[task_id]
 
     async def search_costs(self, request: TaskSearchCostsRequest) -> None:
-        key = (request.attempt.task_row_id, request.step_name)
+        key = (request.attempt.task_row_id, request.step_name, request.rollout)
         self._search_costs[key] = request
         await self.client.send("write_task_search_costs", request, TaskDecision)
         if self._search_costs.get(key) is request:

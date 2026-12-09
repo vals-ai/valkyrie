@@ -9,12 +9,13 @@ from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 from sqlmodel import Session
 
-import tracker.auth as tracker_auth
+import tracker.auth.descope as auth_descope
+import tracker.auth.identity as auth_identity
 import tracker.repositories.project as project_repository
 from main import app
 from tests.project_service import MockProjectRoutes
 from tests.utils import TEST_ORG_ID
-from tracker.auth import get_current_org, get_current_runner
+from tracker.auth.identity import get_current_org, get_current_runner
 from tracker.clients.projects import ProjectServiceClient
 from tracker.config import DESCOPE_ORG_ADMIN_ROLE
 from tracker.database.models import Org, Project, SpendType
@@ -70,17 +71,17 @@ def _claims(_token: str) -> dict[str, object]:
 @pytest.fixture
 def descope(monkeypatch: MonkeyPatch) -> MagicMock:
     monkeypatch.delitem(app.dependency_overrides, get_current_runner)
-    monkeypatch.setattr(tracker_auth, "AUTH_REQUIRED", True)
-    monkeypatch.setattr(tracker_auth, "DESCOPE_MANAGEMENT_KEY", "management-key")
-    monkeypatch.setattr(tracker_auth, "_validate_bearer", _claims)
+    monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "management-key")
+    monkeypatch.setattr(auth_descope, "validate_bearer", _claims)
     descope = MagicMock()
     user = {"userId": "U-alice", "email": "alice@vals.ai", "verifiedEmail": True, "roleNames": []}
     descope.mgmt.role.load_all.return_value = {
         "roles": [{"name": "platform-operator", "permissionNames": ["platform-admin"]}]
     }
     descope.mgmt.user.load_by_user_id.return_value = {"user": user | {"userTenants": [{"tenantId": "default"}]}}
-    monkeypatch.setattr(tracker_auth, "_descope_client", descope)
-    monkeypatch.setattr(tracker_auth, "_descope_user_client", descope)
+    monkeypatch.setattr(auth_descope, "client", descope)
+    monkeypatch.setattr(auth_descope, "user_client", descope)
     return descope
 
 
@@ -329,6 +330,20 @@ def test_a_platform_admin_lists_another_orgs_raises(
     assert [item["id"] for item in response.json()] == [RECORD["id"]]
 
 
+@pytest.mark.description("A platform admin's browser session picks another org with the `tenant` query on a read.")
+def test_a_browser_read_picks_the_org_from_the_query(
+    acme_project: Project, descope: MagicMock, limit_requests: LimitRequestRoutes
+) -> None:
+    _make_platform_admin(descope)
+    browser = TestClient(app, cookies={"DS": "human-session"})
+
+    response = browser.get(f"/projects/by-id/{acme_project.id}/limit-requests", params={"tenant": "acme"})
+
+    assert response.status_code == 200, response.text
+    (sent,) = limit_requests.sent
+    assert sent.url.path.startswith(f"/orgs/{acme_project.org_id}/projects/{acme_project.id}/limit-requests")
+
+
 DASHBOARD_TENANT = HUMAN | {"x-valkyrie-tenant": str(TEST_ORG_ID)}
 
 
@@ -409,7 +424,7 @@ def test_a_revoked_admins_old_session_is_refused(
     limit_requests: LimitRequestRoutes,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tracker_auth, "_validate_bearer", _admin_claims)
+    monkeypatch.setattr(auth_descope, "validate_bearer", _admin_claims)
     _make_platform_admin(descope)
     assert client.get("/limit-requests", headers=HUMAN).status_code == 200
     limit_requests.sent.clear()
@@ -481,16 +496,16 @@ def test_project_role_definitions_cache_expires(
     _make_platform_admin(descope)
     clock = MagicMock()
     clock.monotonic.return_value = 0.0
-    monkeypatch.setattr(tracker_auth, "time", clock)
+    monkeypatch.setattr(auth_descope, "time", clock)
     lookup = descope.mgmt.role.load_all
 
     assert client.get("/limit-requests", headers=HUMAN).status_code == 200
     lookup.return_value = {"roles": [{"name": "platform-operator", "permissionNames": []}]}
-    clock.monotonic.return_value = tracker_auth._USER_LOOKUP_CACHE_TTL_SECONDS - 0.001
+    clock.monotonic.return_value = auth_descope._USER_LOOKUP_CACHE_TTL_SECONDS - 0.001
     assert client.get("/limit-requests", headers=HUMAN).status_code == 200
     lookup.assert_called_once_with()
     limit_requests.sent.clear()
-    clock.monotonic.return_value = tracker_auth._USER_LOOKUP_CACHE_TTL_SECONDS
+    clock.monotonic.return_value = auth_descope._USER_LOOKUP_CACHE_TTL_SECONDS
 
     response = client.get("/limit-requests", headers=HUMAN)
 
@@ -508,7 +523,7 @@ def test_user_invalidation_clears_project_roles(
     _make_platform_admin(descope)
     assert client.get("/limit-requests", headers=HUMAN).status_code == 200
     descope.mgmt.role.load_all.return_value = {"roles": []}
-    tracker_auth.invalidate_user_cache("U-alice")
+    auth_descope.invalidate_user_cache("U-alice")
     limit_requests.sent.clear()
 
     response = client.get("/limit-requests", headers=HUMAN)

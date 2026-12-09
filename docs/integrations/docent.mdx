@@ -33,7 +33,7 @@ The analyzer needs to do the following:
 
 1. Read the run's outputs from `s3://S3_BUCKET/benchmarks/BENCHMARK_ID/`, where
    *`S3_BUCKET`* and *`BENCHMARK_ID`* are the payload's `s3_bucket` and `benchmark_id`.
-   Each task's folder holds its `agent_output.tar.gz` and any
+   Each task's folder holds its `agent_output.zip` (older runs have `agent_output.tar.gz`) and any
    [output artifacts](/agents/agent-contract#output-files) the contract declared.
 2. Turn each task into a Docent record and upload it. See the
    [Docent documentation](https://docs.transluce.org/quickstart#instructions) for the record
@@ -62,7 +62,7 @@ valkyrie agent push ./my-agent
 ```
 
 `valkyrie run analyze` reads `ingest_lambda` from the agent's current version in your
-library, not from the contract the run used. Adding it and uploading again makes earlier
+library, which can differ from the contract the run used. Adding it and uploading again makes earlier
 runs of that agent analyzable too.
 
 ## Analyze a run

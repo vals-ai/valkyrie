@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime
 from collections.abc import AsyncIterator
 from typing import Any, cast
 
@@ -8,7 +9,7 @@ from botocore.session import get_session
 from botocore.validate import ParamValidator
 
 from tracker.aws.clients import AWSClientProvider
-from tracker.aws.secrets import SecretBeingDeletedError, SecretsManagerStore
+from tracker.aws.secrets import ListedSecret, SecretBeingDeletedError, SecretsManagerStore
 from tracker.exceptions import (
     SecretAccessDeniedError,
     SecretConfigurationError,
@@ -39,6 +40,7 @@ class FakeAsyncSecretsManagerClient:
         *,
         errors: dict[str, ClientError] | None = None,
         names: list[str] | None = None,
+        listed: list[dict[str, Any]] | None = None,
         description: dict[str, Any] | None = None,
         describe_error: ClientError | BotoCoreError | None = None,
     ) -> None:
@@ -47,6 +49,7 @@ class FakeAsyncSecretsManagerClient:
         self.secret_ids: list[str] = []
         self.errors = errors or {}
         self.names = names or []
+        self.listed = listed or []
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.description = description or {}
         self.describe_error = describe_error
@@ -77,6 +80,9 @@ class FakeAsyncSecretsManagerClient:
     async def put_secret_value(self, **params: Any) -> dict[str, Any]:
         return self._call("PutSecretValue", params)
 
+    async def tag_resource(self, **params: Any) -> dict[str, Any]:
+        return self._call("TagResource", params)
+
     async def delete_secret(self, **params: Any) -> dict[str, Any]:
         return self._call("DeleteSecret", params)
 
@@ -84,13 +90,15 @@ class FakeAsyncSecretsManagerClient:
         assert operation == "list_secrets"
         return self
 
-    def paginate(self, **params: Any) -> AsyncIterator[dict[str, Any]]:
-        self._call("ListSecrets", params)
+    def paginate(self, PaginationConfig: dict[str, int], **params: Any) -> AsyncIterator[dict[str, Any]]:  # noqa: N803
+        self._call("ListSecrets", {**params, "MaxResults": PaginationConfig["PageSize"]})
         return self._pages()
 
     async def _pages(self) -> AsyncIterator[dict[str, Any]]:
         for name in self.names:
             yield {"SecretList": [{"Name": name}]}
+        if self.listed:
+            yield {"SecretList": self.listed}
 
 
 class FakeAsyncClientContext:
@@ -426,23 +434,53 @@ _CREATE = (
 )
 
 
-@pytest.mark.description("Putting a secret creates it or replaces its value.")
-@pytest.mark.parametrize(
-    ("create_error", "calls"),
-    [
-        (None, [_CREATE]),
-        ("ResourceExistsException", [_CREATE, ("PutSecretValue", {"SecretId": _NAME, "SecretString": "value"})]),
-    ],
-    ids=["new", "existing"],
+_TAG_CREATOR = (
+    "TagResource",
+    {
+        "SecretId": _NAME,
+        "Tags": [
+            {"Key": "valkyrie:org-id", "Value": "org"},
+            {"Key": "valkyrie:created-by", "Value": "ada@example.com"},
+        ],
+    },
 )
-async def test_put_creates_the_secret_or_replaces_its_value(create_error: str | None, calls: list[object]) -> None:
+_REPLACE = ("PutSecretValue", {"SecretId": _NAME, "SecretString": "value"})
+
+
+@pytest.mark.description(
+    "A new secret is created with its tags and then tagged with its creator. A replacement only changes the value."
+)
+@pytest.mark.parametrize(
+    ("create_error", "created_by", "calls"),
+    [
+        (None, None, [_CREATE]),
+        (None, "ada@example.com", [_CREATE, _TAG_CREATOR]),
+        ("ResourceExistsException", None, [_CREATE, _REPLACE]),
+        ("ResourceExistsException", "ada@example.com", [_CREATE, _REPLACE]),
+    ],
+    ids=["new", "new-with-creator", "existing", "existing-with-creator"],
+)
+async def test_put_creates_the_secret_or_replaces_its_value(
+    create_error: str | None, created_by: str | None, calls: list[object]
+) -> None:
     client = FakeAsyncSecretsManagerClient(
         errors={"CreateSecret": _client_error(create_error, "CreateSecret")} if create_error else {}
     )
 
-    await _store(client).put(_NAME, "value", tags={"valkyrie:org-id": "org"})
+    await _store(client).put(_NAME, "value", tags={"valkyrie:org-id": "org"}, created_by=created_by)
 
     assert client.calls == calls
+
+
+@pytest.mark.description("A denied creator tag still saves the secret.")
+async def test_put_keeps_the_secret_when_the_creator_tag_is_denied() -> None:
+    client = FakeAsyncSecretsManagerClient(
+        errors={"TagResource": _client_error("AccessDeniedException", "TagResource")}
+    )
+
+    await _store(client).put(_NAME, "value", tags={"valkyrie:org-id": "org"}, created_by="ada@example.com")
+
+    assert client.calls == [_CREATE, _TAG_CREATOR]
 
 
 @pytest.mark.description("Putting a secret reports other failures.")
@@ -460,7 +498,7 @@ async def test_put_reports_other_failures(failing: str) -> None:
     assert captured.value.__cause__ is error
 
 
-@pytest.mark.description("Listing secret names filters by prefix and sorts them.")
+@pytest.mark.description("Listing secret names filters by prefix in pages of 100 and sorts them.")
 async def test_list_names_filters_by_prefix_and_sorts() -> None:
     client = FakeAsyncSecretsManagerClient(
         names=["valkyrie/tenants/org/modal", "valkyrie/tenants/org-other/x", "valkyrie/tenants/org/daytona"]
@@ -469,7 +507,15 @@ async def test_list_names_filters_by_prefix_and_sorts() -> None:
     names = await _store(client).list_names("valkyrie/tenants/org/")
 
     assert names == ["valkyrie/tenants/org/daytona", "valkyrie/tenants/org/modal"]
-    assert client.calls == [("ListSecrets", {"Filters": [{"Key": "name", "Values": ["valkyrie/tenants/org/"]}]})]
+    assert client.calls == [
+        (
+            "ListSecrets",
+            {
+                "Filters": [{"Key": "name", "Values": ["valkyrie/tenants/org/"]}],
+                "MaxResults": 100,
+            },
+        )
+    ]
 
 
 @pytest.mark.description("Deleting a secret removes it without a recovery window.")
@@ -500,3 +546,32 @@ async def test_put_reports_a_name_still_being_deleted() -> None:
 
     with pytest.raises(SecretBeingDeletedError):
         await _store(FakeAsyncSecretsManagerClient(errors={"CreateSecret": pending})).put(_NAME, "value", tags={})
+
+
+@pytest.mark.description(
+    "Listing secrets reads their created and changed dates and the creator tag from Secrets Manager."
+)
+async def test_list_secrets_reads_dates_and_the_creator_tag() -> None:
+    created, changed = datetime(2026, 1, 2, tzinfo=UTC), datetime(2026, 3, 4, tzinfo=UTC)
+    client = FakeAsyncSecretsManagerClient(
+        listed=[
+            {
+                "Name": "valkyrie/tenants/org/modal",
+                "CreatedDate": created,
+                "Tags": [{"Key": "valkyrie:org-id", "Value": "org"}],
+            },
+            {
+                "Name": "valkyrie/tenants/org/daytona",
+                "CreatedDate": created,
+                "LastChangedDate": changed,
+                "Tags": [{"Key": "valkyrie:created-by", "Value": "ada@example.com"}],
+            },
+        ]
+    )
+
+    secrets = await _store(client).list_secrets("valkyrie/tenants/org/")
+
+    assert secrets == [
+        ListedSecret("valkyrie/tenants/org/daytona", created, changed, "ada@example.com"),
+        ListedSecret("valkyrie/tenants/org/modal", created, created, None),
+    ]

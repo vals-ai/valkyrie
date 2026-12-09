@@ -7,26 +7,44 @@ import zipfile
 import zlib
 from collections.abc import AsyncIterator, Generator
 from contextlib import contextmanager
-from typing import BinaryIO
+from datetime import UTC, datetime
+from typing import Annotated, BinaryIO
 
 import yaml
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
 from tracker import config
-from tracker.agent.archive import ArchiveLimitError, validate_agent_archive
-from tracker.agent.schemas import validate_agent_name
+from tracker.agent.archive import ArchiveLimitError, read_agent_contract, validate_agent_archive
+from tracker.agent.schemas import AgentContractSummary, validate_agent_name
 from tracker.services.datasets.oracle import ORACLE_AGENT
 from tracker.api.dependencies import AgentLibraryRuntimeDependency
+from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
+from tracker.auth.identity import RequestIdentity, get_current_org, get_current_starter
+from tracker.database.models import AgentLibraryEntry, Org
+from tracker.database.session import database_call
 from tracker.api.download import local_file_response, resolve_download_url
 from tracker.exceptions import S3Error
-from tracker.runtime.artifacts import agent_bundle_key, list_agents
+from tracker.repositories.agent_library import AgentLibraryRepositoryDependency
+from tracker.repositories.organization import OrganizationRepository, OrganizationRepositoryDependency
+from tracker.runtime.artifacts import agent_bundle_key
+from tracker.services.agents import default_uploader
+from tracker.services.gateway.keys import selects_project_gateway_key
 from tracker.types import AgentDownloadURLResponse, AgentEntry, AgentsResponse
 
 PRESIGNED_URL_EXPIRES_SECONDS = 300
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/agents")
+
+
+async def _default_uploader(organizations: OrganizationRepository, org: Org) -> str:
+    contact = await database_call(lambda: organizations.billing_contact(org.id))
+    try:
+        return await default_uploader(org, contact.email if contact else None)
+    except Exception:
+        logger.warning("Could not load the members of org %s", org.name, exc_info=True)
+        return contact.email if contact else org.name
 
 
 def _agent_key(name: str) -> str:
@@ -69,17 +87,27 @@ async def _file_chunks(stream: BinaryIO) -> AsyncIterator[bytes]:
         yield chunk
 
 
-@router.get("", response_model=AgentsResponse, description="List agent zips in the organization's agent library.")
+@router.get(
+    "",
+    response_model=AgentsResponse,
+    description="List the agents in the organization's agent library with each agent's secret names and uploader.",
+)
 async def list_agents_endpoint(
-    runtime: AgentLibraryRuntimeDependency,
+    repository: AgentLibraryRepositoryDependency,
+    org: Org = Depends(get_current_org),
 ) -> AgentsResponse:
-    with _storage_errors():
-        agents = await list_agents(runtime.objects)
+    entries = await database_call(lambda: repository.list_all(org.id))
 
     return AgentsResponse(
         agents=[
-            AgentEntry(name=name, last_modified=str(last_modified) if last_modified else None)
-            for name, last_modified in agents
+            AgentEntry(
+                name=entry.name,
+                last_modified=str(entry.last_modified) if entry.last_modified else None,
+                secret_names=entry.secret_names,
+                uploaded_by=entry.uploaded_by_email,
+                source_url=entry.source_url,
+            )
+            for entry in entries
         ]
     )
 
@@ -115,6 +143,38 @@ async def get_agent_download_url(
     return AgentDownloadURLResponse(name=name, download_url=url, expires_in=expires_in)
 
 
+@router.get(
+    "/{name}/contract",
+    response_model=AgentContractSummary,
+    responses={
+        403: {"description": "Storage permission denied"},
+        404: {"description": "Agent not found"},
+        422: {"description": "Stored agent archive has no readable contract"},
+    },
+    description="Return the parameters and secrets declared by an agent's stored contract.",
+)
+async def get_agent_contract(
+    name: str,
+    runtime: AgentLibraryRuntimeDependency,
+    org: Org = Depends(get_current_org),
+) -> AgentContractSummary:
+    key = _agent_key(name)
+    with tempfile.TemporaryFile() as stream:
+        with _storage_errors():
+            if not await runtime.objects.exists(key):
+                raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+            async for chunk in runtime.objects.get_stream(key):
+                await asyncio.to_thread(stream.write, chunk)
+        await asyncio.to_thread(stream.seek, 0)
+        try:
+            summary = await asyncio.to_thread(read_agent_contract, stream, name)
+        except (ValueError, zipfile.BadZipFile, yaml.YAMLError, zlib.error) as error:
+            raise HTTPException(status_code=422, detail=f"Agent '{name}' has no readable contract") from error
+    if await asyncio.to_thread(selects_project_gateway_key, org):
+        return summary.model_copy(update={"project_gateway_secrets": [MODEL_GATEWAY_URL, MODEL_GATEWAY_API_KEY]})
+    return summary
+
+
 @router.put(
     "/{name}",
     response_model=AgentEntry,
@@ -134,13 +194,23 @@ async def get_agent_download_url(
         409: {"description": "Agent already exists"},
         413: {"description": "Configured archive limit exceeded"},
     },
-    description="Validate and publish an agent ZIP, optionally refusing to replace an existing alias.",
+    description=(
+        "Validate and publish an agent ZIP, optionally refusing to replace an existing alias. "
+        "Record the contract's secret names, the uploader's email and the GitHub URL it was installed from."
+    ),
 )
 async def push_agent_endpoint(
     name: str,
     request: Request,
     runtime: AgentLibraryRuntimeDependency,
+    repository: AgentLibraryRepositoryDependency,
+    organizations: OrganizationRepositoryDependency,
+    source_url: Annotated[
+        str | None,
+        Query(pattern=r"^https://github\.com/\S+$", description="GitHub URL the agent was installed from."),
+    ] = None,
     overwrite: bool = True,
+    identity: RequestIdentity = Depends(get_current_starter),
 ) -> AgentEntry:
     key = _agent_key(name)
     if name == ORACLE_AGENT:
@@ -168,7 +238,7 @@ async def push_agent_endpoint(
             await asyncio.to_thread(stream.write, chunk)
         await asyncio.to_thread(stream.seek, 0)
         try:
-            await asyncio.to_thread(validate_agent_archive, stream, name)
+            contract = await asyncio.to_thread(validate_agent_archive, stream, name)
         except ArchiveLimitError as error:
             raise HTTPException(status_code=413, detail=str(error)) from error
         except (
@@ -181,24 +251,56 @@ async def push_agent_endpoint(
             raise HTTPException(status_code=400, detail="Invalid agent archive or contract") from error
         with _storage_errors():
             await runtime.objects.put_stream(key, _file_chunks(stream), overwrite=overwrite)
+    secret_names = sorted(contract.secrets)
+    uploaded_by = identity.email or await _default_uploader(organizations, identity.org)
+    last_modified = datetime.now(UTC)
+    await database_call(
+        lambda: repository.save(
+            AgentLibraryEntry(
+                org_id=identity.org.id,
+                name=name,
+                secret_names=secret_names,
+                uploaded_by_email=uploaded_by,
+                source_url=source_url,
+                last_modified=last_modified,
+            )
+        )
+    )
 
-    return AgentEntry(name=name)
+    return AgentEntry(
+        name=name,
+        last_modified=str(last_modified),
+        secret_names=secret_names,
+        uploaded_by=uploaded_by,
+        source_url=source_url,
+    )
 
 
 @router.delete(
     "/{name}",
     response_model=AgentEntry,
     responses={403: {"description": "Storage permission denied"}, 404: {"description": "Agent not found"}},
-    description="Remove an existing ZIP from the organization's agent library.",
+    description="Remove an agent and its ZIP from the organization's agent library.",
 )
 async def remove_agent_endpoint(
     name: str,
     runtime: AgentLibraryRuntimeDependency,
+    repository: AgentLibraryRepositoryDependency,
+    organizations: OrganizationRepositoryDependency,
+    org: Org = Depends(get_current_org),
 ) -> AgentEntry:
     key = _agent_key(name)
+    entry = await database_call(lambda: repository.get(org.id, name))
     with _storage_errors():
-        if not await runtime.objects.exists(key):
+        stored = await runtime.objects.exists(key)
+        if not stored and entry is None:
             raise HTTPException(status_code=404, detail=f"Agent '{name}' not found in S3")
-        await runtime.objects.delete(key)
+        if stored:
+            await runtime.objects.delete(key)
+    await database_call(lambda: repository.delete(org.id, name))
+    if entry is None:
+        return AgentEntry(name=name, secret_names=[], uploaded_by=await _default_uploader(organizations, org))
 
-    return AgentEntry(name=name)
+    return AgentEntry(
+        name=name, secret_names=entry.secret_names, uploaded_by=entry.uploaded_by_email, source_url=entry.source_url
+    )

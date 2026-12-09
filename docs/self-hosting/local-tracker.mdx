@@ -1,9 +1,9 @@
 ---
 title: "Run Tracker locally"
-description: "Run the Tracker on your machine without AWS, with sandboxes on Docker, Daytona, or Modal."
+description: "Run the Tracker and its database on your machine, with sandboxes on Docker, Daytona, or Modal."
 ---
 
-A local Tracker runs on your machine with no AWS account and no sign-in. It keeps run state in a PostgreSQL container, writes artifacts and logs to a local folder, and starts sandboxes on Docker, Daytona, or Modal.
+A local Tracker runs entirely on your machine, and the CLI uses it as soon as you select its profile. It keeps run state in a PostgreSQL container, writes artifacts and logs to a local folder, and starts sandboxes on Docker, Daytona, or Modal.
 
 You need Docker with Compose, Make, and `uv`.
 

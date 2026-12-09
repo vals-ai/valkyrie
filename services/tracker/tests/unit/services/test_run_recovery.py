@@ -30,7 +30,7 @@ from tests.unit.services.task_execution_support import (
 )
 from tests.utils import TEST_ORG_ID, FakeAccessKeys
 from tracker import config
-from tracker.auth import RequestIdentity, get_current_org
+from tracker.auth.identity import RequestIdentity, get_current_org
 from tracker.aws.resolver import deployment_aws_runtime
 from tracker.aws.runtime import AWSResources, AWSRuntime
 from tracker.aws.services import CloudRuntimeFactory

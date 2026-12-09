@@ -3,7 +3,7 @@ from uuid import UUID
 
 from sqlmodel import Session
 
-from tracker.auth import RequestIdentity
+from tracker.auth.identity import RequestIdentity
 from tracker.database.models import (
     Benchmark,
     Org,

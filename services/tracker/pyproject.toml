@@ -29,6 +29,7 @@ dependencies = [
   "anyio>=4.14.2",
   "modal>=1.6.4.dev2",
   "valkyrie-sdk>=0.36.0,<1",
+  "packaging>=24",
 ]
 
 [dependency-groups]

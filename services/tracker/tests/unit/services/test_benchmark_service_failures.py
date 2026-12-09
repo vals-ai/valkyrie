@@ -310,12 +310,14 @@ class TestBenchmarkServiceFailures:
         assert all(getattr(record, "implicit_allow_all") for record in records if record is not install)
 
     def _latest_task_error_result(self, database_session: Session, task_row: Task) -> ErrorResult:
-        return database_session.exec(
+        error = database_session.exec(
             select(ErrorResult)
             .where(ErrorResult.task == task_row.id)
             .where(ErrorResult.org_id == task_row.org_id)
             .order_by(desc(ErrorResult.created_at))
-        ).one()
+        ).first()
+        assert error is not None
+        return error
 
     @pytest.mark.description(
         "Install and setup receive scoped proxy credentials, redact setup logs, and revoke grants after success or failure."
@@ -491,7 +493,7 @@ class TestBenchmarkServiceFailures:
         assert error_result.cause_code == "websocket_connection_closed"
         assert error_result.category == FailureCategory.BENCHMARK_SERVICE
         assert error_result.retry_scheduled is False
-        assert error_result.failed_attempt_number is None
+        assert error_result.failed_attempt_number == 1
 
         api_response = task_api_client.get(f"/benchmarks/{benchmark_id}/tasks/{task_row.task_id}")
         assert api_response.status_code == 200
@@ -608,7 +610,9 @@ class TestBenchmarkServiceFailures:
             select(EvaluationResult).where(EvaluationResult.task == task_row.id)
         ).one()
         assert evaluation.instance_id == "mock-sandbox-id"
-        assert not control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).first()
+        [retry] = control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).all()
+        assert retry.retry_scheduled is True
+        assert retry.failed_attempt_number == 1
 
     @pytest.mark.usefixtures("process_benchmark_env")
     async def test_resumed_evaluation_gets_its_child_profiles_fresh_egress(
@@ -893,7 +897,8 @@ class TestBenchmarkServiceFailures:
         assert task_row.status == TaskStatus.FINISHED
         assert task_row.task_breakdown is None
         assert control_postgres_session.exec(select(EvaluationResult).where(EvaluationResult.task == task_row.id)).one()
-        assert not control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).first()
+        rows = control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).all()
+        assert [row.retry_scheduled for row in rows] == [True]
 
     @pytest.mark.usefixtures("process_benchmark_env")
     async def test_stream_close_without_saved_state_produces_stream_error(
@@ -1010,7 +1015,8 @@ class TestBenchmarkServiceFailures:
         assert result == {"task_0": None}
         control_postgres_session.refresh(task_row)
         assert task_row.status == TaskStatus.STOPPED
-        assert not control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).first()
+        rows = control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).all()
+        assert [row.retry_scheduled for row in rows] == [True]
 
     @pytest.mark.usefixtures("process_benchmark_env")
     async def test_stream_recovery_is_abandoned_if_task_stops_during_error_handling(
@@ -1342,7 +1348,7 @@ class TestBenchmarkServiceFailures:
         assert error_result.cause_code is None
         assert error_result.category == FailureCategory.AGENT
         assert error_result.retry_scheduled is False
-        assert error_result.failed_attempt_number is None
+        assert error_result.failed_attempt_number == 1
         assert any(expected_log in message for message in logged_messages)
 
     @pytest.mark.description(

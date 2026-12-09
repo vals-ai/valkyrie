@@ -11,6 +11,7 @@ from valkyrie.sdk.errors import ValkyrieInputError
 from valkyrie.sdk.models import (
     BenchmarkStatusResponse,
     FetchTasksRequest,
+    RunErrorHistoryPage,
     SingleBenchmarkResponse,
     SingleTaskResponse,
     TaskArtifactsResponse,
@@ -47,6 +48,15 @@ class BenchmarksResource:
             for batch in batches or [[]]
         ]
         return BenchmarkStatusResponse(entries=[entry for response in responses for entry in response.entries])
+
+    async def error_history(self, run_id: UUID, *, limit: int = 500, offset: int = 0) -> RunErrorHistoryPage:
+        """List recorded task failures for a run, including automatic retries. Use `next_offset` for the next page."""
+        return await self._sdk.request_model(
+            "GET",
+            f"/benchmarks/{run_id}/error-history",
+            RunErrorHistoryPage,
+            params={"limit": limit, "offset": offset},
+        )
 
     async def tasks(self, run_id: UUID, request: FetchTasksRequest | None = None) -> TasksResponse:
         """Fetch a filtered and paginated page of tasks for one run."""

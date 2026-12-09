@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from tests.factories import make_benchmark
-from tracker.auth import RequestIdentity
+from tracker.auth.identity import RequestIdentity
 from tracker.database.models import Task
 from tracker.domain import BenchmarkStatus, TaskStatus
 from tracker.services.datasets.artifacts import SAVED_ARTIFACTS_RUN

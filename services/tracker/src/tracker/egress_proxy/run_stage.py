@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 from benchmark_service import ChildEgress, ChildPolicy, Sandbox
 
@@ -19,6 +20,7 @@ from tracker.sandbox import apply_egress_policy
 
 
 logger = get_logger(__name__)
+TASK_STAGE_PROFILE = "task"
 
 
 class EgressProxy:
@@ -40,8 +42,9 @@ class EgressProxy:
         *,
         local_hosts: Sequence[str] = (),
         inspect: Sequence[str] = (),
+        strict: bool = False,
     ) -> AsyncGenerator[RunStageAccess]:
-        proxy = resolve_run_egress_proxy(policy, attempt.attempt_id, attempt.gateway_url, inspect)
+        proxy = resolve_run_egress_proxy(policy, attempt.attempt_id, attempt.gateway_url, inspect, strict=strict)
         if proxy is None:
             await apply_egress_policy(sandbox, policy)
             yield RunStageAccess()
@@ -49,9 +52,7 @@ class EgressProxy:
 
         await self._control.grant_egress_policy(proxy, attempt)
         try:
-            await apply_egress_policy(sandbox, list(self._endpoint.cidrs))
-            await install_proxy_ca(sandbox, self._endpoint.ca_certificate)
-            await start_proxy_tunnel(sandbox, self._endpoint)
+            await self._lock_to_proxy(sandbox)
             yield RunStageAccess(
                 env_vars=proxy_environment(proxy.key_id, proxy.token, local_hosts=local_hosts),
                 secrets=(proxy.token,),
@@ -60,17 +61,45 @@ class EgressProxy:
             try:
                 await self._control.revoke_egress_policy(proxy.key_id, attempt)
             except Exception:
+                if strict:
+                    raise
                 logger.exception(
                     "Failed to revoke egress proxy policy",
                     extra={"benchmark_id": str(attempt.benchmark_id), "attempt_id": attempt.attempt_id},
                 )
 
     @asynccontextmanager
+    async def task_stage(
+        self, sandbox: Sandbox | None, stage: str, policy: list[str], attempt: RunAttempt
+    ) -> AsyncGenerator[dict[str, ChildEgress]]:
+        profile = ChildPolicy(egress=policy)
+        async with self.child_egress(
+            f"{TASK_STAGE_PROFILE}-{stage}", profile, replace(attempt, gateway_url=None), None, strict=True
+        ) as grant:
+            if sandbox is not None:
+                await self._lock_to_proxy(sandbox)
+            yield {TASK_STAGE_PROFILE: grant}
+
+    async def _lock_to_proxy(self, sandbox: Sandbox) -> None:
+        await apply_egress_policy(sandbox, list(self._endpoint.cidrs))
+        await install_proxy_ca(sandbox, self._endpoint.ca_certificate)
+        await start_proxy_tunnel(sandbox, self._endpoint)
+
+    @asynccontextmanager
     async def child_egress(
-        self, name: str, profile: ChildPolicy, attempt: RunAttempt, gateway: ScopedGateway | None
+        self,
+        name: str,
+        profile: ChildPolicy,
+        attempt: RunAttempt,
+        gateway: ScopedGateway | None,
+        *,
+        strict: bool = False,
     ) -> AsyncGenerator[ChildEgress]:
         proxy = resolve_child_egress_proxy(
-            profile, child_key_id(attempt.attempt_id, name), gateway.url if gateway else attempt.gateway_url
+            profile,
+            child_key_id(attempt.attempt_id, name),
+            gateway.url if gateway else attempt.gateway_url,
+            strict=strict,
         )
         await self._control.grant_egress_policy(proxy, attempt)
         try:

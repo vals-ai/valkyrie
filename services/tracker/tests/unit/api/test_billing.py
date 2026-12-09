@@ -1,0 +1,67 @@
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from main import app
+from tests.utils import TEST_ORG_ID
+import tracker.auth.descope as descope
+from tracker.auth.identity import RequestIdentity, get_current_identity
+from tracker.database.models import Org
+
+ORG = Org(id=TEST_ORG_ID, name="acme.example", storage_key="test-bucket")
+
+
+class FakeFga:
+    def __init__(self, platform_admin: bool) -> None:
+        self.platform_admin = platform_admin
+        self.checks: list[dict[str, str]] = []
+
+    def check(self, relations: list[dict[str, str]]) -> list[dict[str, Any]]:
+        self.checks += relations
+        return [{"allowed": self.platform_admin}]
+
+
+def _login(
+    monkeypatch: pytest.MonkeyPatch, *roles: str, user_id: str | None = "U1", platform_admin: bool = False
+) -> FakeFga:
+    async def membership_roles(_user_id: str) -> dict[str, tuple[str, ...]]:
+        return {ORG.name: roles}
+
+    fga = FakeFga(platform_admin)
+    monkeypatch.setattr(descope, "descope_management", lambda: SimpleNamespace(fga=fga))
+    monkeypatch.setattr(descope, "_cached_membership_roles", membership_roles)
+    identity = RequestIdentity(org=ORG, access_key_id="K1", user_id=user_id)
+    monkeypatch.setitem(app.dependency_overrides, get_current_identity, lambda: identity)
+    return fga
+
+
+_client = TestClient(app)
+
+
+@pytest.mark.description(
+    "The billing org route names the caller's org and whether they may change its billing.\n"
+    "\n"
+    "Test cases:\n"
+    "- An org member without an admin role gets `billing_admin` false.\n"
+    "- A Valkyrie Admin gets `billing_admin` true.\n"
+    "- A platform admin of the org gets `billing_admin` true, checked against the org's name.\n"
+    "- POST answers the same as GET."
+)
+@pytest.mark.parametrize(
+    ("roles", "platform_admin", "admin"),
+    [((), False, False), (("Valkyrie Admin",), False, True), ((), True, True)],
+)
+def test_billing_org(
+    monkeypatch: pytest.MonkeyPatch, roles: tuple[str, ...], platform_admin: bool, admin: bool
+) -> None:
+    fga = _login(monkeypatch, *roles, platform_admin=platform_admin)
+
+    read = _client.get("/billing/org")
+    change = _client.post("/billing/org")
+
+    assert read.status_code == 200
+    assert read.json() == change.json() == {"org_id": str(TEST_ORG_ID), "billing_admin": admin}
+    if platform_admin:
+        assert fga.checks[0]["resource"] == ORG.name

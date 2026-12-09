@@ -8,7 +8,7 @@
     "/agents": {
       "get": {
         "summary": "List Agents Endpoint",
-        "description": "List agent zips in the organization's agent library.",
+        "description": "List the agents in the organization's agent library with each agent's secret names and uploader.",
         "operationId": "list_agents_endpoint",
         "responses": {
           "200": {
@@ -74,10 +74,49 @@
         }
       }
     },
+    "/agents/{name}/contract": {
+      "get": {
+        "summary": "Get Agent Contract",
+        "description": "Return the parameters and secrets declared by an agent's stored contract.",
+        "operationId": "get_agent_contract",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentContractSummary"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Storage permission denied"
+          },
+          "404": {
+            "description": "Agent not found"
+          },
+          "422": {
+            "description": "Stored agent archive has no readable contract"
+          }
+        }
+      }
+    },
     "/agents/{name}": {
       "put": {
         "summary": "Push Agent Endpoint",
-        "description": "Validate and publish an agent ZIP, optionally refusing to replace an existing alias.",
+        "description": "Validate and publish an agent ZIP, optionally refusing to replace an existing alias. Record the contract's secret names, the uploader's email and the GitHub URL it was installed from.",
         "operationId": "push_agent_endpoint",
         "parameters": [
           {
@@ -88,6 +127,25 @@
               "type": "string",
               "title": "Name"
             }
+          },
+          {
+            "name": "source_url",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^https://github\\.com/\\S+$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "GitHub URL the agent was installed from.",
+              "title": "Source Url"
+            },
+            "description": "GitHub URL the agent was installed from."
           },
           {
             "name": "overwrite",
@@ -148,7 +206,7 @@
       },
       "delete": {
         "summary": "Remove Agent Endpoint",
-        "description": "Remove an existing ZIP from the organization's agent library.",
+        "description": "Remove an agent and its ZIP from the organization's agent library.",
         "operationId": "remove_agent_endpoint",
         "parameters": [
           {
@@ -189,6 +247,78 @@
             }
           }
         }
+      }
+    },
+    "/access-keys": {
+      "get": {
+        "tags": [
+          "login"
+        ],
+        "summary": "List Access Keys",
+        "description": "List the logged-in user's access keys for the current organization, without their secret values.",
+        "operationId": "list_access_keys",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessKeysResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "login"
+        ],
+        "summary": "Create Access Key",
+        "description": "Create an expiring access key for the logged-in user's organization, for CI and other headless use.",
+        "operationId": "create_access_key",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAccessKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessKeyResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
       }
     },
     "/auth/cli": {
@@ -234,53 +364,6 @@
             }
           }
         }
-      }
-    },
-    "/access-keys": {
-      "post": {
-        "tags": [
-          "login"
-        ],
-        "summary": "Create Access Key",
-        "description": "Create an expiring access key for the logged-in user's organization, for CI and other headless use.",
-        "operationId": "create_access_key",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateAccessKeyRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AccessKeyResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ]
       }
     },
     "/access-keys/{key_id}": {
@@ -330,8 +413,20 @@
           "organizations"
         ],
         "summary": "List Organizations",
-        "description": "List this login's organizations and the invitations waiting for its verified email.",
+        "description": "List this login's organizations and the invitations waiting for its verified email. Pass `include_usage_token=true` to also return a usage token for the current organization.",
         "operationId": "list_organizations",
+        "parameters": [
+          {
+            "name": "include_usage_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Usage Token"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -339,6 +434,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OrganizationsResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -358,14 +463,14 @@
         "description": "Create an organization with the caller as its admin, on a Tracker that allows self-serve organizations.",
         "operationId": "create_organization",
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/CreateOrganizationRequest"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "201": {
@@ -762,7 +867,7 @@
     "/costs/by-project": {
       "get": {
         "summary": "Get Costs By Project",
-        "description": "List recorded run costs per month, vendor, and project for costs that ended in the `[start, end)` window.\n\nA cost is placed in the UTC month it ended. That is its `usage_end`, else its run's `finished_at`, else its run's\n`started_at`.\n\nA cost counts under its run's newest project link. Runs with no project return null project fields.\n\n`runs` lists every run alive during the window or holding a cost in it, with its project. Model spend dated in the\nwindow can then join to its project whatever day its run started.\n\nA run is alive if it started before `end` and finished on or after `start`, or is still in progress or stopping.",
+        "description": "List recorded run costs per month, cost type, vendor, and project for costs that ended in the `[start, end)`\nwindow.\n\nA cost is placed in the UTC month it ended. That is its `usage_end`, else its run's `finished_at`, else its run's\n`started_at`.\n\nA cost counts under its run's newest project link. Runs with no project return null project fields.\n\n`runs` lists every run alive during the window or holding a cost in it, with its project. Model spend dated in the\nwindow can then join to its project whatever day its run started.\n\nA run is alive if it started before `end` and finished on or after `start`, or is still in progress or stopping.",
         "operationId": "get_costs_by_project",
         "parameters": [
           {
@@ -905,6 +1010,87 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The model Gateway is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/costs/model-by-project": {
+      "get": {
+        "summary": "Get Projects Model Costs",
+        "description": "Return each project's model spend from the model Gateway for its runs placed in `[start, end)`.\n\nA run counts under its newest project link when it finished, or started if it has not finished, in the window.\n`through` is the time the Gateway's usage data runs to.",
+        "operationId": "get_projects_model_costs",
+        "parameters": [
+          {
+            "name": "start",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              ],
+              "description": "First UTC date, or timezone-aware ISO-8601 datetime, whose runs are counted.",
+              "title": "Start"
+            },
+            "description": "First UTC date, or timezone-aware ISO-8601 datetime, whose runs are counted."
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              ],
+              "description": "UTC date, or timezone-aware ISO-8601 datetime, at which counting stops (excluded).",
+              "title": "End"
+            },
+            "description": "UTC date, or timezone-aware ISO-8601 datetime, at which counting stops (excluded)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectsModelCosts"
                 }
               }
             }
@@ -1328,6 +1514,164 @@
         }
       }
     },
+    "/costs/runs/{run_id}": {
+      "get": {
+        "summary": "Get Run Costs",
+        "description": "Return a run's cost per part, split into what the customer is billed, what it paid its own providers, and what Vals absorbs. Model calls read `not_tracked` when the run skipped the Gateway.",
+        "operationId": "get_run_costs",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "description": "ID of the run to price.",
+              "title": "Run Id"
+            },
+            "description": "ID of the run to price."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunCostsResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The run is not in this organization"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/costs/runs/{run_id}/attempts/{attempt_id}": {
+      "get": {
+        "summary": "Get Attempt Costs",
+        "description": "Return one attempt's sandbox and search cost, split the same way as a run's. Model calls read `not_split_by_attempt` because the Gateway sums them per run.",
+        "operationId": "get_attempt_costs",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "description": "ID of the run the attempt belongs to.",
+              "title": "Run Id"
+            },
+            "description": "ID of the run the attempt belongs to."
+          },
+          {
+            "name": "attempt_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "ID of the attempt to price.",
+              "title": "Attempt Id"
+            },
+            "description": "ID of the attempt to price."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunCostsResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The run is not in this organization or has no such attempt"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/costs/month-to-date": {
+      "get": {
+        "summary": "Get Month To Date Costs",
+        "description": "Return this organization's cost for runs active since the start of the UTC month, per run and per part.\n\nModel calls read `unavailable` while the Gateway can't answer. Runs that can't be priced go in `unpriced_run_ids`.",
+        "operationId": "get_month_to_date_costs",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonthToDateCostsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/billing/org": {
+      "get": {
+        "summary": "Read Billing Org",
+        "description": "Return the caller's organization and whether they may change how it pays.",
+        "operationId": "read_billing_org",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingOrg"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Change Billing Org",
+        "description": "Return the caller's organization and whether they may change how it pays. Write checks such as the request origin apply.",
+        "operationId": "change_billing_org",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingOrg"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/benchmarks/filter-options": {
       "get": {
         "summary": "Get Filter Options",
@@ -1429,7 +1773,7 @@
     "/benchmarks/{benchmark_id}/logs": {
       "get": {
         "summary": "Get Logs",
-        "description": "Return one page of logs for a run or one of its tasks.",
+        "description": "Return one page of logs for a run or one of its tasks.\n\nWith `tail`, return the task's newest `limit` lines instead of paging from the start.",
         "operationId": "get_logs",
         "parameters": [
           {
@@ -1468,6 +1812,16 @@
               "minimum": 1,
               "default": 1000,
               "title": "Limit"
+            }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Tail"
             }
           },
           {
@@ -1679,8 +2033,10 @@
           "200": {
             "description": "Successful Response",
             "content": {
-              "application/json": {
-                "schema": {}
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogEventResponse"
+                }
               }
             }
           },
@@ -1868,6 +2224,70 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RunCosts"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/benchmarks/{benchmark_id}/error-history": {
+      "get": {
+        "summary": "Get Run Error History",
+        "description": "List a run's recorded task failures, oldest first, even for tasks that later succeeded.",
+        "operationId": "get_run_error_history",
+        "parameters": [
+          {
+            "name": "benchmark_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Benchmark Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 500,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunErrorHistoryPage"
                 }
               }
             }
@@ -2439,7 +2859,7 @@
     "/sandbox-providers/{provider}": {
       "put": {
         "summary": "Set Provider",
-        "description": "Use the named secret for this sandbox provider's runs.",
+        "description": "Use the named secret for this sandbox provider's runs. A Daytona secret must be able to read sandbox costs.",
         "operationId": "set_provider",
         "parameters": [
           {
@@ -2479,6 +2899,9 @@
           },
           "404": {
             "description": "Secret does not exist"
+          },
+          "400": {
+            "description": "Daytona credentials in the secret cannot read the account's sandbox costs"
           },
           "422": {
             "description": "Validation Error",
@@ -2702,7 +3125,7 @@
     "/secrets": {
       "get": {
         "summary": "List Secrets Endpoint",
-        "description": "List the organization's secrets by name, never their values.",
+        "description": "List the organization's secrets by name, never their values. Entries include when each was created and last changed, and who created it, when known.",
         "operationId": "list_secrets_endpoint",
         "responses": {
           "200": {
@@ -2714,6 +3137,28 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "This Tracker reads secrets from its secrets file"
+          }
+        }
+      }
+    },
+    "/secrets/usage": {
+      "get": {
+        "summary": "List Secret Uses",
+        "description": "List agent and environment-variable references to secrets in the organization's recorded run contracts.",
+        "operationId": "list_secret_uses",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretUsesResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -2721,7 +3166,7 @@
     "/secrets/{name}": {
       "put": {
         "summary": "Set Secret Endpoint",
-        "description": "Create the secret or replace its value. Runs reference it by the returned reference.",
+        "description": "Create the secret or replace its value. Runs reference it by the returned reference. A new secret records the saver's email as its creator.",
         "operationId": "set_secret_endpoint",
         "parameters": [
           {
@@ -2991,7 +3436,7 @@
     "/projects": {
       "post": {
         "summary": "Create Project",
-        "description": "Create a project for runs with a handle and a name unique within the organization. Request its Gateway key in provision or automatic mode.",
+        "description": "Create a project for runs with a handle and a name unique within the organization, saving any budget as its limit. Request its Gateway key in provision or automatic mode.",
         "operationId": "create_project",
         "requestBody": {
           "required": true,
@@ -3016,6 +3461,16 @@
           },
           "409": {
             "description": "The handle or the name is already taken"
+          },
+          "503": {
+            "description": "The project service is unavailable, so no project is created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -3783,6 +4238,718 @@
         }
       }
     },
+    "/project-limits": {
+      "get": {
+        "summary": "List Project Limits",
+        "description": "List the limits on the organization's projects by handle, archived projects included, each with the time its spend starts counting. Projects without a limit are left out.",
+        "operationId": "list_project_limits",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectLimitsResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The project service is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/run-groups": {
+      "get": {
+        "summary": "List Run Groups",
+        "description": "List the organization's run groups by creation time, newest first by default, with run counts by status.",
+        "operationId": "list_run_groups",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Name"
+            }
+          },
+          {
+            "name": "created_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Created By"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BenchmarkStatus"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "created_after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Created After"
+            }
+          },
+          {
+            "name": "created_before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Created Before"
+            }
+          },
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Archived"
+            }
+          },
+          {
+            "name": "archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "List only archived groups.",
+              "default": false,
+              "title": "Archived"
+            },
+            "description": "List only archived groups."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "order_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Order",
+              "description": "Sort direction by creation time.",
+              "default": "desc"
+            },
+            "description": "Sort direction by creation time."
+          },
+          {
+            "name": "include_model_spend",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Whether `cost_usd` includes model spend. False skips that lookup and returns resource costs only.",
+              "default": true,
+              "title": "Include Model Spend"
+            },
+            "description": "Whether `cost_usd` includes model spend. False skips that lookup and returns resource costs only."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunGroupsResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create Run Group",
+        "description": "Create a named run group and start its first launch of runs, one per benchmark, model and repeat.\n\nEach run reports whether it started, already existed or failed. Replaying a `launch_id` starts only the runs that are missing.",
+        "operationId": "create_run_group",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewRunGroupRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunGroupLaunchResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organization has no project with this handle.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The launch ID belongs to a different request, or the group is archived or in another project.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/run-groups/{group_id}": {
+      "get": {
+        "summary": "Fetch Run Group",
+        "description": "Return a run group with each variant's trials, score mean and standard error, status counts and cost.",
+        "operationId": "fetch_run_group",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Group Id"
+            }
+          },
+          {
+            "name": "include_model_spend",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Whether `cost_usd` includes model spend. False skips that lookup and returns resource costs only.",
+              "default": true,
+              "title": "Include Model Spend"
+            },
+            "description": "Whether `cost_usd` includes model spend. False skips that lookup and returns resource costs only."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunGroupDetailResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organization has no run group with this ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/run-groups/{group_id}/errors": {
+      "get": {
+        "summary": "List Run Group Errors",
+        "description": "List a run group's task errors grouped by signature, most frequent first.",
+        "operationId": "list_run_group_errors",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Group Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunGroupErrorsResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organization has no run group with this ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/run-groups/{group_id}/long-running": {
+      "get": {
+        "summary": "List Long Running Tasks",
+        "description": "List a run group's active tasks whose current phase has run past its benchmark's usual p90 duration.",
+        "operationId": "list_long_running_tasks",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Group Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LongRunningTasksResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organization has no run group with this ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/run-groups/{group_id}/archive": {
+      "post": {
+        "summary": "Archive Run Group",
+        "description": "Archive a run group by its ID. An archived group is hidden from lists and takes no new launches.",
+        "operationId": "archive_run_group",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Group Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunGroupResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organization has no run group with this ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/run-groups/{group_id}/restore": {
+      "post": {
+        "summary": "Restore Run Group",
+        "description": "Restore an archived run group by its ID. It shows in lists again and takes new launches.",
+        "operationId": "restore_run_group",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Group Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunGroupResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organization has no run group with this ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/usage-tokens": {
+      "post": {
+        "tags": [
+          "usage"
+        ],
+        "summary": "Create Usage Token",
+        "description": "Issue a 15-minute `usage:read` token for the current organization's usage data. Pass `project_ids` to limit it to those projects. Read-only access keys may call it.",
+        "operationId": "create_usage_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/UsageTokenRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Request"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageTokenResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The request has no login or access key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "A project isn't in the organization, or the Tracker has no key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/.well-known/openid-configuration": {
+      "get": {
+        "tags": [
+          "usage"
+        ],
+        "summary": "Openid Configuration",
+        "description": "Return the usage token issuer and the URL of its signing keys.",
+        "operationId": "openid_configuration",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenIDConfigurationResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "This Tracker has no usage token signing key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/.well-known/jwks.json": {
+      "get": {
+        "tags": [
+          "usage"
+        ],
+        "summary": "Json Web Key Set",
+        "description": "Return the current and any previous public key that verify usage tokens as a JSON Web Key Set.",
+        "operationId": "json_web_key_set",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JSONWebKeySetResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "This Tracker has no usage token signing key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
     "/v1/benchmarks": {
       "post": {
         "summary": "Create Benchmark Definition",
@@ -3826,7 +4993,7 @@
       },
       "get": {
         "summary": "List Benchmark Definitions",
-        "description": "List the organization's benchmarks by name, leaving out archived ones unless include_archived is set.",
+        "description": "List the organization's benchmarks by name with their active dataset counts, leaving out archived ones unless include_archived is set.",
         "operationId": "list_benchmark_definitions",
         "parameters": [
           {
@@ -4115,7 +5282,7 @@
       },
       "get": {
         "summary": "List Datasets",
-        "description": "List the benchmark's datasets by name, leaving out archived ones unless include_archived is set.",
+        "description": "List the benchmark's datasets by name with each one's newest version, leaving out archived ones unless include_archived is set.",
         "operationId": "list_datasets",
         "parameters": [
           {
@@ -6511,6 +7678,16 @@
               }
             }
           },
+          "402": {
+            "description": "The organization's runs are on hold, and the detail says why.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -6595,7 +7772,14 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/FetchBenchmarkResponse"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/FetchBenchmarkResponse"
+                }
               }
             }
           },
@@ -7163,6 +8347,98 @@
         }
       }
     },
+    "/benchmarks/{benchmark_id}/archive": {
+      "post": {
+        "summary": "Archive Benchmark",
+        "description": "Archive a finished run by its ID. The platform hides archived runs from its default run list.",
+        "operationId": "archive_benchmark",
+        "parameters": [
+          {
+            "name": "benchmark_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Benchmark Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunArchiveResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The run is still active.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/benchmarks/{benchmark_id}/restore": {
+      "post": {
+        "summary": "Restore Benchmark",
+        "description": "Restore an archived run by its ID so it shows in run lists again.",
+        "operationId": "restore_benchmark",
+        "parameters": [
+          {
+            "name": "benchmark_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Benchmark Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunArchiveResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/retry-or-resume-benchmark/{benchmark_id}": {
       "post": {
         "summary": "Retry Or Resume Benchmark",
@@ -7245,6 +8521,16 @@
               }
             }
           },
+          "402": {
+            "description": "The organization's runs are on hold, and the detail says why.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -7292,6 +8578,240 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RegradeBenchmarkResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/run-groups/{group_id}/runs": {
+      "post": {
+        "summary": "Add Run Group Runs",
+        "description": "Start another launch of runs in an existing run group, one per benchmark, model and repeat.\n\nRuns join the group's project. Replaying a `launch_id` starts only the runs that are missing.",
+        "operationId": "add_run_group_runs",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Group Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunGroupLaunchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunGroupLaunchResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organization has no run group with this ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The launch ID belongs to a different request, or the group is archived or in another project.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/run-groups/{group_id}/stop": {
+      "post": {
+        "summary": "Stop Run Group",
+        "description": "Stop every in-progress run in a run group and return each run's result.",
+        "operationId": "stop_run_group",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Group Id"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Force"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunGroupActionResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organization has no run group with this ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/run-groups/{group_id}/retry": {
+      "post": {
+        "summary": "Retry Run Group",
+        "description": "Retry the errored tasks of every errored or finished run in a run group and return each run's result.",
+        "operationId": "retry_run_group",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Group Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunGroupActionResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organization has no run group with this ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/run-groups/{group_id}/resume": {
+      "post": {
+        "summary": "Resume Run Group",
+        "description": "Resume every stopped run in a run group and return each run's result.",
+        "operationId": "resume_run_group",
+        "parameters": [
+          {
+            "name": "group_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Group Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunGroupActionResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organization has no run group with this ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             }
@@ -7440,6 +8960,25 @@
             }
           },
           {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Match runs whose ID, name, dataset, agent, model, starter, label, project or group contains every word.",
+              "title": "Q"
+            },
+            "description": "Match runs whose ID, name, dataset, agent, model, starter, label, project or group contains every word."
+          },
+          {
             "name": "started_after",
             "in": "query",
             "required": false,
@@ -7487,6 +9026,58 @@
                 }
               ],
               "title": "Project"
+            }
+          },
+          {
+            "name": "archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "List only archived runs when true and only unarchived runs when false. Unset lists both.",
+              "title": "Archived"
+            },
+            "description": "List only archived runs when true and only unarchived runs when false. Unset lists both."
+          },
+          {
+            "name": "group_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Group Id"
+            }
+          },
+          {
+            "name": "variant_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Variant Id"
             }
           },
           {
@@ -7647,6 +9238,18 @@
               ],
               "title": "Task Ids"
             }
+          },
+          {
+            "name": "include_zip_outputs",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Include each task's and step's `agent_output.zip`. Pass `false` to stream only the tarball copy.",
+              "default": true,
+              "title": "Include Zip Outputs"
+            },
+            "description": "Include each task's and step's `agent_output.zip`. Pass `false` to stream only the tarball copy."
           }
         ],
         "responses": {
@@ -7899,6 +9502,96 @@
           "expires_at"
         ],
         "title": "AccessKeyResponse"
+      },
+      "AccessKeySummary": {
+        "properties": {
+          "key_id": {
+            "type": "string",
+            "title": "Key Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "last_used_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Used At"
+          },
+          "read_only": {
+            "type": "boolean",
+            "title": "Read Only"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key_id",
+          "name",
+          "created_by",
+          "created_at",
+          "expires_at",
+          "last_used_at",
+          "read_only"
+        ],
+        "title": "AccessKeySummary"
+      },
+      "AccessKeysResponse": {
+        "properties": {
+          "keys": {
+            "items": {
+              "$ref": "#/components/schemas/AccessKeySummary"
+            },
+            "type": "array",
+            "title": "Keys"
+          }
+        },
+        "type": "object",
+        "required": [
+          "keys"
+        ],
+        "title": "AccessKeysResponse"
       },
       "AgentContractRequest-Input": {
         "properties": {
@@ -8174,6 +9867,44 @@
         ],
         "title": "AgentContractRequest"
       },
+      "AgentContractSummary": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "parameters": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Parameter"
+            },
+            "type": "object",
+            "title": "Parameters",
+            "default": {}
+          },
+          "secrets": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Secrets",
+            "default": {}
+          },
+          "project_gateway_secrets": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Project Gateway Secrets",
+            "description": "Env var names that Valkyrie fills from the selected project's Model Gateway key at launch.",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "AgentContractSummary"
+      },
       "AgentDownloadURLResponse": {
         "properties": {
           "name": {
@@ -8213,11 +9944,35 @@
               }
             ],
             "title": "Last Modified"
+          },
+          "secret_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Secret Names"
+          },
+          "uploaded_by": {
+            "type": "string",
+            "title": "Uploaded By"
+          },
+          "source_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Url"
           }
         },
         "type": "object",
         "required": [
-          "name"
+          "name",
+          "secret_names",
+          "uploaded_by"
         ],
         "title": "AgentEntry"
       },
@@ -8534,6 +10289,10 @@
               }
             ],
             "title": "Archived At"
+          },
+          "dataset_count": {
+            "type": "integer",
+            "title": "Dataset Count"
           }
         },
         "type": "object",
@@ -8541,7 +10300,8 @@
           "name",
           "description",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "dataset_count"
         ],
         "title": "BenchmarkDefinitionResponse"
       },
@@ -8560,6 +10320,60 @@
           "benchmarks"
         ],
         "title": "BenchmarkDefinitionsResponse"
+      },
+      "BenchmarkDetails": {
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/BenchmarkStatus"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Started At"
+          },
+          "total_tasks": {
+            "type": "integer",
+            "title": "Total Tasks"
+          },
+          "finished_tasks": {
+            "type": "integer",
+            "title": "Finished Tasks"
+          },
+          "task_breakdown": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "propertyNames": {
+              "$ref": "#/components/schemas/TaskStatus"
+            },
+            "type": "object",
+            "title": "Task Breakdown"
+          },
+          "docent_reading_status": {
+            "$ref": "#/components/schemas/DocentReadingStatus"
+          },
+          "docent_reading_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Docent Reading Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "started_at",
+          "total_tasks",
+          "finished_tasks",
+          "task_breakdown",
+          "docent_reading_status"
+        ],
+        "title": "BenchmarkDetails"
       },
       "BenchmarkServiceCatalogResponse": {
         "properties": {
@@ -8872,6 +10686,18 @@
             ],
             "title": "Label"
           },
+          "archived_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived At"
+          },
           "model": {
             "anyOf": [
               {
@@ -9024,6 +10850,30 @@
               }
             ],
             "title": "Error Message"
+          },
+          "group_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Id"
+          },
+          "variant_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variant Id"
           }
         },
         "type": "object",
@@ -9040,6 +10890,26 @@
           "finished_tasks"
         ],
         "title": "BenchmarkTableRow"
+      },
+      "BillingOrg": {
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Org Id"
+          },
+          "billing_admin": {
+            "type": "boolean",
+            "title": "Billing Admin",
+            "description": "Whether the caller may change how the organization pays."
+          }
+        },
+        "type": "object",
+        "required": [
+          "org_id",
+          "billing_admin"
+        ],
+        "title": "BillingOrg"
       },
       "BlobDigestsRequest": {
         "properties": {
@@ -9430,9 +11300,24 @@
             ],
             "title": "Archived At"
           },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
           "benchmark": {
             "type": "string",
             "title": "Benchmark"
+          },
+          "newest_version": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DatasetVersionResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -9441,6 +11326,7 @@
           "description",
           "created_at",
           "updated_at",
+          "id",
           "benchmark"
         ],
         "title": "DatasetResponse"
@@ -10016,6 +11902,16 @@
         "type": "string",
         "pattern": "^sha256:[0-9a-f]{64}$"
       },
+      "DocentReadingStatus": {
+        "type": "string",
+        "enum": [
+          "IDLE",
+          "RUNNING",
+          "ERROR",
+          "DONE"
+        ],
+        "title": "DocentReadingStatus"
+      },
       "EmailCost": {
         "properties": {
           "email": {
@@ -10074,6 +11970,17 @@
         ],
         "title": "FailureCategory",
         "description": "Coarse classification of a task or run failure, decided where the failure is caught."
+      },
+      "FailurePhase": {
+        "type": "string",
+        "enum": [
+          "admission",
+          "sandbox",
+          "setup",
+          "agent",
+          "evaluation"
+        ],
+        "title": "FailurePhase"
       },
       "FetchBenchmarkMetadataResponse": {
         "properties": {
@@ -10216,6 +12123,30 @@
                 "type": "null"
               }
             ]
+          },
+          "group_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Id"
+          },
+          "variant_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variant Id"
           }
         },
         "type": "object",
@@ -10225,6 +12156,148 @@
           "benchmark_arguments"
         ],
         "title": "FetchBenchmarkMetadataResponse"
+      },
+      "FetchBenchmarkResponse": {
+        "properties": {
+          "benchmark_name": {
+            "type": "string",
+            "title": "Benchmark Name"
+          },
+          "benchmark_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Benchmark Id"
+          },
+          "details": {
+            "$ref": "#/components/schemas/BenchmarkDetails"
+          },
+          "s3_bucket_url": {
+            "type": "string",
+            "title": "S3 Bucket Url"
+          },
+          "storage_bucket": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Storage Bucket"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          },
+          "final_score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Final Score"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "executor_release_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Executor Release Id"
+          },
+          "current_execution_release_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Execution Release Id"
+          },
+          "executor_artifact_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Executor Artifact Digest"
+          },
+          "executor_protocol_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Executor Protocol Version"
+          },
+          "regraded_from_run_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Regraded From Run Id"
+          },
+          "regrade_skipped_task_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Regrade Skipped Task Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "benchmark_name",
+          "benchmark_id",
+          "details",
+          "s3_bucket_url"
+        ],
+        "title": "FetchBenchmarkResponse"
       },
       "FetchBenchmarkTasksRequest": {
         "properties": {
@@ -10646,6 +12719,11 @@
             "type": "string",
             "title": "Organization"
           },
+          "requires_project": {
+            "type": "boolean",
+            "title": "Requires Project",
+            "default": false
+          },
           "email": {
             "anyOf": [
               {
@@ -10719,6 +12797,205 @@
           "email"
         ],
         "title": "InviteResponse"
+      },
+      "JSONWebKey": {
+        "properties": {
+          "kty": {
+            "type": "string",
+            "title": "Kty"
+          },
+          "n": {
+            "type": "string",
+            "title": "N"
+          },
+          "e": {
+            "type": "string",
+            "title": "E"
+          },
+          "kid": {
+            "type": "string",
+            "title": "Kid"
+          },
+          "use": {
+            "type": "string",
+            "title": "Use"
+          },
+          "alg": {
+            "type": "string",
+            "title": "Alg"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kty",
+          "n",
+          "e",
+          "kid",
+          "use",
+          "alg"
+        ],
+        "title": "JSONWebKey"
+      },
+      "JSONWebKeySetResponse": {
+        "properties": {
+          "keys": {
+            "items": {
+              "$ref": "#/components/schemas/JSONWebKey"
+            },
+            "type": "array",
+            "title": "Keys"
+          }
+        },
+        "type": "object",
+        "required": [
+          "keys"
+        ],
+        "title": "JSONWebKeySetResponse"
+      },
+      "LaunchBenchmark": {
+        "properties": {
+          "benchmark_name": {
+            "type": "string",
+            "title": "Benchmark Name"
+          },
+          "dataset": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset"
+          },
+          "dataset_version": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset Version"
+          },
+          "dataset_ref": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/HostedDataset"
+                  },
+                  {
+                    "$ref": "#/components/schemas/LocalDataset"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "kind",
+                  "mapping": {
+                    "folder": "#/components/schemas/LocalDataset",
+                    "hosted": "#/components/schemas/HostedDataset"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset Ref"
+          }
+        },
+        "type": "object",
+        "required": [
+          "benchmark_name"
+        ],
+        "title": "LaunchBenchmark",
+        "description": "A benchmark, or a dataset, that a launch runs."
+      },
+      "LaunchOutcome": {
+        "type": "string",
+        "enum": [
+          "started",
+          "existing",
+          "failed"
+        ],
+        "title": "LaunchOutcome"
+      },
+      "LaunchedRun": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Run Id"
+          },
+          "benchmark_name": {
+            "type": "string",
+            "title": "Benchmark Name"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "trial": {
+            "type": "integer",
+            "title": "Trial"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/LaunchOutcome"
+          },
+          "variant_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variant Id"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StartBenchmarkResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "run_id",
+          "benchmark_name",
+          "model",
+          "trial",
+          "outcome"
+        ],
+        "title": "LaunchedRun"
       },
       "LimitDecision": {
         "type": "string",
@@ -11147,6 +13424,65 @@
         ],
         "title": "LoginSettingsResponse"
       },
+      "LongRunningTask": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Run Id"
+          },
+          "task_id": {
+            "type": "string",
+            "title": "Task Id"
+          },
+          "benchmark_name": {
+            "type": "string",
+            "title": "Benchmark Name"
+          },
+          "phase": {
+            "$ref": "#/components/schemas/FailurePhase"
+          },
+          "phase_age_seconds": {
+            "type": "number",
+            "title": "Phase Age Seconds"
+          },
+          "usual_p50_seconds": {
+            "type": "number",
+            "title": "Usual P50 Seconds"
+          },
+          "usual_p90_seconds": {
+            "type": "number",
+            "title": "Usual P90 Seconds"
+          }
+        },
+        "type": "object",
+        "required": [
+          "run_id",
+          "task_id",
+          "benchmark_name",
+          "phase",
+          "phase_age_seconds",
+          "usual_p50_seconds",
+          "usual_p90_seconds"
+        ],
+        "title": "LongRunningTask"
+      },
+      "LongRunningTasksResponse": {
+        "properties": {
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/LongRunningTask"
+            },
+            "type": "array",
+            "title": "Tasks"
+          }
+        },
+        "type": "object",
+        "required": [
+          "tasks"
+        ],
+        "title": "LongRunningTasksResponse"
+      },
       "ManifestAuthor": {
         "properties": {
           "name": {
@@ -11339,6 +13675,16 @@
         ],
         "title": "MissingBlobsResponse"
       },
+      "ModelCalls": {
+        "type": "string",
+        "enum": [
+          "tracked",
+          "not_tracked",
+          "not_split_by_attempt",
+          "unavailable"
+        ],
+        "title": "ModelCalls"
+      },
       "MonitorTaskResponse": {
         "properties": {
           "task_id": {
@@ -11496,6 +13842,17 @@
           "amount_usd": {
             "type": "number",
             "title": "Amount Usd"
+          },
+          "grading_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Grading Usd"
           }
         },
         "type": "object",
@@ -11504,6 +13861,50 @@
           "amount_usd"
         ],
         "title": "MonthModelCost"
+      },
+      "MonthToDateCostsResponse": {
+        "properties": {
+          "start": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Start"
+          },
+          "billed_usd": {
+            "type": "string",
+            "title": "Billed Usd"
+          },
+          "parts": {
+            "items": {
+              "$ref": "#/components/schemas/PartCostResponse"
+            },
+            "type": "array",
+            "title": "Parts"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/RunCostsResponse"
+            },
+            "type": "array",
+            "title": "Runs"
+          },
+          "unpriced_run_ids": {
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": "array",
+            "title": "Unpriced Run Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "start",
+          "billed_usd",
+          "parts",
+          "runs",
+          "unpriced_run_ids"
+        ],
+        "title": "MonthToDateCostsResponse"
       },
       "NativeOutputFile": {
         "properties": {
@@ -11618,6 +14019,72 @@
         "title": "NewProjectRequest",
         "description": "A project to create with its main key's budget and reason."
       },
+      "NewRunGroupRequest": {
+        "properties": {
+          "launch_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Launch Id"
+          },
+          "run": {
+            "$ref": "#/components/schemas/StartBenchmarkRequest"
+          },
+          "benchmarks": {
+            "items": {
+              "$ref": "#/components/schemas/LaunchBenchmark"
+            },
+            "type": "array",
+            "title": "Benchmarks",
+            "default": []
+          },
+          "models": {
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "type": "array",
+            "title": "Models",
+            "default": []
+          },
+          "repeats": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Repeats",
+            "default": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "launch_id",
+          "run",
+          "name"
+        ],
+        "title": "NewRunGroupRequest",
+        "description": "A named group and the first launch of runs into it."
+      },
+      "OpenIDConfigurationResponse": {
+        "properties": {
+          "issuer": {
+            "type": "string",
+            "title": "Issuer"
+          },
+          "jwks_uri": {
+            "type": "string",
+            "title": "Jwks Uri"
+          }
+        },
+        "type": "object",
+        "required": [
+          "issuer",
+          "jwks_uri"
+        ],
+        "title": "OpenIDConfigurationResponse"
+      },
       "Order": {
         "type": "string",
         "enum": [
@@ -11693,6 +14160,16 @@
             },
             "type": "array",
             "title": "Invitations"
+          },
+          "usage_token": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageTokenResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -11735,6 +14212,123 @@
       "OutputArtifact-Output": {
         "additionalProperties": true,
         "type": "object"
+      },
+      "Parameter": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "float",
+              "bool",
+              "dict",
+              "int",
+              "str"
+            ],
+            "title": "Type"
+          },
+          "required": {
+            "type": "boolean",
+            "title": "Required"
+          },
+          "default": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default"
+          },
+          "choices": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Choices"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          }
+        },
+        "type": "object",
+        "required": [
+          "type",
+          "required"
+        ],
+        "title": "Parameter"
+      },
+      "Part": {
+        "type": "string",
+        "enum": [
+          "sandboxes",
+          "search",
+          "service",
+          "model_calls",
+          "grading"
+        ],
+        "title": "Part"
+      },
+      "PartCostResponse": {
+        "properties": {
+          "part": {
+            "$ref": "#/components/schemas/Part"
+          },
+          "cost_usd": {
+            "type": "string",
+            "title": "Cost Usd"
+          },
+          "customer_account_usd": {
+            "type": "string",
+            "title": "Customer Account Usd"
+          },
+          "vals_usd": {
+            "type": "string",
+            "title": "Vals Usd"
+          },
+          "billed_usd": {
+            "type": "string",
+            "title": "Billed Usd"
+          }
+        },
+        "type": "object",
+        "required": [
+          "part",
+          "cost_usd",
+          "customer_account_usd",
+          "vals_usd",
+          "billed_usd"
+        ],
+        "title": "PartCostResponse"
       },
       "ProjectBudget": {
         "properties": {
@@ -11779,6 +14373,17 @@
             "type": "boolean",
             "title": "Model Spend Available"
           },
+          "model_grading_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Grading Usd"
+          },
           "model_through": {
             "anyOf": [
               {
@@ -11809,6 +14414,17 @@
           "month": {
             "type": "string",
             "title": "Month"
+          },
+          "cost_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Type"
           },
           "vendor": {
             "type": "string",
@@ -12060,6 +14676,63 @@
         ],
         "title": "ProjectLimit"
       },
+      "ProjectLimitSummary": {
+        "properties": {
+          "handle": {
+            "type": "string",
+            "title": "Handle"
+          },
+          "limit_dollars": {
+            "type": "number",
+            "title": "Limit Dollars"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "applied": {
+            "type": "boolean",
+            "title": "Applied"
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Since"
+          }
+        },
+        "type": "object",
+        "required": [
+          "handle",
+          "limit_dollars",
+          "reason",
+          "applied",
+          "since"
+        ],
+        "title": "ProjectLimitSummary"
+      },
+      "ProjectLimitsResponse": {
+        "properties": {
+          "limits": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectLimitSummary"
+            },
+            "type": "array",
+            "title": "Limits"
+          }
+        },
+        "type": "object",
+        "required": [
+          "limits"
+        ],
+        "title": "ProjectLimitsResponse"
+      },
       "ProjectModelCosts": {
         "properties": {
           "start": {
@@ -12083,6 +14756,17 @@
             "type": "number",
             "title": "Unattributed Usd"
           },
+          "unattributed_grading_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unattributed Grading Usd"
+          },
           "through": {
             "type": "string",
             "format": "date-time",
@@ -12098,6 +14782,34 @@
           "through"
         ],
         "title": "ProjectModelCosts"
+      },
+      "ProjectModelSpend": {
+        "properties": {
+          "project_handle": {
+            "type": "string",
+            "title": "Project Handle"
+          },
+          "amount_usd": {
+            "type": "number",
+            "title": "Amount Usd"
+          },
+          "grading_usd": {
+            "type": "number",
+            "title": "Grading Usd"
+          },
+          "grading_known": {
+            "type": "boolean",
+            "title": "Grading Known"
+          }
+        },
+        "type": "object",
+        "required": [
+          "project_handle",
+          "amount_usd",
+          "grading_usd",
+          "grading_known"
+        ],
+        "title": "ProjectModelSpend"
       },
       "ProjectResponse": {
         "properties": {
@@ -12264,6 +14976,40 @@
           "total_usd"
         ],
         "title": "ProjectSandboxRow"
+      },
+      "ProjectsModelCosts": {
+        "properties": {
+          "start": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Start"
+          },
+          "end": {
+            "type": "string",
+            "format": "date-time",
+            "title": "End"
+          },
+          "projects": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectModelSpend"
+            },
+            "type": "array",
+            "title": "Projects"
+          },
+          "through": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Through"
+          }
+        },
+        "type": "object",
+        "required": [
+          "start",
+          "end",
+          "projects",
+          "through"
+        ],
+        "title": "ProjectsModelCosts"
       },
       "ProjectsResponse": {
         "properties": {
@@ -12820,6 +15566,63 @@
         ],
         "title": "RetryOrResumeBenchmarkResponse"
       },
+      "RunActionResult": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Run Id"
+          },
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "run_id",
+          "ok"
+        ],
+        "title": "RunActionResult"
+      },
+      "RunArchiveResponse": {
+        "properties": {
+          "benchmark_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Benchmark Id"
+          },
+          "archived_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "benchmark_id",
+          "archived_at"
+        ],
+        "title": "RunArchiveResponse"
+      },
       "RunArtifactDownloadResponse": {
         "properties": {
           "path": {
@@ -12937,6 +15740,17 @@
             "type": "boolean",
             "title": "Model Spend Available"
           },
+          "model_grading_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Grading Usd"
+          },
           "model_through": {
             "anyOf": [
               {
@@ -12960,6 +15774,531 @@
           "model_through"
         ],
         "title": "RunCosts"
+      },
+      "RunCostsResponse": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Run Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "agent_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Model"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "model_calls": {
+            "$ref": "#/components/schemas/ModelCalls"
+          },
+          "billed_usd": {
+            "type": "string",
+            "title": "Billed Usd"
+          },
+          "parts": {
+            "items": {
+              "$ref": "#/components/schemas/PartCostResponse"
+            },
+            "type": "array",
+            "title": "Parts"
+          }
+        },
+        "type": "object",
+        "required": [
+          "run_id",
+          "name",
+          "agent_model",
+          "finished_at",
+          "model_calls",
+          "billed_usd",
+          "parts"
+        ],
+        "title": "RunCostsResponse"
+      },
+      "RunErrorHistoryPage": {
+        "properties": {
+          "benchmark_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Benchmark Id"
+          },
+          "status": {
+            "$ref": "#/components/schemas/BenchmarkStatus"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/TaskErrorEvent"
+            },
+            "type": "array",
+            "title": "Events"
+          },
+          "next_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Offset"
+          }
+        },
+        "type": "object",
+        "required": [
+          "benchmark_id",
+          "status",
+          "events",
+          "next_offset"
+        ],
+        "title": "RunErrorHistoryPage"
+      },
+      "RunGroupActionResponse": {
+        "properties": {
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/RunActionResult"
+            },
+            "type": "array",
+            "title": "Runs"
+          }
+        },
+        "type": "object",
+        "required": [
+          "runs"
+        ],
+        "title": "RunGroupActionResponse"
+      },
+      "RunGroupDetailResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Project Id"
+          },
+          "created_by_email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By Email"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "archived_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived At"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BenchmarkStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "run_count": {
+            "type": "integer",
+            "title": "Run Count"
+          },
+          "variant_count": {
+            "type": "integer",
+            "title": "Variant Count"
+          },
+          "status_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "propertyNames": {
+              "$ref": "#/components/schemas/BenchmarkStatus"
+            },
+            "type": "object",
+            "title": "Status Counts"
+          },
+          "cost_usd": {
+            "type": "number",
+            "title": "Cost Usd"
+          },
+          "model_spend_available": {
+            "type": "boolean",
+            "title": "Model Spend Available"
+          },
+          "benchmarks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Benchmarks"
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Models"
+          },
+          "variants": {
+            "items": {
+              "$ref": "#/components/schemas/RunVariantResponse"
+            },
+            "type": "array",
+            "title": "Variants"
+          },
+          "error_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Error Count",
+            "description": "Number of distinct error signatures across the run group, before the list limit."
+          },
+          "long_running_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Long Running Count",
+            "description": "Number of active tasks whose current phase exceeds its usual p90, before the list limit."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "project_id",
+          "created_by_email",
+          "created_at",
+          "archived_at",
+          "status",
+          "run_count",
+          "variant_count",
+          "status_counts",
+          "cost_usd",
+          "model_spend_available",
+          "benchmarks",
+          "models",
+          "variants",
+          "error_count",
+          "long_running_count"
+        ],
+        "title": "RunGroupDetailResponse"
+      },
+      "RunGroupError": {
+        "properties": {
+          "signature": {
+            "type": "string",
+            "title": "Signature"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "phase": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FailurePhase"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "category": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FailureCategory"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "task_count": {
+            "type": "integer",
+            "title": "Task Count"
+          },
+          "run_count": {
+            "type": "integer",
+            "title": "Run Count"
+          },
+          "occurrences": {
+            "type": "integer",
+            "title": "Occurrences"
+          },
+          "first_seen": {
+            "type": "string",
+            "title": "First Seen"
+          },
+          "last_seen": {
+            "type": "string",
+            "title": "Last Seen"
+          }
+        },
+        "type": "object",
+        "required": [
+          "signature",
+          "message",
+          "phase",
+          "category",
+          "task_count",
+          "run_count",
+          "occurrences",
+          "first_seen",
+          "last_seen"
+        ],
+        "title": "RunGroupError"
+      },
+      "RunGroupErrorsResponse": {
+        "properties": {
+          "errors": {
+            "items": {
+              "$ref": "#/components/schemas/RunGroupError"
+            },
+            "type": "array",
+            "title": "Errors"
+          }
+        },
+        "type": "object",
+        "required": [
+          "errors"
+        ],
+        "title": "RunGroupErrorsResponse"
+      },
+      "RunGroupLaunchRequest": {
+        "properties": {
+          "launch_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Launch Id"
+          },
+          "run": {
+            "$ref": "#/components/schemas/StartBenchmarkRequest"
+          },
+          "benchmarks": {
+            "items": {
+              "$ref": "#/components/schemas/LaunchBenchmark"
+            },
+            "type": "array",
+            "title": "Benchmarks",
+            "default": []
+          },
+          "models": {
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "type": "array",
+            "title": "Models",
+            "default": []
+          },
+          "repeats": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Repeats",
+            "default": 1
+          }
+        },
+        "type": "object",
+        "required": [
+          "launch_id",
+          "run"
+        ],
+        "title": "RunGroupLaunchRequest",
+        "description": "Runs to start in a group: `run` repeated `repeats` times for each benchmark and model."
+      },
+      "RunGroupLaunchResponse": {
+        "properties": {
+          "group": {
+            "$ref": "#/components/schemas/RunGroupResponse"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/LaunchedRun"
+            },
+            "type": "array",
+            "title": "Runs"
+          }
+        },
+        "type": "object",
+        "required": [
+          "group",
+          "runs"
+        ],
+        "title": "RunGroupLaunchResponse"
+      },
+      "RunGroupResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Project Id"
+          },
+          "created_by_email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By Email"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "archived_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived At"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BenchmarkStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "run_count": {
+            "type": "integer",
+            "title": "Run Count"
+          },
+          "variant_count": {
+            "type": "integer",
+            "title": "Variant Count"
+          },
+          "status_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "propertyNames": {
+              "$ref": "#/components/schemas/BenchmarkStatus"
+            },
+            "type": "object",
+            "title": "Status Counts"
+          },
+          "cost_usd": {
+            "type": "number",
+            "title": "Cost Usd"
+          },
+          "model_spend_available": {
+            "type": "boolean",
+            "title": "Model Spend Available"
+          },
+          "benchmarks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Benchmarks"
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Models"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "project_id",
+          "created_by_email",
+          "created_at",
+          "archived_at",
+          "status",
+          "run_count",
+          "variant_count",
+          "status_counts",
+          "cost_usd",
+          "model_spend_available",
+          "benchmarks",
+          "models"
+        ],
+        "title": "RunGroupResponse"
+      },
+      "RunGroupsResponse": {
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/RunGroupResponse"
+            },
+            "type": "array",
+            "title": "Groups"
+          },
+          "total_count": {
+            "type": "integer",
+            "title": "Total Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "groups",
+          "total_count"
+        ],
+        "title": "RunGroupsResponse"
       },
       "RunMonitoring": {
         "properties": {},
@@ -13114,6 +16453,167 @@
           "benchmark_services"
         ],
         "title": "RunSettingsResponse"
+      },
+      "RunVariantResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "benchmark_name": {
+            "type": "string",
+            "title": "Benchmark Name"
+          },
+          "dataset": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset"
+          },
+          "dataset_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset Version"
+          },
+          "agent_name": {
+            "type": "string",
+            "title": "Agent Name"
+          },
+          "agent_release_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Release Id"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "settings": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Settings"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/RunVariantRun"
+            },
+            "type": "array",
+            "title": "Runs"
+          },
+          "status_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "propertyNames": {
+              "$ref": "#/components/schemas/BenchmarkStatus"
+            },
+            "type": "object",
+            "title": "Status Counts"
+          },
+          "scored_trials": {
+            "type": "integer",
+            "title": "Scored Trials"
+          },
+          "score_mean": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score Mean"
+          },
+          "score_stderr": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score Stderr"
+          },
+          "cost_usd": {
+            "type": "number",
+            "title": "Cost Usd"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "benchmark_name",
+          "dataset",
+          "dataset_version",
+          "agent_name",
+          "agent_release_id",
+          "model",
+          "settings",
+          "runs",
+          "status_counts",
+          "scored_trials",
+          "score_mean",
+          "score_stderr",
+          "cost_usd"
+        ],
+        "title": "RunVariantResponse"
+      },
+      "RunVariantRun": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "status": {
+            "$ref": "#/components/schemas/BenchmarkStatus"
+          },
+          "final_score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Final Score"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "final_score"
+        ],
+        "title": "RunVariantRun"
       },
       "S3UploadResultsResponse": {
         "properties": {
@@ -13723,6 +17223,41 @@
           "reference": {
             "type": "string",
             "title": "Reference"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By"
           }
         },
         "type": "object",
@@ -13731,6 +17266,43 @@
           "reference"
         ],
         "title": "SecretEntry"
+      },
+      "SecretUse": {
+        "properties": {
+          "agent": {
+            "type": "string",
+            "title": "Agent"
+          },
+          "env": {
+            "type": "string",
+            "title": "Env"
+          }
+        },
+        "type": "object",
+        "required": [
+          "agent",
+          "env"
+        ],
+        "title": "SecretUse"
+      },
+      "SecretUsesResponse": {
+        "properties": {
+          "secrets": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/SecretUse"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Secrets"
+          }
+        },
+        "type": "object",
+        "required": [
+          "secrets"
+        ],
+        "title": "SecretUsesResponse"
       },
       "SecretValueRequest": {
         "properties": {
@@ -14479,6 +18051,30 @@
                 "type": "null"
               }
             ]
+          },
+          "group_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Id"
+          },
+          "variant_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variant Id"
           }
         },
         "type": "object",
@@ -14560,6 +18156,28 @@
               }
             ],
             "title": "Agent Output Expires In"
+          },
+          "agent_output_zip_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Output Zip Url"
+          },
+          "agent_output_zip_expires_in": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Output Zip Expires In"
           }
         },
         "type": "object",
@@ -14710,6 +18328,111 @@
         ],
         "title": "TaskBreakdown"
       },
+      "TaskErrorEvent": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "task_id": {
+            "type": "string",
+            "title": "Task Id"
+          },
+          "task_status": {
+            "$ref": "#/components/schemas/TaskStatus",
+            "description": "Current task status, even if the task recovered after this error."
+          },
+          "attempt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt Id",
+            "description": "Task attempt ID, shared by grading retries on the same attempt."
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "retry_scheduled": {
+            "type": "boolean",
+            "title": "Retry Scheduled"
+          },
+          "failed_attempt_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failed Attempt Number"
+          },
+          "error_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Type"
+          },
+          "cause_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cause Code"
+          },
+          "phase": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FailurePhase"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "category": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FailureCategory"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "task_id",
+          "task_status",
+          "attempt_id",
+          "created_at",
+          "retry_scheduled",
+          "failed_attempt_number",
+          "error_type",
+          "cause_code",
+          "phase",
+          "category"
+        ],
+        "title": "TaskErrorEvent"
+      },
       "TaskStatus": {
         "type": "string",
         "enum": [
@@ -14852,6 +18575,48 @@
           "concurrency"
         ],
         "title": "UpdateBenchmarkConcurrencyResponse"
+      },
+      "UsageTokenRequest": {
+        "properties": {
+          "project_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "type": "array",
+                "minItems": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Ids",
+            "description": "Projects the token is limited to. Omit for every project."
+          }
+        },
+        "type": "object",
+        "title": "UsageTokenRequest"
+      },
+      "UsageTokenResponse": {
+        "properties": {
+          "token": {
+            "type": "string",
+            "title": "Token"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Expires At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "token",
+          "expires_at"
+        ],
+        "title": "UsageTokenResponse"
       },
       "ValidationError": {
         "properties": {

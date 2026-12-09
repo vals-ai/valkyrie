@@ -12,6 +12,8 @@ class MockProjectRoutes:
         self.rows: dict[str, dict[str, Any]] = {}
         self.orgs: dict[str, str] = {}
         self.limits: dict[str, dict[str, Any]] = {}
+        self.requests: list[str] = []
+        self.limit_status = 200
 
     def seed(self, *projects: Project) -> None:
         for project in projects:
@@ -37,8 +39,19 @@ class MockProjectRoutes:
         return [row for row in self.rows.values() if self.orgs[row["id"]] == org]
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request.url.path)
         parts = request.url.path.split("/")
         body: dict[str, Any] = json.loads(request.content) if request.content else {}
+        if request.url.path == "/projects":
+            catalog = [row | {"org_id": self.orgs[row["id"]]} for row in self.rows.values()]
+            return httpx.Response(200, json={"projects": [{"deleted_at": None} | row for row in catalog]})
+        if parts[-1] == "limits":
+            limited = [
+                {"handle": row["handle"], "since": row["created_at"]} | self.limits[row["id"]]
+                for row in self._org_rows(parts[2])
+                if row["id"] in self.limits and row.get("deleted_at") is None
+            ]
+            return httpx.Response(200, json={"limits": sorted(limited, key=lambda limit: limit["handle"])})
         if len(parts) == 4 and request.method == "GET":
             archived = request.url.params["include_archived"] == "true"
             deleted = request.url.params.get("include_deleted") == "true"
@@ -62,6 +75,11 @@ class MockProjectRoutes:
         if parts[-1] == "limit" and request.method == "GET":
             unset = {"limit_dollars": None, "reason": None, "applied": False, "updated_at": None}
             return httpx.Response(200, json=self.limits.get(parts[4], unset))
+        if parts[-1] == "limit" and request.method == "PUT":
+            if self.limit_status != 200:
+                return httpx.Response(self.limit_status)
+            self.limits[parts[4]] = body | {"applied": False, "updated_at": None}
+            return httpx.Response(200, json=body)
         if parts[-1] == "delete":
             row["deleted_at"] = "2026-11-03T12:00:00Z"
             return httpx.Response(204)

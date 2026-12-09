@@ -77,8 +77,8 @@ class TestProjectCostReads:
         served = ("Router bench", SpendType.CUSTOMER, "routing", "acme")
         labels = {row.run_id: (row.handle, row.name, row.spend_type, row.subcategory, row.customer) for row in runs}
         assert labels == {kept_run: ("router-bench", *served), gone_run: (None,) * 5}
-        cost_labels = {row.run_id: (row.name, row.spend_type, row.subcategory, row.customer) for row in costs}
-        assert cost_labels == {kept_run: served, gone_run: (None,) * 4}
+        cost_labels = {(row.name, row.spend_type, row.subcategory, row.customer) for row in costs}
+        assert cost_labels == {served, (None,) * 4}
 
     @pytest.mark.description("Sandbox rows and project totals cover only projects the service has.")
     def test_sandbox_costs_use_service_projects(

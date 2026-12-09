@@ -5,15 +5,17 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 
+import tracker.api.providers as providers_api
 import tracker.api.secrets as secrets_api
-import tracker.auth as auth
+import tracker.auth.identity as auth_identity
 from main import app
 from tests.utils import TEST_ORG_ID
 from tracker import config
-from tracker.auth import LoginIdentity, get_current_org
+from tracker.auth.identity import LoginIdentity, get_current_org
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.database.models import Org, OrgProviderSecret
 from tracker.exceptions import SecretNotFoundError
+from tracker.sandbox_cost import DaytonaUsageAccessError
 
 _client = TestClient(app)
 _PREFIX = f"valkyrie/tenants/{TEST_ORG_ID}/"
@@ -26,6 +28,7 @@ def store(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     _stored(secret_store)
     monkeypatch.setattr(secrets_api, "secret_store", MagicMock(return_value=secret_store))
     monkeypatch.setattr(secrets_api, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(providers_api, "check_daytona_usage_access", AsyncMock())
     return secret_store
 
 
@@ -149,9 +152,12 @@ def test_only_admins_change_vals_ai_providers_on_bench(
     monkeypatch: pytest.MonkeyPatch, roles: tuple[str, ...], status: int
 ) -> None:
     monkeypatch.setattr(secrets_api, "VALKYRIE_STAGE", "bench")
+    monkeypatch.setattr(providers_api, "check_daytona_usage_access", AsyncMock())
     acting = Org(id=TEST_ORG_ID, name="vals.ai", storage_key="test-bucket")
     monkeypatch.setitem(app.dependency_overrides, get_current_org, lambda: acting)
-    monkeypatch.setitem(app.dependency_overrides, auth._get_credentials, lambda: auth._Credentials(acting.name))
+    monkeypatch.setitem(
+        app.dependency_overrides, auth_identity._get_credentials, lambda: auth_identity._Credentials(acting.name)
+    )
     login = LoginIdentity(
         user_id="U", login_id="U", email=None, organizations={"vals.ai": roles}, organization="vals.ai"
     )
@@ -162,3 +168,29 @@ def test_only_admins_change_vals_ai_providers_on_bench(
 
     assert (put.status_code, deleted.status_code) == (status, status), (put.text, deleted.text)
     assert _client.get("/sandbox-providers").json() == {"providers": {}}
+
+
+@pytest.mark.description(
+    "A Daytona secret that cannot read sandbox costs is refused with the fix, and a failed check still maps it."
+)
+@pytest.mark.parametrize(
+    ("failure", "status"),
+    [(DaytonaUsageAccessError("Add DAYTONA_ORGANIZATION_ID to the secret."), 400), (TimeoutError(), 200)],
+    ids=["unusable", "unavailable"],
+)
+def test_daytona_secrets_must_read_sandbox_costs(
+    store: MagicMock, monkeypatch: pytest.MonkeyPatch, failure: Exception, status: int
+) -> None:
+    _stored(store, "daytona-credentials")
+    check = AsyncMock(side_effect=failure)
+    monkeypatch.setattr(providers_api, "check_daytona_usage_access", check)
+
+    response = _client.put("/sandbox-providers/daytona", json={"secret_name": "daytona-credentials"})
+
+    assert response.status_code == status
+    mapped = {"daytona": "daytona-credentials"} if status == 200 else {}
+    assert _client.get("/sandbox-providers").json() == {"providers": mapped}
+    assert check.await_args is not None
+    assert check.await_args.args[1] == "daytona-credentials"
+    if status == 400:
+        assert response.json()["detail"] == "Add DAYTONA_ORGANIZATION_ID to the secret."

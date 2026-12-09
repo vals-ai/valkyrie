@@ -135,7 +135,8 @@ def _sdk_schema(name: str, overlay: ModelOverlay, source: dict[str, Any], built:
             continue
         field_schema = {key: item for key, item in field_schema.items() if key != "title"}
         properties[field] = _patch_property(_collapse_constrained_nullable(field_schema), patches.get(field, {}))
-    required = [field for field in schema.get("required", []) if field in properties]
+    optional = set(overlay.get("optional", ()))
+    required = [field for field in schema.get("required", []) if field in properties and field not in optional]
 
     if parent is None:
         schema["properties"] = properties

@@ -4,9 +4,10 @@ from uuid import UUID
 
 
 class ProjectCostRow(ResponseModel):
-    """Spend in one month for one vendor and project, with the number of runs that incurred it."""
+    """Spend in one month for one cost type, vendor and project, with the number of runs that incurred it."""
 
     month: str
+    cost_type: str | None = None
     vendor: str
     spend_type: str | None
     subcategory: str | None
@@ -26,7 +27,7 @@ class ProjectRun(ResponseModel):
 
 
 class CostsByProjectResponse(ResponseModel):
-    """Spend grouped by month, vendor and project over a time window, with the runs behind it."""
+    """Spend grouped by month, cost type, vendor and project over a time window, with the runs behind it."""
 
     start: UTCDateTime
     end: UTCDateTime
@@ -39,6 +40,7 @@ class MonthModelCost(ResponseModel):
 
     month: str
     amount_usd: float
+    grading_usd: float | None = None
 
 
 class ProjectModelCosts(ResponseModel):
@@ -48,6 +50,7 @@ class ProjectModelCosts(ResponseModel):
     end: UTCDateTime
     months: list[MonthModelCost]
     unattributed_usd: float
+    unattributed_grading_usd: float | None = None
     through: UTCDateTime
 
 
@@ -70,4 +73,5 @@ class RunCosts(ResponseModel):
     by_type_usd: dict[str, float]
     resources: list[RunResourceCost]
     model_spend_available: bool
+    model_grading_usd: float | None = None
     model_through: UTCDateTime | None

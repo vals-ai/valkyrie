@@ -82,6 +82,12 @@ class MockLogProvider(LogProvider):
             ]
         )
 
+    async def tail_task(self, reference: TaskLogReference, *, limit: int) -> LogPage:
+        self.task_reference = reference
+        return LogPage(
+            events=[LogEvent(timestamp=reference.started_at, message=f"newest {limit}", task_id=reference.task_id)]
+        )
+
     async def stream_task(
         self,
         reference: TaskLogReference,
@@ -189,6 +195,31 @@ def test_task_and_run_logs_use_scoped_provider_references(
     assert task_response.request.url.params["task_id"] == first_task.task_id
     assert "log_group" not in task_response.request.url.params
     assert "log_stream" not in task_response.request.url.params
+
+
+@pytest.mark.description(
+    "A `tail` read returns a task's newest lines and is refused without `task_id` or with a cursor."
+)
+def test_task_log_tail_reads_newest_lines(
+    database_session: Session,
+    example_benchmark_object: Benchmark,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    benchmark = example_benchmark_object
+    task = make_task(benchmark, "task-1")
+    database_session.add_all([benchmark, task])
+    database_session.commit()
+    provider = MockLogProvider()
+    _override_provider(monkeypatch, provider)
+    path = f"/benchmarks/{benchmark.id}/logs"
+
+    response = _client.get(path, params={"task_id": task.task_id, "tail": True, "limit": 7})
+
+    assert response.status_code == 200
+    assert [event["message"] for event in response.json()["events"]] == ["newest 7"]
+    assert provider.task_reference is not None and provider.task_reference.task_id == task.task_id
+    assert _client.get(path, params={"tail": True}).status_code == 422
+    assert _client.get(path, params={"task_id": task.task_id, "tail": True, "cursor": "next"}).status_code == 422
 
 
 @pytest.mark.description("Log endpoints must reject ambiguous bounds and runs outside the active organization.")

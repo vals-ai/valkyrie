@@ -54,7 +54,14 @@ _RUN = str(UUID(int=1))
 def test_json_action_confirmation(
     tracker: MockTracker, args: list[str], method: str, path: str, expected: dict[str, object]
 ) -> None:
-    tracker.reply(method, path, httpx.Response(200, json={"name": "entry", "reference": "ref", "status": "success"}))
+    tracker.reply(
+        method,
+        path,
+        httpx.Response(
+            200,
+            json={"name": "entry", "reference": "ref", "status": "success", "secret_names": [], "uploaded_by": "a@b.c"},
+        ),
+    )
     blocked = CliRunner().invoke(cli, [*args, "--json"], input="y\n")
     assert blocked.exit_code == 2, blocked.output
     assert blocked.stdout == ""

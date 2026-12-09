@@ -1,14 +1,17 @@
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from tracker.api.benchmark_definitions import ActiveBenchmarkDefinitionDependency, BenchmarkDefinitionDependency
-from tracker.auth import RequestIdentity, get_current_starter
+from tracker.auth.identity import RequestIdentity, get_current_starter
 from tracker.exceptions import DatasetNameTakenError, ResourceArchivedError
+from tracker.database.models import Dataset
 from tracker.repositories.dataset import DatasetRepositoryDependency
+from tracker.repositories.dataset_version import DatasetVersionRepository, DatasetVersionRepositoryDependency
 from tracker.types import (
     DatasetResponse,
     DatasetsResponse,
+    DatasetVersionResponse,
     ResourceCreateRequest,
     ResourceName,
     ResourceUpdateRequest,
@@ -25,6 +28,23 @@ ARCHIVED: dict[int | str, dict[str, Any]] = {409: {"description": "The dataset i
 
 def _not_found(name: str) -> HTTPException:
     return HTTPException(status_code=404, detail=f"Dataset '{name}' not found")
+
+
+def _with_newest_versions(
+    benchmark: str, rows: list[Dataset], versions: DatasetVersionRepository
+) -> list[DatasetResponse]:
+    latest = versions.newest_of([row.id for row in rows])
+    tags = versions.tags_of([version.id for version in latest.values()])
+    return [
+        DatasetResponse.from_row(
+            row,
+            benchmark,
+            None
+            if (version := latest.get(row.id)) is None
+            else DatasetVersionResponse.from_row(benchmark, row.name, version, tags[version.id]),
+        )
+        for row in rows
+    ]
 
 
 @router.post(
@@ -53,18 +73,18 @@ def create_dataset(
 @router.get(
     "",
     response_model=DatasetsResponse,
-    description="List the benchmark's datasets by name, leaving out archived ones unless include_archived is set.",
+    description="List the benchmark's datasets by name with each one's newest version, leaving out archived ones unless "
+    "include_archived is set.",
     responses={404: NOT_FOUND[404]},
 )
 def list_datasets(
     benchmark: BenchmarkDefinitionDependency,
     repository: DatasetRepositoryDependency,
+    versions: DatasetVersionRepositoryDependency,
     include_archived: bool = False,
 ) -> DatasetsResponse:
     return DatasetsResponse(
-        datasets=[
-            DatasetResponse.from_row(row, benchmark.name) for row in repository.list_all(benchmark.id, include_archived)
-        ]
+        datasets=_with_newest_versions(benchmark.name, repository.list_all(benchmark.id, include_archived), versions)
     )
 
 
@@ -75,9 +95,16 @@ def list_datasets(
     responses=NOT_FOUND,
 )
 def get_dataset(
-    benchmark: BenchmarkDefinitionDependency, name: ResourceName, repository: DatasetRepositoryDependency
+    benchmark: BenchmarkDefinitionDependency,
+    name: ResourceName,
+    repository: DatasetRepositoryDependency,
+    request: Request,
 ) -> DatasetResponse:
     dataset = repository.get(benchmark.id, name)
+    if (acceptance := getattr(request.state, "install_acceptance", None)) is not None and (
+        dataset is None or dataset.id != acceptance.acceptance_dataset_id
+    ):
+        raise HTTPException(status_code=403, detail="The acceptance client cannot access this dataset")
     if dataset is None:
         raise _not_found(name)
     return DatasetResponse.from_row(dataset, benchmark.name)
@@ -94,12 +121,18 @@ def update_dataset(
     name: ResourceName,
     request: ResourceUpdateRequest,
     repository: DatasetRepositoryDependency,
+    http_request: Request,
 ) -> DatasetResponse:
+    acceptance = getattr(http_request.state, "install_acceptance", None)
     try:
-        dataset = repository.update_description(benchmark.id, name, request.description)
+        dataset = repository.update_description(
+            benchmark.id, name, request.description, allowed_id=getattr(acceptance, "acceptance_dataset_id", None)
+        )
     except ResourceArchivedError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     if dataset is None:
+        if acceptance is not None:
+            raise HTTPException(status_code=403, detail="The acceptance client cannot access this dataset")
         raise _not_found(name)
     return DatasetResponse.from_row(dataset, benchmark.name)
 

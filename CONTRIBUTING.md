@@ -3,7 +3,6 @@
 To report a bug or request a feature, open an issue with the
 [bug report](https://github.com/vals-ai/Valkyrie/issues/new?template=bug_report.yml) or
 [feature request](https://github.com/vals-ai/Valkyrie/issues/new?template=feature_request.yml) form.
-To request a Vals AI account, email [contact@vals.ai](mailto:contact@vals.ai).
 
 ## Set up your environment
 

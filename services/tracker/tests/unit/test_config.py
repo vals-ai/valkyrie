@@ -9,6 +9,115 @@ import sys
 from tracker.clients.model_gateway import machine
 
 
+@pytest.mark.description("A self-hosted Tracker accepts its configured inference origin without a machine key.")
+def test_self_hosted_inference_gateway_without_machine_key(tmp_path: Path) -> None:
+    keys = tmp_path / "keys.json"
+    keys.write_text('{"organization":"customer","keys":[]}')
+    env = os.environ | {
+        "AUTH_REQUIRED": "true",
+        "SELF_HOSTED_AUTH_FILE": str(keys),
+        "SELF_HOSTED_MODEL_GATEWAY_URL": "http://10.82.1.12:8080",
+        "MODEL_GATEWAY_PROJECT_KEYS_MODE": "manual",
+        "MODEL_GATEWAY_URL": "",
+        "MODEL_GATEWAY_MACHINE_API_KEY": "",
+    }
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tracker.config import is_self_hosted_model_gateway; "
+            "from tracker.clients.model_gateway.machine import validate_enabled_project_gateway; "
+            "validate_enabled_project_gateway(); "
+            "assert is_self_hosted_model_gateway('http://10.82.1.12:8080'); "
+            "assert not is_self_hosted_model_gateway('http://10.82.1.13:8080')",
+        ],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.description("A self-hosted Tracker accepts surrounding whitespace in the legacy Gateway URL.")
+def test_self_hosted_gateway_trims_legacy_url(tmp_path: Path) -> None:
+    keys = tmp_path / "keys.json"
+    keys.write_text('{"organization":"customer","keys":[]}')
+    env = os.environ | {
+        "AUTH_REQUIRED": "true",
+        "SELF_HOSTED_AUTH_FILE": str(keys),
+        "MODEL_GATEWAY_PROJECT_KEYS_MODE": "manual",
+        "MODEL_GATEWAY_URL": "  http://10.82.1.12:8080  ",
+        "MODEL_GATEWAY_MACHINE_API_KEY": "machine-token",
+        "VALKYRIE_STAGE": "dev",
+    }
+    env.pop("SELF_HOSTED_MODEL_GATEWAY_URL", None)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tracker.config import is_self_hosted_model_gateway; "
+            "from tracker.clients.model_gateway.machine import validate_enabled_project_gateway; "
+            "validate_enabled_project_gateway(); "
+            "assert is_self_hosted_model_gateway('http://10.82.1.12:8080')",
+        ],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.description("Tracker starts in SaaS mode only when all tenant storage settings are present.")
+@pytest.mark.parametrize(
+    "missing", [None, "AWS_TENANT_BUCKET_PREFIX", "AWS_DEPLOYMENT_ACCOUNT_ID", "AWS_DEPLOYMENT_REGION"]
+)
+def test_saas_tenant_storage_at_startup(tmp_path: Path, missing: str | None) -> None:
+    keys = tmp_path / "keys.json"
+    keys.write_text('{"organization":"operator","keys":[]}')
+    identity = {
+        "issuer": "https://identity.example",
+        "jwks_url": "https://identity.example/jwks",
+        "token_url": "https://identity.example/token",
+        "audience": "tracker",
+        "client_id": "user-client",
+        "service_client_id": "service-client",
+        "service_client_secret_arn": "arn:aws:secretsmanager:us-east-1:123456789012:secret:service",
+        "organization": "operator",
+        "saas_multi_org": True,
+        "tenant_claim": "tenant",
+        "member_group": "member",
+    }
+    env = {
+        **os.environ,
+        "PYTHON_DOTENV_DISABLED": "1",
+        "TRACKER_INSTALL_IDENTITY": json.dumps(identity),
+        "AUTH_REQUIRED": "true",
+        "SELF_HOSTED_AUTH_FILE": str(keys),
+        "DESCOPE_PROJECT_ID": "",
+        "DESCOPE_MANAGEMENT_KEY": "",
+        "AWS_TENANT_BUCKET_PREFIX": "demo-tenant",
+        "AWS_DEPLOYMENT_ACCOUNT_ID": "123456789012",
+        "AWS_DEPLOYMENT_REGION": "us-east-1",
+        "AWS_REGION": "",
+    }
+    if missing:
+        env.pop(missing)
+    result = subprocess.run(
+        [sys.executable, "-c", "import tracker.config"], env=env, cwd=tmp_path, capture_output=True, text=True
+    )
+    if missing:
+        assert result.returncode != 0
+        assert f"{missing} is required for SaaS tenant storage" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
     ("mode", "url", "key", "stage", "invalid_setting"),
     [

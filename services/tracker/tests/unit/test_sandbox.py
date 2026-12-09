@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -10,9 +11,11 @@ import shlex
 import signal
 import subprocess
 import sys
+import tarfile
 import time
+import zipfile
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping
 from decimal import Decimal
 from contextlib import suppress
 from pathlib import Path
@@ -67,6 +70,7 @@ from tracker.exceptions import (
     GenerationTerminationUnconfirmedError,
     InvalidSandboxConfigurationError,
     OutputArtifactError,
+    S3Error,
     SSLConnectionError,
     SandboxError,
     SandboxImageBuildError,
@@ -118,13 +122,6 @@ def _capture_put_bytes(store: Mock, upload: Callable[..., Any]) -> None:
         await upload(content, key, None)
 
     store.put_bytes.side_effect = put_bytes
-
-
-def _capture_put_stream(store: Mock, upload: Callable[..., Any]) -> None:
-    async def put_stream(key: str, chunks: AsyncIterator[bytes], **kwargs: Any) -> int:
-        return await upload(chunks, key, None, **kwargs)
-
-    store.put_stream.side_effect = put_stream
 
 
 def _collect_put_stream(store: Mock, uploaded: list[tuple[bytes, str]]) -> None:
@@ -683,57 +680,142 @@ class TestOutputArtifacts:
 
 @pytest.mark.description("Streaming of the agent output archive from the sandbox to S3.")
 class TestArchiveAndUploadOutput:
-    @pytest.mark.description("The output archive streams to S3.")
-    async def test_archive_and_upload_output_streams_archive_to_s3(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        aws_runtime: AWSRuntime,
-    ) -> None:
-        store = _mock_object_store()
+    @pytest.mark.description(
+        "One read of the sandbox archive is stored as the tarball and as a zip beside it, and the zip's key is returned."
+    )
+    async def test_archive_and_upload_output_stores_tarball_and_zip(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        store = _MemoryObjectStore()
         exec_commands: list[str] = []
-        uploaded: list[tuple[bytes, str]] = []
+        downloads: list[str] = []
+        tarball = _tar_gz({"logs/agent.log": b"done\n"})
 
         async def fake_exec(_sandbox: Any, command: str) -> ExecResult:
             exec_commands.append(command)
             return ExecResult(exit_code=0, output="")
 
-        async def fake_upload_stream_to_s3(
-            chunks: Any,
-            s3_key: str,
-            _aws_runtime: AWSRuntime,
-            should_continue: Any = None,
-        ) -> int:
-            data = b"".join([chunk async for chunk in chunks])
-            uploaded.append((data, s3_key))
-            return len(data)
-
         def fake_stream_download(remote_path: str) -> AsyncIterator[bytes]:
             assert remote_path.endswith(".tar.gz")
+            downloads.append(remote_path)
 
             async def chunks() -> AsyncIterator[bytes]:
-                yield b"chunk-1"
-                yield b"chunk-2"
+                yield tarball[:10]
+                yield tarball[10:]
 
             return chunks()
 
         monkeypatch.setattr(sandbox_module, "_exec", fake_exec)
-        _capture_put_stream(store, fake_upload_stream_to_s3)
-
-        mock_sandbox = Mock()
-        mock_sandbox.id = "sandbox-123"
+        mock_sandbox = Mock(id="sandbox-123", stream_download=fake_stream_download)
         mock_sandbox.name = "test-sandbox"
-        mock_sandbox.stream_download = fake_stream_download
 
-        await sandbox_module.archive_and_upload_output(
-            mock_sandbox,
-            "/logs",
-            "benchmarks/benchmark-123/task_0/output.tar.gz",
-            store,
+        archived_key = await sandbox_module.archive_and_upload_output(
+            mock_sandbox, "/logs", "benchmarks/benchmark-123/task_0/agent_output.tar.gz", store
         )
 
-        assert uploaded == [(b"chunk-1chunk-2", "benchmarks/benchmark-123/task_0/output.tar.gz")]
+        assert archived_key == "benchmarks/benchmark-123/task_0/agent_output.zip"
+        assert sorted(store.objects) == [
+            "benchmarks/benchmark-123/task_0/agent_output.tar.gz",
+            "benchmarks/benchmark-123/task_0/agent_output.zip",
+        ]
+        assert store.objects["benchmarks/benchmark-123/task_0/agent_output.tar.gz"] == tarball
+        with zipfile.ZipFile(io.BytesIO(store.objects[archived_key])) as archive:
+            assert archive.read("logs/agent.log") == b"done\n"
+        assert len(downloads) == 1
         assert exec_commands[0].startswith("tar -czf ")
         assert exec_commands[-1].startswith("rm -f ")
+
+    @pytest.mark.description(
+        "A failed zip leaves the tarball in place, removes an earlier attempt's zip, and returns the tarball's key."
+    )
+    async def test_archive_and_upload_output_falls_back_to_tarball(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        tar_key = "benchmarks/benchmark-123/task_0/agent_output.tar.gz"
+        store = _MemoryObjectStore(
+            failing_suffix=".zip",
+            objects={"benchmarks/benchmark-123/task_0/agent_output.zip": b"an earlier attempt's zip"},
+        )
+        tarball = _tar_gz({"logs/agent.log": b"done\n"})
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield tarball
+
+        monkeypatch.setattr(sandbox_module, "_exec", AsyncMock(return_value=ExecResult(exit_code=0, output="")))
+        mock_sandbox = Mock(id="sandbox-123", stream_download=lambda _path: chunks())
+        mock_sandbox.name = "test-sandbox"
+
+        archived_key = await sandbox_module.archive_and_upload_output(mock_sandbox, "/logs", tar_key, store)
+
+        assert archived_key == tar_key
+        assert store.objects == {tar_key: tarball}
+
+    @pytest.mark.description("A tarball that isn't gzip still gets stored, with no zip, and the task carries on.")
+    async def test_archive_and_upload_output_stores_tarball_the_zip_cannot_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tar_key = "benchmarks/benchmark-123/task_0/agent_output.tar.gz"
+        store = _MemoryObjectStore()
+        content = os.urandom(64 * 1024)
+
+        async def chunks() -> AsyncIterator[bytes]:
+            for start in range(0, len(content), 1024):
+                yield content[start : start + 1024]
+
+        monkeypatch.setattr(sandbox_module, "_exec", AsyncMock(return_value=ExecResult(exit_code=0, output="")))
+        mock_sandbox = Mock(id="sandbox-123", stream_download=lambda _path: chunks())
+        mock_sandbox.name = "test-sandbox"
+
+        archived_key = await sandbox_module.archive_and_upload_output(mock_sandbox, "/logs", tar_key, store)
+
+        assert archived_key == tar_key
+        assert store.objects == {tar_key: content}
+
+    @pytest.mark.description("A failed tarball upload fails the step and leaves no zip behind.")
+    async def test_archive_and_upload_output_tarball_failure_removes_zip(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        store = _MemoryObjectStore(failing_suffix=".tar.gz")
+        tarball = _tar_gz({"logs/agent.log": b"done\n"})
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield tarball
+
+        monkeypatch.setattr(sandbox_module, "_exec", AsyncMock(return_value=ExecResult(exit_code=0, output="")))
+        mock_sandbox = Mock(id="sandbox-123", stream_download=lambda _path: chunks())
+        mock_sandbox.name = "test-sandbox"
+
+        with pytest.raises(S3Error, match="upload failed"):
+            await sandbox_module.archive_and_upload_output(
+                mock_sandbox, "/logs", "benchmarks/benchmark-123/task_0/agent_output.tar.gz", store
+            )
+
+        assert store.objects == {}
+
+
+class _MemoryObjectStore:
+    def __init__(self, *, failing_suffix: str | None = None, objects: dict[str, bytes] | None = None) -> None:
+        self.objects: dict[str, bytes] = dict(objects or {})
+        self._failing_suffix = failing_suffix
+
+    async def put_stream(self, key: str, chunks: AsyncIterable[bytes], **_kwargs: Any) -> int:
+        data = b"".join([chunk async for chunk in chunks])
+        if self._failing_suffix and key.endswith(self._failing_suffix):
+            raise S3Error("upload failed")
+        self.objects[key] = data
+        return len(data)
+
+    async def delete(self, key: str) -> None:
+        self.objects.pop(key, None)
+
+
+def _tar_gz(members: dict[str, bytes], *, links: dict[str, str] | None = None) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for name, content in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+        for name, target in (links or {}).items():
+            link = tarfile.TarInfo(name)
+            link.type = tarfile.LNKTYPE
+            link.linkname = target
+            tar.addfile(link)
+    return buffer.getvalue()
 
 
 def _signed_stage_frame(key: bytes, seq: int, event: str, container: str | None) -> str:
@@ -1089,6 +1171,64 @@ class TestRunAgent:
             log_line=lambda _msg: None,
         )
         archive_output.assert_not_awaited()
+
+    @pytest.mark.description(
+        "The archive callback gets the stored archive's key once it and the declared artifacts are stored, even when the agent fails."
+    )
+    @pytest.mark.parametrize("agent_fails", [False, True])
+    async def test_run_agent_reports_archive_after_outputs_are_stored(
+        self, monkeypatch: pytest.MonkeyPatch, agent_fails: bool
+    ) -> None:
+        archive_key = "benchmarks/benchmark-123/task_0/agent_output.tar.gz"
+        zip_key = "benchmarks/benchmark-123/task_0/agent_output.zip"
+        contract = AgentContractRequest(
+            name="test-agent",
+            install_cmd="",
+            run_cmd="echo done",
+            final_output="/logs",
+            output_artifacts=["atif/trajectory.json"],
+        )
+        stored: list[str] = []
+
+        async def run(*_args: Any, **_kwargs: Any) -> tuple[None, float]:
+            if agent_fails:
+                raise AgentRunFailedError("agent exited 23")
+
+            return None, 0.0
+
+        async def store_archive(*_args: Any, **_kwargs: Any) -> str:
+            stored.append("archive")
+            return zip_key
+
+        async def store_artifacts(*_args: Any, **_kwargs: Any) -> None:
+            stored.append("artifacts")
+
+        async def on_output_archived(key: str) -> None:
+            stored.append(key)
+
+        monkeypatch.setattr(sandbox_module, "_exec", AsyncMock(return_value=ExecResult(exit_code=0)))
+        monkeypatch.setattr(sandbox_module, "_stream_controlled_output", run)
+        monkeypatch.setattr(sandbox_module, "archive_and_upload_output", store_archive)
+        monkeypatch.setattr(sandbox_module, "upload_output_artifacts", store_artifacts)
+
+        with suppress(AgentRunFailedError):
+            await run_agent(
+                Mock(),
+                contract,
+                "/tmp/problem.txt",
+                "task_0",
+                _ignore_output,
+                "/testbed",
+                object_store=_mock_object_store(),
+                plan=GenerationPlan(allowance_seconds=None, staged=False, episode=None),
+                agent_output_s3_key=archive_key,
+                benchmark_id="benchmark-123",
+                deadline_controller=ExternalServiceDeadlineController(base_allowance_seconds=None),
+                log_line=_ignore_output,
+                on_output_archived=on_output_archived,
+            )
+
+        assert stored == ["archive", "artifacts", zip_key]
 
     @pytest.mark.description("Run agent uploads declared artifacts under the artifact folder.")
     async def test_run_agent_uploads_declared_artifacts_under_the_artifact_folder(
@@ -1687,6 +1827,43 @@ class TestRunAgent:
         assert len(finalized) == 1
         archive.assert_awaited_once()
         artifacts.assert_awaited_once()
+
+    @pytest.mark.description("A stalled `tar` after agent exit 1 preserves the agent error and other output files.")
+    async def test_stalled_tar_after_agent_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sandbox = _FakeControlledSandbox(_FakeCommandWorkload(exit_code=1))
+        store = _MemoryObjectStore()
+        tar_started = False
+
+        async def execute(_sandbox: Any, command: str) -> ExecResult:
+            nonlocal tar_started
+            if command.startswith("tar -czf "):
+                tar_started = True
+                await asyncio.Event().wait()
+
+            return ExecResult(exit_code=0, output="0")
+
+        monkeypatch.setattr(sandbox_module, "_exec", execute)
+        monkeypatch.setattr(sandbox_module, "_FAILED_AGENT_TAR_TIMEOUT_SECONDS", 0)
+
+        async with asyncio.timeout(2):
+            with pytest.raises(AgentRunFailedError, match="exit code 1"):
+                await run_agent(
+                    cast(Any, sandbox),
+                    _controlled_contract().model_copy(update={"final_output": "/logs", "output_artifacts": ["answer"]}),
+                    "/tmp/problem.txt",
+                    "task",
+                    _ignore_output,
+                    "/workspace",
+                    object_store=cast(ObjectStore, store),
+                    agent_output_s3_key="benchmarks/run/task/agent_output.tar.gz",
+                    benchmark_id="run",
+                    plan=GenerationPlan(allowance_seconds=None, staged=False, episode=None),
+                    deadline_controller=ExternalServiceDeadlineController(base_allowance_seconds=None),
+                    log_line=_ignore_output,
+                )
+
+        assert tar_started
+        assert "benchmarks/run/task/answer" in store.objects
 
     @pytest.mark.description("An accounting save failure still collects the available output.")
     async def test_accounting_persistence_failure_collects_available_output(
@@ -5317,6 +5494,28 @@ class TestSandboxLifecycle:
         cost_link, sandbox_id, recorded, ended_at = record_cost.await_args.args
         assert (cost_link, sandbox_id, recorded) == (link, "sb-1", amount)
         mock_sandbox.cost_usd.assert_called_once_with(ended_at)
+
+    @pytest.mark.description("A provider create failure keeps its `cause_code` on the `SandboxSetupError`.")
+    async def test_create_sandbox_keeps_the_provider_cause_code(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        error = ProviderSandboxError("no capacity")
+        error.cause_code = "capacity"
+
+        async def failing_create(*_args: Any, **_kwargs: Any) -> Mock:
+            raise error
+
+        monkeypatch.setattr(sandbox_module, "_create_sandbox", failing_create)
+        with pytest.raises(SandboxSetupError) as raised:
+            async with create_sandbox(
+                provider=Mock(),
+                sandbox_name="task-alias",
+                source=ImageSource(image="ghcr.io/vals/swebench:latest"),
+                resources=Resources(vcpu=2, memory=4, disk=5),
+                creation_semaphore=asyncio.Semaphore(1),
+                creation_state=SandboxCreationState(cleanup_pending=False),
+                record_sandbox=unexpected_sandbox_record,
+            ):
+                pass
+        assert raised.value.cause_code == "capacity"
 
     @pytest.mark.description("Sandbox creation keeps its success when task teardown fails.")
     async def test_create_sandbox_preserves_success_when_task_teardown_fails(

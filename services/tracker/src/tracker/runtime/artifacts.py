@@ -45,7 +45,14 @@ def task_artifact_key(benchmark_id: str, task_id: str, output_name: str) -> str:
 
 
 STEPS_FOLDER = "steps"
-STEP_OUTPUT = re.compile(rf"{STEPS_FOLDER}/[^/]+/agent_output\.tar\.gz")
+AGENT_OUTPUT = "agent_output.tar.gz"
+AGENT_OUTPUT_ZIP = "agent_output.zip"
+
+
+def step_output_pattern(archive_name: str) -> re.Pattern[str]:
+    return re.compile(rf"{STEPS_FOLDER}/[^/]+/{re.escape(archive_name)}")
+
+
 EPOCH = datetime.min.replace(tzinfo=UTC)
 
 
@@ -53,16 +60,25 @@ def step_folder(step_name: str) -> str:
     return f"{STEPS_FOLDER}/{step_name}"
 
 
+def zip_output_key(output_key: str) -> str:
+    if not output_key.endswith(f"/{AGENT_OUTPUT}"):
+        raise ValueError(f"Not an agent output archive key: {output_key}")
+    return output_key.removesuffix(AGENT_OUTPUT) + AGENT_OUTPUT_ZIP
+
+
 def step_output_name(step_name: str) -> str:
-    return f"{step_folder(step_name)}/agent_output.tar.gz"
+    return f"{step_folder(step_name)}/{AGENT_OUTPUT}"
 
 
-async def latest_step_output(store: ObjectStore, benchmark_id: str, task_id: str) -> str | None:
+async def latest_step_output(
+    store: ObjectStore, benchmark_id: str, task_id: str, archive_name: str = AGENT_OUTPUT
+) -> str | None:
+    pattern = step_output_pattern(archive_name)
     prefix = task_artifact_key(benchmark_id, task_id, "")
     outputs = [
         stored
         async for stored in store.list_objects(f"{prefix}{STEPS_FOLDER}/")
-        if STEP_OUTPUT.fullmatch(stored.key.removeprefix(prefix))
+        if pattern.fullmatch(stored.key.removeprefix(prefix))
     ]
     if not outputs:
         return None

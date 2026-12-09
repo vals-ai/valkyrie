@@ -12,12 +12,16 @@ DEFAULT_TRACKER_URL = "https://benchmark-tracker-prod.vals.ai"
 
 
 class ValkyrieConfig(BaseModel):
-    """Which Tracker to call and how to authenticate; unset values come from the environment and `valkyrie login`."""
+    """Which Tracker to call and how to authenticate; unset values come from the environment and `valkyrie login`.
+
+    `usage_url` is the Usage API, from `VALKYRIE_USAGE_URL` when unset.
+    """
 
     model_config = ConfigDict(hide_input_in_errors=True)
 
     url: str = ""
     api_key: SecretStr | None = Field(default=None, repr=False)
+    usage_url: str = ""
 
     @model_validator(mode="after")
     def _fill_from_environment(self) -> Self:
@@ -28,6 +32,7 @@ class ValkyrieConfig(BaseModel):
         if not self.url and not self.api_key:
             self.url = LoginSession.remembered_tracker() or ""
         self.url = (self.url or DEFAULT_TRACKER_URL).rstrip("/")
+        self.usage_url = (self.usage_url or os.environ.get("VALKYRIE_USAGE_URL", "")).rstrip("/")
         return self
 
     def http_auth(self) -> httpx.Auth | None:

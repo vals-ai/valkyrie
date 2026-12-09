@@ -3,7 +3,7 @@ from fastapi import HTTPException
 from sqlmodel import Session
 
 from tests.utils import TEST_ORG_ID
-from tracker.auth import forward_tracker_api_key
+from tracker.auth.keys import forward_tracker_api_key
 from tracker.config import BenchmarkServiceDestination
 from tracker.database.models import DEFAULT_ORG_NAME, Org
 
@@ -12,7 +12,7 @@ from tracker.database.models import DEFAULT_ORG_NAME, Org
 class TestGetDefaultOrg:
     @pytest.mark.description("The default org is the Vals org.")
     def test_get_default_org_returns_vals_org(self, empty_database_session: Session) -> None:
-        from tracker.auth import get_default_org
+        from tracker.auth.identity import get_default_org
 
         vals_org = Org(id=TEST_ORG_ID, name=DEFAULT_ORG_NAME)
         empty_database_session.add(vals_org)
@@ -24,14 +24,14 @@ class TestGetDefaultOrg:
 
     @pytest.mark.description("A missing default org raises.")
     def test_get_default_org_raises_if_missing(self, empty_database_session: Session) -> None:
-        from tracker.auth import get_default_org
+        from tracker.auth.identity import get_default_org
 
         with pytest.raises(RuntimeError, match="Default org not found"):
             get_default_org(empty_database_session)
 
     @pytest.mark.description("A recreated default org is returned with its new ID and settings.")
     def test_get_default_org_reads_the_current_row(self, empty_database_session: Session) -> None:
-        from tracker.auth import get_default_org
+        from tracker.auth.identity import get_default_org
 
         empty_database_session.add(Org(id=TEST_ORG_ID, name=DEFAULT_ORG_NAME))
         empty_database_session.commit()

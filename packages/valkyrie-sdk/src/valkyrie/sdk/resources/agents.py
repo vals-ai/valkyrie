@@ -7,6 +7,7 @@ import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 import httpx
 
@@ -51,6 +52,11 @@ class AgentsResource:
         name defaults to the contract name and replaces that library alias if it exists.
         Set overwrite=False to reject an existing alias with a 409 API error.
         """
+        return await self._push(agent_path, name=name, overwrite=overwrite)
+
+    async def _push(
+        self, agent_path: str | Path, *, name: str | None, overwrite: bool = True, source_url: str | None = None
+    ) -> AgentEntry:
         path = Path(agent_path)
         contract_name = await asyncio.to_thread(read_agent_name, path)
         agent_name = validate_agent_name(name) if name is not None else contract_name
@@ -63,7 +69,7 @@ class AgentsResource:
                 "PUT",
                 f"/agents/{agent_name}",
                 AgentEntry,
-                params={"overwrite": overwrite},
+                params={"overwrite": overwrite} | ({"source_url": source_url} if source_url else {}),
                 content=file_chunks(stream),
                 headers={"Content-Type": "application/zip", "Content-Length": str(size)},
             )
@@ -131,4 +137,4 @@ class AgentsResource:
         if name is not None:
             validate_agent_name(name)
         async with download_github(github_url) as agent_path:
-            return await self.push(agent_path, name=name)
+            return await self._push(agent_path, name=name, source_url=quote(github_url.rstrip("/"), safe=":/"))

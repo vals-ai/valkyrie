@@ -39,7 +39,11 @@ from tracker.executor.control_store import (
     require_dispatch_owner,
     require_publication_phase_owner,
 )
-from tracker.executor.dispatch_control import record_dispatch_failure, terminalize_active_dispatches
+from tracker.executor.dispatch_control import (
+    awaits_relaunch,
+    record_dispatch_failure,
+    terminalize_active_dispatches,
+)
 from tracker.executor.release_control import share_executor_admission
 from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.repositories.dataset_version import DatasetVersionRepository
@@ -330,6 +334,8 @@ def commit_run_error(
             return complete_response(session, CommitRunErrorDecision(committed=False, status=benchmark.status))
         if _score_state(session, benchmark)[1] != body.failure.fingerprint:
             return complete_response(session, CommitRunErrorDecision(committed=False, status=benchmark.status))
+    if body.failure.category == FailureCategory.CANCELLED and awaits_relaunch(session, benchmark, body.ref.dispatch_id):
+        return complete_response(session, CommitRunErrorDecision(committed=False, status=benchmark.status))
     committed = record_dispatch_failure(
         session,
         benchmark_id=benchmark.id,
@@ -357,7 +363,7 @@ def record_run_cancellation(
     body: RecordCancellationRequest, request: Request, session: Session = Depends(get_session)
 ) -> CommitRunErrorDecision:
     benchmark = _owner(session, request, body.ref, live=True)
-    if benchmark.status in _TERMINAL:
+    if benchmark.status in _TERMINAL or awaits_relaunch(session, benchmark, body.ref.dispatch_id):
         return complete_response(session, CommitRunErrorDecision(committed=False, status=benchmark.status))
     transitioned = False
     rows = (

@@ -16,7 +16,8 @@ from sqlalchemy import event
 from sqlmodel import Session, SQLModel, create_engine, select
 
 import main
-import tracker.auth as auth
+import tracker.auth.descope as auth_descope
+import tracker.auth.identity as auth_identity
 from tests.utils import add_sqlite_btrim
 from tracker.database.models import Org
 from tracker.database.session import SERVER_THREADS, configure_server_threads, get_session
@@ -60,7 +61,7 @@ async def test_rate_limited_starts_leave_resources_free(
     owner_requests = 0
     owners_waiting = asyncio.Event()
     membership = credential_kind == "bound-key"
-    cached_owner = auth._cached_membership_roles if membership else auth._cached_run_owner_user
+    cached_owner = auth_descope._cached_membership_roles if membership else auth_descope.cached_run_owner_user
     key_token = f"local-key-{uuid4()}"
     client.exchange_access_key.return_value = {
         "tenants": {"probe": {}},
@@ -78,18 +79,18 @@ async def test_rate_limited_starts_leave_resources_free(
             owners_waiting.set()
         return await cached_owner(user_id)
 
-    monkeypatch.setattr(auth, "AUTH_REQUIRED", True)
-    monkeypatch.setattr(auth, "PASSKEY_ORGS", frozenset())
-    monkeypatch.setattr(auth, "DESCOPE_MANAGEMENT_KEY", "local-fake")
-    monkeypatch.setattr(auth, "_descope_client", client)
-    monkeypatch.setattr(auth, "_descope_user_client", client)
-    monkeypatch.setattr(auth, "_cached_membership_roles" if membership else "_cached_run_owner_user", owner)
-    monkeypatch.setattr(auth, "_validate_bearer", lambda token: {"sub": token, "tenants": {"probe": {}}})
-    monkeypatch.setattr(auth.random, "uniform", lambda _low, _high: 0.5)
+    monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(auth_identity, "PASSKEY_ORGS", frozenset())
+    monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "local-fake")
+    monkeypatch.setattr(auth_descope, "client", client)
+    monkeypatch.setattr(auth_descope, "user_client", client)
+    monkeypatch.setattr(auth_descope, "_cached_membership_roles" if membership else "cached_run_owner_user", owner)
+    monkeypatch.setattr(auth_descope, "validate_bearer", lambda token: {"sub": token, "tenants": {"probe": {}}})
+    monkeypatch.setattr(auth_descope.random, "uniform", lambda _low, _high: 0.5)
     monkeypatch.setattr(main, "check_database_connection", healthy)
     monkeypatch.setattr(main.app, "middleware_stack", None)
     monkeypatch.setitem(main.app.dependency_overrides, get_session, sessions)
-    monkeypatch.delitem(main.app.dependency_overrides, auth.get_current_runner, raising=False)
+    monkeypatch.delitem(main.app.dependency_overrides, auth_identity.get_current_runner, raising=False)
     configure_server_threads()
 
     try:
@@ -125,7 +126,8 @@ async def test_rate_limited_starts_leave_resources_free(
                 tokens = anyio.to_thread.current_default_thread_limiter().borrowed_tokens
                 connections = engine.pool.checkedout()
                 credential_available = await asyncio.wait_for(
-                    asyncio.get_running_loop().run_in_executor(auth._credential_executor, lambda: True), timeout=0.5
+                    asyncio.get_running_loop().run_in_executor(auth_descope.credential_executor, lambda: True),
+                    timeout=0.5,
                 )
                 pending = any(not task.done() for task in tasks)
                 responses = await asyncio.gather(*tasks)
@@ -157,9 +159,9 @@ async def test_cancelled_owner_waiter_keeps_shared_lookup(monkeypatch: pytest.Mo
 
     client = MagicMock()
     client.mgmt.user.load_by_user_id.side_effect = load
-    monkeypatch.setattr(auth, "_descope_user_client", client)
-    first = asyncio.create_task(auth._cached_run_owner_user("U-alice"))
-    second = asyncio.create_task(auth._cached_run_owner_user("U-alice"))
+    monkeypatch.setattr(auth_descope, "user_client", client)
+    first = asyncio.create_task(auth_descope.cached_run_owner_user("U-alice"))
+    second = asyncio.create_task(auth_descope.cached_run_owner_user("U-alice"))
     try:
         assert await asyncio.to_thread(started.wait, 5)
         first.cancel()
@@ -185,7 +187,7 @@ async def test_user_lookup_concurrency_is_bounded(monkeypatch: pytest.MonkeyPatc
         with lock:
             active += 1
             peak = max(peak, active)
-            if active == auth._DESCOPE_CONCURRENCY:
+            if active == auth_descope._DESCOPE_CONCURRENCY:
                 saturated.set()
         try:
             assert release.wait(5)
@@ -196,16 +198,16 @@ async def test_user_lookup_concurrency_is_bounded(monkeypatch: pytest.MonkeyPatc
 
     client = MagicMock()
     client.mgmt.user.load_by_user_id.side_effect = load
-    monkeypatch.setattr(auth, "_descope_user_client", client)
-    tasks = [asyncio.create_task(auth._live_user(f"U-{index}")) for index in range(16)]
+    monkeypatch.setattr(auth_descope, "user_client", client)
+    tasks = [asyncio.create_task(auth_descope.live_user(f"U-{index}")) for index in range(16)]
     try:
         assert await asyncio.to_thread(saturated.wait, 5)
-        assert client.mgmt.user.load_by_user_id.call_count == auth._DESCOPE_CONCURRENCY
+        assert client.mgmt.user.load_by_user_id.call_count == auth_descope._DESCOPE_CONCURRENCY
     finally:
         release.set()
         results = await asyncio.gather(*tasks)
 
-    assert peak == auth._DESCOPE_CONCURRENCY
+    assert peak == auth_descope._DESCOPE_CONCURRENCY
     assert results == [{}] * 16
 
 
@@ -220,8 +222,8 @@ async def test_runner_and_identity_share_credentials(
 
     @app.get("/identity", description="Return the authorized run and organization identity.")
     async def identity(
-        runner: auth.RequestIdentity = Depends(auth.get_current_runner),
-        caller: auth.RequestIdentity = Depends(auth.get_current_identity),
+        runner: auth_identity.RequestIdentity = Depends(auth_identity.get_current_runner),
+        caller: auth_identity.RequestIdentity = Depends(auth_identity.get_current_identity),
     ) -> dict[str, bool]:
         return {"same_org": runner.org.id == caller.org.id}
 
@@ -232,12 +234,12 @@ async def test_runner_and_identity_share_credentials(
     client = MagicMock()
     client.mgmt.user.load_by_user_id.return_value = {"user": {}}
     validate = MagicMock(return_value={"sub": "U-alice", "tenants": {"default": {}}})
-    monkeypatch.setattr(auth, "AUTH_REQUIRED", True)
-    monkeypatch.setattr(auth, "PASSKEY_ORGS", frozenset())
-    monkeypatch.setattr(auth, "DESCOPE_MANAGEMENT_KEY", "local-fake")
-    monkeypatch.setattr(auth, "_descope_client", client)
-    monkeypatch.setattr(auth, "_descope_user_client", client)
-    monkeypatch.setattr(auth, "_validate_bearer", validate)
+    monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(auth_identity, "PASSKEY_ORGS", frozenset())
+    monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "local-fake")
+    monkeypatch.setattr(auth_descope, "client", client)
+    monkeypatch.setattr(auth_descope, "user_client", client)
+    monkeypatch.setattr(auth_descope, "validate_bearer", validate)
     app.dependency_overrides[get_session] = sessions
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as http:

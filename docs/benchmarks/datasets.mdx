@@ -3,17 +3,38 @@ title: "Publish a dataset"
 description: "Publish task folders as a versioned dataset in your benchmark, tag versions, and run agents on them."
 ---
 
-A dataset holds tasks your organization publishes to Valkyrie, with no benchmark service to run.
+A dataset is a set of task folders your organization publishes to Valkyrie, which runs each task and grades it with the task's own tests.
 Each push makes an immutable version.
 
 ## Lay out the task folders
 
 - Put each task in its own folder, named by its task ID, under one parent folder.
 - A task folder holds `task.toml`, `instruction.md`, and `tests/test.sh`. It can also hold
-  `environment/` and `solution/`.
+  `environment/`, `solution/`, and `workdir/`.
 - A `metric.py` in the parent folder computes the dataset's score from the task rewards.
 - A `dataset.toml` in the parent folder pins the exact tasks and their digests, and its version
   becomes a tag.
+
+## Put files in the working directory
+
+Put files in `workdir/` to place them in the agent's working directory before the agent starts.
+Use it to apply per-task changes on top of a shared image without building an image for each task.
+
+- Valkyrie copies `workdir/`, hidden files included, into the working directory before the
+  `[environment].healthcheck` runs. That is `[environment].workdir`, or the image's when unset.
+- When the agent runs as a non-root user, that user owns the copied files.
+- To run a setup script, put it in `workdir/` and run it from `[environment].healthcheck` by its
+  absolute path. Valkyrie doesn't run any script from `workdir/` by itself.
+- A task with `[[steps]]` can't have `workdir/`. Each step puts its files in `steps/<name>/workdir/`.
+
+```toml
+[environment]
+docker_image = "ghcr.io/acme/base@sha256:..."
+workdir = "/app"
+
+[environment.healthcheck]
+command = "bash /app/.setup/apply.sh"
+```
 
 ## Start a task from a sandbox snapshot
 

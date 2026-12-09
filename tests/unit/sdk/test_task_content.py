@@ -123,6 +123,15 @@ class TestTaskFiles:
 
         assert names == ["instruction.md", "task.toml", "tests/test.sh"]
 
+    @pytest.mark.description("The files under `workdir/`, hidden ones included, are part of the task and not left out.")
+    def test_the_files_under_workdir_are_part_of_the_task(self, tmp_path: Path) -> None:
+        task = write_task(tmp_path, "task", {"workdir/.bootstrap/setup.sh": "true", "workdir/.env": "A=1"})
+
+        names = [path.relative_to(task).as_posix() for path in task_files(task)]
+
+        assert names == ["instruction.md", "task.toml", "tests/test.sh", "workdir/.bootstrap/setup.sh", "workdir/.env"]
+        assert left_out(task) == []
+
     @pytest.mark.description("An ignore file inside tests drops files and a deeper one can bring them back.")
     def test_an_ignore_file_inside_tests_drops_files_and_a_deeper_one_can_bring_them_back(self, tmp_path: Path) -> None:
         extra, _ = FIXTURES["ignore files inside tests"]

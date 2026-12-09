@@ -24,7 +24,7 @@ from pydantic import Field
 from grpclib.exceptions import GRPCError, ProtocolError, StreamTerminatedError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_fixed
 
-from benchmark_service.sandbox.egress import resolve_allowed_addresses
+from benchmark_service.sandbox.egress import UNMATCHABLE_DOMAINS, resolve_allowed_addresses
 from benchmark_service.sandbox.gpu import modal_gpu_type
 from benchmark_service.sandbox.types import (
     ProviderConfig,
@@ -60,7 +60,6 @@ _MAX_LIFETIME_SECONDS = min(MAX_SANDBOX_LIFETIME_SECONDS, 24 * 60 * 60)
 _KEEP_ALIVE_COMMAND = ("sleep", "infinity")
 _ALLOW_ALL_CIDRS = ("0.0.0.0/0",)
 _ALLOW_ALL_DOMAINS = ("*",)
-_UNMATCHABLE_DOMAINS = ("blocked.invalid",)
 _COMMAND_STATUS_POLL_SECONDS = 10
 _CAPACITY_RETRY_DELAYS_SECONDS = (10, 20, 40, 60, 60)
 _MIN_CORES = 0.125
@@ -406,7 +405,8 @@ class ModalSandbox(Sandbox):
             raise _sandbox_error(exc) from exc
 
     async def modify_egress_rules(self, allowed_addresses: list[str]) -> None:
-        await self._set_outbound_network_policy(*resolve_allowed_addresses(allowed_addresses))
+        cidrs, domains = resolve_allowed_addresses(allowed_addresses)
+        await self._set_outbound_network_policy(cidrs, domains or list(UNMATCHABLE_DOMAINS))
 
     async def block_all_egress(self) -> None:
         await self._set_outbound_network_policy([], [])
@@ -541,7 +541,7 @@ class ModalSandboxProvider(SandboxProvider):
             "idle_timeout": request.auto_stop_interval * 60 if request.auto_stop_interval else None,
             "timeout": _MAX_LIFETIME_SECONDS,
             "outbound_cidr_allowlist": list(_ALLOW_ALL_CIDRS) if allow_all_egress else [],
-            "outbound_domain_allowlist": list(_ALLOW_ALL_DOMAINS if allow_all_egress else _UNMATCHABLE_DOMAINS),
+            "outbound_domain_allowlist": list(_ALLOW_ALL_DOMAINS if allow_all_egress else UNMATCHABLE_DOMAINS),
             "client": client,
             "runtime": runtime,
             # Keep this flag: nested Docker's overlay2 failed without it on T4.

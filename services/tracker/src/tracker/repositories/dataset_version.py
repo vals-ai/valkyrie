@@ -114,6 +114,24 @@ class DatasetVersionRepository:
         )
         return list(self._session.exec(query).all())
 
+    def newest_of(self, dataset_ids: Sequence[UUID]) -> dict[UUID, DatasetVersion]:
+        if not dataset_ids:
+            return {}
+        newest = (
+            select(col(DatasetVersion.dataset_id), func.max(DatasetVersion.revision).label("revision"))
+            .where(col(DatasetVersion.dataset_id).in_(dataset_ids))
+            .group_by(col(DatasetVersion.dataset_id))
+            .subquery()
+        )
+        rows = self._session.exec(
+            select(DatasetVersion).join(
+                newest,
+                (col(DatasetVersion.dataset_id) == newest.c.dataset_id)
+                & (col(DatasetVersion.revision) == newest.c.revision),
+            )
+        ).all()
+        return {row.dataset_id: row for row in rows}
+
     def tags_of(self, version_ids: Sequence[UUID]) -> dict[UUID, list[str]]:
         tags: dict[UUID, list[str]] = {version_id: [] for version_id in version_ids}
         if not version_ids:

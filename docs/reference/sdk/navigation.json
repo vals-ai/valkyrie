@@ -4,6 +4,7 @@
   "reference/sdk/login",
   "reference/sdk/artifacts",
   "reference/sdk/runs",
+  "reference/sdk/groups",
   "reference/sdk/benchmarks",
   "reference/sdk/agents",
   "reference/sdk/services",
@@ -18,6 +19,7 @@
   "reference/sdk/providers",
   "reference/sdk/settings",
   "reference/sdk/account",
+  "reference/sdk/usage",
   {
     "group": "Types",
     "pages": [
@@ -25,6 +27,7 @@
       "reference/sdk/models/artifacts",
       "reference/sdk/models/agents",
       "reference/sdk/models/runs",
+      "reference/sdk/models/groups",
       "reference/sdk/models/benchmarks",
       "reference/sdk/models/services",
       "reference/sdk/models/config",
@@ -35,6 +38,7 @@
       "reference/sdk/models/secrets",
       "reference/sdk/models/settings",
       "reference/sdk/models/account",
+      "reference/sdk/models/usage",
       "reference/sdk/models/login",
       "reference/sdk/errors"
     ]

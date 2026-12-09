@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from importlib.metadata import version
 from typing import Protocol
 from urllib.parse import urlparse
 from uuid import UUID
@@ -79,7 +80,9 @@ class TrackerSource:
 
     @classmethod
     def from_config(cls, config: ValkyrieConfig) -> TrackerSource:
-        return cls(ValkyrieClient(config), Environment.of(config.url))
+        return cls(
+            ValkyrieClient(config, user_agent=f"valkyrie-cli/{version('valkyrie-cli')}"), Environment.of(config.url)
+        )
 
     async def runs(self, since: datetime, limit: int) -> list[BenchmarkTableRow]:
         recent = FetchBenchmarksRequest(started_after=since, limit=min(limit, RUN_PAGE_LIMIT))

@@ -58,8 +58,51 @@ score = result.pass_percentage_with_weight
 ```
 
 - A grading case holds a test ID, input text, JSON context, and checks. Each check has an operator name, prompt, criterion, and severity weight.
-- Every field is required, and unknown fields fail validation. `examples/case.json` shows the full format.
+- Every field except a check's optional `labels` is required, and unknown fields fail validation. `examples/case.json` shows the full format.
 - Pin the package version together with your grading inputs and model choice.
+
+### Average several judges
+
+`PanelJudge` is opt-in, and `CheckJudge` is unchanged. It grades each test with every judge independently and averages their percentages.
+
+```python
+from vals_grading import PanelJudge
+
+panel = PanelJudge(
+    {
+        "claude": GatewayJudgeModel("anthropic/claude-opus-4-7"),
+        "gpt": GatewayJudgeModel("openai/gpt-5.5"),
+    }
+)
+result = await panel.grade_test(case, "candidate response", {})
+score = result.pass_percentage_with_weight
+```
+
+- Each percentage is the mean of the judges' percentages. A check the judges score differently counts as partial credit, not a dropped check.
+- `result.judges` holds every judge's full result by name. `result.disagreements` counts the checks whose scores differ across judges.
+- `result.complete` is false when any judge's check failed with `eval_error=true`. Such a check scores `0` for that judge and still counts in the mean.
+- Every judge checks the input before any grading request. An input that any judge can't grade raises before the panel spends anything.
+- [Checks with labels](#checks-with-labels) raise `UnsupportedCheckError` before any request. How to combine one judge's `NOT_APPLICABLE` with another's verdict isn't defined yet.
+- Cancellation stops every judge and reaches the caller, as with one judge.
+- Each judge sends up to ten checks at once, so a panel of three can send thirty. Judges on the same model share its Gateway rate limit.
+- Judges from different providers reduce a judge's bias toward its own provider's models.
+
+### Checks with labels
+
+A check with no `labels` is binary, as on the platform. Give it `labels` when the judge must be able to say a criterion doesn't apply.
+
+```python
+Check(operator="must_ask", prompt=prompt, criteria=criterion, severity=1, labels=("PASS", "FAIL", "NOT_APPLICABLE"))
+```
+
+- The judge replies with JSON holding an `explanation` and one `label`. Its result carries that `label`, and `auto_eval` is `1` only for `PASS`.
+- `PASS` and `FAIL` count toward the percentages. Any other label leaves the check out of them, numerator and weight alike.
+- When every check is left out, the percentages follow the rule for an empty check list.
+- An unreadable reply gets the same two fallback requests as a binary check, asking for a bare label. A judge that still names no single label fails the check with `eval_error=true`.
+- Labels are uppercase words joined by underscores, and must include `PASS` and `FAIL`. A judge may write one in any case, with spaces or hyphens, such as "Not applicable".
+- Saved JSON leaves out empty `labels` and a missing `label`, so cases and results without labels load in earlier versions too.
+- SDK results have no labels, so `to_test_result` refuses a result with labelled checks.
+- `PanelJudge` doesn't grade checks with labels yet, so grade them with one `CheckJudge`.
 
 ### Install from Git
 
@@ -96,7 +139,7 @@ sdk_result = to_test_result(result, test, transcript, output_context, metadata)
 
 ## Grading behavior
 
-This implements the platform's binary custom checks, ported from platform revision `d63fdbd` and create-benchmark-service commit `27ffd6e6`. Where it differs, it's stricter.
+This implements the platform's binary custom checks, ported from platform revision `d63fdbd` and create-benchmark-service commit `27ffd6e6`. Where it differs, it's stricter, and [checks with labels](#checks-with-labels) are an addition the platform doesn't have.
 
 ### What matches the platform
 
@@ -117,6 +160,9 @@ This implements the platform's binary custom checks, ported from platform revisi
 ### Failures and confidence
 
 - A model exception becomes a failed check with `eval_error=true`.
+- A judge that gives no 0 or 1 even after both fallback requests, including an empty reply, also fails the check with `eval_error=true`. The platform scored that 0 without the flag.
+- That check's feedback keeps the judge's first reply.
+- `GradingResult.complete` is `False` when any check has `eval_error=true`, and `True` for a test with no checks. A service that must not score grading errors leaves an incomplete test ungraded instead of reporting its percentages.
 - Cancellation propagates to the caller instead of producing a score.
 - Confidence evaluation is off. Successful checks get confidence `0.5`, and errored checks `0`.
 - So the low-confidence percentage is `1` when any check errored and `0` otherwise. It isn't the fraction of checks that failed.

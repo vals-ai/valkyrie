@@ -277,7 +277,7 @@ async def test_concurrent_claims_admit_exactly_one_executor(
     )
     assert receipt.acknowledged
     postgres_session.expire_all()
-    assert postgres_session.get(ExecutorDispatchPayload, dispatch.id) is None
+    assert postgres_session.get(ExecutorDispatchPayload, dispatch.id) is not None
     assert postgres_session.get(ExecutorDispatchPayload, cleanup_dispatches[ExecutorDispatchStatus.QUEUED]) is not None
 
 
@@ -365,7 +365,7 @@ def test_executor_process_records_outcome(postgres_session: Session, tmp_path: P
         assert stored_dispatch.status == ExecutorDispatchStatus.FAILED
         assert stored_benchmark.status == BenchmarkStatus.ERROR
         assert stored_dispatch.failure_reason == "PAYLOAD_DECRYPT_FAILED"
-        assert postgres_session.get(ExecutorDispatchPayload, dispatch.id) is not None
+        assert postgres_session.get(ExecutorDispatchPayload, dispatch.id) is None
     else:
         assert stored_dispatch.status == ExecutorDispatchStatus.FAILED
         assert stored_benchmark.status == BenchmarkStatus.ERROR
@@ -593,6 +593,10 @@ def test_a_database_error_during_a_relaunch_fails_the_pass_instead_of_dropping_i
             started_at=dispatch.created_at - timedelta(seconds=1),
         )
         postgres_session.add_all([benchmark, dispatch, task])
+        postgres_session.flush()
+        postgres_session.add(
+            ExecutorDispatchPayload(dispatch_id=dispatch.id, ciphertext=b"c", encrypted_data_key=b"k", nonce=b"n")
+        )
         dispatch_ids[name] = dispatch.id
         task_arns[name] = dispatch.ecs_task_arn
     postgres_session.commit()
@@ -645,5 +649,5 @@ def test_a_database_error_during_a_relaunch_fails_the_pass_instead_of_dropping_i
     assert dispatch_recovery.reconcile_dispatches_once() == 2
 
     stopped, unstarted = stored()
-    assert stopped.status == ExecutorDispatchStatus.FAILED
+    assert (stopped.status, stopped.ecs_task_arn) == (ExecutorDispatchStatus.QUEUED, "arn:task:replacement")
     assert (unstarted.status, unstarted.ecs_task_arn) == (ExecutorDispatchStatus.QUEUED, "arn:task:replacement")

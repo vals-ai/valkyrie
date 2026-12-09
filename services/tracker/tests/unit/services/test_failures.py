@@ -33,7 +33,7 @@ from tracker.services.failures import Disposition, decide, describe_failure, is_
         (SandboxSetupError("stream failed"), FailurePhase.AGENT, Disposition.RECREATE_SANDBOX),
         (SandboxError("409 conflict", transient=True), FailurePhase.SETUP, Disposition.RECREATE_SANDBOX),
         (SandboxError("409 conflict", transient=True), FailurePhase.EVALUATION, Disposition.RESUME_EVALUATION),
-        (SandboxError("409 conflict", transient=True), FailurePhase.AGENT, Disposition.TERMINAL),
+        (SandboxError("409 conflict", transient=True), FailurePhase.AGENT, Disposition.REQUEUE),
         (
             BenchmarkServiceError("docker daemon is not ready inside the sandbox"),
             FailurePhase.SETUP,
@@ -42,7 +42,7 @@ from tracker.services.failures import Disposition, decide, describe_failure, is_
         (
             BenchmarkServiceError("docker daemon is not ready inside the sandbox"),
             FailurePhase.AGENT,
-            Disposition.TERMINAL,
+            Disposition.REQUEUE,
         ),
         (BenchmarkServiceStreamError("closed"), FailurePhase.SETUP, Disposition.RECREATE_SANDBOX),
         (BenchmarkServiceStreamError("closed"), FailurePhase.EVALUATION, Disposition.RESUME_EVALUATION),
@@ -80,7 +80,11 @@ from tracker.services.failures import Disposition, decide, describe_failure, is_
         ),
         (BenchmarkServiceError("Command failed: docker compose up"), FailurePhase.SETUP, Disposition.RECREATE_SANDBOX),
         (BenchmarkServiceError("Command failed: docker compose up"), FailurePhase.AGENT, Disposition.TERMINAL),
-        (BenchmarkServiceError("Command failed: docker compose up"), FailurePhase.EVALUATION, Disposition.TERMINAL),
+        (
+            BenchmarkServiceError("Command failed: docker compose up"),
+            FailurePhase.EVALUATION,
+            Disposition.RESUME_EVALUATION,
+        ),
         (RuntimeError("boom"), FailurePhase.SETUP, Disposition.TERMINAL),
         (ModelGatewayConfigurationError("Unknown model"), FailurePhase.SANDBOX, Disposition.TERMINAL),
     ],

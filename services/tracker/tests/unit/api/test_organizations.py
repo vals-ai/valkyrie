@@ -8,6 +8,10 @@ from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
+import jwt
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from descope.exceptions import AuthException
 from fastapi.testclient import TestClient
 from httpx import Response
@@ -15,11 +19,13 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, select
 
 from main import app
-import tracker.auth as auth_module
+import tracker.auth.descope as auth_descope
 from tracker.api import organizations
-from tracker.auth import NO_ORGANIZATION, NOT_A_MEMBER, SEVERAL_ORGANIZATIONS, LoginIdentity, get_current_login
-from tracker.database.models import Org, OrganizationInvite
+from tracker.api.usage_tokens import optional_usage_token_issuer
+from tracker.auth.identity import NO_ORGANIZATION, NOT_A_MEMBER, SEVERAL_ORGANIZATIONS, LoginIdentity, get_current_login
+from tracker.database.models import Org, OrganizationInvite, OrgBillingContact
 from tracker.repositories.organization_invite import OrganizationInviteRepository
+from tracker.services.usage_tokens import UsageTokenIssuer
 
 _client = TestClient(app)
 ADMIN = "Valkyrie Admin"
@@ -84,6 +90,9 @@ class _Users:
     def create(self, login_id: str, email: str | None = None) -> None:
         self.add(f"U-{login_id}", login_id, email or login_id)
 
+    def load_by_user_id(self, user_id: str) -> dict[str, Any]:
+        return {"user": next(user for user in self.users.values() if user["userId"] == user_id)}
+
     def _tenants(self, login_id: str) -> list[dict[str, Any]]:
         return self.users[login_id]["userTenants"]
 
@@ -140,7 +149,7 @@ def bob(descope: SimpleNamespace) -> None:
 
 @pytest.fixture
 def logs(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
-    monkeypatch.setattr("tracker.auth.logger.handlers", [caplog.handler])
+    monkeypatch.setattr("tracker.auth.descope.logger.handlers", [caplog.handler])
     return caplog
 
 
@@ -172,10 +181,11 @@ def _invite(database_session: Session, email: str, organization: str = "acme", a
     database_session.commit()
 
 
+@pytest.mark.description("Creating an organization makes the creator its admin and records their email for billing.")
 @pytest.mark.parametrize("organization", ["acme", "interview"])
 @pytest.mark.usefixtures("self_serve")
 def test_creating_an_organization_makes_the_creator_its_admin(
-    monkeypatch: pytest.MonkeyPatch, descope: SimpleNamespace, organization: str
+    monkeypatch: pytest.MonkeyPatch, descope: SimpleNamespace, database_session: Session, organization: str
 ) -> None:
     _as(monkeypatch, {}, None)
 
@@ -184,6 +194,9 @@ def test_creating_an_organization_makes_the_creator_its_admin(
     assert response.status_code == 201, response.text
     assert response.json() == {"id": organization, "name": "Acme"}
     assert descope.user.users["google-alice"]["userTenants"] == [{"tenantId": organization, "roleNames": [ADMIN]}]
+    org = database_session.exec(select(Org).where(Org.name == organization)).one()
+    contact = database_session.get(OrgBillingContact, org.id)
+    assert contact is not None and contact.email == "alice@acme.com"
 
 
 @pytest.mark.asyncio
@@ -202,12 +215,12 @@ async def test_membership_write_is_visible_immediately(
 
     client = MagicMock()
     client.mgmt.user.load_by_user_id.side_effect = load
-    monkeypatch.setattr(auth_module, "_descope_user_client", client)
-    monkeypatch.setattr(auth_module, "descope_management", lambda: descope)
-    monkeypatch.setattr(auth_module, "_validate_bearer", lambda _token: {"sub": "U-alice"})
+    monkeypatch.setattr(auth_descope, "user_client", client)
+    monkeypatch.setattr(auth_descope, "descope_management", lambda: descope)
+    monkeypatch.setattr(auth_descope, "validate_bearer", lambda _token: {"sub": "U-alice"})
     monkeypatch.delitem(app.dependency_overrides, get_current_login, raising=False)
     headers = {"Authorization": "Bearer login"}
-    assert (await auth_module._cached_run_owner_user("U-alice"))["userTenants"] == []
+    assert (await auth_descope.cached_run_owner_user("U-alice"))["userTenants"] == []
     if action == "accept":
         descope.tenant.create("Acme", "acme")
         _invite(database_session, "alice@acme.com")
@@ -216,13 +229,101 @@ async def test_membership_write_is_visible_immediately(
         response = _client.post("/orgs", json={"id": "acme"}, headers=headers)
 
     assert response.status_code in (201, 204), response.text
-    assert not any(key[2] == "U-alice" for key in auth_module._live_user_cache)
-    assert (await auth_module._cached_run_owner_user("U-alice"))["userTenants"][0]["tenantId"] == "acme"
+    assert not any(key[2] == "U-alice" for key in auth_descope._live_user_cache)
+    assert (await auth_descope.cached_run_owner_user("U-alice"))["userTenants"][0]["tenantId"] == "acme"
 
     response = _client.get("/orgs", headers={**headers, "x-valkyrie-tenant": "acme"})
 
     assert response.status_code == 200, response.text
     assert response.json()["organizations"][0]["id"] == "acme"
+
+
+@pytest.mark.description(
+    "Listing organizations with none makes the login admin of a new current organization named from its email."
+)
+@pytest.mark.parametrize(
+    ("email", "taken", "organization"),
+    [
+        ("alice@acme.com", (), "alice-acme-com"),
+        ("alice@acme.com", ("alice-acme-com",), "alice-acme-com-2"),
+        ("Vals.Team+x@acme.com", (), "org-vals-team-x-acme-com"),
+    ],
+)
+@pytest.mark.usefixtures("self_serve")
+def test_a_login_without_organizations_gets_one_from_its_email(
+    monkeypatch: pytest.MonkeyPatch,
+    descope: SimpleNamespace,
+    database_session: Session,
+    email: str,
+    taken: tuple[str, ...],
+    organization: str,
+) -> None:
+    for tenant in taken:
+        descope.tenant.create(name=tenant, id=tenant)
+    _as(monkeypatch, {}, None, email=email)
+
+    listed = _client.get("/orgs")
+
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["organizations"] == [{"id": organization, "admin": True, "current": True}]
+    assert descope.user.users["google-alice"]["userTenants"] == [{"tenantId": organization, "roleNames": [ADMIN]}]
+    org = database_session.exec(select(Org).where(Org.name == organization)).one()
+    contact = database_session.get(OrgBillingContact, org.id)
+    assert contact is not None and contact.email == email
+
+
+@pytest.mark.description(
+    "A login whose membership another request already created gets that organization, not a second one."
+)
+@pytest.mark.usefixtures("self_serve")
+def test_a_first_organization_is_created_once(monkeypatch: pytest.MonkeyPatch, descope: SimpleNamespace) -> None:
+    descope.tenant.create(name="alice-acme-com", id="alice-acme-com")
+    descope.user.add_tenant("google-alice", "alice-acme-com")
+    descope.user.add_tenant_roles("google-alice", "alice-acme-com", [ADMIN])
+    _as(monkeypatch, {}, None)
+
+    listed = _client.get("/orgs")
+
+    assert listed.json()["organizations"] == [{"id": "alice-acme-com", "admin": True, "current": True}]
+    assert set(descope.tenant.tenants) == {"alice-acme-com"}
+
+
+@pytest.mark.description(
+    "A first organization whose billing contact can't be saved is removed, and the next listing creates it."
+)
+@pytest.mark.usefixtures("self_serve")
+def test_a_first_organization_without_billing_is_rolled_back(
+    monkeypatch: pytest.MonkeyPatch, descope: SimpleNamespace, database_session: Session
+) -> None:
+    def unavailable(*_args: object) -> None:
+        raise OperationalError("INSERT", {}, Exception("database is unavailable"))
+
+    _as(monkeypatch, {}, None)
+    with monkeypatch.context() as patched:
+        patched.setattr(Session, "merge", unavailable)
+        failed = _client.get("/orgs")
+
+    assert failed.status_code == 503
+    assert descope.tenant.tenants == {}
+    assert _client.get("/orgs").json()["organizations"] == [{"id": "alice-acme-com", "admin": True, "current": True}]
+    org = database_session.exec(select(Org).where(Org.name == "alice-acme-com")).one()
+    assert database_session.get(OrgBillingContact, org.id) is not None
+
+
+@pytest.mark.description(
+    "No organization is created for an unverified login or on a Tracker without self-serve organizations."
+)
+@pytest.mark.parametrize(("enabled", "verified"), [(False, True), (True, False)], ids=["not-self-serve", "unverified"])
+def test_no_first_organization_without_self_serve_or_a_verified_email(
+    monkeypatch: pytest.MonkeyPatch, descope: SimpleNamespace, enabled: bool, verified: bool
+) -> None:
+    monkeypatch.setattr("tracker.config.SELF_SERVE_ORGS_ENABLED", enabled)
+    _as(monkeypatch, {}, None, verified=verified)
+
+    listed = _client.get("/orgs")
+
+    assert listed.json()["organizations"] == []
+    assert descope.tenant.tenants == {}
 
 
 @pytest.mark.description("Only verified logins on self serve Trackers can create organizations.")
@@ -256,6 +357,20 @@ def test_existing_and_reserved_organizations_cannot_be_taken_over(
     _as(monkeypatch, {}, None)
 
     response = _client.post("/orgs", json={"id": organization})
+
+    assert response.status_code == 409
+    assert descope.tenant.tenants == {}
+
+
+@pytest.mark.description(
+    "Self-serve creation refuses the `DEFAULT_AGENTS_ORG` ID, so a customer cannot publish agents into every new org."
+)
+@pytest.mark.usefixtures("self_serve")
+def test_default_agents_org_cannot_be_claimed(monkeypatch: pytest.MonkeyPatch, descope: SimpleNamespace) -> None:
+    monkeypatch.setattr("tracker.config.DEFAULT_AGENTS_ORG", "starter-agents")
+    _as(monkeypatch, {}, None)
+
+    response = _client.post("/orgs", json={"id": "starter-agents"})
 
     assert response.status_code == 409
     assert descope.tenant.tenants == {}
@@ -553,3 +668,98 @@ def test_members_are_listed_across_pages(monkeypatch: pytest.MonkeyPatch, descop
     members = _client.get("/orgs/members").json()["members"]
 
     assert [member["email"] for member in members] == [f"user-{n}@acme.com" for n in range(5)]
+
+
+class _LocalSigningKey:
+    def __init__(self, *, fail: bool = False) -> None:
+        self._private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self._fail = fail
+        self.calls = 0
+
+    def public_key(self) -> RSAPublicKey:
+        return self._private.public_key()
+
+    def sign(self, message: bytes) -> bytes:
+        self.calls += 1
+        if self._fail:
+            raise RuntimeError("KMS unavailable")
+        return self._private.sign(message, padding.PKCS1v15(), hashes.SHA256())
+
+
+@pytest.mark.description(
+    "`GET /orgs?include_usage_token=true` returns a usage token for the current organization and omits it by default."
+)
+def test_list_organizations_includes_usage_token_only_when_requested(
+    monkeypatch: pytest.MonkeyPatch, database_session: Session
+) -> None:
+    org = Org(name="acme")
+    database_session.add(org)
+    database_session.commit()
+    database_session.refresh(org)
+    key = _LocalSigningKey()
+    issuer = UsageTokenIssuer(url="https://tracker.test", env="dev", key=key)
+    monkeypatch.setitem(app.dependency_overrides, optional_usage_token_issuer, lambda: issuer)
+    _as(monkeypatch, {"acme": (ADMIN,), "beta": ()}, "acme")
+
+    default_response = _client.get("/orgs")
+    with_token = _client.get("/orgs", params={"include_usage_token": "true"})
+
+    assert default_response.status_code == 200
+    assert default_response.json()["usage_token"] is None
+    assert key.calls == 1
+    assert with_token.status_code == 200
+    usage_token = with_token.json()["usage_token"]
+    assert usage_token is not None
+    claims = jwt.decode(
+        usage_token["token"], key.public_key(), algorithms=["RS256"], audience="usage", issuer="https://tracker.test"
+    )
+    assert (claims["sub"], claims["org_id"], claims["env"], claims["scope"]) == (
+        "U-alice",
+        str(org.id),
+        "dev",
+        "usage:read",
+    )
+    assert datetime.fromisoformat(usage_token["expires_at"]).timestamp() == claims["exp"]
+
+
+@pytest.mark.description(
+    "`GET /orgs?include_usage_token=true` still succeeds with no usage token when the issuer, current org, or signing fails."
+)
+@pytest.mark.parametrize("case", ["no-issuer", "no-current", "missing-org", "signing-error"])
+def test_list_organizations_usage_token_degrades_gracefully(
+    monkeypatch: pytest.MonkeyPatch, database_session: Session, case: str
+) -> None:
+    if case != "missing-org":
+        database_session.add(Org(name="acme"))
+        database_session.commit()
+    issuer = (
+        None
+        if case == "no-issuer"
+        else UsageTokenIssuer(url="https://tracker.test", env="dev", key=_LocalSigningKey(fail=case == "signing-error"))
+    )
+    monkeypatch.setitem(app.dependency_overrides, optional_usage_token_issuer, lambda: issuer)
+    _as(monkeypatch, {"acme": (ADMIN,), "beta": ()}, None if case == "no-current" else "acme")
+
+    response = _client.get("/orgs", params={"include_usage_token": "true"})
+
+    assert response.status_code == 200
+    assert response.json()["usage_token"] is None
+    assert [entry["id"] for entry in response.json()["organizations"]] == ["acme", "beta"]
+
+
+@pytest.mark.description("An organization ID that matches a platform URL path is refused before anything is created.")
+@pytest.mark.parametrize("organization", ["assets", "fonts", "tracker", "payments", "usage"])
+@pytest.mark.usefixtures("self_serve")
+def test_platform_paths_are_refused_as_organization_ids(
+    monkeypatch: pytest.MonkeyPatch, descope: SimpleNamespace, organization: str
+) -> None:
+    _as(monkeypatch, {}, None)
+
+    response = _client.post("/orgs", json={"id": organization})
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == (
+        f"Organization ID {organization!r} is reserved because Valkyrie uses /{organization}/ for its own URLs. "
+        "Choose another ID."
+    )
+    assert descope.tenant.tenants == {}

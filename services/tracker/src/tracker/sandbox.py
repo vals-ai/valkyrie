@@ -11,8 +11,8 @@ import shlex
 import time
 import uuid
 from asyncio import Semaphore
-from collections.abc import Awaitable, Callable, Iterable, Mapping
-from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from contextlib import AbstractContextManager, aclosing, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -59,7 +59,8 @@ from tenacity import (
     wait_none,
 )
 
-from tracker.runtime.artifacts import benchmark_agent_bundle_key, task_artifact_key
+from tracker.output_zip import ZipSummary, tar_gz_to_zip
+from tracker.runtime.artifacts import benchmark_agent_bundle_key, task_artifact_key, zip_output_key
 from tracker.runtime.lifecycle import finish_cleanup
 from tracker.generation_plan import GenerationPlan
 from tracker.runtime.storage import ObjectStore
@@ -551,7 +552,9 @@ async def create_sandbox(
                     e,
                     extra={"event": LogEvent.SANDBOX_CREATE_FAILED, "sandbox_name": sandbox_name},
                 )
-                raise SandboxSetupError(f"Failed to create sandbox {sandbox_name}: {e}") from e
+                setup_error = SandboxSetupError(f"Failed to create sandbox {sandbox_name}: {e}")
+                setup_error.cause_code = getattr(e, "cause_code", None)
+                raise setup_error from e
     except SandboxSetupError:
         raise
     except Exception as e:
@@ -798,6 +801,7 @@ _TASK_DIR_PLACEHOLDER = "task_dir"
 AGENT_ERROR_PATH_ENV = "VALKYRIE_ERROR_PATH"
 _AGENT_ERROR_MAX_BYTES = 2048
 _POST_EXIT_READ_TIMEOUT_SECONDS = 5
+_FAILED_AGENT_TAR_TIMEOUT_SECONDS = 10 * 60
 _DNS_CHECK_TIMEOUT_SECONDS = 30
 _EGRESS_RETRY = retry(
     retry=retry_if_exception_type(ProviderSandboxError) & retry_if_not_exception_type(SandboxNotFoundError),
@@ -1818,6 +1822,9 @@ async def _stream_controlled_output(
         await finish_cleanup(asyncio.create_task(finish_children()))
 
 
+_ZIP_QUEUE_DEPTH = 8
+
+
 @logfire.instrument(
     "agent_output.archive_and_upload",
     extract_args=("output_path", "agent_output_s3_key", "benchmark_id", "task_id"),
@@ -1831,39 +1838,103 @@ async def archive_and_upload_output(
     benchmark_id: str | None = None,
     task_id: str | None = None,
     execution_is_current: Callable[[], bool] | None = None,
-) -> None:
+    tar_timeout_s: float | None = None,
+) -> str:
     archive_path = f"/tmp/{uuid.uuid4().hex}.tar.gz"
     start = time.monotonic()
 
-    tar_result = await _exec(sandbox, f"tar -czf {shlex.quote(archive_path)} {shlex.quote(output_path)}")
+    async with asyncio.timeout(tar_timeout_s):
+        tar_result = await _exec(sandbox, f"tar -czf {shlex.quote(archive_path)} {shlex.quote(output_path)}")
     if tar_result.exit_code != 0:
         raise SandboxError(f"Failed to create archive from {output_path}")
 
+    zip_key = zip_output_key(agent_output_s3_key)
+    log_context = {"benchmark_id": benchmark_id, "task_id": task_id}
+    zip_input: asyncio.Queue[bytes | None] = asyncio.Queue(_ZIP_QUEUE_DEPTH)
+    zip_stopped = False
+    tarball_read = False
+
+    async def tarball() -> AsyncIterator[bytes]:
+        nonlocal tarball_read
+        async for chunk in sandbox.stream_download(archive_path):
+            if not zip_stopped:
+                await zip_input.put(chunk)
+            yield chunk
+        tarball_read = True
+        if not zip_stopped:
+            await zip_input.put(None)
+
+    async def zip_source() -> AsyncIterator[bytes]:
+        while (chunk := await zip_input.get()) is not None:
+            yield chunk
+
+    async def store_zip(summary: ZipSummary) -> int:
+        nonlocal zip_stopped
+        try:
+            async with aclosing(tar_gz_to_zip(zip_source(), summary)) as zipped:
+                return await object_store.put_stream(zip_key, zipped, should_continue=execution_is_current)
+        finally:
+            zip_stopped = True
+            while not zip_input.empty():
+                zip_input.get_nowait()
+
+    summary = ZipSummary()
+    zip_upload = asyncio.create_task(store_zip(summary))
     try:
         archive_bytes = await object_store.put_stream(
-            agent_output_s3_key,
-            sandbox.stream_download(archive_path),
-            should_continue=execution_is_current,
+            agent_output_s3_key, tarball(), should_continue=execution_is_current
         )
-
-        logger.info(
-            "agent_output.archive_and_upload.complete",
-            extra={
-                "sandbox_id": sandbox.id,
-                "sandbox_name": sandbox.name,
-                "output_path": output_path,
-                "s3_key": agent_output_s3_key,
-                "benchmark_id": benchmark_id,
-                "task_id": task_id,
-                "archive_bytes": archive_bytes,
-                "duration_ms": elapsed_ms(start),
-            },
-        )
+    except BaseException:
+        zip_upload.cancel()
+        await asyncio.gather(zip_upload, return_exceptions=True)
+        await _delete_output_zip(object_store, zip_key, log_context)
+        raise
     finally:
         try:
             await _exec(sandbox, f"rm -f {shlex.quote(archive_path)}")
         except Exception:
             logger.warning("Output archive cleanup failed", exc_info=True)
+
+    logger.info(
+        "agent_output.archive_and_upload.complete",
+        extra={
+            "sandbox_id": sandbox.id,
+            "sandbox_name": sandbox.name,
+            "output_path": output_path,
+            "s3_key": agent_output_s3_key,
+            **log_context,
+            "archive_bytes": archive_bytes,
+            "duration_ms": elapsed_ms(start),
+        },
+    )
+
+    if not tarball_read:
+        zip_upload.cancel()
+    (zip_bytes,) = await asyncio.gather(zip_upload, return_exceptions=True)
+    if isinstance(zip_bytes, BaseException):
+        logger.error("agent_output.zip.failed", extra={"s3_key": zip_key, **log_context}, exc_info=zip_bytes)
+        await _delete_output_zip(object_store, zip_key, log_context)
+        return agent_output_s3_key
+    logger.info(
+        "agent_output.zip.complete",
+        extra={
+            "s3_key": zip_key,
+            **log_context,
+            "archive_bytes": zip_bytes,
+            "files": summary.files,
+            "directories": summary.directories,
+            "left_out": summary.left_out,
+            "duration_ms": elapsed_ms(start),
+        },
+    )
+    return zip_key
+
+
+async def _delete_output_zip(object_store: ObjectStore, zip_key: str, log_context: dict[str, str | None]) -> None:
+    try:
+        await object_store.delete(zip_key)
+    except Exception:
+        logger.warning("agent_output.zip.cleanup_failed", extra={"s3_key": zip_key, **log_context}, exc_info=True)
 
 
 OUTPUT_ARTIFACTS_SANDBOX_ROOT = PurePosixPath("/tmp/valkyrie")
@@ -2125,6 +2196,7 @@ async def run_agent(
     task_dir: str | None = None,
     on_search_costs: Callable[[list[SearchCharge]], Awaitable[None]] | None = None,
     safe_python_path: bool = True,
+    on_output_archived: Callable[[str], Awaitable[None]] | None = None,
 ) -> tuple[AgentCausedExitReason | None, float]:
     if contract.isolate_agent_uid and (user is not None or plan.episode is None):
         raise InvalidSandboxConfigurationError("UID isolation requires an episode without agent.user")
@@ -2180,10 +2252,11 @@ async def run_agent(
             ).encode(),
         )
 
-    async def upload_outputs(*, preserve_agent_error: bool = False) -> None:
+    async def upload_outputs(*, preserve_agent_error: bool = False, tar_timeout_s: float | None = None) -> None:
         if execution_is_current is not None and not execution_is_current():
             return
         errors: list[Exception] = []
+        archived_key: str | None = None
         output_path = "/workspace/.valkyrie/slots" if plan.episode is not None else contract.final_output
         if output_path:
             try:
@@ -2193,7 +2266,7 @@ async def run_agent(
                     and agent_output_s3_key
                     and (execution_is_current is None or execution_is_current())
                 ):
-                    await archive_and_upload_output(
+                    archived_key = await archive_and_upload_output(
                         sandbox,
                         output_path,
                         agent_output_s3_key,
@@ -2201,6 +2274,7 @@ async def run_agent(
                         benchmark_id=benchmark_id,
                         task_id=task_id,
                         execution_is_current=execution_is_current,
+                        tar_timeout_s=tar_timeout_s,
                     )
             except Exception as error:
                 errors.append(error)
@@ -2238,6 +2312,9 @@ async def run_agent(
                         "task_id": task_id,
                     },
                 )
+
+        if archived_key is not None and on_output_archived is not None:
+            await on_output_archived(archived_key)
 
         if errors and not preserve_agent_error:
             raise errors[0]
@@ -2281,7 +2358,7 @@ async def run_agent(
             on_timeout_stop=kill_agent_group,
         )
     except AgentRunFailedError:
-        await upload_outputs(preserve_agent_error=True)
+        await upload_outputs(preserve_agent_error=True, tar_timeout_s=_FAILED_AGENT_TAR_TIMEOUT_SECONDS)
         raise
     finally:
         if search_cost_path is not None and on_search_costs is not None:

@@ -243,3 +243,10 @@ class DatasetNameTakenError(TrackerServiceError):
 
 class DatasetUploadConflictError(ValueError):
     pass
+
+
+class TaskRequeueRequested(TrackerServiceError):
+    def __init__(self, failure: object, failed_attempt_number: int) -> None:
+        super().__init__("Task requeued for an automatic retry")
+        self.failure = failure
+        self.failed_attempt_number = failed_attempt_number

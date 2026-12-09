@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import groupby
 from uuid import UUID
 
-from benchmark_service import SandboxNotFoundError, SandboxProvider
+from benchmark_service import Sandbox, SandboxNotFoundError, SandboxProvider
 from benchmark_service.sandbox import priced_provider_types
 from sqlalchemy import Connection, Engine
 from sqlmodel import Session
@@ -83,6 +83,7 @@ async def _price_account(
             continue
         if not sandbox.has_ended:
             await database_call(lambda row=row, seen_at=clock(): _mark_seen(bind, row, seen_at))
+            written += await _price_running(bind, row, sandbox)
             continue
         if (ended_at := row.last_seen_at) is None:
             logger.warning(
@@ -96,6 +97,15 @@ async def _price_account(
         ):
             written += 1
     return written
+
+
+async def _price_running(bind: Engine | Connection, row: UnpricedSandbox, sandbox: Sandbox) -> bool:
+    if row.last_seen_at is None:
+        return False
+    seen = row.last_seen_at
+    previous_sighting = seen if seen.tzinfo is not None else seen.replace(tzinfo=UTC)
+    amount = sandbox.cost_usd(previous_sighting)
+    return amount is not None and await database_call(lambda: _write(bind, row, amount, previous_sighting))
 
 
 def _account(row: UnpricedSandbox) -> tuple[str, str, str]:

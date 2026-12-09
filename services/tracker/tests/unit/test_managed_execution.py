@@ -10,7 +10,7 @@ from benchmark_service import SandboxProviderConfig
 from sqlmodel import Session
 
 from tests.conftest import TEST_ORG_ID
-from tracker.auth import RequestIdentity
+from tracker.auth.identity import RequestIdentity
 from tracker.aws.clients import AWSClientProvider
 from tracker.aws.cloudwatch_logs import CloudWatchBenchmarkLogSink
 from tracker.aws.resolver import ManagedAWSStorageUnavailableError

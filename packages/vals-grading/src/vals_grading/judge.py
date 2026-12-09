@@ -1,4 +1,4 @@
-"""Binary custom-check grading with platform-compatible prompt and score behavior."""
+"""Custom-check grading with platform-compatible prompt and score behavior, plus opt-in labelled checks."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import JsonValue
 
-from vals_grading.models import Check, CheckResult, GradingCase, GradingResult
+from vals_grading.models import PASS_LABEL, Check, CheckResult, GradingCase, GradingResult
 from vals_grading.protocols import JudgeModel
 
 logger = logging.getLogger(__name__)
@@ -42,11 +42,38 @@ REQUERY_PROMPT = (
     "\n\n'{initial_prompt}'"
 )
 
+LABEL_FORMATTING_PROMPT = """
+Start by explaining your reasoning, then give exactly one of these labels: {labels}.
+Strictly follow this JSON format:
+
+```json
+{{
+    "explanation": "...",
+    "label": "{choices}"
+}}
+```
+"""
+
+LABEL_FEEDBACK_PROMPT = """Give your answer as only one of these labels, with no additional text: {labels}. I will give you a text:
+{prompt}
+{feedback_eval}
+Answer: """
+
+LABEL_REQUERY_PROMPT = (
+    "I will give you a prompt, for which the model produced an invalid output. Correct this mistake and return "
+    "only one of these labels with no additional context: {labels}. The invalid output was {initial_output}. "
+    "The initial prompt was:\n\n'{initial_prompt}'"
+)
+
 CHECK_ERROR_FEEDBACK = "Error evaluating  check: {error}"
 
 
 class UnsupportedCheckError(ValueError):
     """The grading input requires an unsupported feature."""
+
+
+class _UnscoredCheckError(ValueError):
+    """The judge gave no usable score for a check, even after the fallback requests."""
 
 
 class CheckJudge:
@@ -68,6 +95,7 @@ class CheckJudge:
                     criteria=check.criteria,
                     llm_output=llm_output,
                     output_context=output_context or {},
+                    formatting=_formatting_prompt(check),
                     expanded=expanded,
                 )
             except UnsupportedCheckError:
@@ -152,15 +180,29 @@ class CheckJudge:
         if start != -1 and end != -1 and end > start:
             output = output[start + len(start_token) : end]
 
+        if check.labels:
+            return await self._grade_labelled(test, check, query_to_llm, output)
+
         result_json = _parse_json(output)
         if result_json == 0:
             logger.warning(
                 "Judge output for check %r of test %s was not valid JSON; asking for 0 or 1", check.operator, test.id
             )
+            try:
+                score = await self._auto_eval_fallback(query_to_llm, output)
+            except _UnscoredCheckError as error:
+                logger.warning("Judge gave no score for check %r of test %s: %s", check.operator, test.id, error)
+                return CheckResult(
+                    operator=check.operator,
+                    criteria=check.criteria,
+                    auto_eval=0,
+                    feedback=f"{CHECK_ERROR_FEEDBACK.format(error=error)}\n\nJudge's first reply:\n{output}",
+                    eval_error=True,
+                )
             return CheckResult(
                 operator=check.operator,
                 criteria=check.criteria,
-                auto_eval=await self._auto_eval_fallback(query_to_llm, output),
+                auto_eval=score,
                 feedback=output,
                 eval_error=False,
             )
@@ -171,6 +213,37 @@ class CheckJudge:
             feedback=str(result_json["explanation"]),
             eval_error=False,
         )
+
+    async def _grade_labelled(self, test: GradingCase, check: Check, query_to_llm: str, output: str) -> CheckResult:
+        """Read a label from the judge's JSON reply, or ask twice more for a bare label.
+
+        A judge that still gives none of the check's labels raises `ValueError`, so the check fails with
+        `eval_error` rather than being given a label the judge never chose.
+        """
+        parsed = _parse_label_json(output, check.labels)
+        if parsed is not None:
+            label, explanation = parsed
+            return _labelled_result(check, label, explanation)
+        logger.warning(
+            "Judge output for check %r of test %s was not valid JSON; asking for a label", check.operator, test.id
+        )
+        options = ", ".join(check.labels)
+        feedback_eval = f"Use the following explanation to inform your answer:\n\n{output}" if output else ""
+        first_query = LABEL_FEEDBACK_PROMPT.format(labels=options, prompt=query_to_llm, feedback_eval=feedback_eval)
+        first = await self._model.generate(first_query)
+        label = _bare_label(first, check.labels)
+        if label is None:
+            second = await self._model.generate(
+                LABEL_REQUERY_PROMPT.format(
+                    labels=options, initial_output=first.strip()[:200], initial_prompt=first_query
+                )
+            )
+            label = _bare_label(second, check.labels)
+            if label is None:
+                raise ValueError(
+                    f"Judge gave none of the labels {options} after two requests: {second.strip()[:200]!r}"
+                )
+        return _labelled_result(check, label, output)
 
     async def _auto_eval_fallback(self, prompt: str, feedback_eval: str) -> int:
         """Ask for a bare score using the unparsed response as feedback."""
@@ -189,15 +262,16 @@ class CheckJudge:
     async def _requery(self, initial_prompt: str, initial_output: str) -> int:
         """Make the last score request.
 
-        An empty reply raises `IndexError`, which fails the check with `eval_error` as on the platform.
+        A reply that doesn't start with 0 or 1, including an empty one, raises `_UnscoredCheckError`. The
+        check then scores 0 with `eval_error`, keeping the judge's first reply, instead of reading as a
+        judged failure.
         """
         reprompt = REQUERY_PROMPT.format(initial_output=initial_output, initial_prompt=initial_prompt)
         output = await self._model.generate(reprompt)
-        raw_output = output.strip()[0]
-        if raw_output in ("0", "1"):
-            return int(raw_output)
-        logger.warning("Judge gave no 0 or 1 after a requery; scoring the check 0")
-        return 0
+        stripped = output.strip()
+        if stripped[:1] in ("0", "1"):
+            return int(stripped[0])
+        raise _UnscoredCheckError(f"Judge gave no 0 or 1 after a requery: {stripped[:200]!r}")
 
 
 def _query(check: Check, test: GradingCase, llm_output: str, output_context: dict[str, JsonValue]) -> str:
@@ -207,8 +281,72 @@ def _query(check: Check, test: GradingCase, llm_output: str, output_context: dic
         criteria=check.criteria,
         llm_output=llm_output,
         output_context=output_context,
+        formatting=_formatting_prompt(check),
     )
     return f"<PROMPT>{prompt}</PROMPT>"
+
+
+def _formatting_prompt(check: Check) -> str:
+    """The reply format appended to a check's prompt: 1 or 0, or one of the check's labels."""
+    if not check.labels:
+        return DEFAULT_FORMATTING_PROMPT
+    return LABEL_FORMATTING_PROMPT.format(labels=", ".join(check.labels), choices=" | ".join(check.labels))
+
+
+def _labelled_result(check: Check, label: str, feedback: str) -> CheckResult:
+    return CheckResult(
+        operator=check.operator,
+        criteria=check.criteria,
+        auto_eval=int(label == PASS_LABEL),
+        feedback=feedback,
+        eval_error=False,
+        label=label,
+    )
+
+
+def _parse_label_json(output: str, labels: tuple[str, ...]) -> tuple[str, str] | None:
+    """The label and explanation from a JSON reply, or None when either is missing or the label is unknown."""
+    try:
+        parsed = json.loads(output)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("explanation"), str):
+        return None
+    label = parsed.get("label")
+    if not isinstance(label, str):
+        return None
+    label = re.sub(r"[\s_-]+", "_", label.strip().upper()).strip("_")
+    if label not in labels:
+        return None
+    return label, parsed["explanation"]
+
+
+def _bare_label(output: str, labels: tuple[str, ...]) -> str | None:
+    """The one label a short reply names, or None when it names none or more than one.
+
+    The words of a label may be joined by spaces or hyphens, so "Not applicable" names `NOT_APPLICABLE`.
+    A label found only inside a longer one, such as FAIL in "FAIL PARTIAL", isn't named.
+    """
+    upper = output.upper()
+    spans = {label: [match.span() for match in re.finditer(_label_pattern(label), upper)] for label in labels}
+
+    def inside(span: tuple[int, int], other: tuple[int, int]) -> bool:
+        return other[0] <= span[0] and span[1] <= other[1] and span != other
+
+    named = {
+        label
+        for label, found in spans.items()
+        if any(
+            not any(inside(span, other) for name, others in spans.items() if name != label for other in others)
+            for span in found
+        )
+    }
+    return named.pop() if len(named) == 1 else None
+
+
+def _label_pattern(label: str) -> str:
+    """A label as a whole word: its words joined by spaces, underscores or hyphens."""
+    return rf"(?<![\w-]){label.replace('_', r'[\s_-]+')}(?![\w-])"
 
 
 def _format_prompt(
@@ -218,9 +356,10 @@ def _format_prompt(
     criteria: str,
     llm_output: str,
     output_context: dict[str, JsonValue],
+    formatting: str = DEFAULT_FORMATTING_PROMPT,
     expanded: set[str] | None = None,
 ) -> str:
-    """Render a binary check prompt.
+    """Render a check prompt, followed by its reply `formatting`.
 
     Replacements run in the platform's order, so a placeholder inside a substituted value is also
     replaced. `{{context.input.X}}` keeps its outer braces (`{value}`), as the platform renders it.
@@ -240,7 +379,7 @@ def _format_prompt(
         "{{context.output}}": str(output_context),
         "{{files}}": "",
     }
-    prompt += DEFAULT_FORMATTING_PROMPT
+    prompt += formatting
     for placeholder, value in matching_placeholders.items():
         if placeholder in prompt:
             if placeholder == "{{files}}":
@@ -294,6 +433,8 @@ def _compute_pass_percentages(checks: tuple[Check, ...], outcomes: list[CheckRes
     low_confidence_total = 0
 
     for check, outcome in zip(checks, outcomes, strict=True):
+        if not outcome.scored:
+            continue
         severity = check.severity
         checks_passing_total += 1
         if outcome.auto_eval == 1:

@@ -182,7 +182,7 @@ class SchedulerRepository:
             .where(col(Task.id) == task_row_id)
             .where(col(Task.started_at) == expected_started_at)
             .where(col(Task.id).in_(_admissible_ids(pool_id, 1)))
-            .values(status=TaskStatus.BUILDING)
+            .values(status=TaskStatus.BUILDING, phase_started_at=func.now())
         )
         return result.rowcount == 1
 
@@ -712,7 +712,7 @@ class SchedulerRepository:
                     )
                 )
                 .where(col(Task.status) == TaskStatus.PENDING)
-                .values(status=TaskStatus.BUILDING)
+                .values(status=TaskStatus.BUILDING, phase_started_at=func.now())
                 .returning(col(Task.id), col(Task.started_at))
                 .execution_options(synchronize_session="fetch")
             ).all()
@@ -1131,7 +1131,7 @@ class SchedulerRepository:
             .where(col(Task.started_at) == expected_started_at)
             .where(col(Task.status) == TaskStatus.BUILDING)
             .where(col(Task.benchmark).in_(active_benchmarks))
-            .values(status=TaskStatus.IN_PROGRESS)
+            .values(status=TaskStatus.IN_PROGRESS, phase_started_at=func.now())
         )
         return result.rowcount == 1
 

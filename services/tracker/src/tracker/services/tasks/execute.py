@@ -14,7 +14,7 @@ from pathlib import PurePosixPath
 from types import TracebackType
 from typing import Any, TypeVar, cast
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -39,13 +39,13 @@ from benchmark_service.client import BenchmarkServiceError
 from benchmark_service.remote_grading import RemoteGradingAuthorization
 from benchmark_service.grading_spec import resolve_grading_spec
 from benchmark_service.sandbox.egress import resolve_allowed_addresses
-from benchmark_service.schemas import EgressPolicy
+from benchmark_service.schemas import BenchmarkEgressPlan, EgressPolicy
 
 from tracker.runtime.lifecycle import finish_cleanup
 from tracker.runtime.logs import task_log_stream_name
 from tracker.runtime.secrets import resolve_secrets
 from tracker.runtime.services import RuntimeServices
-from tracker.runtime.artifacts import step_folder, step_output_name, task_artifact_key
+from tracker.runtime.artifacts import AGENT_OUTPUT, step_folder, step_output_name, task_artifact_key
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
 from tracker.services.gateway.tokens import (
     GatewayTokenRotation,
@@ -74,6 +74,7 @@ from tracker.config import (
     VALKYRIE_STAGE,
 )
 from tracker.domain import (
+    failure_cause_key,
     ACCOUNT_REJECTION_SOURCE,
     AgentCausedExitReason,
     BenchmarkStatus,
@@ -105,6 +106,7 @@ from tracker.clients.dataset_tasks import DatasetTaskService
 from tracker.clients.task_service import SetupTaskService, TaskService
 from tracker.services.datasets.steps import combine_steps
 from tracker.exceptions import (
+    TaskRequeueRequested,
     AgentRunFailedError,
     CreditedTaskWallTimeExceeded,
     DependencySetupExhaustedError,
@@ -117,7 +119,7 @@ from tracker.exceptions import (
 )
 from tracker.egress import combine_run_egress_policies, policy_context, select_policy
 from tracker.egress_proxy.resolve import validate_proxy_entries
-from tracker.egress_proxy.run_stage import EgressProxy
+from tracker.egress_proxy.run_stage import TASK_STAGE_PROFILE, EgressProxy
 from tracker.egress_proxy.settings import EGRESS_PROXY
 from tracker.external_service_gateway import (
     AccountingSnapshot,
@@ -159,6 +161,7 @@ from tracker.services.datasets.grading import VerifierResultError
 from tracker.types import ActiveNativeOutput, AgentContractRequest, OrgContext, StartBenchmarkRequest
 
 from tracker.services.failures import (
+    AUTO_RETRY_LIMIT,
     is_agent_outcome,
     BenchmarkServiceWebSocketDNSResolutionError,
     Disposition,
@@ -166,6 +169,7 @@ from tracker.services.failures import (
     classify_failure,
     decide,
     describe_failure,
+    has_identifiable_cause,
     is_rejected_request,
 )
 from tracker.services.tasks.steps import StepRun, run_steps
@@ -181,7 +185,6 @@ def sighting_time() -> datetime:
 
 logger = get_logger(__name__)
 
-_PTY_TASK_RETRY_LIMIT: int = 1
 _SANDBOX_RETRY_DELAY_SECONDS: float = 2
 _DIRECT_ADMISSION_POLL_SECONDS: float = 2
 
@@ -189,6 +192,7 @@ _DIRECT_ADMISSION_POLL_SECONDS: float = 2
 @dataclass
 class _DependencySetupRecoveryState:
     mode: DependencySetupMode = DependencySetupMode.IN_PLACE_RETRIES
+    final_sandbox_failed: bool = False
 
 
 def _attested_inference_settings(contract: AgentContractRequest) -> dict[str, str]:
@@ -208,6 +212,28 @@ def _normalized_attempt_time(value: datetime) -> datetime:
 
 def task_attempt_id(task_row_id: UUID, started_at: datetime) -> str:
     return queued_sandbox_name(task_row_id, started_at).removeprefix("queued-")
+
+
+def _validate_strict_egress(
+    egress: BenchmarkEgressPlan, run_policy: EgressPolicy | None, *, has_steps: bool, provider: str
+) -> None:
+    if has_steps:
+        raise InvalidSandboxConfigurationError("Strict egress doesn't support multi-step tasks yet")
+    if provider == "modal":
+        raise InvalidSandboxConfigurationError(
+            "Strict egress isn't available on Modal, whose DNS resolver answers any name. Use a Daytona provider."
+        )
+    if any(policy in (None, "*") for policy in (egress.setup_task, run_policy, egress.evaluation)):
+        raise InvalidSandboxConfigurationError(
+            "Strict egress needs setup, run and evaluation allowlists, not open egress"
+        )
+    if any(name.split("-")[0] == TASK_STAGE_PROFILE for name in egress.children):
+        raise InvalidSandboxConfigurationError(
+            f"Strict egress reserves child profile names starting with {TASK_STAGE_PROFILE!r}"
+        )
+    for policy in (egress.setup_task, egress.evaluation):
+        if isinstance(policy, list):
+            validate_proxy_entries(policy, policy)
 
 
 @asynccontextmanager
@@ -302,6 +328,31 @@ async def _record_failure_before_retry(
                 cause_code=exc.cause_code,
                 phase=exc.phase,
                 transient=exc.transient,
+                sandbox_provider=sandbox_provider_var.get() or None,
+            ),
+            expected_status=None,
+            retry_scheduled=True,
+            failed_attempt_number=failed_attempt_number,
+        )
+    )
+
+
+async def _record_requeue_before_retry(
+    task: TaskState, control: TaskControl, failure: Failure, failed_attempt_number: int
+) -> bool:
+    return await control.fail(
+        TaskFailureRequest(
+            ref=control.ref,
+            attempt=task.ref,
+            failure=TaskFailure(
+                message=failure.message,
+                producer=failure.producer,
+                operation=failure.operation,
+                error_type=failure.error_type,
+                category=failure.category,
+                cause_code=failure.cause_code,
+                phase=failure.phase,
+                transient=failure.transient,
                 sandbox_provider=sandbox_provider_var.get() or None,
             ),
             expected_status=None,
@@ -712,8 +763,19 @@ async def process_task(
 
     async def record_attempt_failure(attempt: SandboxRecoveryAttempt, exc: Exception) -> None:
         _observe_task_retry(attempt, exc)
+        failed_attempt_number = task_row.auto_retries + attempt.number
         if isinstance(exc, SandboxSetupError):
-            await _record_failure_before_retry(task_row, control, exc, attempt.number)
+            await _record_failure_before_retry(task_row, control, exc, failed_attempt_number)
+        elif isinstance(exc, TaskRequeueRequested):
+            await _record_requeue_before_retry(task_row, control, cast(Failure, exc.failure), exc.failed_attempt_number)
+        elif isinstance(exc, SandboxNotFoundError):
+            failure = replace(
+                describe_failure(exc, _exception_message(exc)),
+                producer="sandbox_provider",
+                operation="sandbox_recovery",
+                category=FailureCategory.INFRASTRUCTURE,
+            )
+            await _record_requeue_before_retry(task_row, control, failure, failed_attempt_number)
 
     result = await benchmark_service.run_with_sandbox_recovery(
         task_id=task_id,
@@ -722,8 +784,8 @@ async def process_task(
         email=started_by_email,
         operation=run_attempt,
         dataset=start_benchmark_request.dataset,
-        retryable_attempt_errors=(SandboxSetupError,),
-        default_max_attempts=_PTY_TASK_RETRY_LIMIT + 1,
+        retryable_attempt_errors=(SandboxSetupError, TaskRequeueRequested),
+        default_max_attempts=max(1, AUTO_RETRY_LIMIT + 1 - task_row.auto_retries),
         retry_delay_s=_SANDBOX_RETRY_DELAY_SECONDS,
         on_retry=record_attempt_failure,
     )
@@ -998,18 +1060,20 @@ async def _process_task_attempt(
 
     @asynccontextmanager
     async def resumed_child_egress() -> AsyncGenerator[dict[str, ChildEgress]]:
-        if child_egress:
-            yield child_egress
-            return
         if EGRESS_PROXY is None or sandbox_provider_config.type == "docker":
             yield {}
             return
-        children = (await recovery_attempt.retrieve_task()).egress.children
-        if not children:
+        egress = (await recovery_attempt.retrieve_task()).egress
+        evaluation = (
+            egress.evaluation if egress.strict and not isinstance(benchmark_service, DatasetTaskService) else None
+        )
+        if not egress.children and not evaluation:
             yield {}
             return
         assert task_row.credited_wall_deadline_at is not None
-        secrets = await resolve_secrets(start_benchmark_request.contract.secrets, runtime.secrets)
+        secrets = (
+            await resolve_secrets(start_benchmark_request.contract.secrets, runtime.secrets) if egress.children else {}
+        )
         attempt = RunAttempt(
             benchmark_id,
             task_row.id,
@@ -1017,17 +1081,30 @@ async def _process_task_attempt(
             task_row.credited_wall_deadline_at,
             gateway_url=scoped_gateway_url(secrets, attested_model=attested_model, org_name=org.name),
         )
-        async with _child_egress_grants(
-            EgressProxy(EGRESS_PROXY, control),
-            children,
-            attempt,
-            secrets,
-            task_id=task_row.task_id,
-            identity=identity,
-            org_name=org.name,
-            contract=start_benchmark_request.contract,
-        ) as grants:
+        proxy = EgressProxy(EGRESS_PROXY, control)
+        async with AsyncExitStack() as stack:
+            grants = child_egress
+            if egress.children and not grants:
+                grants = await stack.enter_async_context(
+                    _child_egress_grants(
+                        proxy,
+                        egress.children,
+                        attempt,
+                        secrets,
+                        task_id=task_row.task_id,
+                        identity=identity,
+                        org_name=org.name,
+                        contract=start_benchmark_request.contract,
+                    )
+                )
+            if isinstance(evaluation, list) and evaluation:
+                stage_grant = await stack.enter_async_context(
+                    proxy.task_stage(None, f"evaluation-{uuid4().hex}", evaluation, attempt)
+                )
+                grants = {**grants, **stage_grant}
             yield grants
+
+    grading_budget_s: float | None = None
 
     async def resume_evaluation_with_wall(state: dict[str, Any]) -> Any:
         async with enforce_wall_deadline(task_row.credited_wall_deadline_at), resumed_child_egress() as grants:
@@ -1056,6 +1133,7 @@ async def _process_task_attempt(
                             child_egress=grants,
                             grading_token=grading_gateway.token if grading_gateway is not None else None,
                             remote_grading_authorization=remote_grading_authorization,
+                            ws_idle_timeout_s=grading_budget_s,
                         )
                     )
                 )
@@ -1149,7 +1227,7 @@ async def _process_task_attempt(
             ),
             expected_status=expected_failure_status,
             retry_scheduled=False,
-            failed_attempt_number=None,
+            failed_attempt_number=task_row.auto_retries + grading_retries + 1,
         )
         await task_logs.flush()
 
@@ -1226,6 +1304,44 @@ async def _process_task_attempt(
         control.untrack(task_row.id)
         return {task_id: result}
 
+    grading_retries = 0
+
+    def repeats_last_run(failure: Failure) -> bool:
+        return (
+            has_identifiable_cause(failure)
+            and failure_cause_key(failure.error_type, failure.cause_code) in task_row.last_run_causes
+        )
+
+    def auto_retry_disposition(failure: Failure) -> tuple[Disposition, Failure]:
+        prior_retries = task_row.auto_retries + grading_retries
+        same_cause = repeats_last_run(failure)
+        disposition = decide(failure, prior_retries=prior_retries, same_cause_last_run=same_cause)
+        last_sandbox = recovery_attempt.number >= recovery_attempt.max_attempts
+        if last_sandbox and disposition in (Disposition.REQUEUE, Disposition.RECREATE_SANDBOX):
+            note = f"Sandbox attempt limit ({recovery_attempt.max_attempts}) reached"
+            return Disposition.TERMINAL, replace(failure, message=f"{note}. {failure.message}")
+        if disposition is not Disposition.TERMINAL or decide(failure) is Disposition.TERMINAL:
+            return disposition, failure
+        if same_cause:
+            note = "Same failure as this task's last run. Not retried, flagged for exporter review"
+        else:
+            note = f"Automatic retry limit ({AUTO_RETRY_LIMIT}) exhausted"
+        return disposition, replace(failure, message=f"{note}. {failure.message}")
+
+    async def requeue_task(failure: Failure) -> dict[str, dict[str, Any] | None]:
+        if not await return_queued_task_to_pending():
+            return {task_id: None}
+        log_output(f"\n[WARNING] {failure.message}; retrying on a fresh sandbox\n")
+        raise TaskRequeueRequested(failure, task_row.auto_retries + grading_retries + 1) from failure.exc
+
+    async def retry_grading(failure: Failure) -> dict[str, dict[str, Any] | None]:
+        if evaluation_resume_state is None:
+            message = f"Grading failed with no checkpoint to resume from, so it was not retried. {failure.message}"
+            failure = replace(failure, message=message)
+            log_output(f"\n[ERROR] {failure.message}")
+            return await commit_terminal_error(failure)
+        return await recover_evaluation_stream_failure(failure)
+
     async def recreate_sandbox(failure: Failure) -> dict[str, dict[str, Any] | None]:
         exc = failure.exc
         if not await return_queued_task_to_pending():
@@ -1238,44 +1354,75 @@ async def _process_task_attempt(
             raise retry
         raise retry from exc
 
-    async def recover_evaluation_stream_failure(error_message: str) -> dict[str, dict[str, Any] | None] | None:
-        if evaluation_resume_state is None:
-            return None
-        if task_is_stopped():
-            return {task_id: None}
-
-        recovery_message = f"{error_message}; resuming evaluation from durable benchmark state"
-        logger.warning(recovery_message)
-        log_output(f"\n[WARN] {recovery_message}\n")
-        resume_eval_start_time = time.perf_counter()
+    async def load_grading_budget() -> None:
+        nonlocal grading_budget_s
+        if grading_budget_s is not None:
+            return
         try:
-            task_logs.last_log_time = time.monotonic()
-            evaluation_result = await resume_evaluation_with_wall(evaluation_resume_state)
-        except CreditedTaskWallTimeExceeded as wall_error:
-            if task_is_stopped():
-                return {task_id: None}
-            return await commit_wall_error(wall_error)
-        except Exception as resume_error:
-            if task_is_stopped():
-                return {task_id: None}
-            failure = describe_failure(resume_error, _exception_message(resume_error), phase=phase)
-            if isinstance(resume_error, BenchmarkServiceWebSocketDNSResolutionError):
-                detail = f"WebSocket DNS resolution failed during resume: {_exception_message(resume_error)}"
-            else:
-                failure = replace(failure, producer="benchmark_service", operation="resume_evaluation")
-                detail = f"resume failed: {failure.message}"
-            failure = replace(failure, message=f"{recovery_message}; {detail}")
-            log_output(f"\n[ERROR] {failure.message}")
-            return await commit_terminal_error(failure)
+            async with enforce_wall_deadline(task_row.credited_wall_deadline_at):
+                task_data = await recovery_attempt.retrieve_task()
+        except CreditedTaskWallTimeExceeded:
+            raise
+        except Exception:
+            logger.warning("Could not load the task's grading budget; resuming with the default idle timeout")
+        else:
+            grading_budget_s = None if task_data.eval_sandbox is None else task_data.eval_sandbox.timeout_s
 
-        finished_at = time.perf_counter()
-        evaluation_run_duration = finished_at - (evaluation_start_time or resume_eval_start_time)
-        sandbox_run_duration = finished_at - start_sandbox_run_time if start_sandbox_run_time is not None else None
-        evaluation_result_value = cast(dict[str, Any], evaluation_result)
-        await task_logs.flush()
-        return await commit_resumed_evaluation(
-            evaluation_result_value, sandbox_id_for_recovery, exit_reason, evaluation_run_duration, sandbox_run_duration
-        )
+    async def recover_evaluation_stream_failure(failure: Failure) -> dict[str, dict[str, Any] | None]:
+        nonlocal grading_retries
+        assert evaluation_resume_state is not None
+        await load_grading_budget()
+        recovery_message = f"{failure.message}; resuming evaluation from durable benchmark state"
+        while True:
+            if task_is_stopped():
+                return {task_id: None}
+            if task_row.auto_retries + grading_retries >= AUTO_RETRY_LIMIT:
+                failure = replace(
+                    failure, message=f"Automatic retry limit ({AUTO_RETRY_LIMIT}) exhausted. {failure.message}"
+                )
+                log_output(f"\n[ERROR] {failure.message}")
+                return await commit_terminal_error(failure)
+            failed_attempt_number = task_row.auto_retries + grading_retries + 1
+            if not await _record_requeue_before_retry(task_row, control, failure, failed_attempt_number):
+                return {task_id: None}
+            grading_retries += 1
+            logger.warning(recovery_message)
+            log_output(f"\n[WARN] {recovery_message}\n")
+            resume_eval_start_time = time.perf_counter()
+            try:
+                task_logs.last_log_time = time.monotonic()
+                evaluation_result = await resume_evaluation_with_wall(evaluation_resume_state)
+            except CreditedTaskWallTimeExceeded as wall_error:
+                if task_is_stopped():
+                    return {task_id: None}
+                return await commit_wall_error(wall_error)
+            except Exception as resume_error:
+                if task_is_stopped():
+                    return {task_id: None}
+                failure = describe_failure(resume_error, _exception_message(resume_error), phase=phase)
+                if isinstance(resume_error, BenchmarkServiceWebSocketDNSResolutionError):
+                    detail = f"WebSocket DNS resolution failed during resume: {_exception_message(resume_error)}"
+                else:
+                    failure = replace(failure, producer="benchmark_service", operation="resume_evaluation")
+                    detail = f"resume failed: {failure.message}"
+                failure = replace(failure, message=f"{recovery_message}; {detail}")
+                disposition, failure = auto_retry_disposition(failure)
+                if disposition is Disposition.RESUME_EVALUATION:
+                    continue
+                log_output(f"\n[ERROR] {failure.message}")
+                return await commit_terminal_error(failure)
+
+            finished_at = time.perf_counter()
+            evaluation_run_duration = finished_at - (evaluation_start_time or resume_eval_start_time)
+            sandbox_run_duration = finished_at - start_sandbox_run_time if start_sandbox_run_time is not None else None
+            await task_logs.flush()
+            return await commit_resumed_evaluation(
+                cast(dict[str, Any], evaluation_result),
+                sandbox_id_for_recovery,
+                exit_reason,
+                evaluation_run_duration,
+                sandbox_run_duration,
+            )
 
     pending_build_abandon: tuple[SandboxQueueContext, AttemptRef, PhaseRef] | None = None
     pending_disposition_committed = False
@@ -1316,9 +1463,13 @@ async def _process_task_attempt(
             except BenchmarkServiceError as exc:
                 if exc.status_code != 404:
                     if resuming_evaluation and not is_rejected_request(exc.status_code):
-                        recovered = await recover_evaluation_stream_failure(_exception_message(exc))
-                        if recovered is not None:
-                            return recovered
+                        disposition, failure = auto_retry_disposition(
+                            describe_failure(exc, _exception_message(exc), phase=FailurePhase.EVALUATION)
+                        )
+                        if disposition is Disposition.RESUME_EVALUATION:
+                            return await recover_evaluation_stream_failure(failure)
+                        log_output(f"\n[ERROR] {failure.message}")
+                        return await commit_terminal_error(failure)
                     raise
             else:
                 if requirements.remote_grader_service is not None:
@@ -1329,6 +1480,7 @@ async def _process_task_attempt(
             assert evaluation_resume_state is not None
 
             try:
+                await load_grading_budget()
                 log_output("Resuming evaluation from durable benchmark state\n")
                 resume_eval_start_time = time.perf_counter()
                 task_logs.last_log_time = time.monotonic()
@@ -1364,6 +1516,7 @@ async def _process_task_attempt(
         await _acquire_queue_preparation(preparation_stack, queue_context)
         async with enforce_wall_deadline(task_row.credited_wall_deadline_at):
             task_data = await recovery_attempt.retrieve_task()
+        grading_budget_s = None if task_data.eval_sandbox is None else task_data.eval_sandbox.timeout_s
         grading_spec = None if task_data.eval_sandbox is None else resolve_grading_spec(task_data)
         sandbox_source = rejection_source(task_data.source)
         unrestricted_docker = sandbox_provider_config.type == "docker"
@@ -1398,19 +1551,34 @@ async def _process_task_attempt(
                 "Local Docker execution requires unrestricted egress for every stage; "
                 "egress allowlists and blocked-network policies are not supported"
             )
+        strict = task_data.egress.strict
+        run_through_proxy = task_data.egress.run_through_proxy or strict
         stage_egress: RunStageEgress = SandboxAllowlist()
         egress_proxy: EgressProxy | None = None
-        if task_data.egress.run_through_proxy or task_data.egress.children:
-            if EGRESS_PROXY is None or unrestricted_docker:
+        if run_through_proxy or task_data.egress.children:
+            if unrestricted_docker:
                 raise InvalidSandboxConfigurationError(
-                    "The task asks for the egress proxy, which this deployment doesn't have"
+                    "Strict egress isn't available for local Docker execution, which can't route through the proxy"
+                    if strict
+                    else "Local Docker execution can't route sandboxes through the egress proxy"
+                )
+            if EGRESS_PROXY is None:
+                raise InvalidSandboxConfigurationError(
+                    "Strict egress needs the egress proxy, which this deployment doesn't have"
+                    if strict
+                    else "The task asks for the egress proxy, which this deployment doesn't have"
                 )
             egress_proxy = EgressProxy(EGRESS_PROXY, control)
-            if task_data.egress.run_through_proxy:
+            if run_through_proxy:
                 validate_proxy_entries(run_egress_policy or [], task_data.egress.run_inspect)
                 stage_egress = egress_proxy
             for profile in task_data.egress.children.values():
                 validate_proxy_entries(profile.egress, profile.inspect)
+        strict_proxy = egress_proxy if strict else None
+        if strict:
+            _validate_strict_egress(
+                task_data.egress, run_egress_policy, has_steps=bool(steps), provider=sandbox_provider_config.type
+            )
         if sandbox_provider is None:
             sandbox_provider = benchmark_service.get_sandbox_provider(sandbox_provider_config)
 
@@ -1463,7 +1631,13 @@ async def _process_task_attempt(
 
         async def save_search_costs(charges: list[SearchCharge], step_name: str | None = None) -> None:
             await control.search_costs(
-                TaskSearchCostsRequest(ref=control.ref, attempt=task_row.ref, charges=charges, step_name=step_name)
+                TaskSearchCostsRequest(
+                    ref=control.ref,
+                    attempt=task_row.ref,
+                    charges=charges,
+                    step_name=step_name,
+                    rollout=task_row.auto_retries + recovery_attempt.number - 1,
+                )
             )
 
         start_sandbox_build_time = time.perf_counter()
@@ -1663,6 +1837,18 @@ async def _process_task_attempt(
                         gateway_url=sandbox_gateway_url,
                     )
 
+                @asynccontextmanager
+                async def stage_child_egress(
+                    stage: str, policy: EgressPolicy
+                ) -> AsyncGenerator[dict[str, ChildEgress]]:
+                    if strict_proxy is not None and isinstance(policy, list) and policy:
+                        async with strict_proxy.task_stage(sandbox, stage, policy, run_attempt()) as grant:
+                            yield {**child_egress, **grant}
+                        return
+                    if not unrestricted_docker:
+                        await apply_egress_policy(sandbox, policy)
+                    yield child_egress
+
                 async def install_agent() -> None:
                     if oracle:
                         return
@@ -1699,6 +1885,8 @@ async def _process_task_attempt(
                                 extra_env=install_access.env_vars,
                             )
                         except DependencySetupExhaustedError:
+                            if dependency_setup_recovery.mode is DependencySetupMode.FINAL_FRESH_SANDBOX:
+                                dependency_setup_recovery.final_sandbox_failed = True
                             dependency_setup_recovery.mode = DependencySetupMode.FINAL_FRESH_SANDBOX
                             raise
 
@@ -1728,7 +1916,12 @@ async def _process_task_attempt(
                 setup_policy = stage_policy(setup_egress, "setup")
                 async with AsyncExitStack() as setup_stack:
                     setup_access = RunStageAccess()
-                    if egress_proxy is not None:
+                    setup_child_egress = child_egress
+                    if strict_proxy is not None:
+                        setup_child_egress = await setup_stack.enter_async_context(
+                            stage_child_egress("setup", setup_policy)
+                        )
+                    elif egress_proxy is not None:
                         setup_access = await setup_stack.enter_async_context(
                             stage_egress.run_stage(
                                 sandbox,
@@ -1756,7 +1949,7 @@ async def _process_task_attempt(
                             on_message=lambda content: task_logs.write_line(redact_with_setup_secrets(content)),
                             dataset=start_benchmark_request.dataset,
                             sandbox_provider=sandbox_provider_config,
-                            child_egress=child_egress,
+                            child_egress=setup_child_egress,
                             remote_grading_authorization=remote_grading_authorization,
                             env_vars=setup_access.env_vars,
                         )
@@ -1770,7 +1963,7 @@ async def _process_task_attempt(
 
                 agent_output_s3_key = None
                 if plan.episode is not None or start_benchmark_request.contract.final_output:
-                    agent_output_s3_key = task_artifact_key(str(benchmark_id), task_id, "agent_output.tar.gz")
+                    agent_output_s3_key = task_artifact_key(str(benchmark_id), task_id, AGENT_OUTPUT)
 
                 async def run_generation(
                     run_plan: GenerationPlan,
@@ -1781,6 +1974,7 @@ async def _process_task_attempt(
                     *,
                     output_folder: str = "",
                     step_name: str | None = None,
+                    egress_stack: AsyncExitStack = sandbox_stack,
                     on_finalized: Callable[
                         [GenerationAccountingSummary], Awaitable[None]
                     ] = persist_generation_accounting_summary,
@@ -1797,15 +1991,16 @@ async def _process_task_attempt(
                         run_egress = allow_inference_hosts(run_egress, run_env, task_logs.write_line)
                     run_access = RunStageAccess()
                     if not unrestricted_docker:
-                        if not task_data.egress.run_through_proxy:
+                        if not run_through_proxy:
                             run_egress = _generation_egress_policy(run_egress, generation_gateway_url)
-                        run_access = await sandbox_stack.enter_async_context(
+                        run_access = await egress_stack.enter_async_context(
                             stage_egress.run_stage(
                                 agent_sandbox,
                                 run_egress,
                                 run_attempt(),
                                 local_hosts=task_data.egress.sandbox_local_hosts,
                                 inspect=task_data.egress.run_inspect,
+                                strict=strict,
                             )
                         )
                     solution_env: dict[str, str] = {}
@@ -1854,6 +2049,13 @@ async def _process_task_attempt(
                             task_dir=task_data.task_dir,
                             on_search_costs=lambda charges: save_search_costs(charges, step_name),
                             safe_python_path=folder is None,
+                            on_output_archived=lambda archive_key: runtime.request_trajectory_conversion(
+                                archive_key,
+                                start_benchmark_request.contract.name,
+                                start_benchmark_request.contract.model,
+                                task_id,
+                                attempt_id,
+                            ),
                         )
                     except AgentRunFailedError as agent_error:
                         gateway_url = generation_gateway_url or resolved_secrets.get(MODEL_GATEWAY_URL)
@@ -1974,13 +2176,15 @@ async def _process_task_attempt(
                     evaluation_result = combine_steps(task_id, folder.reward_strategy, stepped.outcomes)
                     evaluation_run_duration = stepped.evaluation_time
                 else:
-                    exit_reason, agent_run_time = await run_generation(
-                        plan,
-                        deadline_controller,  # noqa: F821
-                        run_egress_policy,
-                        folder.agent_user if folder is not None else None,
-                        agent_output_s3_key,
-                    )
+                    async with AsyncExitStack() as generation_egress_stack:
+                        exit_reason, agent_run_time = await run_generation(
+                            plan,
+                            deadline_controller,  # noqa: F821
+                            run_egress_policy,
+                            folder.agent_user if folder is not None else None,
+                            agent_output_s3_key,
+                            egress_stack=generation_egress_stack if strict else sandbox_stack,
+                        )
                     evaluation_phase = await move_to_evaluating(agent_run_time)
                     if evaluation_phase is None:
                         return {task_id: None}
@@ -2000,9 +2204,9 @@ async def _process_task_attempt(
                     logger.info(
                         "Evaluating agent %s in sandbox %s", start_benchmark_request.contract.name, sandbox.name
                     )
-                    evaluation_policy = stage_policy(evaluation_egress, "evaluation")
-                    if not unrestricted_docker:
-                        await apply_egress_policy(sandbox, evaluation_policy)
+                    evaluation_child_egress = await sandbox_stack.enter_async_context(
+                        stage_child_egress("evaluation", stage_policy(evaluation_egress, "evaluation"))
+                    )
                     task_logs.last_log_time = time.monotonic()
                     grading_releases: list[asyncio.Task[None]] = []
 
@@ -2035,9 +2239,10 @@ async def _process_task_attempt(
                                     on_sandbox_created=on_evaluation_sandbox_created,
                                     dataset=start_benchmark_request.dataset,
                                     sandbox_provider=sandbox_provider_config,
-                                    child_egress=child_egress,
+                                    child_egress=evaluation_child_egress,
                                     grading_token=grading_gateway.token if grading_gateway is not None else None,
                                     remote_grading_authorization=remote_grading_authorization,
+                                    ws_idle_timeout_s=grading_budget_s,
                                 )
                             )
                             evaluation_result = await until_stream_ends(run_benchmark_service_websocket(evaluation))
@@ -2103,15 +2308,19 @@ async def _process_task_attempt(
     except SandboxSetupError as e:
         if task_is_stopped():
             return {task_id: None}
-        if agent_attempt_started:
-            error_message = _exception_message(e)
-            log_output(f"\n[ERROR] {error_message}")
-            failure = replace(
-                describe_failure(e, error_message, phase=phase),
-                producer="sandbox_provider",
-                operation="sandbox_recovery",
-                category=FailureCategory.INFRASTRUCTURE,
-            )
+        failure = replace(
+            describe_failure(e, _exception_message(e), phase=phase),
+            producer="sandbox_provider",
+            operation="sandbox_recovery" if agent_attempt_started else "setup",
+            category=FailureCategory.INFRASTRUCTURE,
+        )
+        disposition, failure = auto_retry_disposition(failure)
+        if dependency_setup_recovery.final_sandbox_failed:
+            disposition = Disposition.TERMINAL
+        if agent_attempt_started and disposition in (Disposition.REQUEUE, Disposition.RECREATE_SANDBOX):
+            return await requeue_task(failure)
+        if agent_attempt_started or disposition is Disposition.TERMINAL:
+            log_output(f"\n[ERROR] {failure.message}")
             return await commit_terminal_error(failure)
         if not await return_queued_task_to_pending():
             return {task_id: None}
@@ -2121,7 +2330,18 @@ async def _process_task_attempt(
     except SandboxNotFoundError as e:
         if task_is_stopped():
             return {task_id: None}
-        if recovery_attempt.sandbox_loss_retry_available and not agent_attempt_started:
+        failure = replace(
+            describe_failure(e, _exception_message(e), phase=phase),
+            producer="sandbox_provider",
+            operation="sandbox_recovery",
+            category=FailureCategory.INFRASTRUCTURE,
+        )
+        if (
+            recovery_attempt.sandbox_loss_retry_available
+            and not agent_attempt_started
+            and task_row.auto_retries + grading_retries < AUTO_RETRY_LIMIT
+            and not repeats_last_run(failure)
+        ):
             if pending_build_abandon is not None and not await return_queued_task_to_pending():
                 return {task_id: None}
             message = (
@@ -2132,12 +2352,9 @@ async def _process_task_attempt(
             log_output(f"\n[WARNING] {message}\n")
             raise
 
-        failure = replace(
-            describe_failure(e, _exception_message(e), phase=phase),
-            producer="sandbox_provider",
-            operation="sandbox_recovery",
-            category=FailureCategory.INFRASTRUCTURE,
-        )
+        disposition, failure = auto_retry_disposition(failure)
+        if disposition is Disposition.REQUEUE:
+            return await requeue_task(failure)
         log_output(f"\n[ERROR] {failure.message}")
         return await commit_terminal_error(failure)
     except CreditedTaskWallTimeExceeded as wall_error:
@@ -2154,13 +2371,13 @@ async def _process_task_attempt(
         failure = describe_failure(
             e, _exception_message(e), phase=phase, idle_seconds=int(time.monotonic() - task_logs.last_log_time)
         )
-        disposition = decide(failure)
+        disposition, failure = auto_retry_disposition(failure)
+        if disposition is Disposition.REQUEUE:
+            return await requeue_task(failure)
         if disposition is Disposition.RECREATE_SANDBOX:
             return await recreate_sandbox(failure)
         if disposition is Disposition.RESUME_EVALUATION:
-            recovered = await recover_evaluation_stream_failure(failure.message)
-            if recovered is not None:
-                return recovered
+            return await retry_grading(failure)
         if failure.category is FailureCategory.UNKNOWN:
             logfire.exception("process_task failed")
         log_output(f"\n[ERROR] {failure.message}")

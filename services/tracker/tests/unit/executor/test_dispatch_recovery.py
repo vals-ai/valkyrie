@@ -259,7 +259,7 @@ def test_automatic_recovery_logs_if_owned_thread_does_not_stop(monkeypatch: Monk
 
 
 @pytest.mark.description(
-    "Recovery fails a dispatch whose ECS task stopped and saves the stop reason, such as an out of memory kill."
+    "Recovery fails a queued dispatch whose ECS task stopped and saves the stop reason, such as an out of memory kill."
 )
 @pytest.mark.parametrize(
     ("dispatch_status", "last_status"),
@@ -268,10 +268,8 @@ def test_automatic_recovery_logs_if_owned_thread_does_not_stop(monkeypatch: Monk
         (ExecutorDispatchStatus.QUEUED, "STOPPED_OLD"),
         (ExecutorDispatchStatus.QUEUED, "RUNNING"),
         (ExecutorDispatchStatus.QUEUED, "MISSING"),
-        (ExecutorDispatchStatus.RUNNING, "STOPPED"),
         (ExecutorDispatchStatus.RUNNING, "PENDING"),
         (ExecutorDispatchStatus.RUNNING, "MISSING"),
-        (ExecutorDispatchStatus.RUNNING, "MISSING_OLD"),
     ],
 )
 def test_recovery_fails_dispatches_whose_task_stopped(

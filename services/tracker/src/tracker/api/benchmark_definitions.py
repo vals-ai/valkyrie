@@ -1,11 +1,14 @@
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
-from tracker.auth import RequestIdentity, get_current_org, get_current_starter
+from tracker.auth.identity import RequestIdentity, get_current_org, get_current_starter
 from tracker.database.models import BenchmarkDefinition, Org
 from tracker.exceptions import BenchmarkHasDatasetsError, BenchmarkNameTakenError, ResourceArchivedError
-from tracker.repositories.benchmark_definition import BenchmarkDefinitionRepositoryDependency
+from tracker.repositories.benchmark_definition import (
+    BenchmarkDefinitionRepository,
+    BenchmarkDefinitionRepositoryDependency,
+)
 from tracker.types import (
     BenchmarkDefinitionResponse,
     BenchmarkDefinitionsResponse,
@@ -21,6 +24,10 @@ NOT_FOUND: dict[int | str, dict[str, Any]] = {404: {"description": "The organiza
 ARCHIVED: dict[int | str, dict[str, Any]] = {409: {"description": "The benchmark is archived; restore it first"}}
 
 
+def _response(repository: BenchmarkDefinitionRepository, row: BenchmarkDefinition) -> BenchmarkDefinitionResponse:
+    return BenchmarkDefinitionResponse.from_row(row, repository.active_dataset_counts([row.id]).get(row.id, 0))
+
+
 def _not_found(name: str) -> HTTPException:
     return HTTPException(status_code=404, detail=f"Benchmark '{name}' not found")
 
@@ -28,10 +35,13 @@ def _not_found(name: str) -> HTTPException:
 def get_benchmark_definition(
     benchmark: ResourceName,
     repository: BenchmarkDefinitionRepositoryDependency,
+    request: Request,
     org: Org = Depends(get_current_org),
 ) -> BenchmarkDefinition:
     row = repository.get(org.id, benchmark, "share")
     if row is None:
+        if getattr(request.state, "install_acceptance", None) is not None:
+            raise HTTPException(status_code=403, detail="The acceptance client cannot access this dataset")
         raise _not_found(benchmark)
     return row
 
@@ -64,21 +74,23 @@ def create_benchmark_definition(
         benchmark = repository.create(identity.org.id, request.name, request.description, identity.email)
     except BenchmarkNameTakenError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    return BenchmarkDefinitionResponse.from_row(benchmark)
+    return BenchmarkDefinitionResponse.from_row(benchmark, 0)
 
 
 @router.get(
     "",
     response_model=BenchmarkDefinitionsResponse,
-    description="List the organization's benchmarks by name, leaving out archived ones unless include_archived is set.",
+    description="List the organization's benchmarks by name with their active dataset counts, leaving out archived ones unless include_archived is set.",
 )
 def list_benchmark_definitions(
     repository: BenchmarkDefinitionRepositoryDependency,
     org: Org = Depends(get_current_org),
     include_archived: bool = False,
 ) -> BenchmarkDefinitionsResponse:
+    rows = repository.list_all(org.id, include_archived)
+    counts = repository.active_dataset_counts([row.id for row in rows])
     return BenchmarkDefinitionsResponse(
-        benchmarks=[BenchmarkDefinitionResponse.from_row(row) for row in repository.list_all(org.id, include_archived)]
+        benchmarks=[BenchmarkDefinitionResponse.from_row(row, counts.get(row.id, 0)) for row in rows]
     )
 
 
@@ -88,8 +100,10 @@ def list_benchmark_definitions(
     description="Return one of the organization's benchmarks, archived or not.",
     responses=NOT_FOUND,
 )
-def get_benchmark_definition_by_name(benchmark: BenchmarkDefinitionDependency) -> BenchmarkDefinitionResponse:
-    return BenchmarkDefinitionResponse.from_row(benchmark)
+def get_benchmark_definition_by_name(
+    benchmark: BenchmarkDefinitionDependency, repository: BenchmarkDefinitionRepositoryDependency
+) -> BenchmarkDefinitionResponse:
+    return _response(repository, benchmark)
 
 
 @router.patch(
@@ -110,7 +124,7 @@ def update_benchmark_definition(
         raise HTTPException(status_code=409, detail=str(error)) from error
     if row is None:
         raise _not_found(benchmark)
-    return BenchmarkDefinitionResponse.from_row(row)
+    return _response(repository, row)
 
 
 @router.delete(
@@ -133,7 +147,7 @@ def archive_benchmark_definition(
         raise HTTPException(status_code=409, detail=str(error)) from error
     if row is None:
         raise _not_found(benchmark)
-    return BenchmarkDefinitionResponse.from_row(row)
+    return _response(repository, row)
 
 
 @router.post(
@@ -150,4 +164,4 @@ def restore_benchmark_definition(
     row = repository.restore(org.id, benchmark)
     if row is None:
         raise _not_found(benchmark)
-    return BenchmarkDefinitionResponse.from_row(row)
+    return _response(repository, row)

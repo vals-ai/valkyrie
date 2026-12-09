@@ -138,9 +138,14 @@ benchmark's run allowlist or `egress_allowlist`, even with `allow_provider_tools
 
 ## Output files
 
-`final_output` is saved as `agent_output.tar.gz` in the task's folder, if the path exists
-when the agent finishes. While the task is active, its files can also be read live from the
-sandbox, including any written during grading, so don't treat the path as private.
+`final_output` is saved as `agent_output.zip` in the task's folder, if the path exists
+when the agent finishes. The zip leaves out symbolic links and other special files.
+
+An `agent_output.tar.gz` with every entry is saved beside it for now, and runs from
+before the zip only have the tarball.
+
+While the task is active, its files can also be read live from the sandbox, including any
+written during grading, so don't treat the path as private.
 
 `output_artifacts` entries take one of two forms:
 
@@ -169,8 +174,8 @@ When `run_cmd` exits with a nonzero code, the task fails with
 - A report longer than 2048 bytes is dropped.
 - Valkyrie replaces the values of the contract's secrets with `[REDACTED]`. It can't
   recognize other sensitive data, so don't write prompts or model output.
-- Exit code 137, when the operating system stops the agent, isn't an agent failure. The
-  benchmark still grades the task.
+- Exit code 137, when the operating system stops the agent, counts as a finished attempt. The
+  benchmark grades the task as usual.
 
 ## Search costs
 

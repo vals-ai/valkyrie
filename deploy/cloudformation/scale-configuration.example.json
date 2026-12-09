@@ -11,7 +11,7 @@
     ]
   },
   "environment": {
-    "MODEL_GATEWAY_URL": "https://gateway.customer.example",
+    "SELF_HOSTED_MODEL_GATEWAY_URL": "https://gateway.customer.example",
     "MODEL_GATEWAY_API_KEY": "<customer-authorized Gateway key>",
     "OIDC_ISSUER": "https://identity.customer.example/",
     "OIDC_AUDIENCE": "valkyrie",

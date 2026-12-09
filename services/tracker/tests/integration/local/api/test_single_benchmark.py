@@ -261,7 +261,7 @@ class TestBenchmarkStatusStream:
             event_lines = [line for line in response.iter_lines() if line]
 
         assert response.status_code == 200
-        assert event_lines[-1] == "event: complete"
+        assert event_lines[-2:] == ["event: complete", "data: {}"]
 
         streamed_statuses = [
             json.loads(line.removeprefix("data: ")) for line in event_lines if line.startswith("data:")
@@ -319,7 +319,7 @@ class TestBenchmarkStatusStream:
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/event-stream")
         assert response.headers["cache-control"] == "no-cache"
-        assert event_lines[-1] == "event: complete"
+        assert event_lines[-2:] == ["event: complete", "data: {}"]
 
         streamed_status = json.loads(event_lines[0].removeprefix("data: "))
         assert streamed_status["benchmark_id"] == str(benchmark.id)
@@ -378,7 +378,7 @@ class TestBenchmarkStatusStream:
             event_lines = [line for line in response.iter_lines() if line]
 
         assert response.status_code == 200
-        assert event_lines[-1] == "event: complete"
+        assert event_lines[-2:] == ["event: complete", "data: {}"]
 
         streamed_status = json.loads(event_lines[0].removeprefix("data: "))
         assert streamed_status["error_message"] == "Dominant task error"
@@ -608,6 +608,52 @@ class TestBenchmarkTaskListing:
 
         assert response.status_code == 200
         assert response.json()["tasks"][0]["last_log_at"] == datetime(2026, 9, first_day, tzinfo=UTC).isoformat()
+
+
+@pytest.mark.description("Task pages retain every row when sort values match.")
+class TestBenchmarkTaskPagination:
+    @pytest.fixture
+    def database_session(self, control_postgres_session: Session) -> Session:
+        return control_postgres_session
+
+    @pytest.mark.description(
+        "Paging tasks with tied sort values returns the same rows in the same order as one full page."
+    )
+    @pytest.mark.parametrize("sort", ["started_at", "status", "duration", "last_log_at"])
+    @pytest.mark.parametrize("sort_dir", ["asc", "desc"])
+    def test_tied_task_pages_are_complete(
+        self, client: httpx.Client, database_session: Session, sort: str, sort_dir: str
+    ) -> None:
+        benchmark = make_benchmark(session=database_session)
+        tasks = [
+            make_task(benchmark, f"task-{index}", started_at=datetime(2026, 12, 1, tzinfo=UTC)) for index in range(204)
+        ]
+        database_session.add_all(tasks)
+        database_session.commit()
+
+        full = client.get(
+            f"/benchmarks/{benchmark.id}/tasks",
+            params={"sort": sort, "sort_dir": sort_dir, "limit": 500},
+            headers={"X-Api-Key": "fake"},
+        )
+        assert full.status_code == 200, full.text
+        assert full.json()["total_count"] == len(tasks)
+        full_ids = [task["id"] for task in full.json()["tasks"]]
+        assert set(full_ids) == {str(task.id) for task in tasks}
+
+        paged_ids: list[str] = []
+        for offset in (0, 100, 200):
+            response = client.get(
+                f"/benchmarks/{benchmark.id}/tasks",
+                params={"sort": sort, "sort_dir": sort_dir, "limit": 100, "offset": offset},
+                headers={"X-Api-Key": "fake"},
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["total_count"] == len(tasks)
+            paged_ids.extend(task["id"] for task in response.json()["tasks"])
+
+        assert paged_ids == full_ids
+        assert len(set(paged_ids)) == len(tasks)
 
 
 class TestBenchmarkConsoleUrls:

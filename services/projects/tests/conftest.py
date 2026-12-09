@@ -30,6 +30,7 @@ ROUTER_BENCH = {
 
 @pytest.fixture
 def run_sweep_startup(monkeypatch: pytest.MonkeyPatch, missing: str | None) -> Iterator[Callable[[], list[object]]]:
+    monkeypatch.setenv("PROJECT_SERVICE_TOKEN", "configured")
     for name in main.SWEEP_SETTINGS:
         monkeypatch.setenv(name, "configured")
     if missing is not None:

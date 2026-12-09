@@ -7,7 +7,7 @@ from sqlalchemy.engine import Connection, Engine
 from sqlmodel import Session
 
 from tracker import config
-from tracker.auth import valsmith_tenant
+from tracker.auth.descope import valsmith_tenant
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
 from tracker.clients.model_gateway.machine import (

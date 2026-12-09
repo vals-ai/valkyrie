@@ -135,7 +135,9 @@ class ExecutorDispatchRepository:
                 col(ExecutorDispatch.ecs_task_arn)
             )
         ).scalars()
-        return [task_arn for task_arn in task_arns if task_arn is not None]
+        arns = [task_arn for task_arn in task_arns if task_arn is not None]
+        self.delete_terminal_payloads()
+        return arns
 
     def has_active(self, benchmark_id: UUID) -> bool:
         return (
@@ -185,6 +187,14 @@ class ExecutorDispatchRepository:
             .with_for_update()
         ).all()
 
+    def list_awaiting_relaunch(self, reason: str) -> Sequence[ExecutorDispatch]:
+        return self._session.exec(
+            select(ExecutorDispatch)
+            .where(col(ExecutorDispatch.status) == ExecutorDispatchStatus.QUEUED)
+            .where(col(ExecutorDispatch.ecs_task_arn).is_(None))
+            .where(col(ExecutorDispatch.last_relaunch_reason) == reason)
+        ).all()
+
     def list_with_task_arn(self) -> Sequence[ExecutorDispatch]:
         return self._session.exec(
             select(ExecutorDispatch)
@@ -208,6 +218,24 @@ class ExecutorDispatchRepository:
                 )
             )
         ).all()
+
+    def record_requeued_launch(self, dispatch_id: UUID, replacement_task_arn: str, awaiting_reason: str) -> bool:
+        return (
+            self._session.exec(
+                update(ExecutorDispatch)
+                .where(col(ExecutorDispatch.id) == dispatch_id)
+                .where(col(ExecutorDispatch.status) == ExecutorDispatchStatus.QUEUED)
+                .where(col(ExecutorDispatch.ecs_task_arn).is_(None))
+                .where(col(ExecutorDispatch.last_relaunch_reason) == awaiting_reason)
+                .values(
+                    ecs_task_arn=replacement_task_arn,
+                    relaunch_count=col(ExecutorDispatch.relaunch_count) + 1,
+                    last_relaunch_reason="ExecutorStopped",
+                )
+                .returning(col(ExecutorDispatch.id))
+            ).first()
+            is not None
+        )
 
     def record_relaunch(
         self,

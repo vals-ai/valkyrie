@@ -1,10 +1,14 @@
 import json
+import logging
 import re
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
 
 from tracker.aws.clients import AWSClientProvider
+from tracker.aws.tags import CREATED_BY_TAG
 from tracker.exceptions import (
     SecretAccessDeniedError,
     SecretConfigurationError,
@@ -16,8 +20,36 @@ from tracker.exceptions import (
 from tracker.runtime.secrets import TENANT_SECRET_ROOT, SecretValue, secret_display_name, secret_set_instruction
 
 
+logger = logging.getLogger(__name__)
+
+_LIST_PAGE_SIZE = 100
+
+
 def _error_code(error: ClientError) -> str:
     return error.response.get("Error", {}).get("Code", "")
+
+
+@dataclass(frozen=True)
+class ListedSecret:
+    name: str
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    created_by: str | None = None
+
+
+def _tag_list(tags: dict[str, str]) -> list[dict[str, str]]:
+    return [{"Key": key, "Value": tag} for key, tag in tags.items()]
+
+
+def _listed(secret: dict[str, Any]) -> ListedSecret:
+    tags: list[dict[str, str]] = secret.get("Tags") or []
+    created_by = next((tag.get("Value") for tag in tags if tag.get("Key") == CREATED_BY_TAG), None)
+    return ListedSecret(
+        name=str(secret["Name"]),
+        created_at=secret.get("CreatedDate"),
+        updated_at=secret.get("LastChangedDate") or secret.get("CreatedDate"),
+        created_by=created_by or None,
+    )
 
 
 class SecretBeingDeletedError(SecretConfigurationError):
@@ -107,17 +139,18 @@ class SecretsManagerStore:
         except json.JSONDecodeError:
             return secret_string
 
-    async def put(self, name: str, value: str, *, tags: dict[str, str]) -> None:
+    async def put(self, name: str, value: str, *, tags: dict[str, str], created_by: str | None = None) -> None:
         async with self._clients.secretsmanager_async_client() as client:
             try:
                 try:
                     await client.create_secret(  # pyright: ignore[reportUnknownMemberType]
-                        Name=name, SecretString=value, Tags=[{"Key": key, "Value": tag} for key, tag in tags.items()]
+                        Name=name, SecretString=value, Tags=_tag_list(tags)
                     )
                 except ClientError as error:
                     if _error_code(error) != "ResourceExistsException":
                         raise
                     await client.put_secret_value(SecretId=name, SecretString=value)  # pyright: ignore[reportUnknownMemberType]
+                    return
             except ClientError as error:
                 if _error_code(error) == "InvalidRequestException" and "scheduled for deletion" in str(error):
                     raise SecretBeingDeletedError(
@@ -126,15 +159,25 @@ class SecretsManagerStore:
                 raise SecretsError(
                     f"Failed to save secret '{secret_display_name(name)}' ({_error_code(error)})"
                 ) from error
+            if created_by:
+                try:
+                    await client.tag_resource(SecretId=name, Tags=_tag_list({**tags, CREATED_BY_TAG: created_by}))  # pyright: ignore[reportUnknownMemberType]
+                except ClientError as error:
+                    logger.warning("Could not tag secret %s with its creator (%s)", name, _error_code(error))
 
-    async def list_names(self, prefix: str) -> list[str]:
+    async def list_secrets(self, prefix: str) -> list[ListedSecret]:
         async with self._clients.secretsmanager_async_client() as client:
-            pages = client.get_paginator("list_secrets").paginate(Filters=[{"Key": "name", "Values": [prefix]}])  # pyright: ignore[reportUnknownMemberType]
+            pages = client.get_paginator("list_secrets").paginate(
+                Filters=[{"Key": "name", "Values": [prefix]}], PaginationConfig={"PageSize": _LIST_PAGE_SIZE}
+            )  # pyright: ignore[reportUnknownMemberType]
             try:
-                names = [str(secret["Name"]) async for page in pages for secret in page.get("SecretList", [])]  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]
+                secrets = [_listed(secret) async for page in pages for secret in page.get("SecretList", [])]  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]
             except ClientError as error:
                 raise SecretsError(f"Failed to list secrets ({_error_code(error)})") from error
-        return sorted(name for name in names if name.startswith(prefix))
+        return sorted((secret for secret in secrets if secret.name.startswith(prefix)), key=lambda secret: secret.name)
+
+    async def list_names(self, prefix: str) -> list[str]:
+        return [secret.name for secret in await self.list_secrets(prefix)]
 
     async def delete(self, name: str) -> bool:
         async with self._clients.secretsmanager_async_client() as client:

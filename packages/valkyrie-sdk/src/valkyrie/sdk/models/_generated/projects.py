@@ -16,6 +16,7 @@ class ProjectBudget(ResponseModel):
     total_usd: float
     by_type_usd: dict[str, float]
     model_spend_available: bool
+    model_grading_usd: float | None = None
     model_through: UTCDateTime | None
 
 

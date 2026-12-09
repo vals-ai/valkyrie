@@ -1,3 +1,4 @@
+from decimal import Decimal
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -17,6 +18,7 @@ from sqlalchemy import (
     Index,
     Integer,
     LargeBinary,
+    Numeric,
     String,
     event,
     text,
@@ -194,6 +196,23 @@ class OrganizationInvite(SQLModel, table=True):
     )
 
 
+class AccessKeyUsage(SQLModel, table=True):
+    __tablename__ = "access_key_usage"
+
+    organization: str = Field(primary_key=True)
+    key_id: str = Field(primary_key=True)
+    last_used_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+
+
+class AccessKeyListing(SQLModel, table=True):
+    __tablename__ = "access_key_listing"
+
+    organization: str = Field(primary_key=True)
+    generation: int = Field(default=0)
+    keys: list[dict[str, Any]] | None = Field(default=None, sa_column=Column(JSON(none_as_null=True)))
+    refreshed_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
+
+
 class RunAccessKey(SQLModel, table=True):
     __tablename__ = "run_access_key"
 
@@ -219,6 +238,10 @@ class EgressProxyPolicy(SQLModel, table=True):
         default_factory=list,
         sa_column=Column(JSON, nullable=False, server_default=text("'[]'")),
     )
+    held_domains: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False, server_default=text("'[]'")),
+    )
     gateway_url: str | None = None
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(ZoneInfo("UTC")),
@@ -240,10 +263,25 @@ class SandboxRecord(SQLModel, table=True):
     attempt_id: str | None = None
 
 
+class WalletStopCleanup(SQLModel, table=True):
+    __tablename__ = "wallet_stop_cleanup"
+    __table_args__ = (Index("ix_wallet_stop_cleanup_attempted_at_id", "attempted_at", "id"),)
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    run_id: UUID = Field(foreign_key="benchmark.id", ondelete="CASCADE", index=True)
+    sandbox_ids: list[str] = Field(sa_column=Column(JSON, nullable=False))
+    attempt_ids: list[str] = Field(sa_column=Column(JSON, nullable=False))
+    attempted_at: datetime = Field(
+        default_factory=lambda: datetime.now(ZoneInfo("UTC")),
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
 class RunCost(SQLModel, table=True):
     __tablename__ = "run_cost"
     __table_args__ = (
         Index("ix_run_cost_benchmark_id", "benchmark_id"),
+        Index("ix_run_cost_updated_at_benchmark_id", "updated_at", "benchmark_id"),
         Index(
             "uq_run_cost_sandbox_provider_source_id",
             "provider",
@@ -288,6 +326,10 @@ class RunCost(SQLModel, table=True):
     unit: str | None = None
     usage_end: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
     reporter: str | None = None
+    updated_at: datetime = Field(
+        default_factory=lambda: datetime.now(ZoneInfo("UTC")),
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
 
 
 class RunCostReportToken(SQLModel, table=True):
@@ -299,6 +341,33 @@ class RunCostReportToken(SQLModel, table=True):
         default_factory=lambda: datetime.now(ZoneInfo("UTC")),
         sa_column=Column(DateTime(timezone=True), nullable=False),
     )
+
+
+class OrgBillingContact(SQLModel, table=True):
+    __tablename__ = "org_billing_contact"
+
+    org_id: UUID = Field(primary_key=True, foreign_key="org.id")
+    email: str
+    started_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+
+
+class OrgRunHold(SQLModel, table=True):
+    __tablename__ = "org_run_hold"
+
+    org_id: UUID = Field(primary_key=True, foreign_key="org.id")
+    reason: str
+    held_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+
+
+class RunCharge(SQLModel, table=True):
+    __tablename__ = "run_charge"
+
+    run_id: UUID = Field(primary_key=True, foreign_key="benchmark.id")
+    part: str = Field(primary_key=True)
+    org_id: UUID = Field(foreign_key="org.id", index=True)
+    cost_usd: Decimal = Field(sa_column=Column(Numeric(20, 10), nullable=False))
+    billed_usd: Decimal = Field(sa_column=Column(Numeric(20, 10), nullable=False))
+    updated_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
 
 
 class RunCostUsageEndBackfill(SQLModel, table=True):
@@ -318,6 +387,7 @@ class SandboxCostCursor(SQLModel, table=True):
 
 class SandboxUnmatchedUsage(SQLModel, table=True):
     __tablename__ = "sandbox_unmatched_usage"
+    __table_args__ = (Index("ix_sandbox_unmatched_usage_updated_at", "updated_at", "org_id", "secret_name", "hour"),)
 
     org_id: UUID = Field(foreign_key="org.id", primary_key=True)
     secret_name: str = Field(primary_key=True)
@@ -325,6 +395,10 @@ class SandboxUnmatchedUsage(SQLModel, table=True):
     amount_usd: float
     sandboxes: int
     unpriced_sandboxes: int
+    updated_at: datetime = Field(
+        default_factory=lambda: datetime.now(ZoneInfo("UTC")),
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
 
 
 class OrgProviderSecret(SQLModel, table=True):
@@ -333,6 +407,17 @@ class OrgProviderSecret(SQLModel, table=True):
     org_id: UUID = Field(foreign_key="org.id", primary_key=True)
     provider: str = Field(primary_key=True)
     secret_name: str
+
+
+class AgentLibraryEntry(SQLModel, table=True):
+    __tablename__ = "agent_library_entry"
+
+    org_id: UUID = Field(foreign_key="org.id", primary_key=True)
+    name: str = Field(primary_key=True)
+    secret_names: list[str] = Field(sa_column=Column(JSON, nullable=False))
+    uploaded_by_email: str
+    source_url: str | None = None
+    last_modified: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
 
 
 class UserDefaultProvider(SQLModel, table=True):
@@ -432,6 +517,70 @@ class SandboxAdmissionCandidate(SQLModel, table=True):
     requested_gpu: float
 
 
+class RunGroup(SQLModel, table=True):
+    __tablename__ = "run_group"
+    __table_args__ = (Index("ix_run_group_org_created_at_id", "org_id", text("created_at DESC"), "id"),)
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    org_id: UUID = Field(foreign_key="org.id")
+    project_id: UUID = Field(index=True)
+    name: str
+    created_by_email: str | None = None
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(ZoneInfo("UTC")),
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+    archived_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+
+
+class RunVariant(SQLModel, table=True):
+    __tablename__ = "run_variant"
+    __table_args__ = (UniqueConstraint("group_id", "identity", name="uq_run_variant_group_identity"),)
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    group_id: UUID = Field(foreign_key="run_group.id")
+    identity: str
+    benchmark_name: str
+    dataset: str | None = None
+    dataset_version: str | None = None
+    agent_name: str
+    agent_release_id: str | None = None
+    model: str | None = None
+    settings: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+
+
+class RunLaunch(SQLModel, table=True):
+    __tablename__ = "run_launch"
+
+    id: UUID = Field(primary_key=True)
+    org_id: UUID = Field(foreign_key="org.id")
+    group_id: UUID = Field(foreign_key="run_group.id", index=True)
+    request_digest: str
+    created_by_email: str | None = None
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(ZoneInfo("UTC")),
+        sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class PhaseDuration(SQLModel, table=True):
+    __tablename__ = "phase_duration"
+
+    org_id: UUID = Field(primary_key=True)
+    benchmark_name: str = Field(primary_key=True)
+    phase: FailurePhase = Field(primary_key=True)
+    p50_seconds: float
+    p90_seconds: float
+    samples: int
+    computed_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+
+
+SHOWN_DATASET_SQL = (
+    "COALESCE(NULLIF(CASE WHEN (arguments -> 'dataset_ref') ->> 'revision' IS NOT NULL "
+    "THEN (arguments -> 'dataset_ref') ->> 'dataset' ELSE arguments ->> 'dataset' END, ''), 'default')"
+)
+
+
 class Benchmark(SQLModel, table=True):
     __table_args__ = (
         CheckConstraint(
@@ -465,8 +614,12 @@ class Benchmark(SQLModel, table=True):
     name: str
     started_at: datetime = Field(default_factory=lambda: datetime.now(ZoneInfo("UTC")))
     finished_at: datetime | None = None
+    updated_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True, onupdate=func.now())
+    )
     status: BenchmarkStatus = Field(default=BenchmarkStatus.IN_PROGRESS)
     label: str | None = Field(default=None, index=True)
+    archived_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
     executor_release_id: str | None = Field(default=None, foreign_key="executorrelease.id", index=True)
     current_execution_release_id: str | None = Field(default=None, foreign_key="executorrelease.id", index=True)
     executor_artifact_uri: str | None = None
@@ -494,10 +647,15 @@ class Benchmark(SQLModel, table=True):
     dataset: str | None = Field(
         default=None, sa_column=Column(String, Computed("arguments ->> 'dataset'", persisted=True))
     )
+    shown_dataset: str | None = Field(
+        default=None, sa_column=Column(String, Computed(SHOWN_DATASET_SQL, persisted=True))
+    )
     started_by_id: str | None = Field(default=None)
     started_by_email: str | None = Field(default=None, index=True)
     docent_reading_status: DocentReadingStatus = Field(default=DocentReadingStatus.IDLE)
     docent_reading_url: str | None = Field(default=None)
+    group_id: UUID | None = Field(default=None, foreign_key="run_group.id", index=True)
+    variant_id: UUID | None = Field(default=None, foreign_key="run_variant.id", index=True)
     final_evaluation: Mapped[FinalEvaluation | None] = Relationship(
         sa_relationship_kwargs={"foreign_keys": "[FinalEvaluation.benchmark]"}
     )
@@ -576,6 +734,8 @@ class Benchmark(SQLModel, table=True):
             benchmark_arguments=self.arguments.with_dataset_metadata(),
             storage_bucket=None,
             started_by_email=self.started_by_email,
+            group_id=self.group_id,
+            variant_id=self.variant_id,
             executor_release_id=self.executor_release_id,
             current_execution_release_id=self.current_execution_release_id,
             executor_artifact_uri=self.executor_artifact_uri,
@@ -780,6 +940,7 @@ class Task(SQLModel, table=True):
     started_at: datetime = Field(default_factory=lambda: datetime.now(ZoneInfo("UTC")))
     finished_at: datetime | None = None
     last_log_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    phase_started_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
     build_phase_dispatch_id: UUID | None = Field(default=None, foreign_key="executordispatch.id")
     build_phase_token: UUID | None = None
     evaluation_phase_dispatch_id: UUID | None = Field(default=None, foreign_key="executordispatch.id")
@@ -791,6 +952,9 @@ class Task(SQLModel, table=True):
     credited_wall_deadline_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )
+    auto_retries_counted_from: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     benchmark: UUID = Field(foreign_key="benchmark.id")
     task_breakdown: UUID | None = Field(default=None, foreign_key="taskbreakdown.id")
 
@@ -800,10 +964,11 @@ class Task(SQLModel, table=True):
 def set_finished_at_when_task_finished(_mapper: Mapper[Task], _connection: Connection, target: Task):
     finished_states = [TaskStatus.FINISHED, TaskStatus.ERROR]
 
-    status_changed = has_field_changed(target, "status")
-
-    if status_changed and target.status in finished_states:
-        target.finished_at = datetime.now(ZoneInfo("UTC"))
+    if not has_field_changed(target, "status"):
+        return
+    target.phase_started_at = datetime.now(ZoneInfo("UTC"))
+    if target.status in finished_states:
+        target.finished_at = target.phase_started_at
 
 
 class RemoteGraderGrant(SQLModel, table=True):
@@ -903,3 +1068,4 @@ class ErrorResult(ResultBase, table=True):
     failed_attempt_number: int | None = Field(default=None)
     attempt_started_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
     sandbox_source: str | None = Field(default=None)
+    attempt_id: str | None = Field(default=None)

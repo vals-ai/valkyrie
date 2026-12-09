@@ -13,6 +13,7 @@ from benchmark_service import SandboxProvider, SandboxProviderConfig
 from benchmark_service.client import BenchmarkServiceClient, BenchmarkServiceError, BenchmarkServiceUnauthenticatedError
 from pydantic import ValidationError
 
+from tracker.services.runs.export import publish_completion
 from tracker.clients.task_service import TaskService
 
 
@@ -36,7 +37,7 @@ from tracker.runtime.services import RuntimeServices
 from tracker.scheduler.admission import SandboxQueueContext, create_queue_context, recover_queued_pool
 from tracker.executor.control_queue import QueueControl, is_reserved_queue_pool_id
 from tracker.types import ManagedExecutionContext, OrgContext, RunExecutionRequest, benchmark_arguments_adapter
-from tracker.clients.benchmark_service import wait_for_benchmark_service
+from tracker.clients.benchmark_service import require_provider_support, wait_for_benchmark_service
 from tracker.services.datasets.artifacts import ArtifactSink
 from tracker.services.datasets.env import SecretReader, secret_reader
 from tracker.services.datasets.ref import HostedDataset
@@ -494,6 +495,8 @@ async def _process_benchmark(
             if wake_snapshot.benchmark_service_woken and isinstance(service, BenchmarkServiceClient):
                 await wait_for_benchmark_service(service)
         config = await runtime.get_sandbox_provider_config()
+        if isinstance(service, BenchmarkServiceClient):
+            await require_provider_support(service, config.type)
         stack.enter_context(sandbox_provider_scope(config.type))
         provider = config.create_provider()
         stack.push_async_callback(lambda: finish_cleanup(asyncio.create_task(provider.close())))
@@ -624,7 +627,7 @@ async def _process_benchmark(
         if not (await run_control.publish_final_view(inputs.phase, "callback_before")).allowed:
             finalization_deferred = True
             return
-        await runtime.run_completion_callback(claim.final_view)
+        await publish_completion(claim.final_view, runtime)
         await run_control.publish_final_view(inputs.phase, "callback_after")
     except asyncio.CancelledError:
         if queued and not post_tasks:

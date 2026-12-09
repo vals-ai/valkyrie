@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from main import app
 from tests.utils import TEST_ORG_ID, FakeAccessKeys
-from tracker.auth import RequestIdentity, get_current_starter
+from tracker.auth.identity import RequestIdentity, get_current_starter
 from tracker.database.models import Org
 
 _client = TestClient(app, headers={"Authorization": "Bearer session"})
@@ -42,9 +42,9 @@ def access_keys(monkeypatch: pytest.MonkeyPatch) -> _LoadableAccessKeys:
     user = {"email": "alice@example.com", "verifiedEmail": True, "userTenants": [{"tenantId": "acme"}]}
     management = MagicMock(access_key=fake)
     management.user.load_by_user_id.return_value = {"user": user}
-    monkeypatch.setattr("tracker.auth._descope_user_client", MagicMock(mgmt=management))
-    monkeypatch.setattr("tracker.auth.descope_management", lambda: management)
-    monkeypatch.setattr("tracker.auth._validate_bearer", MagicMock(return_value={"sub": "U-alice"}))
+    monkeypatch.setattr("tracker.auth.descope.user_client", MagicMock(mgmt=management))
+    monkeypatch.setattr("tracker.auth.descope.descope_management", lambda: management)
+    monkeypatch.setattr("tracker.auth.descope.validate_bearer", MagicMock(return_value={"sub": "U-alice"}))
     return fake
 
 
@@ -68,15 +68,22 @@ def test_login_settings_need_a_cli_client(monkeypatch: pytest.MonkeyPatch) -> No
     }
 
 
-@pytest.mark.description("`whoami` reports the credential in use.")
+@pytest.mark.description("`whoami` reports the credential and the organization's project requirement.")
+@pytest.mark.parametrize("requires_project", [False, True])
 @pytest.mark.parametrize(
     ("identity", "credential"),
     [({}, "login"), ({"access_key_id": "K1"}, "access_key")],
 )
 def test_whoami_reports_the_credential(
-    monkeypatch: pytest.MonkeyPatch, identity: dict[str, Any], credential: str
+    monkeypatch: pytest.MonkeyPatch, identity: dict[str, Any], credential: str, requires_project: bool
 ) -> None:
-    starter = RequestIdentity(org=_ORG, email="alice@example.com", name="Alice", user_id="U-alice", **identity)
+    starter = RequestIdentity(
+        org=_ORG.model_copy(update={"requires_project": requires_project}),
+        email="alice@example.com",
+        name="Alice",
+        user_id="U-alice",
+        **identity,
+    )
     monkeypatch.setitem(app.dependency_overrides, get_current_starter, lambda: starter)
 
     response = _client.get("/auth/me")
@@ -84,6 +91,7 @@ def test_whoami_reports_the_credential(
     assert response.status_code == 200
     assert response.json() == {
         "organization": "acme",
+        "requires_project": requires_project,
         "email": "alice@example.com",
         "name": "Alice",
         "credential": credential,

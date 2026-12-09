@@ -16,8 +16,9 @@ from sqlalchemy import text
 from main import app
 from executor_protocol import SUPPORTED_PROTOCOL_VERSION
 from tests.factories import make_benchmark
+from tests.project_service import MockProjectRoutes
 from tests.utils import TEST_ORG_ID
-from tracker.auth import RequestIdentity
+from tracker.auth.identity import RequestIdentity
 from tracker.exceptions import ExecutionAuthorityRevoked
 from tracker.runtime.secrets import SecretValue
 from tracker.database.models import (
@@ -26,6 +27,10 @@ from tracker.database.models import (
     EvaluationResult,
     ExecutorRelease,
     Org,
+    Project,
+    RunGroup,
+    RunProject,
+    SpendType,
     Task,
 )
 from tracker.types import AgentContractRequest, AgentExecutionAttempt, AgentReleaseSelection
@@ -723,9 +728,9 @@ class TestRunState:
         assert await control.source_rejection(None) == "organization is suspended"
 
     @pytest.mark.description(
-        "Search charges reported for two steps of one attempt are saved as two rows, and a repeated report adds none."
+        "Search charges are saved once per step and per automatic retry of an attempt, and a repeated report adds none."
     )
-    async def test_search_costs_keep_one_row_per_step(
+    async def test_search_costs_keep_one_row_per_step_and_rollout(
         self, contract: AgentContractRequest, control_postgres_session: Session, bound_controls: Any
     ) -> None:
         benchmark = make_benchmark(contract=contract)
@@ -742,17 +747,19 @@ class TestRunState:
         attempt = AttemptRef(org_id=TEST_ORG_ID, task_row_id=task.id, task_id=task.task_id, started_at=task.started_at)
         charges = [SearchCharge("exa", Decimal("0.007"))]
 
-        for step in ("one", "two", "one"):
+        for step, rollout in (("one", 0), ("two", 0), ("one", 0), ("one", 1), ("one", 1)):
             await control.search_costs(
-                TaskSearchCostsRequest(ref=control.ref, attempt=attempt, charges=charges, step_name=step)
+                TaskSearchCostsRequest(
+                    ref=control.ref, attempt=attempt, charges=charges, step_name=step, rollout=rollout
+                )
             )
 
         control_postgres_session.expire_all()
         sources = control_postgres_session.exec(
             select(RunCost.source_id).where(RunCost.benchmark_id == benchmark.id)
         ).all()
-        assert len(sources) == 2
-        assert sorted(source.rsplit(":", 1)[-1] for source in sources) == ["one", "two"]
+        assert len(sources) == 3
+        assert sorted(source.split(":", 1)[-1] for source in sources) == ["one", "rollout-1:one", "two"]
 
     @pytest.mark.description("Task failure leaves terminal tasks and their error history unchanged.")
     @pytest.mark.parametrize("status", [TaskStatus.FINISHED, TaskStatus.ERROR, TaskStatus.STOPPED])
@@ -1055,6 +1062,68 @@ class TestFetchStartedByFilter:
         )
         assert total == 1
         assert rows[0].org_id == TEST_ORG_ID
+
+
+@pytest.mark.description("Run search matches every word against any text field of a run.")
+class TestFetchSearch:
+    @pytest.mark.parametrize(
+        ("q", "expected"),
+        [
+            ("SONNET", {"oracle"}),
+            ("oracle sonnet", {"oracle"}),
+            ("codex swe", {"group", "project"}),
+            ("alice", {"oracle"}),
+            ("nightly", {"group"}),
+            ("sweep", {"group"}),
+            ("research", {"project"}),
+            ("Research", {"project"}),
+            ("hosted", {"project"}),
+            ("{group}", {"group"}),
+            ("oracle bob", set[str]()),
+            ("%", set[str]()),
+            ("  ", {"oracle", "group", "project"}),
+        ],
+    )
+    @pytest.mark.description("Each word can match a different field, and a run must match all of them.")
+    def test_fetch_filtered_search(
+        self, q: str, expected: set[str], database_session: Session, project_service: MockProjectRoutes
+    ) -> None:
+        org = database_session.get(Org, TEST_ORG_ID)
+        assert org is not None
+        project = Project(org_id=org.id, handle="research-proj", name="Research", spend_type=SpendType.INTERNAL)
+        project_service.seed(project)
+        group = RunGroup(org_id=org.id, project_id=project.id, name="sweep-x")
+        database_session.add(group)
+        database_session.flush()
+        runs = {
+            "oracle": make_benchmark(
+                "swe",
+                agent_name="oracle",
+                model="claude-sonnet",
+                started_by_email="alice@vals.ai",
+                session=database_session,
+            ),
+            "group": make_benchmark(
+                "terminal",
+                agent_name="codex",
+                model="gpt",
+                label="nightly",
+                started_by_email="bob@vals.ai",
+                session=database_session,
+            ),
+            "project": make_benchmark(
+                "swe", agent_name="codex", model="gpt", dataset="hosted-set", session=database_session
+            ),
+        }
+        runs["group"].group_id = group.id
+        database_session.add(RunProject(benchmark_id=runs["project"].id, project_id=project.id))
+        database_session.flush()
+
+        rows, total, _ = fetch_filtered_benchmark_rows(
+            FetchBenchmarksRequest(q=q.format(group=str(runs["group"].id)[:8]), limit=10), database_session, org
+        )
+        assert total == len(expected)
+        assert {row.id for row in rows} == {runs[key].id for key in expected}
 
 
 @pytest.mark.description(

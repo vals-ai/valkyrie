@@ -13,7 +13,7 @@ from sqlmodel import Session, select
 
 from main import app
 from tests.utils import TEST_ORG_ID
-from tracker.auth import RequestIdentity, get_current_org
+from tracker.auth.identity import RequestIdentity, get_current_org
 from tracker.clients.task_service import TaskService
 from tracker.aws.runtime import AWSResources
 from tracker.database.models import Org, Task

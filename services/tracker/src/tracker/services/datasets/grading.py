@@ -61,6 +61,13 @@ async def upload_dir(sandbox: GradingSandbox, source: Path, target: str) -> None
     await exec_in_batches(sandbox, "chmod +x", executable)
 
 
+async def copy_workdir(sandbox: GradingSandbox, workdir: Path, cwd: str, user: str | None) -> None:
+    await upload_dir(sandbox, workdir, cwd)
+    if user is not None:
+        files = sorted(f"{cwd.rstrip('/')}/{path.relative_to(workdir).as_posix()}" for path in workdir.rglob("*"))
+        await exec_in_batches(sandbox, f"chown {shlex.quote(user)}", files)
+
+
 async def file_state(sandbox: GradingSandbox, remote_path: str) -> str:
     quoted = shlex.quote(remote_path)
     probe = await sandbox.exec(

@@ -1,10 +1,19 @@
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
 import pytest
 from click.testing import CliRunner, Result
-from valkyrie.sdk.models import BenchmarkStatus, FailureCategory, FinalViewResponse
+from valkyrie.sdk.models import (
+    BenchmarkStatus,
+    FailureCategory,
+    FinalViewResponse,
+    RunErrorHistoryPage,
+    TaskErrorEvent,
+    TaskStatus,
+)
 
 from valkyrie.cli.main import cli
 from valkyrie.cli.run.errors import errors
@@ -133,6 +142,67 @@ def test_errors_json_prints_the_sdk_final_view(tracker: MockTracker, task_errors
     assert len(result.stdout.splitlines()) == 1
     assert "\x1b" not in result.stdout
     assert json.loads(result.stdout) == response.model_dump(mode="json")
+
+
+@pytest.mark.description("Task error history requires `--json`.")
+@pytest.mark.usefixtures("tracker")
+def test_history_requires_json(cli_runner: CliRunner) -> None:
+    result = cli_runner.invoke(errors, [str(uuid4()), "--history"])
+
+    assert result.exit_code == 2
+    assert "--json" in result.stderr
+
+
+@pytest.mark.description(
+    "An invalid or unavailable error history fails without exposing the response body, even with `-v`."
+)
+@pytest.mark.parametrize("status", [404, 500, 200])
+def test_history_requires_a_supported_response(tracker: MockTracker, cli_runner: CliRunner, status: int) -> None:
+    run_id = uuid4()
+    tracker.reply(
+        "GET", f"/benchmarks/{run_id}/error-history", httpx.Response(status, json={"detail": "must-not-leak"})
+    )
+
+    result = cli_runner.invoke(cli, ["-v", "run", "errors", str(run_id), "--history", "--json"])
+
+    assert result.exit_code == 1
+    assert not result.stdout
+    assert "must-not-leak" not in result.output
+
+
+@pytest.mark.description("The CLI stops at a conflicting second page without printing partial task error history.")
+@pytest.mark.parametrize("conflict", ["duplicate", "run", "status", "task_status", "empty", "offset"])
+def test_history_rejects_inconsistent_pages(tracker: MockTracker, cli_runner: CliRunner, conflict: str) -> None:
+    event = TaskErrorEvent(
+        id=uuid4(),
+        task_id="task",
+        task_status=TaskStatus.ERROR,
+        attempt_id=None,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        retry_scheduled=True,
+        failed_attempt_number=None,
+        error_type=None,
+        cause_code=None,
+        phase=None,
+        category=None,
+    )
+    first = RunErrorHistoryPage(benchmark_id=uuid4(), status=BenchmarkStatus.ERROR, events=[event], next_offset=1)
+    next_event = event if conflict == "duplicate" else event.model_copy(update={"id": uuid4()})
+    if conflict == "task_status":
+        next_event.task_status = TaskStatus.FINISHED
+    second = RunErrorHistoryPage(
+        benchmark_id=uuid4() if conflict == "run" else first.benchmark_id,
+        status=BenchmarkStatus.FINISHED if conflict == "status" else first.status,
+        events=[] if conflict == "empty" else [next_event],
+        next_offset=3 if conflict == "offset" else None,
+    )
+    tracker.reply("GET", f"/benchmarks/{first.benchmark_id}/error-history", ok(first), ok(second))
+
+    result = cli_runner.invoke(errors, [str(first.benchmark_id), "--history", "--json"])
+
+    assert result.exit_code == 1
+    assert not result.stdout
+    assert [request.url.params["offset"] for request in tracker.requests] == ["0", "1"]
 
 
 @pytest.mark.description("Text errors label each group with its category.")

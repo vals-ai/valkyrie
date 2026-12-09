@@ -14,7 +14,7 @@ import pytest
 from aiohttp import ClientConnectionError, ClientPayloadError, ClientResponseError, InvalidURL, RequestInfo, web
 from aiohttp.test_utils import TestServer
 from daytona import DaytonaConfig
-from daytona.v0 import GpuType, SandboxState
+from daytona.v0 import GpuType, SandboxState, SessionExecuteRequest
 from daytona.v0.common.errors import (
     SOURCE_API,
     SOURCE_DAEMON,
@@ -22,6 +22,7 @@ from daytona.v0.common.errors import (
     DaytonaConflictError,
     DaytonaConnectionError,
     DaytonaError,
+    DaytonaFileNotFoundError,
     DaytonaNotFoundError,
     DaytonaQueueTimeoutError,
     DaytonaRateLimitError,
@@ -166,6 +167,8 @@ class Process:
         self.pty_size: PtySize | None = None
         self.pty_handle: PtyHandle | None = None
         self.output_frames: tuple[bytes, ...] = ()
+        self._sessions: dict[str, list[SimpleNamespace]] = {}
+        self.deleted_sessions: list[str] = []
 
     async def exec(self, command: str) -> SimpleNamespace:
         self.command = command
@@ -175,6 +178,40 @@ class Process:
         if evaluated_command.startswith("cat "):
             return SimpleNamespace(exit_code=0, result="0")
         return SimpleNamespace(exit_code=0, result="")
+
+    async def create_session(self, session_id: str) -> None:
+        self._sessions[session_id] = []
+
+    async def get_session(self, session_id: str) -> SimpleNamespace:
+        return SimpleNamespace(session_id=session_id, commands=list(self._sessions.get(session_id, [])))
+
+    async def execute_session_command(self, session_id: str, req: SessionExecuteRequest) -> SimpleNamespace:
+        assert req.run_async is True
+        inner_command = req.command
+        output_path = f"{daytona_module._STATUS_DIR}/{session_id}.out"  # pyright: ignore[reportPrivateUsage]
+        prefix = (
+            f"mkdir -p {daytona_module._STATUS_DIR} && printf x > {output_path} && "  # pyright: ignore[reportPrivateUsage]
+            f"({daytona_module._DETACH} sh -c "  # pyright: ignore[reportPrivateUsage]
+        )
+        suffix = f") >> {output_path} 2>&1"
+        if inner_command.startswith(prefix) and inner_command.endswith(suffix):
+            inner_command = shlex.split(inner_command[len(prefix) : -len(suffix)])[0]
+        result = await self.exec(inner_command)
+        cmd_id = f"cmd-{len(self._sessions[session_id]) + 1}"
+        self._sessions[session_id].append(
+            SimpleNamespace(id=cmd_id, command=inner_command, exit_code=result.exit_code, output=result.result)
+        )
+        return SimpleNamespace(cmd_id=cmd_id, exit_code=None, output=None, stdout="", stderr="")
+
+    async def get_session_command(self, session_id: str, command_id: str) -> SimpleNamespace:
+        for cmd in self._sessions[session_id]:
+            if cmd.id == command_id:
+                return SimpleNamespace(id=cmd.id, command=cmd.command, exit_code=cmd.exit_code)
+        raise AssertionError(f"unknown command {command_id}")
+
+    async def delete_session(self, session_id: str) -> None:
+        self.deleted_sessions.append(session_id)
+        self._sessions.pop(session_id, None)
 
     async def create_pty_session(
         self,
@@ -221,7 +258,7 @@ async def _run_retrying_exec(
     async def record_wait(seconds: float) -> None:
         observed_waits.append(seconds)
 
-    retryer = cast(Any, DaytonaSandbox.exec).retry
+    retryer = cast(Any, DaytonaSandbox._start_exec_command).retry  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(retryer, "sleep", record_wait)
     with caplog.at_level(logging.WARNING, logger=daytona_module.__name__):
         result = await sandbox.exec(_SENSITIVE_RETRY_SENTINEL)
@@ -318,11 +355,21 @@ class SlowSuccessProcess(Process):
         super().__init__()
         self.attempts = 0
         self._delay = delay
+        self._ready_at: float | None = None
 
-    async def exec(self, command: str) -> SimpleNamespace:
+    async def execute_session_command(self, session_id: str, req: SessionExecuteRequest) -> SimpleNamespace:
+        assert req.run_async is True
         self.attempts += 1
-        await asyncio.sleep(self._delay)
-        return await super().exec(command)
+        self.command = req.command
+        self._ready_at = asyncio.get_running_loop().time() + self._delay
+        cmd_id = "cmd-slow"
+        self._sessions[session_id].append(SimpleNamespace(id=cmd_id, command=req.command, exit_code=None, output=""))
+        return SimpleNamespace(cmd_id=cmd_id, exit_code=None, output=None, stdout="", stderr="")
+
+    async def get_session_command(self, session_id: str, command_id: str) -> SimpleNamespace:
+        assert self._ready_at is not None
+        done = asyncio.get_running_loop().time() >= self._ready_at
+        return SimpleNamespace(id=command_id, command=self.command, exit_code=0 if done else None)
 
 
 class DetailedFailedExecuteCommandProcess(Process):
@@ -724,11 +771,23 @@ class StalledDisconnectProcess(BlockingProcess):
 
 
 class Files:
+    def __init__(self) -> None:
+        self.exec_outputs: dict[str, bytes] = {}
+        self.deleted_files: list[str] = []
+
     async def upload_file(self, content: bytes, remote_path: str) -> None:
         assert content == b"hello world"
         assert remote_path == "/tmp/result.txt"
 
     async def download_file_stream(self, remote_path: str) -> Any:
+        if remote_path.startswith(f"{daytona_module._STATUS_DIR}/"):  # pyright: ignore[reportPrivateUsage]
+            payload = b"x" + self.exec_outputs.get(remote_path, b"")
+
+            async def output_chunks() -> Any:
+                yield payload
+
+            return output_chunks()
+
         assert remote_path == "/tmp/result.txt"
 
         async def chunks() -> Any:
@@ -736,6 +795,10 @@ class Files:
             yield b" world"
 
         return chunks()
+
+    async def delete_file(self, remote_path: str) -> None:
+        self.deleted_files.append(remote_path)
+        self.exec_outputs.pop(remote_path, None)
 
 
 class RemovedSandboxFiles(Files):
@@ -745,6 +808,17 @@ class RemovedSandboxFiles(Files):
     async def download_file_stream(self, remote_path: str) -> Any:
         async def chunks() -> Any:
             raise _client_response_error(status=502, message="Bad Gateway")
+            yield b""
+
+        return chunks()
+
+
+class MissingFileFiles(Files):
+    async def download_file_stream(self, remote_path: str) -> Any:
+        async def chunks() -> Any:
+            raise DaytonaFileNotFoundError(
+                f"file not found: {remote_path}", status_code=404, code="FILE_NOT_FOUND", source=SOURCE_DAEMON
+            )
             yield b""
 
         return chunks()
@@ -2836,13 +2910,13 @@ async def test_daytona_exec_logs_each_rate_limit_retry(
     assert len(records) == 3
 
     expected_messages = [
-        "daytona.retry sandbox_provider=daytona daytona_step=exec daytona_retry_attempt=1 "
+        "daytona.retry sandbox_provider=daytona daytona_step=_start_exec_command daytona_retry_attempt=1 "
         "daytona_retry_delay_s=1.0 daytona_retry_category=rate_limit daytona_status_code=429 daytona_source=api "
         "daytona_cause_class=DaytonaRateLimitError",
-        "daytona.retry sandbox_provider=daytona daytona_step=exec daytona_retry_attempt=2 "
+        "daytona.retry sandbox_provider=daytona daytona_step=_start_exec_command daytona_retry_attempt=2 "
         "daytona_retry_delay_s=0.25 daytona_retry_category=rate_limit daytona_status_code=429 daytona_source=proxy "
         "daytona_cause_class=DaytonaRateLimitError",
-        "daytona.retry sandbox_provider=daytona daytona_step=exec daytona_retry_attempt=3 "
+        "daytona.retry sandbox_provider=daytona daytona_step=_start_exec_command daytona_retry_attempt=3 "
         "daytona_retry_delay_s=0.5 daytona_retry_category=rate_limit daytona_status_code=429 daytona_source=daemon "
         "daytona_cause_class=DaytonaRateLimitError",
     ]
@@ -2852,7 +2926,7 @@ async def test_daytona_exec_logs_each_rate_limit_retry(
     ):
         expected_fields = {
             "sandbox_provider": "daytona",
-            "daytona_step": "exec",
+            "daytona_step": "_start_exec_command",
             "daytona_retry_attempt": attempt,
             "daytona_retry_delay_s": delay,
             "daytona_retry_category": "rate_limit",
@@ -2904,7 +2978,7 @@ async def test_daytona_exec_logs_typed_status_without_sensitive_details(
     assert len(observed_waits) == 1
     expected_fields = {
         "sandbox_provider": "daytona",
-        "daytona_step": "exec",
+        "daytona_step": "_start_exec_command",
         "daytona_retry_attempt": 1,
         "daytona_retry_delay_s": observed_waits[0],
         "daytona_retry_category": "transient",
@@ -2912,7 +2986,7 @@ async def test_daytona_exec_logs_typed_status_without_sensitive_details(
         "daytona_cause_class": type(provider_error).__name__,
     }
     expected_message = (
-        "daytona.retry sandbox_provider=daytona daytona_step=exec daytona_retry_attempt=1 "
+        "daytona.retry sandbox_provider=daytona daytona_step=_start_exec_command daytona_retry_attempt=1 "
         f"daytona_retry_delay_s={observed_waits[0]} daytona_retry_category=transient "
         f"daytona_status_code={status_code} daytona_cause_class={type(provider_error).__name__}"
     )
@@ -2935,7 +3009,7 @@ async def test_daytona_retry_logging_failure_preserves_retry_behavior(monkeypatc
         warning_calls += 1
         raise RuntimeError("logging unavailable")
 
-    retryer = cast(Any, DaytonaSandbox.exec).retry
+    retryer = cast(Any, DaytonaSandbox._start_exec_command).retry  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(retryer, "sleep", record_wait)
     monkeypatch.setattr(daytona_module.logger, "warning", fail_warning)
 
@@ -2998,12 +3072,161 @@ async def test_daytona_exec_with_timeout_bounds_hanging_toolbox_call(monkeypatch
 
     monkeypatch.setattr(daytona_module, "_TOOLBOX_CALL_TIMEOUT_SECONDS", 0.05)
 
-    _skip_retry_sleep(monkeypatch, DaytonaSandbox.exec)
+    _skip_retry_sleep(monkeypatch, DaytonaSandbox._start_exec_command)  # pyright: ignore[reportPrivateUsage]
 
     with pytest.raises(SandboxConnectionError, match="timed out"):
         await asyncio.wait_for(sandbox.exec("pytest", timeout=0.01), timeout=5)
 
     assert process.attempts == 6
+
+
+async def test_daytona_exec_polls_async_session_and_retries_transient_poll_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inner = InnerSandbox()
+
+    class PollingProcess(Process):
+        def __init__(self) -> None:
+            super().__init__()
+            self.execute_attempts = 0
+            self.poll_attempts = 0
+
+        async def execute_session_command(self, session_id: str, req: SessionExecuteRequest) -> SimpleNamespace:
+            assert req.run_async is True
+            self.execute_attempts += 1
+            cmd_id = "cmd-poll"
+            inner.fs.exec_outputs[f"{daytona_module._STATUS_DIR}/{session_id}.out"] = b"done"  # pyright: ignore[reportPrivateUsage]
+            self._sessions[session_id].append(
+                SimpleNamespace(id=cmd_id, command=req.command, exit_code=None, output="")
+            )
+            return SimpleNamespace(cmd_id=cmd_id, exit_code=None, output=None, stdout="", stderr="")
+
+        async def get_session_command(self, session_id: str, command_id: str) -> SimpleNamespace:
+            self.poll_attempts += 1
+            if self.poll_attempts == 1:
+                return SimpleNamespace(id=command_id, command=self.command, exit_code=None)
+            if self.poll_attempts == 2:
+                raise DaytonaConnectionError("transient poll reset")
+            return SimpleNamespace(id=command_id, command=self.command, exit_code=0)
+
+    process = PollingProcess()
+    inner.process = process
+    sandbox = _daytona_sandbox(cast(Any, inner))
+
+    monkeypatch.setattr(daytona_module, "_EXEC_POLL_INITIAL_SECONDS", 0.001)
+    monkeypatch.setattr(daytona_module, "_EXEC_POLL_MAX_SECONDS", 0.001)
+    _skip_retry_sleep(monkeypatch, DaytonaSandbox._get_exec_exit_code)  # pyright: ignore[reportPrivateUsage]
+
+    result = await sandbox.exec("pytest", timeout=10)
+
+    assert result == ExecResult(exit_code=0, output="done")
+    assert process.execute_attempts == 1
+    assert process.poll_attempts == 3
+    assert len(process.deleted_sessions) == 1
+    assert len(inner.fs.deleted_files) == 1
+
+
+async def test_daytona_exec_timeout_does_not_rerun_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    class NeverFinishingProcess(Process):
+        def __init__(self) -> None:
+            super().__init__()
+            self.execute_attempts = 0
+
+        async def execute_session_command(self, session_id: str, req: SessionExecuteRequest) -> SimpleNamespace:
+            assert req.run_async is True
+            self.execute_attempts += 1
+            cmd_id = "cmd-hung"
+            self._sessions[session_id].append(
+                SimpleNamespace(id=cmd_id, command=req.command, exit_code=None, output="")
+            )
+            return SimpleNamespace(cmd_id=cmd_id, exit_code=None, output=None, stdout="", stderr="")
+
+    inner = InnerSandbox()
+    process = NeverFinishingProcess()
+    inner.process = process
+    sandbox = _daytona_sandbox(cast(Any, inner))
+
+    monkeypatch.setattr(daytona_module, "_TOOLBOX_CALL_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(daytona_module, "_EXEC_POLL_INITIAL_SECONDS", 0.005)
+    monkeypatch.setattr(daytona_module, "_EXEC_POLL_MAX_SECONDS", 0.005)
+
+    with pytest.raises(SandboxConnectionError, match="timed out"):
+        await asyncio.wait_for(sandbox.exec("pytest", timeout=0.01), timeout=5)
+
+    assert process.execute_attempts == 1
+    assert len(process.deleted_sessions) == 1
+    assert len(inner.fs.deleted_files) == 1
+
+
+async def test_daytona_exec_bounds_stalled_poll_to_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    class StalledPollProcess(Process):
+        def __init__(self) -> None:
+            super().__init__()
+            self.poll_attempts = 0
+
+        async def execute_session_command(self, session_id: str, req: SessionExecuteRequest) -> SimpleNamespace:
+            assert req.run_async is True
+            cmd_id = "cmd-stalled-poll"
+            self._sessions[session_id].append(
+                SimpleNamespace(id=cmd_id, command=req.command, exit_code=None, output="")
+            )
+            return SimpleNamespace(cmd_id=cmd_id, exit_code=None, output=None, stdout="", stderr="")
+
+        async def get_session_command(self, session_id: str, command_id: str) -> SimpleNamespace:
+            self.poll_attempts += 1
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    inner = InnerSandbox()
+    process = StalledPollProcess()
+    inner.process = process
+    sandbox = _daytona_sandbox(cast(Any, inner))
+
+    monkeypatch.setattr(daytona_module, "_TOOLBOX_CALL_TIMEOUT_SECONDS", 0.05)
+
+    with pytest.raises(SandboxConnectionError, match="timed out"):
+        await asyncio.wait_for(sandbox.exec("pytest", timeout=0.01), timeout=1)
+
+    assert process.poll_attempts == 1
+    assert len(process.deleted_sessions) == 1
+
+
+async def test_daytona_exec_reconciles_ambiguous_start_without_rerunning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inner = InnerSandbox()
+
+    class AmbiguousStartProcess(Process):
+        def __init__(self) -> None:
+            super().__init__()
+            self.execute_attempts = 0
+            self.get_session_calls = 0
+
+        async def get_session(self, session_id: str) -> SimpleNamespace:
+            self.get_session_calls += 1
+            return await super().get_session(session_id)
+
+        async def execute_session_command(self, session_id: str, req: SessionExecuteRequest) -> SimpleNamespace:
+            assert req.run_async is True
+            self.execute_attempts += 1
+            cmd_id = "cmd-started"
+            inner.fs.exec_outputs[f"{daytona_module._STATUS_DIR}/{session_id}.out"] = b"ok\n"  # pyright: ignore[reportPrivateUsage]
+            self._sessions[session_id].append(SimpleNamespace(id=cmd_id, command=req.command, exit_code=0, output=""))
+            raise DaytonaConnectionError("response dropped after launch")
+
+    process = AmbiguousStartProcess()
+    inner.process = process
+    sandbox = _daytona_sandbox(cast(Any, inner))
+
+    _skip_retry_sleep(monkeypatch, DaytonaSandbox._start_exec_command)  # pyright: ignore[reportPrivateUsage]
+
+    result = await sandbox.exec("pytest")
+
+    assert result == ExecResult(exit_code=0, output="ok\n")
+    assert process.execute_attempts == 1
+    assert process.get_session_calls == 1
+    assert len(process.deleted_sessions) == 1
+    assert len(inner.fs.deleted_files) == 1
 
 
 async def test_daytona_exec_does_not_cap_untimed_long_command(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3153,6 +3376,34 @@ async def test_daytona_stream_download_raises_sandbox_not_found_when_removed() -
 
     with pytest.raises(SandboxNotFoundError, match="Sandbox not found: name=sandbox-name, id=sandbox-id\\."):
         _ = [chunk async for chunk in sandbox.stream_download("/tmp/result.txt")]
+
+
+@pytest.mark.description(
+    "A file missing from a running Daytona sandbox raises `SandboxError` naming the path, not `SandboxNotFoundError`.\n"
+    "\n"
+    "Test cases:\n"
+    "- `download_file` and `stream_download` name the missing path.\n"
+    "- An `exec` whose output file vanished does not report the sandbox as lost."
+)
+async def test_daytona_missing_file_is_not_a_lost_sandbox() -> None:
+    inner = InnerSandbox()
+    inner.fs = MissingFileFiles()
+    sandbox = _daytona_sandbox(cast(Any, inner))
+
+    with pytest.raises(SandboxError, match="/tmp/result.txt not found") as downloaded:
+        await sandbox.download_file("/tmp/result.txt")
+
+    assert not isinstance(downloaded.value, SandboxNotFoundError)
+
+    with pytest.raises(SandboxError, match="/tmp/result.txt not found") as streamed:
+        _ = [chunk async for chunk in sandbox.stream_download("/tmp/result.txt")]
+
+    assert not isinstance(streamed.value, SandboxNotFoundError)
+
+    with pytest.raises(SandboxError) as executed:
+        await sandbox.exec("true")
+
+    assert not isinstance(executed.value, SandboxNotFoundError)
 
 
 @pytest.mark.parametrize(

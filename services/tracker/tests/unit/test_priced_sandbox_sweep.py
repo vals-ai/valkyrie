@@ -48,7 +48,7 @@ def _link(
 
 
 @pytest.mark.description(
-    "The sweep prices every ended sandbox of a priced provider once, up to the last time it was seen alive."
+    "The sweep prices an ended sandbox once up to its last sighting and a running one up to its previous sighting."
 )
 async def test_prices_gone_sandboxes_once(database_session: Session) -> None:
     _link(database_session, "sb-deleted", "sb-running", "sb-missing")
@@ -68,12 +68,13 @@ async def test_prices_gone_sandboxes_once(database_session: Session) -> None:
     first = await sweep_priced_sandbox_costs(bind, now=NOW, providers=[PROVIDER], open_provider=open_provider)
     second = await sweep_priced_sandbox_costs(bind, now=NOW, providers=[PROVIDER], open_provider=open_provider)
 
-    assert (first, second) == (1, 0)
-    rows = database_session.exec(select(RunCost)).all()
-    assert [(row.provider, row.source_id) for row in rows] == [(PROVIDER, "sb-deleted")]
-    assert rows[0].amount_usd == pytest.approx(COST)
-    assert _utc(rows[0].usage_end) == LAST_SEEN
-    sandboxes["sb-deleted"].cost_usd.assert_called_with(LAST_SEEN)
+    assert (first, second) == (2, 1)
+    rows = {row.source_id: row for row in database_session.exec(select(RunCost)).all()}
+    assert sorted(rows) == ["sb-deleted", "sb-running"]
+    assert rows["sb-deleted"].amount_usd == pytest.approx(COST)
+    assert _utc(rows["sb-deleted"].usage_end) == LAST_SEEN
+    sandboxes["sb-deleted"].cost_usd.assert_called_once_with(LAST_SEEN)
+    assert sandboxes["sb-running"].cost_usd.call_args_list[0].args == (LAST_SEEN,)
 
 
 def _utc(moment: datetime | None) -> datetime | None:
@@ -86,31 +87,31 @@ def _last_seen(session: Session, sandbox_id: str) -> datetime | None:
 
 
 @pytest.mark.description(
-    "A sandbox the sweep sees running is billed up to when it was found running, not to the sweep's start or end."
+    "A running sandbox is billed up to its previous sighting, and once it ends up to when it was last found running."
 )
-async def test_running_sighting_bounds_the_bill(database_session: Session) -> None:
-    _link(database_session, "sb-leftover")
+async def test_running_sighting_bounds_the_bill(control_postgres_session: Session) -> None:
+    _link(control_postgres_session, "sb-leftover")
     sandbox = _sandbox(ended=False)
 
     @asynccontextmanager
     async def open_provider(org: Org, provider: str, secret_name: str) -> AsyncIterator[Mock]:
         yield Mock(get_sandbox=AsyncMock(return_value=sandbox))
 
-    bind = database_session.get_bind()
+    bind = control_postgres_session.get_bind()
     sighting = NOW + timedelta(minutes=15)
     assert (
         await sweep_priced_sandbox_costs(
             bind, now=NOW, providers=[PROVIDER], open_provider=open_provider, clock=lambda: sighting
         )
-        == 0
+        == 1
     )
-    assert _last_seen(database_session, "sb-leftover") == sighting
+    assert _last_seen(control_postgres_session, "sb-leftover") == sighting
 
     sandbox.has_ended = True
     later = NOW + timedelta(hours=3)
     assert await sweep_priced_sandbox_costs(bind, now=later, providers=[PROVIDER], open_provider=open_provider) == 1
-    sandbox.cost_usd.assert_called_once_with(sighting)
-    assert _utc(database_session.exec(select(RunCost.usage_end)).one()) == sighting
+    assert [call.args for call in sandbox.cost_usd.call_args_list] == [(LAST_SEEN,), (sighting,)]
+    assert _utc(control_postgres_session.exec(select(RunCost.usage_end)).one()) == sighting
 
 
 @pytest.mark.description(

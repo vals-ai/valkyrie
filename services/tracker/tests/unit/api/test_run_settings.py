@@ -12,7 +12,7 @@ import tracker.api.run_settings as run_settings_api
 import tracker.api.secrets as secrets_api
 from main import app
 from tests.utils import TEST_ORG_ID
-from tracker.auth import RequestIdentity, get_current_identity
+from tracker.auth.identity import RequestIdentity, get_current_identity
 from tracker.database.models import Org, UserBenchmarkService, UserDefaultProvider
 from tracker.exceptions import SecretNotFoundError
 

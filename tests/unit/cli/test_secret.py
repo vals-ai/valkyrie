@@ -85,7 +85,9 @@ def test_list_shows_names_and_references(invoke: Callable[..., Result], output_f
 
     assert result.exit_code == 0, result.output
     if output_format == "json":
-        assert json.loads(result.output) == {"secrets": [_ENTRY]}
+        assert json.loads(result.output) == {
+            "secrets": [{**_ENTRY, "created_at": None, "updated_at": None, "created_by": None}]
+        }
     else:
         assert "daytona" in result.output and _REFERENCE in result.output
 

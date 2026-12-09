@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 
 from tracker.api.secrets import require_own_secret
-from tracker.auth import RequestIdentity, get_current_identity
+from tracker.auth.identity import RequestIdentity, get_current_identity
 from tracker.config import AUTH_REQUIRED
 from tracker.database.models import UserBenchmarkService, UserDefaultProvider
 from tracker.repositories.run_settings import RunSettingsRepository, RunSettingsRepositoryDependency

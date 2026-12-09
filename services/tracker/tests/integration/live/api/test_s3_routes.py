@@ -1,5 +1,6 @@
 import pytest
 
+from datetime import UTC, datetime
 from io import BytesIO
 from uuid import uuid4
 from zipfile import ZipFile
@@ -11,13 +12,13 @@ from sqlmodel import Session
 from tests.utils import TEST_ORG_ID
 from tracker.aws.runtime import AWSRuntime
 from tracker.aws.s3 import delete_from_s3, upload_to_s3
-from tracker.database.models import Benchmark, Task
+from tracker.database.models import AgentLibraryEntry, Benchmark, Task
 from tracker.types import AgentContractRequest, AWSBenchmarkArguments
 
 
 @pytest.mark.description(
     (
-        "Agent listing and download signing must agree on the seeded S3 object.\n"
+        "Agent listing and download signing must agree on an agent recorded in the library and seeded in S3.\n"
         "\n"
         "Test cases:\n"
         "- The live catalog contains the uniquely seeded agent with its last-modified value.\n"
@@ -27,9 +28,20 @@ from tracker.types import AgentContractRequest, AWSBenchmarkArguments
 )
 async def test_agent_catalog_and_download_url_round_trip_real_s3(
     live_api_client: TestClient,
+    tracker_database: Session,
     seeded_test_agent_artifact: str,
     api_headers: dict[str, str],
 ) -> None:
+    tracker_database.add(
+        AgentLibraryEntry(
+            org_id=TEST_ORG_ID,
+            name=seeded_test_agent_artifact,
+            secret_names=[],
+            uploaded_by_email="integration@vals.ai",
+            last_modified=datetime.now(UTC),
+        )
+    )
+    tracker_database.commit()
     catalog_response = live_api_client.get("/agents", headers=api_headers)
 
     assert catalog_response.status_code == 200

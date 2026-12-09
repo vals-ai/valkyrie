@@ -4,8 +4,8 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from tracker.api.parsing import parse_csv
-from tracker.api.dependencies import RunBenchmarkDependency, TrackedBenchmarkId
-from tracker.auth import get_current_org
+from tracker.api.dependencies import RunBenchmarkDependency
+from tracker.auth.identity import get_current_org
 from tracker.aws.cloudwatch_logs import CloudWatchBenchmarkLogLocations
 from tracker.aws.resolver import resolve_run_metadata_aws_runtime
 from tracker.aws.s3 import create_benchmark_url
@@ -13,9 +13,8 @@ from tracker.database.models import Org
 from tracker.domain import TaskStatus
 from tracker.repositories.cost import CostRepositoryDependency
 from tracker.services.costs import RunCosts, run_spend
-from tracker.database.scoping import assert_org
 from tracker.repositories.benchmark import BenchmarkRepositoryDependency, TaskSort
-from tracker.types import OrgContext, SingleBenchmarkResponse, TasksResponse, TaskSummary
+from tracker.types import OrgContext, RunErrorHistoryPage, SingleBenchmarkResponse, TasksResponse, TaskSummary
 
 router = APIRouter(prefix="/benchmarks")
 
@@ -26,13 +25,11 @@ router = APIRouter(prefix="/benchmarks")
     description="Return a run with its task counts and final score.",
 )
 async def get_single_benchmark(
-    benchmark_id: TrackedBenchmarkId,
+    benchmark: RunBenchmarkDependency,
     request: Request,
     repository: BenchmarkRepositoryDependency,
     org: Org = Depends(get_current_org),
 ) -> SingleBenchmarkResponse:
-    benchmark = assert_org(repository.get(org.id, benchmark_id), org)
-
     task_state_counts = repository.task_state_counts([benchmark.id]).get(benchmark.id, {})
     total = sum(task_state_counts.values())
     finished = (
@@ -100,6 +97,26 @@ async def get_single_benchmark(
 )
 async def get_benchmark_costs(benchmark: RunBenchmarkDependency, costs: CostRepositoryDependency) -> RunCosts:
     return await run_spend(costs, benchmark.id)
+
+
+@router.get(
+    "/{benchmark_id}/error-history",
+    response_model=RunErrorHistoryPage,
+    description="List a run's recorded task failures, oldest first, even for tasks that later succeeded.",
+)
+def get_run_error_history(
+    benchmark: RunBenchmarkDependency,
+    repository: BenchmarkRepositoryDependency,
+    limit: int = Query(default=500, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> RunErrorHistoryPage:
+    events = repository.task_error_history(benchmark, limit + 1, offset)
+    return RunErrorHistoryPage(
+        benchmark_id=benchmark.id,
+        status=benchmark.status,
+        events=events[:limit],
+        next_offset=offset + limit if len(events) > limit else None,
+    )
 
 
 @router.get(

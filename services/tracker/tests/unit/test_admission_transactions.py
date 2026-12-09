@@ -18,7 +18,7 @@ from executor_protocol import SUPPORTED_PROTOCOL_VERSION
 from tests.factories import make_benchmark
 from tests.unit.services.task_execution_support import MockLauncher
 from tests.utils import TEST_ORG_ID
-from tracker.auth import get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.database.models import (
     Benchmark,
     ExecutorDispatch,

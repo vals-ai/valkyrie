@@ -30,6 +30,7 @@ from benchmark_service import (
 )
 from benchmark_service.client import BenchmarkServiceClient
 from benchmark_service.schemas import BenchmarkEgressPlan, ChildPolicy, RetrieveTaskResponse
+from benchmark_service.sandbox import DockerProviderConfig, ModalProviderConfig
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 
@@ -43,7 +44,7 @@ from tests.unit.services.task_execution_support import (
     make_retrieve_task_response,
     run_process_task,
 )
-from tracker.auth import RequestIdentity
+from tracker.auth.identity import RequestIdentity
 from tracker.runtime.services import RuntimeServices
 from tracker.runtime.logs import TaskLogLine
 from tracker.runtime.task_logs import TaskLogBuffer
@@ -595,7 +596,7 @@ class TestProcessTaskEnvironment:
 
     @pytest.mark.usefixtures("process_benchmark_env")
     @pytest.mark.parametrize("allowance", [None, 10.0], ids=["unbounded-generation", "credited-generation"])
-    @pytest.mark.parametrize("run_through_proxy", [False, True], ids=["proxy-off", "proxy-on"])
+    @pytest.mark.parametrize("egress_mode", ["off", "proxy", "strict"])
     async def test_eligible_task_mints_native_bearer_and_persists_terminal_counter(
         self,
         contract: AgentContractRequest,
@@ -604,8 +605,10 @@ class TestProcessTaskEnvironment:
         monkeypatch: pytest.MonkeyPatch,
         runtime_services: RuntimeServices,
         allowance: float | None,
-        run_through_proxy: bool,
+        egress_mode: str,
     ) -> None:
+        run_through_proxy = egress_mode != "off"
+        strict = egress_mode == "strict"
         credit_cap_seconds = 5.0
         contract = contract.model_copy(
             update={
@@ -630,7 +633,13 @@ class TestProcessTaskEnvironment:
         control_postgres_session.commit()
         task_response = make_retrieve_task_response().model_copy(
             update={
-                "egress": BenchmarkEgressPlan(run_through_proxy=run_through_proxy),
+                "egress": (
+                    BenchmarkEgressPlan(
+                        strict=True, run=["pypi.org"], setup_task=["github.com"], evaluation=["pypi.org"]
+                    )
+                    if strict
+                    else BenchmarkEgressPlan(run_through_proxy=run_through_proxy)
+                ),
                 "agent_timeout": allowance,
                 "credited_generation": (
                     CreditedGeneration(allowance_seconds=allowance, stage_protocol=None)
@@ -687,7 +696,14 @@ class TestProcessTaskEnvironment:
             policies = control_postgres_session.exec(
                 select(EgressProxyPolicy).where(EgressProxyPolicy.benchmark_id == benchmark_id)
             ).all()
-            assert len(policies) == int(run_through_proxy)
+            assert [policy.inspect_domains for policy in policies] == (
+                [["pypi.org"]] if strict else [[]] * run_through_proxy
+            )
+            assert [(sorted(policy.methods), policy.held_domains) for policy in policies] == (
+                [(["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"], [])]
+                if strict
+                else [(["GET", "HEAD", "POST"], [])] * run_through_proxy
+            )
             deadline_controller.begin_generation(now=100.0)
             await deadline_controller.refresh()
             assert deadline_controller.effective_allowance_seconds() == (
@@ -712,6 +728,18 @@ class TestProcessTaskEnvironment:
         monkeypatch.setattr(proxy_run_stage, "apply_egress_policy", AsyncMock())
         monkeypatch.setattr(proxy_run_stage, "install_proxy_ca", AsyncMock())
         monkeypatch.setattr(proxy_run_stage, "start_proxy_tunnel", AsyncMock(return_value=True))
+        stage_grants: list[tuple[str, EgressPolicy]] = []
+        child_egress = proxy_run_stage.EgressProxy.child_egress
+
+        def record_child_egress(proxy: Any, name: str, profile: ChildPolicy, *args: Any, **kwargs: Any) -> Any:
+            if strict and name == "task-evaluation":
+                assert not control_postgres_session.exec(
+                    select(EgressProxyPolicy).where(EgressProxyPolicy.benchmark_id == benchmark_id)
+                ).all()
+            stage_grants.append((name, profile.egress))
+            return child_egress(proxy, name, profile, *args, **kwargs)
+
+        monkeypatch.setattr(proxy_run_stage.EgressProxy, "child_egress", record_child_egress)
         monkeypatch.setattr("tracker.services.tasks.execute.resolve_secrets", resolve_secrets)
         monkeypatch.setattr(
             utils_module,
@@ -740,6 +768,7 @@ class TestProcessTaskEnvironment:
             await ssp_http.aclose()
 
         assert result == {"task_0": {"status": "success", "score": 1.0}}
+        assert stage_grants == ([("task-setup", ["github.com"]), ("task-evaluation", ["pypi.org"])] if strict else [])
         assert resolved_references == [contract.secrets]
         assert captured_env_vars[0]["MODEL_GATEWAY_URL"] == "https://gateway.example.test"
         assert captured_env_vars[0]["MODEL_GATEWAY_API_KEY"] == "mgwt_scoped"
@@ -1226,6 +1255,9 @@ class TestProcessTaskEnvironment:
         assert observed == [handed]
         assert safe_python_paths == [True]
 
+    @pytest.mark.description(
+        "The task wall interrupts agent execution and revokes scoped gateway tokens with either credential mode."
+    )
     @pytest.mark.parametrize("native_key", [False, True], ids=["without-token", "with-token"])
     @pytest.mark.usefixtures("process_benchmark_env")
     async def test_task_wall_expires_during_agent_execution_with_or_without_gateway_key(
@@ -1252,6 +1284,13 @@ class TestProcessTaskEnvironment:
         captured_env_vars: list[dict[str, str]] = []
         minted: list[dict[str, Any]] = []
         revoked = asyncio.Event()
+        wall_timeouts: list[asyncio.Timeout] = []
+        original_timeout_at = asyncio.timeout_at
+
+        def record_timeout_at(when: float | None) -> asyncio.Timeout:
+            timeout = original_timeout_at(when)
+            wall_timeouts.append(timeout)
+            return timeout
 
         async def revoke() -> None:
             revoked.set()
@@ -1262,6 +1301,12 @@ class TestProcessTaskEnvironment:
             return {"MODEL_GATEWAY_URL": "https://gateway.example.test", "MODEL_GATEWAY_API_KEY": "gateway-key"}
 
         async def wait_for_wall(*_args: Any, **_kwargs: Any) -> tuple[None, float]:
+            assert wall_timeouts and not wall_timeouts[-1].expired()
+            loop = asyncio.get_running_loop()
+            deadline = wall_timeouts[-1].when()
+            assert deadline is not None
+            assert 0 < deadline - loop.time() <= control_task_api._TASK_WALL_SECONDS
+            wall_timeouts[-1].reschedule(loop.time())
             await asyncio.Event().wait()
             pytest.fail("the wall deadline must interrupt agent execution")
 
@@ -1269,7 +1314,7 @@ class TestProcessTaskEnvironment:
         monkeypatch.setattr("tracker.services.tasks.execute.resolve_secrets", resolve_secrets)
         monkeypatch.setattr(utils_module, "create_sandbox", partial(_capture_sandbox_environment, captured_env_vars))
         monkeypatch.setattr(utils_module, "run_agent", wait_for_wall)
-        monkeypatch.setattr(control_task_api, "_TASK_WALL_SECONDS", 0.5)
+        monkeypatch.setattr(asyncio, "timeout_at", record_timeout_at)
         monkeypatch.setattr(utils_module, "EXTERNAL_SERVICE_GATEWAY_URL", None)
 
         result = await asyncio.wait_for(
@@ -1593,8 +1638,12 @@ class TestProcessTaskEnvironment:
     @pytest.mark.usefixtures("process_benchmark_env")
     @pytest.mark.parametrize(
         "egress",
-        [BenchmarkEgressPlan(run_through_proxy=True), BenchmarkEgressPlan(children={"gpu": ChildPolicy()})],
-        ids=["run-stage", "children"],
+        [
+            BenchmarkEgressPlan(run_through_proxy=True),
+            BenchmarkEgressPlan(children={"gpu": ChildPolicy()}),
+            BenchmarkEgressPlan(strict=True, setup_task=[], run=["pypi.org"], evaluation=[]),
+        ],
+        ids=["run-stage", "children", "strict"],
     )
     async def test_task_that_asks_for_the_proxy_fails_without_one(
         self,
@@ -1634,8 +1683,9 @@ class TestProcessTaskEnvironment:
             BenchmarkEgressPlan(run_through_proxy=True, run=["example.com"], run_inspect=["*.example.com"]),
             BenchmarkEgressPlan(children={"gpu": ChildPolicy(egress=[".example.com"])}),
             BenchmarkEgressPlan(children={"gpu": ChildPolicy(egress=["pypi.org"], inspect=["*.pypi.org"])}),
+            BenchmarkEgressPlan(strict=True, run=["pypi.org"], setup_task=["*.pypi.org"], evaluation=[]),
         ],
-        ids=["run", "run-inspect", "child", "child-inspect"],
+        ids=["run", "run-inspect", "child", "child-inspect", "strict-setup"],
     )
     async def test_wildcard_proxy_entries_fail_before_sandbox_creation(
         self,
@@ -1669,6 +1719,87 @@ class TestProcessTaskEnvironment:
             errors = session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).all()
             assert [error.error_type for error in errors] == ["InvalidSandboxConfigurationError"]
             assert "list the domain itself" in errors[0].error_message
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    @pytest.mark.parametrize(
+        ("egress", "provider_config", "message"),
+        [
+            (BenchmarkEgressPlan(strict=True, run=["pypi.org"], evaluation=[]), None, "not open egress"),
+            (BenchmarkEgressPlan(strict=True, setup_task=[], evaluation=[]), None, "not open egress"),
+            (BenchmarkEgressPlan(strict=True, setup_task=[], run=["pypi.org"]), None, "not open egress"),
+            (
+                BenchmarkEgressPlan(strict=True, setup_task=[], run=["pypi.org"], evaluation="*"),
+                None,
+                "not open egress",
+            ),
+            (
+                BenchmarkEgressPlan(
+                    strict=True, setup_task=[], run=[], evaluation=[], children={"task-setup": ChildPolicy()}
+                ),
+                None,
+                "reserves child profile names",
+            ),
+            (
+                BenchmarkEgressPlan(strict=True, setup_task=[], run=[], evaluation=[]),
+                ModalProviderConfig(MODAL_TOKEN_ID="id", MODAL_TOKEN_SECRET="secret"),
+                "isn't available on Modal",
+            ),
+            (BenchmarkEgressPlan(strict=True), DockerProviderConfig(type="docker"), "for local Docker execution"),
+            (
+                BenchmarkEgressPlan(run_through_proxy=True),
+                DockerProviderConfig(type="docker"),
+                "Local Docker execution can't route",
+            ),
+        ],
+        ids=[
+            "unset-setup",
+            "open-run",
+            "unset-evaluation",
+            "open-evaluation",
+            "task-child",
+            "modal",
+            "strict-docker",
+            "proxy-docker",
+        ],
+    )
+    async def test_strict_egress_rejects_unsupported_tasks_before_sandbox_creation(
+        self,
+        contract: AgentContractRequest,
+        control_postgres_session: Session,
+        bound_controls: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+        egress: BenchmarkEgressPlan,
+        provider_config: ModalProviderConfig | DockerProviderConfig | None,
+        message: str,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, control = create_task_environment(
+            contract, control_postgres_session, bound_controls
+        )
+        task_response = make_retrieve_task_response().model_copy(update={"egress": egress})
+
+        async def retrieve_task(*_args: Any, **_kwargs: Any) -> RetrieveTaskResponse:
+            return task_response
+
+        monkeypatch.setattr(BenchmarkServiceClient, "retrieve_task", retrieve_task)
+        monkeypatch.setattr(
+            utils_module, "EGRESS_PROXY", EgressProxyEndpoint(("proxy.test",), 3128, ("192.0.2.1/32",), "ca")
+        )
+        if provider_config is not None:
+            monkeypatch.setattr(
+                runtime_services, "get_sandbox_provider_config", AsyncMock(return_value=provider_config)
+            )
+        create_sandbox = AsyncMock()
+        monkeypatch.setattr(utils_module, "create_sandbox", create_sandbox)
+
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, control)
+
+        assert result == {"task_0": None}
+        create_sandbox.assert_not_awaited()
+        with Session(control_postgres_session.get_bind()) as session:
+            errors = session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).all()
+            assert [error.error_type for error in errors] == ["InvalidSandboxConfigurationError"]
+            assert message in errors[0].error_message
 
     @pytest.mark.usefixtures("process_benchmark_env")
     async def test_missing_native_gateway_credentials_runs_base_only(

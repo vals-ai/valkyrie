@@ -11,7 +11,7 @@ from tracker import config
 from tracker.api.dataset_versions import DatasetIdDependency, require_custom_scoring
 from tracker.api.dependencies import AgentLibraryRuntimeDependency
 from tracker.api.storage_errors import storage_errors
-from tracker.auth import RequestIdentity, get_current_identity, get_current_starter
+from tracker.auth.identity import RequestIdentity, get_current_identity, get_current_starter
 from tracker.database.models import DatasetUpload
 from tracker.database.session import database_call, get_session
 from tracker.domain import DatasetUploadStatus

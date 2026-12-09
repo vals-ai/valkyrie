@@ -27,8 +27,12 @@ def tenant_secret_prefix(org_id: UUID) -> str:
     return f"{TENANT_SECRET_ROOT}{org_id}/"
 
 
+def is_valsmith_org(org_name: str) -> bool:
+    return re.fullmatch(r"vals-smith-(?:dev|prod)-gh-[1-9][0-9]*", org_name) is not None
+
+
 def may_use_shared_secrets(org_name: str) -> bool:
-    if re.fullmatch(r"vals-smith-(?:dev|prod)-gh-[1-9][0-9]*", org_name):
+    if is_valsmith_org(org_name):
         return False
 
     for entry in config.AWS_SHARED_SECRET_TENANTS.split(","):

@@ -1,10 +1,52 @@
 from pathlib import Path
+import json
 
 import pytest
+from fastapi import HTTPException
 
+from main import _validate_run_sandbox_provider
+from tracker import config
+from tracker.clients.benchmark_service import create_benchmark_service_client
 from tracker.exceptions import SecretNotFoundError, SecretsError
+from tracker.local.resources import LocalResources
 from tracker.local.secrets import InMemorySecretStore, SecretsFile, load_execution_secrets
 from tracker.runtime.secrets import resolve_secrets
+from tracker.types import AgentContractRequest, LocalBenchmarkArguments
+
+
+@pytest.mark.description(
+    "Self-hosted authentication allows hosted sandbox providers unless a provider file pins Vals Sandbox."
+)
+@pytest.mark.parametrize("provider", ["daytona", "daytona_v2", "modal"])
+@pytest.mark.parametrize("pinned", [False, True], ids=["unpinned", "vals-sandbox"])
+def test_self_hosted_provider_admission(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str, pinned: bool
+) -> None:
+    monkeypatch.setattr(config, "SELF_HOSTED_AUTH_FILE", "/local/auth.json")
+    arguments = LocalBenchmarkArguments(
+        contract=AgentContractRequest(name="agent", install_cmd="true", run_cmd="true"),
+        concurrency=1,
+        properties=LocalResources(data_root=tmp_path),
+        sandbox_provider=provider,
+    )
+    if pinned:
+        provider_file = tmp_path / "sandbox-provider.json"
+        provider_file.write_text(json.dumps({"type": "vals_sandbox"}))
+        monkeypatch.setenv("SANDBOX_PROVIDER_FILE", str(provider_file))
+        with pytest.raises(HTTPException) as error:
+            _validate_run_sandbox_provider(arguments)
+        assert error.value.status_code == 400
+        assert "Requested sandbox provider does not match SANDBOX_PROVIDER_FILE" in error.value.detail
+    else:
+        monkeypatch.delenv("SANDBOX_PROVIDER_FILE", raising=False)
+        _validate_run_sandbox_provider(arguments)
+
+
+@pytest.mark.description("A historical run with a hosted provider can construct a client for result reads.")
+@pytest.mark.parametrize("provider", ["daytona", "daytona_v2", "modal"])
+def test_self_hosted_allows_historical_result_client(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
+    monkeypatch.setattr(config, "SELF_HOSTED_AUTH_FILE", "/customer/auth.json")
+    assert create_benchmark_service_client("https://service.example", sandbox_provider=provider)
 
 
 @pytest.mark.description("Only declared keys enter the transient per-run store.")
@@ -55,10 +97,10 @@ class TestSecretsFile:
 
         assert await SecretsFile(source).get("JUDGE_KEY") == "sk-judge"
 
-    @pytest.mark.description("A local task can read a region without exposing the Nitro agent token key.")
+    @pytest.mark.description("A local task can read a region alongside reserved provider settings.")
     async def test_a_task_reads_region(self, tmp_path: Path) -> None:
         source = tmp_path / "run.env"
-        source.write_text("REGION=us-east-1\nagent_token_key=private\n")
+        source.write_text("REGION=us-east-1\nVALS_SANDBOX_API_KEY=private\n")
 
         assert await SecretsFile(source).get("REGION") == "us-east-1"
         assert load_execution_secrets(source, {"REGION": "region-reference"}) == {"REGION": "us-east-1"}
@@ -79,8 +121,8 @@ class TestSecretsFile:
             "DAYTONA_V2_API_KEY",
             "MODAL_TOKEN_SECRET",
             "MODEL_GATEWAY_API_KEY",
-            "agent_token_key",
-            "AGENT_TOKEN_KEY",
+            "VALS_SANDBOX_API_URL",
+            "VALS_SANDBOX_API_KEY",
         ],
     )
     async def test_provider_and_gateway_settings_are_off_limits(self, tmp_path: Path, name: str) -> None:
@@ -91,9 +133,9 @@ class TestSecretsFile:
             await SecretsFile(source).get(name)
 
 
-@pytest.mark.description("Agent secret declarations cannot expose Nitro provider credentials from dotenv.")
-@pytest.mark.parametrize("name", ["agent_token_key", "AGENT_TOKEN_KEY"])
-def test_nitro_agent_secrets_are_reserved(tmp_path: Path, name: str) -> None:
+@pytest.mark.description("Agent secret declarations cannot read Vals Sandbox provider settings from dotenv.")
+@pytest.mark.parametrize("name", ["VALS_SANDBOX_API_URL", "VALS_SANDBOX_API_KEY"])
+def test_vals_sandbox_provider_settings_are_reserved(tmp_path: Path, name: str) -> None:
     source = tmp_path / "run.env"
     source.write_text(f"{name}=private\n")
 

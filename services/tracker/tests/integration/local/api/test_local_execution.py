@@ -3,7 +3,7 @@ import json
 import io
 import tarfile
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -40,9 +40,12 @@ from tracker.repositories.dataset import DatasetRepository
 from tracker.repositories.dataset_version import DatasetVersionRepository
 from tracker.repositories.executor_release import ExecutorReleaseRepository
 from tracker.repositories.provider_secret import ProviderSecretRepository
+from tracker.repositories.run_group import RunGroupRepository
+from tracker.clients.model_gateway import machine
+from tracker.exceptions import GatewayUnavailableError
 from tracker.services.datasets.artifacts import SAVED_ARTIFACTS_RUN
 from tracker.services.datasets.ref import HostedDataset
-from tracker.auth import RequestIdentity
+from tracker.auth.identity import RequestIdentity
 from tracker.aws.clients import AWSClientProvider
 from tracker.aws.runtime import AWSResources, AWSRuntime
 from tracker.aws import clients as aws_clients
@@ -56,17 +59,18 @@ from tracker.database.models import (
     ExecutorRelease,
     ErrorResult,
     Org,
+    PhaseDuration,
     Project,
     RunCostReportToken,
     RunProject,
     Task,
 )
 from tracker.database.models import FinalEvaluation
-from tracker.domain import SpendType, TaskStatus
+from tracker.domain import FailurePhase, SpendType, TaskStatus
 from tracker.domain import BenchmarkStatus, ExecutorReleaseStatus
 from tracker.services.cost_reports import COST_REPORT_TOKEN_HEADER, cost_report_token_hash
 from tracker.services.runs.limits import OrgRunLimitsCache
-from tracker.types import AWSBenchmarkArguments, AgentContractRequest, StartBenchmarkRequest
+from tracker.types import AWSBenchmarkArguments, AgentContractRequest, NewRunGroupRequest, StartBenchmarkRequest
 from tracker.local.runtime import LocalRuntimeFactory
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.exceptions import SecretsError
@@ -659,6 +663,56 @@ def _snapshot(session: Session, benchmark_id: UUID) -> list[dict[str, Any]]:
     rows += session.exec(select(Task).where(Task.benchmark == benchmark_id).order_by(col(Task.task_id))).all()
     rows += session.exec(select(FinalEvaluation).where(FinalEvaluation.benchmark == benchmark_id)).all()
     return [row.model_dump(mode="json") for row in rows]
+
+
+@pytest.mark.description("Customer retry and regrade reject historical hosted providers without changing saved state.")
+@pytest.mark.parametrize("action", ["retry", "regrade"])
+@pytest.mark.parametrize("scale_install", [False, True], ids=["single-node", "scale"])
+def test_customer_rejects_restarting_historical_hosted_runs(
+    action: str,
+    scale_install: bool,
+    local_tracker: TestClient,
+    control_postgres_session: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure(monkeypatch, tmp_path, PROVIDER_SETTINGS["daytona"])
+    source = _finished_source(control_postgres_session, _start(local_tracker, "daytona"))
+    if action == "retry":
+        source.arguments = source.arguments.model_copy(update={"lambda_function": None})
+        control_postgres_session.add(source)
+        control_postgres_session.commit()
+    before = _snapshot(control_postgres_session, source.id)
+    runs = control_postgres_session.exec(select(Benchmark.id)).all()
+    monkeypatch.setattr("tracker.config.SELF_HOSTED_AUTH_FILE", "/customer/auth.json")
+    if scale_install:
+        monkeypatch.setenv("TRACKER_INSTALL_IDENTITY_REQUIRED", "true")
+    else:
+        monkeypatch.delenv("TRACKER_INSTALL_IDENTITY_REQUIRED", raising=False)
+    provider_file = tmp_path / "sandbox-provider.json"
+    provider_file.write_text(
+        json.dumps(
+            {
+                "type": "vals_sandbox",
+                "VALS_SANDBOX_API_URL": "https://sandbox.example",
+                "VALS_SANDBOX_API_KEY": "test-key",
+            }
+        )
+    )
+    monkeypatch.setenv("SANDBOX_PROVIDER_FILE", str(provider_file))
+
+    response = (
+        local_tracker.post(
+            f"/retry-or-resume-benchmark/{source.id}", params={"retry": True}, json={"task_ids": ["task-1"]}
+        )
+        if action == "retry"
+        else local_tracker.post(f"/regrade-benchmark/{source.id}", json={"dataset": "target-dataset"})
+    )
+
+    assert response.status_code == 400
+    assert "Requested sandbox provider does not match SANDBOX_PROVIDER_FILE" in response.json()["detail"]
+    assert _snapshot(control_postgres_session, source.id) == before
+    assert control_postgres_session.exec(select(Benchmark.id)).all() == runs
 
 
 @pytest.mark.description(
@@ -1265,3 +1319,157 @@ async def test_retry_keeps_failed_attempt_result_and_error_in_local_storage(
     assert json.loads(download(f"task-1/{attempt}/attempt.json"))["error"] == "agent crashed"
     current = local_tracker.get(f"/benchmarks/{benchmark.id}/artifacts", params={"prefix": "task-1"})
     assert [entry["path"] for entry in current.json()["artifacts"]] == ["task-1/vals_format/result.json"]
+
+
+@pytest.mark.description(
+    "A group launch starts a run per model and repeat, pairs repeats into variants, and its replay starts nothing new."
+)
+def test_group_launch_creates_variants_and_replays_idempotently(
+    local_tracker: TestClient, control_postgres_session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure(monkeypatch, tmp_path, PROVIDER_SETTINGS["daytona"])
+    run = StartBenchmarkRequest(
+        contract=AgentContractRequest(name="agent", install_cmd="true", run_cmd="true"),
+        benchmark_name="hello",
+        sandbox_provider="daytona",
+    )
+    body = NewRunGroupRequest(
+        name="sweep", launch_id=uuid4(), run=run, models=["model-a", "model-b"], repeats=2
+    ).model_dump(mode="json")
+
+    first = local_tracker.post("/run-groups", json=body)
+    replay = local_tracker.post("/run-groups", json=body)
+    changed = local_tracker.post("/run-groups", json={**body, "repeats": 3})
+
+    assert first.status_code == 200, first.text
+    group_id = first.json()["group"]["id"]
+    assert [launched["outcome"] for launched in first.json()["runs"]] == ["started"] * 4
+    assert [launched["outcome"] for launched in replay.json()["runs"]] == ["existing"] * 4
+    assert changed.status_code == 409
+    detail = local_tracker.get(f"/run-groups/{group_id}").json()
+    assert (detail["error_count"], detail["long_running_count"]) == (0, 0)
+    assert sorted((variant["model"], len(variant["runs"])) for variant in detail["variants"]) == [
+        ("model-a", 2),
+        ("model-b", 2),
+    ]
+    listed = local_tracker.get("/fetch-benchmarks", params={"group_id": group_id}).json()["benchmarks"]
+    assert {benchmark["group_id"] for benchmark in listed} == {group_id}
+    assert len(listed) == 4
+    listed_group = next(group for group in local_tracker.get("/run-groups").json()["groups"] if group["id"] == group_id)
+    assert (listed_group["benchmarks"], listed_group["models"]) == (["hello"], ["model-a", "model-b"])
+    gateway_runs = [{"run_id": launched["run_id"], "amount_usd": "1.5"} for launched in first.json()["runs"]]
+    monkeypatch.setattr(
+        machine,
+        "run_sums",
+        AsyncMock(
+            return_value=machine.RunSums.model_validate(
+                {"runs": gateway_runs, "project_key": [], "through": datetime.now(UTC)}
+            )
+        ),
+    )
+    priced = local_tracker.get(f"/run-groups/{group_id}").json()
+    assert (priced["cost_usd"], priced["model_spend_available"]) == (6.0, True)
+    assert [variant["cost_usd"] for variant in priced["variants"]] == [3.0, 3.0]
+    unasked = local_tracker.get(f"/run-groups/{group_id}", params={"include_model_spend": False}).json()
+    listed_unasked = local_tracker.get("/run-groups", params={"include_model_spend": False}).json()["groups"]
+    assert (unasked["cost_usd"], unasked["model_spend_available"]) == (0.0, False)
+    assert {group["model_spend_available"] for group in listed_unasked} == {False}
+    assert machine.run_sums.await_count == 1
+    monkeypatch.setattr(machine, "run_sums", AsyncMock(side_effect=GatewayUnavailableError("down")))
+    unpriced = next(group for group in local_tracker.get("/run-groups").json()["groups"] if group["id"] == group_id)
+    assert (unpriced["cost_usd"], unpriced["model_spend_available"]) == (0.0, False)
+    assert local_tracker.get(f"/run-groups/{group_id}/errors").json()["errors"] == []
+    assert local_tracker.get(f"/run-groups/{group_id}/long-running").json()["tasks"] == []
+    assert RunGroupRepository(control_postgres_session).refresh_phase_durations(datetime.now(UTC)) >= 0
+    task = control_postgres_session.exec(
+        select(Task).where(col(Task.benchmark) == UUID(listed[0]["id"])).limit(1)
+    ).one()
+    task.status = TaskStatus.IN_PROGRESS
+    task.started_at = datetime.now(UTC) - timedelta(hours=1)
+    control_postgres_session.add(task)
+    control_postgres_session.merge(
+        PhaseDuration(
+            org_id=task.org_id,
+            benchmark_name="hello",
+            phase=FailurePhase.AGENT,
+            p50_seconds=30.0,
+            p90_seconds=60.0,
+            samples=10,
+            computed_at=datetime.now(UTC),
+        )
+    )
+    control_postgres_session.commit()
+    assert local_tracker.get(f"/run-groups/{group_id}/long-running").json()["tasks"] == []
+    task.phase_started_at = datetime.now(UTC) - timedelta(minutes=5)
+    control_postgres_session.add(task)
+    control_postgres_session.commit()
+    slow = local_tracker.get(f"/run-groups/{group_id}/long-running").json()["tasks"]
+    assert [(entry["task_id"], entry["phase"]) for entry in slow] == [(task.task_id, "agent")]
+    assert 290 < slow[0]["phase_age_seconds"] < 400
+    assert local_tracker.get(f"/run-groups/{group_id}").json()["long_running_count"] == 1
+    for index in range(201):
+        error = make_error_result(task, f"failure-{index}", datetime.now(UTC))
+        error.phase = FailurePhase.AGENT
+        control_postgres_session.add(error)
+    for phase in (FailurePhase.AGENT, FailurePhase.EVALUATION):
+        error = make_error_result(task, "failure-0", datetime.now(UTC))
+        error.phase = phase
+        control_postgres_session.add(error)
+    control_postgres_session.commit()
+
+    assert local_tracker.get(f"/run-groups/{group_id}").json()["error_count"] == 202
+    assert RunGroupRepository(control_postgres_session).error_count(uuid4(), UUID(group_id)) == 0
+    assert len(local_tracker.get(f"/run-groups/{group_id}/errors", params={"limit": 200}).json()["errors"]) == 200
+
+    for status, phase in (
+        (TaskStatus.BUILDING, FailurePhase.SANDBOX),
+        (TaskStatus.EVALUATING, FailurePhase.EVALUATION),
+    ):
+        task.status = status
+        control_postgres_session.add(task)
+        control_postgres_session.flush()
+        task.phase_started_at = None
+        control_postgres_session.add(task)
+        control_postgres_session.commit()
+        assert local_tracker.get(f"/run-groups/{group_id}").json()["long_running_count"] == 0
+        control_postgres_session.add(
+            PhaseDuration(
+                org_id=task.org_id,
+                benchmark_name="hello",
+                phase=phase,
+                p50_seconds=30.0,
+                p90_seconds=60.0,
+                samples=10,
+                computed_at=datetime.now(UTC),
+            )
+        )
+        control_postgres_session.commit()
+        assert local_tracker.get(f"/run-groups/{group_id}").json()["long_running_count"] == 1
+        assert len(local_tracker.get(f"/run-groups/{group_id}/long-running").json()["tasks"]) == 1
+
+    stopped = local_tracker.post(f"/run-groups/{group_id}/stop").json()["runs"]
+    assert sorted(result["run_id"] for result in stopped) == sorted(
+        launched["run_id"] for launched in first.json()["runs"]
+    )
+    assert all(result["ok"] for result in stopped), stopped
+    assert local_tracker.get(f"/run-groups/{group_id}").json()["long_running_count"] == 0
+    assert local_tracker.post(f"/run-groups/{group_id}/retry").json()["runs"] == []
+    archived_run, *kept = sorted(result["run_id"] for result in stopped)
+    archived_row = control_postgres_session.get_one(Benchmark, UUID(archived_run))
+    archived_row.archived_at = datetime.now(UTC)
+    control_postgres_session.add(archived_row)
+    control_postgres_session.commit()
+    stopped_ids = RunGroupRepository(control_postgres_session).run_ids(UUID(group_id), [BenchmarkStatus.STOPPED])
+    assert sorted(map(str, stopped_ids)) == kept
+    assert local_tracker.post(f"/run-groups/{group_id}/archive").status_code == 200
+    archived = local_tracker.get("/run-groups", params={"archived": True}).json()["groups"]
+    assert [group["id"] for group in archived] == [group_id]
+    added = local_tracker.post(f"/run-groups/{group_id}/runs", json={**body, "launch_id": str(uuid4())})
+    assert added.status_code == 409
+    assert local_tracker.post("/run-groups", json=body).status_code == 409
+    assert local_tracker.post(f"/run-groups/{group_id}/restore").json()["archived_at"] is None
+    assert group_id in {group["id"] for group in local_tracker.get("/run-groups").json()["groups"]}
+    corrected = {**body, "launch_id": str(uuid4()), "models": ["model-a"], "repeats": 1}
+    invalid = local_tracker.post("/run-groups", json={**corrected, "benchmarks": [{"benchmark_name": "not a name!"}]})
+    assert invalid.status_code == 422, invalid.text
+    assert local_tracker.post("/run-groups", json=corrected).status_code == 200

@@ -144,6 +144,12 @@ class ProjectRepository:
         except httpx.HTTPError as error:
             raise ProjectServiceUnavailableError() from error
 
+    def limits(self, org_id: UUID) -> list[dict[str, Any]]:
+        try:
+            return self._service.limits(org_id)
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+
     def limit(self, project: Project) -> dict[str, Any]:
         try:
             return self._service.limit(project.org_id, project.id)
@@ -164,6 +170,12 @@ class ProjectRepository:
     def limit_request_queue(self, status: str | None) -> Any:
         try:
             return self._service.limit_request_queue(status).raise_for_status().json()
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+
+    def catalog(self) -> list[dict[str, Any]]:
+        try:
+            return self._service.catalog()
         except httpx.HTTPError as error:
             raise ProjectServiceUnavailableError() from error
 

@@ -13,6 +13,7 @@ _TASK_EVALUATION_LOCK_SCOPE = "task-evaluation"
 _TASK_BUILD_LOCK_SCOPE = "task-build"
 _SANDBOX_COST_SWEEP_LOCK_RESOURCE_ID = "sandbox-cost-sweep"
 _LOCAL_TRACKER_LOCK_RESOURCE_ID = "local-tracker"
+_RUN_HOLD_LOCK_RESOURCE_ID = "run-hold"
 
 
 def advisory_lock_key(resource_id: str) -> int:
@@ -161,6 +162,10 @@ def sandbox_cost_sweep_lock(engine: Engine) -> PostgresAdvisoryLock:
 
 def local_tracker_lock(engine: Engine) -> PostgresAdvisoryLock:
     return PostgresAdvisoryLock(engine, resource_id=_LOCAL_TRACKER_LOCK_RESOURCE_ID)
+
+
+def run_hold_lock(engine: Engine) -> PostgresAdvisoryLock:
+    return PostgresAdvisoryLock(engine, resource_id=_RUN_HOLD_LOCK_RESOURCE_ID)
 
 
 def task_build_lock(engine: Engine, task_row_id: UUID) -> PostgresAdvisoryLock:

@@ -1,11 +1,14 @@
 import json
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 import httpx
 import pytest
 from click.testing import CliRunner
 from fastapi import FastAPI
-from sqlmodel import Session
-from tracker.database.models import Benchmark
+from sqlmodel import Session, select
+from tracker.database.models import Benchmark, ErrorResult, Task
+from tracker.domain import BenchmarkStatus, FailureCategory, FailurePhase
 from valkyrie.sdk import ValkyrieClient
 
 from valkyrie.cli.main import cli
@@ -112,6 +115,78 @@ async def test_queue_api_rejects_invalid_page_bounds(local_tracker_app: FastAPI,
 
     assert response.status_code == 422
     assert response.json()["detail"][0]["loc"] == ["query", parameter]
+
+
+@pytest.mark.description(
+    "Error history on an errored run includes recovered tasks and give-ups across pages. "
+    "Grading failures on the same attempt keep distinct IDs, even at the same timestamp."
+)
+def test_cli_reads_every_recorded_task_failure(
+    cli_runner: CliRunner, seeded_runs: tuple[Benchmark, Benchmark], database_session: Session
+) -> None:
+    run, other_run = seeded_runs
+    run.status = BenchmarkStatus.ERROR
+    tasks = {task.task_id: task.id for task in database_session.exec(select(Task).where(Task.benchmark == run.id))}
+    recorded_at = datetime(2026, 1, 1, 12, tzinfo=UTC)
+    database_session.add_all(
+        ErrorResult(
+            id=UUID(int=500 - number),
+            org_id=run.org_id,
+            task=tasks["done"],
+            created_at=recorded_at + timedelta(seconds=number // 2),
+            attempt_id=f"attempt-{number // 2}",
+            retry_scheduled=True,
+            failed_attempt_number=1 + number % 2,
+            error_type="BenchmarkServiceStreamError",
+            cause_code="websocket_connection_closed",
+            phase=FailurePhase.EVALUATION,
+            category=FailureCategory.BENCHMARK_SERVICE,
+            error_message="must-not-leak",
+        )
+        for number in reversed(range(500))
+    )
+    give_up = ErrorResult(
+        org_id=run.org_id,
+        task=tasks["error"],
+        created_at=recorded_at.replace(hour=13),
+        failed_attempt_number=4,
+        error_message="Automatic retry limit (3) exhausted. must-not-leak",
+    )
+    database_session.add(give_up)
+    database_session.commit()
+
+    result = cli_runner.invoke(cli, ["run", "errors", str(run.id), "--history", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert "must-not-leak" not in result.stdout
+
+    history = json.loads(result.stdout)
+    assert history["benchmark_id"] == str(run.id)
+    assert history["status"] == "ERROR"
+
+    *retries, terminal = history["events"]
+    assert [row["attempt_id"] for row in retries[:3]] == ["attempt-0", "attempt-0", "attempt-1"]
+    assert [row["failed_attempt_number"] for row in retries[:2]] == [1, 2]
+    assert [row["id"] for row in retries] == [str(UUID(int=number)) for number in range(500, 0, -1)]
+    assert retries[0]["task_id"] == "done"
+    assert retries[0]["task_status"] == "FINISHED"
+    assert retries[0]["retry_scheduled"] is True
+    assert retries[0]["category"] == "benchmark_service"
+    assert retries[0]["phase"] == "evaluation"
+    assert retries[0]["error_type"] == "BenchmarkServiceStreamError"
+    assert retries[0]["cause_code"] == "websocket_connection_closed"
+    assert datetime.fromisoformat(retries[0]["created_at"]) == recorded_at
+    assert terminal["id"] == str(give_up.id)
+    assert terminal["attempt_id"] is None
+    assert terminal["task_status"] == "ERROR"
+    assert terminal["retry_scheduled"] is False
+    assert terminal["failed_attempt_number"] == 4
+    assert terminal["category"] is terminal["phase"] is terminal["error_type"] is terminal["cause_code"] is None
+
+    empty = cli_runner.invoke(cli, ["run", "errors", str(other_run.id), "--history", "--json"])
+
+    assert empty.exit_code == 0, empty.output
+    assert json.loads(empty.stdout)["events"] == []
 
 
 @pytest.mark.description("CLI task commands show a run's tasks and their details.")

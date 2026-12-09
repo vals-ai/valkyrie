@@ -329,8 +329,8 @@ def test_start_request_ignores_retired_fields() -> None:
     assert {"harness_config", "webhook_secret_name", "webhook_intervals"}.isdisjoint(request.model_dump())
 
 
-@pytest.mark.description("Listing agents uses the org bucket for an eligible org.")
-def test_agent_list_uses_the_org_bucket_for_eligible_org(
+@pytest.mark.description("The agent library uses the org bucket for an eligible org.")
+def test_agent_library_uses_the_org_bucket_for_eligible_org(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _configure_managed_runtime(monkeypatch)
@@ -338,10 +338,10 @@ def test_agent_list_uses_the_org_bucket_for_eligible_org(
 
     create_store = MagicMock(wraps=S3ObjectStore)
     monkeypatch.setattr("tracker.aws.services.S3ObjectStore", create_store)
-    monkeypatch.setattr("tracker.api.agents.list_agents", AsyncMock(return_value=[]))
-    response = TestClient(app).get("/agents")
+    monkeypatch.setattr(S3ObjectStore, "exists", AsyncMock(return_value=False))
+    response = TestClient(app).get("/agents/demo/download-url")
 
-    assert response.status_code == 200
+    assert response.status_code == 404
     create_store.assert_called_once()
     runtime = cast(AWSRuntime, create_store.call_args.args[0])
     assert runtime.resources.s3_bucket == "test-bucket"

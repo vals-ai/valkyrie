@@ -31,6 +31,9 @@ class AgentEntry(ResponseModel):
 
     name: str
     last_modified: str | None = None
+    secret_names: list[str]
+    uploaded_by: str
+    source_url: str | None = None
 
 
 class AgentTurns(BaseModel):

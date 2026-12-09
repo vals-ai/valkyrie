@@ -164,6 +164,7 @@ async def test_generated_service_declares_empty_stage_egress(tmp_path: Path) -> 
         "run_through_proxy": False,
         "sandbox_local_hosts": [],
         "run_inspect": [],
+        "strict": False,
         "children": {},
     }
 

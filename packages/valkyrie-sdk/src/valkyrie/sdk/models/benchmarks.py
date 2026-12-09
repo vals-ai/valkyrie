@@ -7,10 +7,12 @@ from pydantic import BaseModel, Field
 from valkyrie.sdk.models._generated.benchmarks import (
     BenchmarkStatusEntry,
     BenchmarkStatusResponse,
+    RunErrorHistoryPage,
     SingleBenchmarkResponse,
     SingleTaskResponse,
     TaskArtifactsResponse,
     TaskBreakdown,
+    TaskErrorEvent,
     TaskSummary,
     TasksResponse,
 )
@@ -20,10 +22,12 @@ __all__ = [
     "BenchmarkStatusEntry",
     "BenchmarkStatusResponse",
     "FetchTasksRequest",
+    "RunErrorHistoryPage",
     "SingleBenchmarkResponse",
     "SingleTaskResponse",
     "TaskArtifactsResponse",
     "TaskBreakdown",
+    "TaskErrorEvent",
     "TaskSummary",
     "TasksResponse",
 ]

@@ -15,14 +15,13 @@ Use the same `valk` commands on hosted infrastructure or on your machine:
 
 ## Quickstart
 
-This runs Claude Code on one Terminal-Bench task in a Modal sandbox. You need [uv](https://docs.astral.sh/uv/), a [Modal](https://modal.com) account, an Anthropic API key, and a Vals AI account, which you can request at [contact@vals.ai](mailto:contact@vals.ai).
+This runs Claude Code on one Terminal-Bench task in a Modal sandbox. You need [uv](https://docs.astral.sh/uv/), a [Modal](https://modal.com) account, an Anthropic API key, and a Google account to sign in with.
 
-1. Install the CLI, sign in, and create an organization. Replace `my-team` with an unused ID.
+1. Install the CLI and sign in. Your first sign-in creates an organization named after your email address.
 
    ```nushell
    uv tool install valkyrie-cli
    valk login
-   valk org create my-team
    ```
 
 2. [Connect Modal](https://docs.valkyrie.vals.ai/get-started/sandbox-providers#set-up-modal), then save your Anthropic key:

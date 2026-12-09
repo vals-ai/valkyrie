@@ -19,6 +19,7 @@ from daytona_analytics_api_client_async import Configuration as AnalyticsConfigu
 from daytona_analytics_api_client_async import UsageApi
 from daytona_analytics_api_client_async.exceptions import ApiException
 from daytona_analytics_api_client_async.rest import RESTResponse
+from daytona_api_client_async.exceptions import ApiException as DaytonaApiException
 from sqlalchemy import Engine
 from sqlmodel import Session, col, select
 
@@ -56,10 +57,12 @@ from tracker.sandbox_cost import (
     USAGE_PAGE_SIZE,
     USAGE_SETTLE_LAG,
     AutomaticSandboxCost,
+    DaytonaUsageAccessError,
     HourReader,
     HourUsage,
     SandboxUsage,
     UsageOpener,
+    check_daytona_usage_access,
     sweep_sandbox_costs,
 )
 from tracker.types import LocalBenchmarkArguments
@@ -330,8 +333,10 @@ class TestAddSandboxHourCost:
 
         _, october = costs.by_project(TEST_ORG_ID, october_end - timedelta(days=1), october_end)
         _, november = costs.by_project(TEST_ORG_ID, october_end, october_end + timedelta(days=1))
+        _, both = costs.by_project(TEST_ORG_ID, october_end - timedelta(days=1), october_end + timedelta(days=1))
 
         assert ([cost.amount_usd for cost in october], november) == ([0.5], [])
+        assert [(cost.month, cost.amount_usd) for cost in both] == [("2026-10", 0.5)]
 
     @pytest.mark.description(
         "A spanning sandbox receives exactly one cost row per hour, even when an hour is written twice."
@@ -483,7 +488,7 @@ class TestHourlyCursor:
 
         await sweep_sandbox_costs(database_session.get_bind(), now=NOW)
 
-        _, costs = CostRepository(database_session).by_project(TEST_ORG_ID, START, NOW)
+        costs = CostRepository(database_session).sandbox_rows(TEST_ORG_ID, "daytona", START, NOW, limit=10, offset=0)
         assert [cost.amount_usd for cost in costs] == [pytest.approx(0.25)] * 3
         assert sum(cost.amount_usd for cost in costs) == pytest.approx(0.75)
 
@@ -752,6 +757,98 @@ class TestUnmatchedUsage:
 
 @pytest.mark.description("The Daytona reader that the hourly sweep uses.")
 class TestReadDaytonaUsage:
+    @pytest.mark.description("Daytona credentials that cannot read sandbox costs fail with the fix for the secret.")
+    @pytest.mark.parametrize(
+        ("secret", "analytics_url", "key_error", "usage_error", "expected"),
+        [
+            (
+                "daytona-credentials",
+                "https://analytics.daytona.test",
+                None,
+                None,
+                "Daytona returned no organization for the API key in secret 'daytona-credentials', so Valkyrie "
+                "can't read its sandbox costs. Add DAYTONA_ORGANIZATION_ID from your Daytona organization settings "
+                "to daytona.json and run `valkyrie secret set daytona-credentials < daytona.json`.",
+            ),
+            (
+                "daytona-credentials",
+                "https://analytics.daytona.test",
+                401,
+                None,
+                "Daytona rejected the API key in secret 'daytona-credentials' with HTTP 401, so Valkyrie can't read "
+                "its sandbox costs. Put a valid DAYTONA_API_KEY in daytona.json and run "
+                "`valkyrie secret set daytona-credentials < daytona.json`.",
+            ),
+            (
+                "valkyrie/daytona",
+                "https://analytics.daytona.test",
+                "org-1",
+                403,
+                "Daytona rejected the API key in secret 'valkyrie/daytona' with HTTP 403, so Valkyrie can't read "
+                "its sandbox costs. Put a valid DAYTONA_API_KEY in daytona.json and update the shared secret "
+                "'valkyrie/daytona'.",
+            ),
+            (
+                "daytona-credentials",
+                None,
+                None,
+                None,
+                "Daytona returned no usage analytics URL for secret 'daytona-credentials', so Valkyrie can't read "
+                "its sandbox costs.",
+            ),
+        ],
+        ids=["no-organization", "rejected-key", "shared-secret-denied-usage", "no-analytics-url"],
+    )
+    async def test_unusable_credentials_name_the_fix(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        database_session: Session,
+        secret: str,
+        analytics_url: str | None,
+        key_error: int | str | None,
+        usage_error: int | None,
+        expected: str,
+    ) -> None:
+        benchmark, _ = _run(database_session, status=BenchmarkStatus.FINISHED)
+
+        async def provider_config(_org: Org, _secret: str) -> DaytonaProviderConfig:
+            return DaytonaProviderConfig(
+                DAYTONA_API_KEY="test-key", DAYTONA_API_URL="https://app.daytona.io/api", DAYTONA_TARGET="us"
+            )
+
+        class FakeConfigApi:
+            def __init__(self, _client: object) -> None:
+                pass
+
+            async def config_controller_get_config(self) -> SimpleNamespace:
+                return SimpleNamespace(analytics_api_url=analytics_url)
+
+        class FakeApiKeysApi:
+            def __init__(self, _client: object) -> None:
+                pass
+
+            async def get_current_api_key(self) -> SimpleNamespace:
+                if isinstance(key_error, int):
+                    raise DaytonaApiException(status=key_error)
+                return SimpleNamespace(additional_properties={"organizationId": key_error} if key_error else {})
+
+        async def read_usage_page(*_args: object) -> list[object]:
+            if usage_error is not None:
+                raise ApiException(status=usage_error)
+            return []
+
+        monkeypatch.setattr(sandbox_cost, "_account_provider_config", provider_config)
+        monkeypatch.setattr(sandbox_cost, "ConfigApi", FakeConfigApi)
+        monkeypatch.setattr(sandbox_cost, "ApiKeysApi", FakeApiKeysApi)
+        monkeypatch.setattr(sandbox_cost, "read_usage_page", read_usage_page)
+        org = database_session.get(Org, benchmark.org_id)
+        assert org is not None
+
+        with pytest.raises(DaytonaUsageAccessError) as raised:
+            await check_daytona_usage_access(org, secret)
+
+        assert str(raised.value) == expected
+
     @pytest.mark.description("An analytics URL on an internal host is refused.")
     async def test_refuses_an_analytics_url_on_an_internal_host(
         self, monkeypatch: pytest.MonkeyPatch, database_session: Session

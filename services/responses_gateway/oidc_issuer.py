@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 KEY_ID = "proof-1"
+_DEFAULT_SUBJECT = "oidc-proof"
 
 
 class IssuerSettings(BaseModel):
@@ -29,7 +30,7 @@ class IssuerSettings(BaseModel):
 
     issuer: str = Field(pattern=r"^https://")
     audience: str = Field(min_length=1)
-    subject: str = Field(default="applied-dev-proof", min_length=1)
+    subject: str = Field(default=_DEFAULT_SUBJECT, min_length=1)
     email: str = Field(min_length=3)
     scope: str = Field(default="valkyrie", min_length=1)
     client_secret: str = Field(repr=False, min_length=32)
@@ -41,7 +42,7 @@ class IssuerSettings(BaseModel):
         return cls(
             issuer=environ["OIDC_ISSUER"],
             audience=environ["OIDC_AUDIENCE"],
-            subject=environ.get("OIDC_SUBJECT", "applied-dev-proof"),
+            subject=environ.get("OIDC_SUBJECT", _DEFAULT_SUBJECT),
             email=environ["OIDC_EMAIL"],
             scope=environ.get("OIDC_SCOPE", "valkyrie"),
             client_secret=environ["OIDC_CLIENT_SECRET"],

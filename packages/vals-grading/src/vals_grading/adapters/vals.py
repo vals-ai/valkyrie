@@ -69,6 +69,10 @@ def to_test_result(
 ) -> TestResult:
     """Build an SDK result for existing scoring or upload code."""
     original = result.grading_case
+    if any(check.labels for check in original.checks):
+        raise UnsupportedCheckError(
+            "SDK results have no labels, so a result with labelled checks can't convert without miscounting them."
+        )
     operators = {check.operator: CustomOperatorPrompt(prompt=check.prompt, rubric=None) for check in original.checks}
     exported = export_suite(Suite(title="Result conversion", tests=[test]), operators)
     expected = exported.get(result.test_id)

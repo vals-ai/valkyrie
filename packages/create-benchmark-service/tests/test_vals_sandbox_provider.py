@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
+import hashlib
+import io
 import json
+import random
 import ssl
+import tarfile
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
@@ -18,12 +23,15 @@ from cryptography.x509.oid import NameOID
 from pydantic import ValidationError
 
 from benchmark_service.sandbox import (
+    ComposeSandbox,
+    ComposeSource,
     DockerfileSource,
     ExecResult,
     ImageSource,
     MissingSandboxConfigError,
     Resources,
     SandboxAccountRejectedError,
+    SandboxBuildError,
     SandboxCommandError,
     SandboxConnectionError,
     SandboxCreateRequest,
@@ -32,20 +40,31 @@ from benchmark_service.sandbox import (
     SandboxQuery,
     SandboxReservationDemand,
     SnapshotSource,
+    TargetedSnapshotSource,
     UnsupportedSandboxConfigError,
     ValsSandboxProviderConfig,
     VolumeMount,
     priced_provider_types,
     sandbox_provider_config_from_mapping,
 )
-from benchmark_service.sandbox.vals_sandbox import ValsSandboxProvider
+from benchmark_service.sandbox import vals_sandbox
+from benchmark_service.sandbox.vals_sandbox import ValsSandboxProvider, is_dind
 
 API = "https://vals-sandbox.test"
 ENVD = "https://envd.test"
+S3 = "https://s3.test/uploads/context.tar.gz"
+TEMPLATE_ID = "tpl-1"
 SANDBOX_ID = "sbx-" + "a" * 32
 CREATED = datetime(2026, 11, 23, 12, 0, tzinfo=UTC)
 STARTED = CREATED + timedelta(seconds=30)
 IMAGE = ImageSource(image="python:3.12-slim")
+DIND = "docker:28.3.3-dind"
+PINNED_DIND = f"{DIND}@sha256:{'a' * 64}"
+
+
+def _template(state: str = "ready", **fields: Any) -> dict[str, Any]:
+    ref = "ref-1" if state == "ready" else None
+    return {"id": TEMPLATE_ID, "state": state, "ref": ref, "error": None} | fields
 
 
 def _view(state: str = "running", **fields: Any) -> dict[str, Any]:
@@ -99,6 +118,7 @@ class FakeVals:
         self.requests: list[httpx.Request] = []
         self.failures: list[httpx.Response | httpx.TransportError] = []
         self.views = [_view()]
+        self.templates = [_template()]
         self.pages: list[dict[str, Any]] = []
         self.quotas: list[dict[str, Any]] = []
         self.log: list[dict[str, Any]] = [{"stdout": "hello "}, {"stderr": "world"}, {"exit_code": 0}]
@@ -160,6 +180,15 @@ class FakeVals:
                 return httpx.Response(409, json=_error("conflict", f"sandbox {SANDBOX_ID} is {self.views[0]['state']}"))
             case "PUT", "/v1/sandboxes/{id}/network":
                 return httpx.Response(204)
+            case "POST", "/v1/uploads":
+                body = json.loads(request.content)
+                return httpx.Response(201, json={"sha256": body["sha256"], "url": S3, "headers": {"x-amz-a": "b"}})
+            case "PUT", "/uploads/context.tar.gz":
+                return httpx.Response(200)
+            case "POST", "/v1/templates":
+                return httpx.Response(202, json={"id": TEMPLATE_ID, "state": "building", "ref": None, "error": None})
+            case "GET", "/v1/templates/tpl-1":
+                return httpx.Response(200, json=self.templates.pop(0) if len(self.templates) > 1 else self.templates[0])
             case "GET", "/v1/capacity":
                 return httpx.Response(200, json={"pool": "dev", "quotas": self.quotas})
             case "POST", "/processes":
@@ -180,6 +209,8 @@ class FakeVals:
         fault = self.stream_faults.pop(0) if self.stream_faults else None
         if fault == "unavailable":
             return httpx.Response(503, text="upstream unavailable")
+        if fault == "eof":
+            return httpx.Response(200, content=b'{"heartbeat": true}\n')
         lines = [json.dumps(event) + "\n" for event in self.log[offset:]]
         if fault == "drop":
             return httpx.Response(200, stream=_Dropped((lines[0] + '{"heartbeat": true}\n').encode()))
@@ -296,22 +327,257 @@ async def test_create_sends_the_spec_under_one_idempotency_key_and_waits_until_r
     assert (sandbox.labels, sandbox.created_at) == ({"run-id": "r1"}, CREATED)
 
 
-async def test_create_sends_a_snapshot_as_a_built_template_and_refuses_a_dockerfile() -> None:
+async def test_create_sends_a_snapshot_as_a_built_template() -> None:
     fake = FakeVals()
     image = "arn:aws:lambda:us-east-1:123456789012:microvm-image:vsbx-1"
-
-    with pytest.raises(UnsupportedSandboxConfigError, match="dockerfile"):
-        await fake.provider().create_sandbox(_request(source=DockerfileSource(dockerfile="/work/Dockerfile")))
-    assert fake.requests == []
 
     await fake.provider().create_sandbox(_request(source=SnapshotSource(snapshot=image)))
     spec = json.loads(fake.sent("POST", "/v1/sandboxes")[0].content)["spec"]
     assert spec["template"] == {"type": "built", "ref": image}
 
 
-@pytest.mark.parametrize(("retryable", "error"), [(True, SandboxConnectionError), (False, SandboxError)])
+async def test_create_builds_a_dockerfile_as_a_server_template(tmp_path: Path) -> None:
+    fake = FakeVals()
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM python:3.12-slim\nCOPY app.py /app/\n")
+    (tmp_path / "app.py").write_text("print('hi')\n")
+    source = DockerfileSource(dockerfile=str(dockerfile), build_timeout=18000)
+
+    await fake.provider().create_sandbox(_request(source=source, requires_nested_docker=True))
+
+    [announce] = fake.sent("POST", "/v1/uploads")
+    [put] = fake.sent("PUT", "/uploads/context.tar.gz")
+    upload = json.loads(announce.content)
+    assert upload == {"sha256": hashlib.sha256(put.content).hexdigest(), "size_bytes": len(put.content)}
+    assert put.headers["x-amz-a"] == "b"
+    assert "authorization" not in put.headers
+    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(put.content))) as archive:
+        assert sorted(archive.getnames()) == ["Dockerfile", "app.py"]
+    assert json.loads(fake.sent("POST", "/v1/templates")[0].content) == {
+        "template": {"type": "dockerfile", "dockerfile": dockerfile.read_text(), "context_sha256": upload["sha256"]},
+        "resources": {"vcpu": 2, "memory_gib": 4, "disk_gib": 8, "docker": True},
+    }
+    assert [poll.url.params["wait"] for poll in fake.sent("GET", f"/v1/templates/{TEMPLATE_ID}")] == ["20"]
+    spec = json.loads(fake.sent("POST", "/v1/sandboxes")[0].content)["spec"]
+    assert spec["template"] == {"type": "built", "ref": "ref-1"}
+    assert spec["create_timeout_seconds"] == 1800
+
+
+async def test_the_build_context_keeps_empty_directories_and_their_modes(tmp_path: Path) -> None:
+    fake = FakeVals()
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM python:3.12-slim\nCOPY empty/ /empty/\n")
+    (tmp_path / "empty").mkdir()
+    (tmp_path / "empty").chmod(0o750)
+
+    await fake.provider().create_sandbox(_request(source=DockerfileSource(dockerfile=str(dockerfile))))
+
+    [put] = fake.sent("PUT", "/uploads/context.tar.gz")
+    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(put.content))) as archive:
+        empty = archive.getmember("empty")
+    assert (empty.isdir(), empty.mode) == (True, 0o750)
+
+
+def test_the_build_context_stops_at_the_limit_before_it_reads_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(vals_sandbox, "_MAX_CONTEXT_BYTES", 1 << 20)
+    (tmp_path / "Dockerfile").write_text("FROM python:3.12-slim\n")
+    (tmp_path / "blob").write_bytes(random.randbytes(4 << 20))
+
+    with pytest.raises(SandboxBuildError, match="over 1048576 bytes"):
+        vals_sandbox._context_archive(tmp_path)  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_gpu_dockerfile_builds_on_the_largest_microvm_with_its_disk(tmp_path: Path) -> None:
+    fake = FakeVals()
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04\nUSER root\n")
+    resources = Resources(vcpu=32, memory=64, disk=200, gpu=1, gpu_type="H100")
+
+    await fake.provider().create_sandbox(
+        _request(source=DockerfileSource(dockerfile=str(dockerfile)), resources=resources)
+    )
+
+    body = json.loads(fake.sent("POST", "/v1/templates")[0].content)
+    assert body["resources"] == {"vcpu": 16, "memory_gib": 32, "disk_gib": 128, "docker": False}
+
+
+async def test_a_failed_template_build_raises_its_error(tmp_path: Path) -> None:
+    fake = FakeVals()
+    fake.templates = [{"id": TEMPLATE_ID, "state": "failed", "ref": None, "error": "COPY failed: no app.py"}]
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM python:3.12-slim\nCOPY app.py /app/\n")
+
+    with pytest.raises(SandboxBuildError, match="COPY failed") as raised:
+        await fake.provider().create_sandbox(_request(source=DockerfileSource(dockerfile=str(dockerfile))))
+    assert raised.value.build_log == "COPY failed: no app.py"
+    assert fake.sent("POST", "/v1/sandboxes") == []
+
+
+async def test_prepare_image_queues_the_template_of_the_image_that_the_create_builds() -> None:
+    fake = FakeVals()
+    provider = fake.provider()
+    request = _request(volumes=[VolumeMount(name="cache", mount_path="/cache")])
+
+    await provider.prepare_image(request)
+    await provider.create_sandbox(request)
+
+    (post,) = fake.sent("POST", "/v1/templates")
+    spec = json.loads(fake.sent("POST", "/v1/sandboxes")[0].content)["spec"]
+    assert json.loads(post.content) == {
+        "template": spec["template"],
+        "resources": spec["resources"] | {"docker": True},
+    }
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        _request(source=SnapshotSource(snapshot="arn:aws:lambda:us-east-1:123456789012:microvm-image:vsbx-1")),
+        _request(source=DockerfileSource(dockerfile="/work/Dockerfile")),
+        _request(resources=Resources(vcpu=2, memory=4, disk=8, gpu=1)),
+        _request(source=ImageSource(image=DIND)),
+    ],
+)
+async def test_prepare_image_skips_a_source_or_shape_that_has_no_microvm_image(request_: SandboxCreateRequest) -> None:
+    fake = FakeVals()
+
+    await fake.provider().prepare_image(request_)
+
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [
+        ("docker:dind", True),
+        (DIND, True),
+        (PINNED_DIND, True),
+        ("docker:28.3.3-dind-alpine3.22", True),
+        ("docker.io/library/docker:27-dind", True),
+        ("public.ecr.aws/docker/library/docker:28.3.3-dind", True),
+        ("docker:28.3.3", False),
+        ("docker:28.3.3-cli", False),
+        ("docker:dind-rootless", False),
+        ("docker:28-dind-rootless", False),
+        ("acme/docker:dind", False),
+        ("python:3.12-slim", False),
+    ],
+)
+def test_is_dind(image: str, expected: bool) -> None:
+    assert is_dind(image) is expected
+
+
+@pytest.mark.usefixtures("no_sleep")
+async def test_a_dind_outer_builds_a_template_with_python_and_nested_docker() -> None:
+    fake = FakeVals()
+    fake.templates = [_template("building"), _template("ready")]
+
+    await fake.provider().create_sandbox(_request(source=ImageSource(image=PINNED_DIND)))
+
+    [build] = fake.sent("POST", "/v1/templates")
+    assert json.loads(build.content) == {
+        "template": {
+            "type": "dockerfile",
+            "dockerfile": f"FROM {PINNED_DIND}\nRUN apk add --no-cache python3\nENV VALS_ENVD_STATE_DIR=/var/lib/vals-envd\n",
+        },
+        "resources": {"vcpu": 2, "memory_gib": 4, "disk_gib": 8, "docker": True},
+    }
+    assert [poll.url.params["wait"] for poll in fake.sent("GET", f"/v1/templates/{TEMPLATE_ID}")] == ["20", "20"]
+    spec = json.loads(fake.sent("POST", "/v1/sandboxes")[0].content)["spec"]
+    assert spec["template"] == {"type": "built", "ref": "ref-1"}
+    assert spec["resources"]["docker"] is True
+
+
+async def test_nested_docker_is_on_only_for_a_dind_image_or_a_request_that_asks() -> None:
+    fake = FakeVals()
+    provider = fake.provider()
+
+    await provider.create_sandbox(_request())
+    await provider.create_sandbox(_request(requires_nested_docker=True))
+
+    specs = [json.loads(post.content)["spec"] for post in fake.sent("POST", "/v1/sandboxes")]
+    assert [spec["resources"]["docker"] for spec in specs] == [False, True]
+    assert [spec["template"] for spec in specs] == [{"type": "image", "image": "python:3.12-slim"}] * 2
+    assert fake.sent("POST", "/v1/templates") == []
+
+
+async def test_a_dind_template_that_fails_to_build_creates_no_sandbox() -> None:
+    fake = FakeVals()
+    fake.templates = [_template("failed", error="apk: network unreachable")]
+
+    with pytest.raises(SandboxError, match="apk: network unreachable"):
+        await fake.provider().create_sandbox(_request(source=ImageSource(image=DIND)))
+
+    assert fake.sent("POST", "/v1/sandboxes") == []
+
+
+async def test_a_dind_build_that_outlasts_the_create_timeout_creates_no_sandbox() -> None:
+    fake = FakeVals()
+    fake.templates = [_template("building")]
+
+    with pytest.raises(SandboxError, match="did not build within 0s"):
+        await fake.provider().create_sandbox(_request(source=ImageSource(image=DIND), create_timeout=0))
+
+    assert fake.sent("POST", "/v1/sandboxes") == []
+
+
+async def test_a_dind_build_and_the_start_share_the_create_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeVals()
+    fake.templates = [_template("building"), _template()]
+    loop = asyncio.get_running_loop()
+    clock = [loop.time()]
+    monkeypatch.setattr(loop, "time", lambda: clock[0])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/templates/{TEMPLATE_ID}":
+            clock[0] += 590
+        return fake.handle(request)
+
+    with pytest.raises(SandboxError, match="did not start within 600s"):
+        await fake.provider(handle=handle).create_sandbox(_request(source=ImageSource(image=DIND)))
+
+    assert fake.sent("GET", f"/v1/sandboxes/{SANDBOX_ID}") == []
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        (ComposeSource(outer=ImageSource(image=DIND)), "ComposeSandbox"),
+        (TargetedSnapshotSource(snapshot="snap", target="us"), "targeted_snapshot"),
+    ],
+)
+async def test_compose_and_targeted_snapshot_sources_are_refused_before_any_call(
+    source: ComposeSource | TargetedSnapshotSource, message: str
+) -> None:
+    fake = FakeVals()
+
+    with pytest.raises(UnsupportedSandboxConfigError, match=message):
+        await fake.provider().create_sandbox(_request(source=source))
+
+    assert fake.requests == []
+
+
+async def test_compose_sandbox_runs_commands_in_the_service_inside_the_dind_outer() -> None:
+    fake = FakeVals()
+    source = ComposeSource(outer=ImageSource(image=DIND), compose_command="docker compose -p t")
+
+    outer = await fake.provider().create_sandbox(_request(source=source.outer))
+    result = await ComposeSandbox(outer, source).exec("echo hi")
+
+    command = json.loads(fake.sent("POST", "/processes")[-1].content)["cmd"]
+    assert command.startswith("docker compose -p t exec ")
+    assert "main" in command and "echo hi" in command
+    assert (result.exit_code, result.output) == (0, "hello world")
+
+
+@pytest.mark.usefixtures("no_sleep")
+@pytest.mark.parametrize(
+    ("retryable", "error", "attempts"), [(True, SandboxConnectionError, 3), (False, SandboxError, 1)]
+)
 async def test_create_raises_why_the_server_could_not_start_the_sandbox(
-    retryable: bool, error: type[SandboxError]
+    retryable: bool, error: type[SandboxError], attempts: int
 ) -> None:
     fake = FakeVals()
     fake.views = [_view("failed", error="MicroVM quota exceeded", retryable=retryable, started_at=None)]
@@ -320,14 +586,74 @@ async def test_create_raises_why_the_server_could_not_start_the_sandbox(
         await fake.provider().create_sandbox(_request())
 
     assert type(raised.value) is error
+    assert raised.value.cause_code == ("envd_lost" if retryable else "other")
+    posts = fake.sent("POST", "/v1/sandboxes")
+    assert len({post.headers["Idempotency-Key"] for post in posts}) == len(posts) == attempts
 
 
-async def test_create_that_does_not_start_in_time_deletes_the_sandbox() -> None:
+@pytest.mark.usefixtures("no_sleep")
+async def test_a_sandbox_that_fails_as_retryable_is_replaced_by_a_new_one() -> None:
     fake = FakeVals()
+    fake.views = [_view("failed", error="MicroVM terminated during the ready hook", retryable=True), _view()]
 
-    with pytest.raises(SandboxError, match="did not start within 0s"):
-        await fake.provider().create_sandbox(_request(create_timeout=0))
+    sandbox = await fake.provider().create_sandbox(_request())
 
+    assert sandbox.state == "running"
+    assert len(fake.sent("POST", "/v1/sandboxes")) == 2
+    metadata = sandbox.provider_metadata
+    assert (metadata["create_attempts"], metadata["nproc"], metadata["execs"]) == ("2", "hello world", "1")
+
+
+async def test_create_records_the_instance_type_and_nproc_of_an_ec2_sandbox() -> None:
+    fake = FakeVals()
+    fake.views = [_view(backend="ec2", aws_id="i-1", instance_type="p5.4xlarge")]
+    fake.log = [{"stdout": "16\n"}, {"exit_code": 0}]
+
+    sandbox = await fake.provider().create_sandbox(_request())
+
+    metadata = sandbox.provider_metadata
+    assert (metadata["backend"], metadata["instance_type"], metadata["nproc"]) == ("ec2", "p5.4xlarge", "16")
+
+
+async def test_create_that_does_not_start_in_time_deletes_the_sandbox_and_says_why() -> None:
+    fake = FakeVals()
+    requeued = {
+        "at": "2026-12-02T19:21:07Z",
+        "kind": "requeued",
+        "detail": {"reason": "RunInstances: InsufficientInstanceCapacity"},
+    }
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/sandboxes/{SANDBOX_ID}/events":
+            fake.requests.append(request)
+            return httpx.Response(
+                200, json={"items": [{"at": "2026-12-02T19:20:51Z", "kind": "queued", "detail": {}}, requeued]}
+            )
+        return fake.handle(request)
+
+    with pytest.raises(SandboxConnectionError, match="did not start within 0s") as raised:
+        await fake.provider(handle=handle).create_sandbox(_request(create_timeout=0))
+
+    assert str(raised.value).endswith("put it back in the queue after RunInstances: InsufficientInstanceCapacity")
+    assert raised.value.cause_code == "capacity"
+    assert fake.sent("DELETE", f"/v1/sandboxes/{SANDBOX_ID}")
+
+
+async def test_a_late_create_tries_the_requeue_lookup_once_and_still_deletes_the_sandbox() -> None:
+    fake = FakeVals()
+    events = f"/v1/sandboxes/{SANDBOX_ID}/events"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == events:
+            fake.requests.append(request)
+            return httpx.Response(503)
+        return fake.handle(request)
+
+    with pytest.raises(SandboxConnectionError, match=r"did not start within 0s$") as raised:
+        await fake.provider(handle=handle).create_sandbox(_request(create_timeout=0))
+
+    assert raised.value.cause_code == "create_timeout"
+    assert len(fake.sent("GET", events)) == 1
     assert fake.sent("DELETE", f"/v1/sandboxes/{SANDBOX_ID}")
 
 
@@ -400,6 +726,65 @@ async def test_exec_follows_the_output_across_a_dropped_stream() -> None:
     assert "Authorization" not in start.headers
 
 
+@pytest.mark.usefixtures("no_sleep")
+async def test_exec_fails_fast_when_envd_says_the_process_ended_without_an_exit() -> None:
+    fake = FakeVals()
+    fake.log = [{"stdout": "partial"}]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/processes/p1/events":
+            fake.requests.append(request)
+            stopped = '{"heartbeat": true, "running": false}\n' * 6
+            return httpx.Response(200, content=('{"stdout": "partial"}\n' + stopped).encode())
+        return fake.handle(request)
+
+    sandbox = await fake.provider(handle=handle).get_sandbox(SANDBOX_ID)
+    with pytest.raises(SandboxConnectionError, match="envd lost the exit of process p1") as raised:
+        await sandbox.exec("make test")
+
+    assert raised.value.cause_code == "envd_lost"
+
+    assert len(fake.sent("GET", "/processes/p1/events")) == 1
+    assert fake.sent("POST", "/processes/p1/kill")
+
+
+async def test_an_exec_past_its_timeout_and_grace_fails_as_exec_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeVals()
+    loop = asyncio.get_running_loop()
+    clock = [loop.time()]
+    monkeypatch.setattr(loop, "time", lambda: clock[0])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/processes/p1/events":
+            fake.requests.append(request)
+            clock[0] += 100  # each heartbeat arrives later than the 30 s timeout plus the 60 s grace
+            return httpx.Response(200, content=b'{"stdout": "still going"}\n{"heartbeat": true, "running": true}\n')
+        return fake.handle(request)
+
+    sandbox = await fake.provider(handle=handle).get_sandbox(SANDBOX_ID)
+    with pytest.raises(SandboxConnectionError, match="passed its deadline") as raised:
+        await sandbox.exec("sleep infinity", timeout=30)
+
+    assert raised.value.cause_code == "exec_timeout"
+    assert fake.sent("POST", "/processes/p1/kill")
+    assert sandbox.provider_metadata["execs"] == "1"
+
+
+async def test_exec_counts_execs_and_envd_429s() -> None:
+    fake = FakeVals()
+    rate_limited = [httpx.Response(429, headers={"Retry-After": "0"}, text="Rate limit exceeded")]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/processes" and rate_limited:
+            fake.requests.append(request)
+            return rate_limited.pop()
+        return fake.handle(request)
+
+    sandbox = await fake.provider(handle=handle).get_sandbox(SANDBOX_ID)
+    assert (await sandbox.exec("echo hi")).exit_code == 0
+    assert (sandbox.provider_metadata["execs"], sandbox.provider_metadata["envd_429s"]) == ("1", "1")
+
+
 async def test_command_raises_the_exit_code_of_a_failed_command() -> None:
     fake = FakeVals()
     fake.log = [{"stdout": "partial"}, {"exit_code": 3}]
@@ -426,6 +811,20 @@ async def test_command_closed_early_kills_its_process() -> None:
     assert fake.sent("POST", "/processes/p1/kill")
 
 
+@pytest.mark.description("A command fails after repeated event stream closures without an exit code.")
+@pytest.mark.usefixtures("no_sleep")
+async def test_exec_bounds_retries_after_premature_stream_eof() -> None:
+    fake = FakeVals()
+    fake.stream_faults = ["eof"] * 9
+    sandbox = await fake.provider().get_sandbox(SANDBOX_ID)
+
+    with pytest.raises(SandboxConnectionError, match="event stream closed before process exit"):
+        await sandbox.exec("sleep 100")
+
+    assert len(fake.sent("GET", "/processes/p1/events")) == 9
+    assert fake.sent("POST", "/processes/p1/kill")
+
+
 async def test_files_round_trip_through_envd() -> None:
     fake = FakeVals()
     sandbox = await fake.provider().get_sandbox(SANDBOX_ID)
@@ -436,6 +835,164 @@ async def test_files_round_trip_through_envd() -> None:
 
     with pytest.raises(SandboxError, match="no such file /work/missing"):
         await sandbox.download_file("/work/missing")
+
+
+@pytest.mark.description("Private relay uploads and command streams carry the API bearer only to the API origin.")
+@pytest.mark.parametrize("private_relay", [True, False], ids=["private-relay", "direct"])
+async def test_envd_routes_upload_and_command_stream(private_relay: bool) -> None:
+    fake = FakeVals()
+    relay_path = f"/v1/sandboxes/{SANDBOX_ID}/envd"
+    if private_relay:
+        fake.endpoint = {"url": relay_path, "headers": {}, "tls_cert": None}
+    envd_requests: list[tuple[str, str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.startswith(("/files", "/processes", f"{relay_path}/")):
+            return fake.handle(request)
+        envd_requests.append((request.method, request.url.path))
+        if private_relay:
+            if request.url.host != httpx.URL(API).host or request.headers.get("Authorization") != "Bearer org-key":
+                return httpx.Response(401)
+            request.url = request.url.copy_with(path=request.url.path.removeprefix(relay_path))
+        else:
+            assert request.url.host == httpx.URL(ENVD).host
+            assert "Authorization" not in request.headers
+            assert request.headers["X-aws-proxy-auth"] == "envd-token"
+
+        return fake.handle(request)
+
+    async with fake.provider(handle=handle) as provider:
+        sandbox = await provider.get_sandbox(SANDBOX_ID)
+
+        await sandbox.upload_file("/tmp/fixture", b"fixture")
+        result = await sandbox.exec("echo hi")
+
+    assert fake.files == {"/tmp/fixture": b"fixture"}
+    assert result == ExecResult(exit_code=0, output="hello world")
+    prefix = relay_path if private_relay else ""
+    assert envd_requests == [
+        ("PUT", f"{prefix}/files"),
+        ("POST", f"{prefix}/processes"),
+        ("GET", f"{prefix}/processes/p1/events"),
+    ]
+
+
+@pytest.mark.description("An invalid relative endpoint is rejected before sending any file request.")
+@pytest.mark.parametrize(
+    "url",
+    [f"/v1/sandboxes/sbx-{'b' * 32}/envd", "/v1/orgs", f"//foreign.test/v1/sandboxes/{SANDBOX_ID}/envd"],
+)
+async def test_envd_rejects_invalid_relay_paths(url: str) -> None:
+    fake = FakeVals()
+    fake.endpoint = {"url": url, "headers": {}, "tls_cert": None}
+
+    async with fake.provider() as provider:
+        sandbox = await provider.get_sandbox(SANDBOX_ID)
+
+        with pytest.raises(SandboxConnectionError, match="invalid envd relay path"):
+            await sandbox.upload_file("/tmp/fixture", b"fixture")
+
+    assert not any(request.method == "PUT" for request in fake.requests)
+
+
+@pytest.mark.description("A private relay rejects a process path that could escape the sandbox's relay.")
+@pytest.mark.parametrize("pid", ["../../../../org", "%2e%2e/%2e%2e/%2e%2e/%2e%2e/org"])
+async def test_envd_rejects_process_path_outside_relay(pid: str) -> None:
+    fake = FakeVals()
+    process_path = f"/v1/sandboxes/{SANDBOX_ID}/envd/processes"
+    fake.endpoint = {"url": process_path.removesuffix("/processes"), "headers": {}, "tls_cert": None}
+    process_requests: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path in {f"/v1/sandboxes/{SANDBOX_ID}", f"/v1/sandboxes/{SANDBOX_ID}/connect"}:
+            return fake.handle(request)
+        process_requests.append(request.url.path)
+
+        return httpx.Response(200, json={"pid": pid})
+
+    async with fake.provider(handle=handle) as provider:
+        sandbox = await provider.get_sandbox(SANDBOX_ID)
+
+        with pytest.raises(SandboxConnectionError, match="invalid envd relay request path"):
+            await sandbox.exec("echo hi")
+
+    assert process_requests == [process_path]
+
+
+@pytest.fixture
+def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    return slept
+
+
+async def test_an_envd_429_is_sent_again_after_its_retry_after(sleeps: list[float]) -> None:
+    fake = FakeVals()
+    sandbox = await fake.provider().get_sandbox(SANDBOX_ID)
+    await sandbox.upload_file("/work/a.txt", b"a")
+    fake.failures = [httpx.Response(429, headers={"Retry-After": "3"}, text="Rate limit exceeded")]
+
+    await sandbox.upload_file("/work/b.txt", b"data")
+
+    assert fake.files["/work/b.txt"] == b"data"
+    assert len(fake.sent("PUT", "/files")) == 3
+    assert len(sleeps) == 1 and 3 <= sleeps[0] <= 3.5
+
+
+async def test_an_envd_429_with_a_date_retry_after_waits_one_second(sleeps: list[float]) -> None:
+    fake = FakeVals()
+    sandbox = await fake.provider().get_sandbox(SANDBOX_ID)
+    await sandbox.upload_file("/work/a.txt", b"a")
+    fake.failures = [
+        httpx.Response(429, headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, text="Rate limit exceeded")
+    ]
+
+    await sandbox.upload_file("/work/b.txt", b"data")
+
+    assert len(sleeps) == 1 and 1 <= sleeps[0] <= 1.5
+
+
+async def test_envd_429s_end_after_five_attempts_without_a_lost_check(sleeps: list[float]) -> None:
+    fake = FakeVals()
+    sandbox = await fake.provider().get_sandbox(SANDBOX_ID)
+    await sandbox.upload_file("/work/a.txt", b"a")
+    fake.failures = [httpx.Response(429, headers={"Retry-After": "60"}, text="Rate limit exceeded")] * 5
+
+    with pytest.raises(SandboxConnectionError, match="HTTP 429 Rate limit exceeded"):
+        await sandbox.upload_file("/work/b.txt", b"data")
+
+    assert len(fake.sent("PUT", "/files")) == 6
+    assert len(fake.sent("GET", f"/v1/sandboxes/{SANDBOX_ID}")) == 1
+    assert len(sleeps) == 4 and all(10 <= seconds <= 10.5 for seconds in sleeps)
+
+
+@pytest.mark.description("The private envd relay uses the Sandbox API origin and authenticates file uploads.")
+async def test_private_envd_relay_authenticates_file_uploads() -> None:
+    fake = FakeVals()
+    relay = f"/v1/sandboxes/{SANDBOX_ID}/envd"
+    fake.endpoint = {"url": relay, "headers": {}}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"{relay}/files":
+            fake.requests.append(request)
+
+            return httpx.Response(200, json={"ok": True})
+
+        return fake.handle(request)
+
+    async with fake.provider(handle=handle) as provider:
+        sandbox = await provider.get_sandbox(SANDBOX_ID)
+
+        await sandbox.upload_file("/work/a.txt", b"data")
+
+    (upload,) = fake.sent("PUT", f"{relay}/files")
+    assert upload.url == httpx.URL(f"{API}{relay}/files", params={"path": "/work/a.txt"})
+    assert upload.headers["Authorization"] == "Bearer org-key"
+    assert upload.content == b"data"
 
 
 async def test_egress_methods_set_the_network_policy() -> None:
@@ -451,6 +1008,27 @@ async def test_egress_methods_set_the_network_policy() -> None:
         {"type": "deny_all"},
         {"type": "allow_all"},
     ]
+
+
+@pytest.mark.parametrize("block_all", [False, True])
+async def test_default_egress_applies_on_create_and_when_clearing_rules(block_all: bool) -> None:
+    fake = FakeVals()
+    provider = ValsSandboxProvider(
+        ValsSandboxProviderConfig(
+            VALS_SANDBOX_API_URL=API,
+            VALS_SANDBOX_API_KEY="org-key",
+            VALS_SANDBOX_DEFAULT_EGRESS="github.com,*.jfrog.io,10.1.0.6/32,10.1.1.6/32",
+        ),
+        httpx.MockTransport(fake.handle),
+    )
+    allowed = {"type": "allowlist", "domains": ["github.com", "*.jfrog.io"], "cidrs": ["10.1.0.6/32", "10.1.1.6/32"]}
+    sandbox = await provider.create_sandbox(_request(network_block_all=block_all))
+    await sandbox.clear_egress_rules()
+
+    (post,) = fake.sent("POST", "/v1/sandboxes")
+    assert json.loads(post.content)["spec"]["network"] == ({"type": "deny_all"} if block_all else allowed)
+    (put,) = fake.sent("PUT", f"/v1/sandboxes/{SANDBOX_ID}/network")
+    assert json.loads(put.content) == allowed
 
 
 async def test_a_sandbox_the_server_has_ended_is_not_found_on_its_next_call() -> None:

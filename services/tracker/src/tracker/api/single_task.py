@@ -13,7 +13,7 @@ from tracker.api.dependencies import (
     load_task_for_benchmark_or_404,
 )
 from tracker.api.download import resolve_download_url
-from tracker.auth import get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.runtime.logs import task_log_stream_name
 from tracker.aws.s3 import S3_BENCHMARKS_PREFIX
 from tracker.aws.services import CloudRuntimeServices
@@ -33,7 +33,7 @@ from tracker.types import (
     TaskArtifactsResponse,
     TaskBreakdown as TaskBreakdownResponse,
 )
-from tracker.runtime.artifacts import latest_step_output
+from tracker.runtime.artifacts import AGENT_OUTPUT, AGENT_OUTPUT_ZIP, latest_step_output, zip_output_key
 from tracker.runtime.native_output import discover_native_files, valid_native_path
 from tracker.sandbox import runtime_sandbox
 
@@ -122,27 +122,55 @@ async def get_task_artifacts(
             str(benchmark_id), task_log_stream_name(task.task_id, task.started_at)
         )
 
-    agent_output_url: str | None = None
-    ttl_seconds: int | None = None
     prefix = _task_prefix(benchmark_id, task_id)
-    output_path: str | None = "agent_output.tar.gz"
-    if not await runtime.objects.exists(f"{prefix}{output_path}"):
-        output_path = await latest_step_output(runtime.objects, str(benchmark_id), task_id)
-    if output_path is not None:
-        agent_output_url, ttl_seconds = await resolve_download_url(
-            runtime.objects,
-            f"{prefix}{output_path}",
-            request=request,
-            route_name="get_run_artifact_url",
-            route_params={"benchmark_id": benchmark_id},
-            query_params={"path": f"{task_id}/{output_path}"},
-            expires_in=300,
-        )
+    tarball_path = await _latest_output(runtime, benchmark_id, task_id, prefix, AGENT_OUTPUT)
+    zip_path: str | None
+    if tarball_path is None:
+        zip_path = await _latest_output(runtime, benchmark_id, task_id, prefix, AGENT_OUTPUT_ZIP)
+    else:
+        zip_path = zip_output_key(f"/{tarball_path}").removeprefix("/")
+        if not await runtime.objects.exists(f"{prefix}{zip_path}"):
+            zip_path = None
+    agent_output_url, ttl_seconds = await _download_link(runtime, benchmark_id, task_id, prefix, request, tarball_path)
+    agent_output_zip_url, zip_ttl_seconds = await _download_link(
+        runtime, benchmark_id, task_id, prefix, request, zip_path
+    )
 
     return TaskArtifactsResponse(
         cloudwatch_url=cloudwatch_url,
         agent_output_url=agent_output_url,
         agent_output_expires_in=ttl_seconds,
+        agent_output_zip_url=agent_output_zip_url,
+        agent_output_zip_expires_in=zip_ttl_seconds,
+    )
+
+
+async def _latest_output(
+    runtime: RunRuntimeDependency, benchmark_id: TrackedBenchmarkId, task_id: str, prefix: str, archive_name: str
+) -> str | None:
+    if await runtime.objects.exists(f"{prefix}{archive_name}"):
+        return archive_name
+    return await latest_step_output(runtime.objects, str(benchmark_id), task_id, archive_name)
+
+
+async def _download_link(
+    runtime: RunRuntimeDependency,
+    benchmark_id: TrackedBenchmarkId,
+    task_id: str,
+    prefix: str,
+    request: Request,
+    output_path: str | None,
+) -> tuple[str | None, int | None]:
+    if output_path is None:
+        return None, None
+    return await resolve_download_url(
+        runtime.objects,
+        f"{prefix}{output_path}",
+        request=request,
+        route_name="get_run_artifact_url",
+        route_params={"benchmark_id": benchmark_id},
+        query_params={"path": f"{task_id}/{output_path}"},
+        expires_in=300,
     )
 
 

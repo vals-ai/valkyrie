@@ -15,7 +15,11 @@ from tracker.repositories.organization import OrganizationRepository
 if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
     from mypy_boto3_s3.literals import BucketLocationConstraintType
-    from mypy_boto3_s3.type_defs import CreateBucketConfigurationTypeDef
+    from mypy_boto3_s3.type_defs import CreateBucketConfigurationTypeDef, TagTypeDef
+
+
+_TENANT_SLUG_TAG = "valkyrie:tenant-slug"
+_TENANT_PREFIX_TAG = "valkyrie:tenant-prefix"
 
 
 class TenantBucketError(RuntimeError):
@@ -33,9 +37,18 @@ def ensure_org_bucket(session: Session, org: Org) -> str:
     if org.storage_key:
         return org.storage_key
 
+    from tracker.services.agents.seed import seed_default_agents
+
+    organizations = OrganizationRepository(session)
+    organizations.lock(org)
+    if recorded := org.storage_key:
+        organizations.commit_and_refresh(org)
+        return recorded
+
     bucket = tenant_bucket_name(org.name)
     _create_bucket(bucket, org)
-    OrganizationRepository(session).set_storage_key(org, bucket)
+    seed_default_agents(session, org, bucket)
+    organizations.set_storage_key(org, bucket)
     return bucket
 
 
@@ -57,11 +70,13 @@ def _ensure_org_tag(s3: "S3Client", bucket: str, org: Org, account_id: str) -> N
         return
     if owner is not None:
         raise TenantBucketError(f"The organization bucket {bucket} belongs to another organization")
+    _tag_org_id(s3, bucket, org, account_id)
+
+
+def _tag_org_id(s3: "S3Client", bucket: str, org: Org, account_id: str) -> None:
     s3control = boto3.client("s3control", region_name=s3.meta.region_name)  # pyright: ignore[reportUnknownMemberType]
     s3control.tag_resource(
-        AccountId=account_id,
-        ResourceArn=f"arn:aws:s3:::{bucket}",
-        Tags=[{"Key": ORG_ID_TAG, "Value": str(org.id)}],
+        AccountId=account_id, ResourceArn=f"arn:aws:s3:::{bucket}", Tags=[{"Key": ORG_ID_TAG, "Value": str(org.id)}]
     )
 
 
@@ -98,6 +113,44 @@ def _enforce_https(s3: "S3Client", bucket: str, account_id: str) -> None:
     s3.put_bucket_policy(Bucket=bucket, ExpectedBucketOwner=account_id, Policy=json.dumps(policy))
 
 
+def _read_bucket_tags(s3: "S3Client", bucket: str, account_id: str) -> dict[str, str] | None:
+    try:
+        return {
+            tag["Key"]: tag["Value"]
+            for tag in s3.get_bucket_tagging(Bucket=bucket, ExpectedBucketOwner=account_id)["TagSet"]
+        }
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        if code == "NoSuchBucket":
+            return None
+        if code == "NoSuchTagSet":
+            return {}
+        raise
+
+
+def _create_or_reuse_saas_bucket(
+    s3: "S3Client", bucket: str, org: Org, account_id: str, configuration: "CreateBucketConfigurationTypeDef"
+) -> None:
+    prefix = config.AWS_TENANT_BUCKET_PREFIX
+    if not prefix:
+        raise TenantBucketError("AWS_TENANT_BUCKET_PREFIX is not configured")
+    ownership = {_TENANT_SLUG_TAG: org.name, _TENANT_PREFIX_TAG: prefix}
+    tags = _read_bucket_tags(s3, bucket, account_id)
+    if tags is None:
+        identity_tags: list[TagTypeDef] = [{"Key": key, "Value": value} for key, value in ownership.items()]
+        configuration["Tags"] = [*configuration.get("Tags", ()), *identity_tags]
+        try:
+            s3.create_bucket(Bucket=bucket, CreateBucketConfiguration=configuration)
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") != "BucketAlreadyOwnedByYou":
+                raise
+        tags = _read_bucket_tags(s3, bucket, account_id)
+    if tags is None or any(tags.get(key) != value for key, value in ownership.items()):
+        raise TenantBucketError(f"The organization bucket {bucket} belongs to another organization")
+    if tags.get(ORG_ID_TAG) != str(org.id):
+        _tag_org_id(s3, bucket, org, account_id)
+
+
 def _create_bucket(bucket: str, org: Org) -> None:
     region = config.AWS_DEPLOYMENT_REGION
     account_id = config.AWS_DEPLOYMENT_ACCOUNT_ID
@@ -110,15 +163,15 @@ def _create_bucket(bucket: str, org: Org) -> None:
         bucket_configuration["LocationConstraint"] = cast("BucketLocationConstraintType", region)
 
     try:
-        try:
-            s3.create_bucket(
-                Bucket=bucket,
-                CreateBucketConfiguration=bucket_configuration,
-            )
-        except ClientError as error:
-            if error.response.get("Error", {}).get("Code") != "BucketAlreadyOwnedByYou":
-                raise
-        _ensure_org_tag(s3, bucket, org, account_id)
+        if config.SAAS_MULTI_ORG:
+            _create_or_reuse_saas_bucket(s3, bucket, org, account_id, bucket_configuration)
+        else:
+            try:
+                s3.create_bucket(Bucket=bucket, CreateBucketConfiguration=bucket_configuration)
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") != "BucketAlreadyOwnedByYou":
+                    raise
+            _ensure_org_tag(s3, bucket, org, account_id)
         _enforce_https(s3, bucket, account_id)
 
         s3.put_bucket_versioning(

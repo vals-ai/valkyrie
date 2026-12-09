@@ -97,3 +97,7 @@ class RetryMode(str, Enum):
 
 SANDBOX_REJECTED_CAUSE = "sandbox_rejected"
 ACCOUNT_REJECTION_SOURCE = "account"
+
+
+def failure_cause_key(error_type: str | None, cause_code: str | None) -> str:
+    return f"{error_type or ''}:{cause_code or ''}"

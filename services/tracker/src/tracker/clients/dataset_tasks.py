@@ -14,6 +14,7 @@ from benchmark_service import (
     DockerfileSource,
     ImageSource,
     Resources,
+    SandboxCreateRequest,
     SandboxProvider,
     SandboxProviders,
     SandboxRecoveryAttempt,
@@ -54,6 +55,7 @@ from tracker.services.datasets.env import SecretReader, resolve_env
 from tracker.services.datasets.folder import (
     ENVIRONMENT_DIR,
     INSTRUCTION_FILE,
+    WORKDIR,
     SandboxKind,
     read_instruction,
     sandbox_kind,
@@ -63,6 +65,7 @@ from tracker.services.datasets.grading import (
     OPEN_LOG_DIRS,
     GradingSandbox,
     VerifierResultError,
+    copy_workdir,
     grade_task,
     upload_dir,
 )
@@ -80,7 +83,13 @@ from tracker.services.datasets.retrieve_task import (
 )
 from tracker.services.datasets.user import non_root_user, root_source
 from tracker.services.datasets.rewards import extract_rewards
-from tracker.services.datasets.separate_verifier import Layers, compose_verifier_resources, grade_separately
+from tracker.services.datasets.separate_verifier import (
+    Layers,
+    compose_verifier_resources,
+    grade_separately,
+    verifier_environment,
+    verifier_request,
+)
 from tracker.services.datasets.source import ArchiveSource, LocalFolderSource, TaskSource
 from tracker.services.datasets.steps import (
     STEP_TESTS,
@@ -140,6 +149,7 @@ class ResolvedTask(NamedTuple):
     compose_verifier_resources: list[Resources]
     steps: dict[str, ResolvedStep]
     grading_models: list[str]
+    verifier_image: SandboxCreateRequest | None
 
 
 class DatasetTaskService:
@@ -160,6 +170,7 @@ class DatasetTaskService:
         self._image_configs: dict[str, ImageConfig] = {}
         self._image_config_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._build_contexts = AsyncExitStack()
+        self._preparing: set[asyncio.Task[None]] = set()
 
     async def verify_task_ids(
         self, task_ids: list[str] | None, slice_str: str | None, dataset: str | None = None
@@ -242,6 +253,13 @@ class DatasetTaskService:
                         steps[step.name] = ResolvedStep(instruction, step_env, step_sandbox_env)
                         secret_values.extend(step_secrets)
                     instruction_path = task_dir / INSTRUCTION_FILE
+                    verifier_image = None
+                    if config.verifier.is_separate and not config.steps:
+                        verifier = verifier_environment(
+                            task_id, task_dir / TESTS_PART, config, response.source, response.compose
+                        )
+                        if verifier.source is not response.source:
+                            verifier_image = verifier_request(task_id, config, verifier.source, sandbox_env, {})
                     self._tasks[task_id] = ResolvedTask(
                         response.model_copy(update={"env": env, "secret_env": secret_env}),
                         read_instruction(instruction_path) if instruction_path.is_file() else "",
@@ -251,6 +269,7 @@ class DatasetTaskService:
                         compose_verifier_resources(config, task_dir),
                         steps,
                         list(grading_models),
+                        verifier_image,
                     )
                     self._build_contexts.push_async_exit(pending.pop_all())
         return self._tasks[task_id]
@@ -381,6 +400,8 @@ class DatasetTaskService:
         await self.close()
 
     async def close(self) -> None:
+        for preparing in self._preparing:
+            preparing.cancel()
         async with self._build_contexts:
             await self._sandbox_providers.close()
 
@@ -398,6 +419,8 @@ class DatasetTaskService:
         task = await self._task(task_id)
         for resources in task.compose_verifier_resources:
             self._provider(sandbox_provider).fit(resources, requires_nested_docker=True)
+        if task.verifier_image is not None:
+            self._prepare_image(self._provider(sandbox_provider), task_id, task.verifier_image)
         outer = await self._sandbox(instance_id, sandbox_provider)
         if env_vars:
             outer = CommandEnvSandbox(outer, env_vars)
@@ -407,12 +430,31 @@ class DatasetTaskService:
         if env_vars and sandbox is not outer:
             sandbox = CommandEnvSandbox(sandbox, env_vars)
         await sandbox.exec(OPEN_LOG_DIRS)
-        if task.response.healthcheck is not None:
-            await wait_until_healthy(sandbox, task.response.healthcheck)
         if not task.response.steps:
             await sandbox.exec(working_directory_command(task.response.cwd, task.response.agent_user))
+            async with self.source.open_task(task_id, [WORKDIR]) as task_dir:
+                if (task_dir / WORKDIR).is_dir():
+                    if on_message is not None:
+                        on_message(f"Copying {WORKDIR}/ into {task.response.cwd}")
+                    await copy_workdir(sandbox, task_dir / WORKDIR, task.response.cwd, task.response.agent_user)
+
+        if task.response.healthcheck is not None:
+            await wait_until_healthy(sandbox, task.response.healthcheck)
+
+        if not task.response.steps:
             await sandbox.upload_file(task.response.problem_path, task.instruction.encode())
         return SetupTaskResponse(status="ok")
+
+    def _prepare_image(self, provider: SandboxProvider, task_id: str, request: SandboxCreateRequest) -> None:
+        async def prepare() -> None:
+            try:
+                await provider.prepare_image(request)
+            except Exception:
+                logger.warning("The verifier image of %s was not prepared", task_id, exc_info=True)
+
+        preparing = asyncio.create_task(prepare())
+        self._preparing.add(preparing)
+        preparing.add_done_callback(self._preparing.discard)
 
     async def use_image_workdir(
         self, task_id: str, instance_id: str, sandbox_provider: SandboxProviderConfig | None = None

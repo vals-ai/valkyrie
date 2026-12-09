@@ -18,7 +18,7 @@ class ValkyrieSDKError(Exception):
 
 
 class ValkyrieConfigError(ValkyrieSDKError):
-    """A saved Valkyrie login could not be read, or signing in or refreshing it failed."""
+    """A setting is missing, a saved Valkyrie login could not be read, or signing in or refreshing it failed."""
 
 
 class ValkyrieInputError(ValkyrieSDKError, ValueError):

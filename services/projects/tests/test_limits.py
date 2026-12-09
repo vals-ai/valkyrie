@@ -13,8 +13,8 @@ from projects import gateway, main
 from projects.database import engine
 from projects.main import app
 from projects.models import Base, Project, ProjectLimit
-from projects.redshift_spend import SETTINGS as REDSHIFT_SETTINGS
-from sqlalchemy import ScalarResult, Select, create_engine, select
+from projects.usage_spend import SETTINGS as USAGE_SETTINGS
+from sqlalchemy import ScalarResult, Select, create_engine, event, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.sqlite.pysqlite import SQLiteDialect_pysqlite
 from sqlalchemy.exc import OperationalError
@@ -61,7 +61,7 @@ def _accepts(_project: Project, _limit: ProjectLimit) -> None:
     pass
 
 
-@pytest.mark.parametrize("missing", [None, "VALKYRIE_STAGE", "MODEL_GATEWAY_PROJECT_AUTH_KEY", REDSHIFT_SETTINGS[0]])
+@pytest.mark.parametrize("missing", [None, "MODEL_GATEWAY_PROJECT_AUTH_KEY", *USAGE_SETTINGS])
 @pytest.mark.description("Startup always starts cap delivery and starts the spend sweep only when configured.")
 def test_sweep_requires_upstream_settings(
     caplog: pytest.LogCaptureFixture,
@@ -440,6 +440,42 @@ class TestGetLimit:
         )
         assert applied["applied"] is True
         assert applied["updated_at"] is not None
+
+    @pytest.mark.description(
+        "The org list reads every limited project in one query, archived ones included, and skips deleted and unlimited ones."
+    )
+    def test_lists_the_orgs_limits(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(gateway, "put_project_budget", _accepts)
+        ids = {handle: str(uuid4()) for handle in ("archived", "deleted", "limited", "open")}
+        for handle, project_id in ids.items():
+            row = {"id": project_id} | ROW | {"handle": handle, "name": handle.title()}
+            assert client.post(f"/orgs/{ORG}/projects", json=row, headers=TOKEN).status_code == 201
+        for handle in ("archived", "deleted", "limited"):
+            assert _set(client, ids[handle], "80") == 200
+        gateway.push_budgets(app.state.bound)
+        archived = {"archived_at": "2026-11-02T12:00:00Z"}
+        assert (
+            client.post(f"/orgs/{ORG}/projects/{ids['archived']}/archive", json=archived, headers=TOKEN).status_code
+            == 200
+        )
+        assert client.post(f"/orgs/{ORG}/projects/{ids['deleted']}/delete", headers=TOKEN).status_code == 204
+        statements: list[str] = []
+        event.listen(app.state.bound, "before_cursor_execute", lambda *args: statements.append(args[2]))
+
+        response = client.get(f"/orgs/{ORG}/limits", headers=TOKEN)
+        other = client.get("/orgs/00000000-0000-0000-0000-0000000000b2/limits", headers=TOKEN)
+
+        assert response.status_code == 200, response.text
+        limits = response.json()["limits"]
+        assert [
+            (limit["handle"], Decimal(limit["limit_dollars"]), limit["reason"], limit["applied"]) for limit in limits
+        ] == [
+            ("archived", Decimal(80), None, True),
+            ("limited", Decimal(80), None, True),
+        ]
+        assert {limit["since"] for limit in limits} == {"2026-11-01T12:00:00+00:00"}
+        assert other.json() == {"limits": []}
+        assert len(statements) == 2
 
     @pytest.mark.description("Another org's project and a missing token are refused.")
     def test_refuses_other_orgs_and_missing_tokens(self, client: TestClient) -> None:

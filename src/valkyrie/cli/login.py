@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import base64
+import json
+from typing import TYPE_CHECKING, Any, cast
 
 import click
 
@@ -15,7 +17,7 @@ from valkyrie.sdk import (
 )
 
 if TYPE_CHECKING:
-    from valkyrie.sdk import ValkyrieClient
+    from valkyrie.sdk import LoginSession, ValkyrieClient
 
 
 def show_organizations(listing: OrganizationsResponse) -> None:
@@ -28,6 +30,25 @@ def show_organizations(listing: OrganizationsResponse) -> None:
         click.echo(f"{'*' if entry.current else ' '} {entry.id}{' (admin)' if entry.admin else ''}")
     for organization in listing.invitations:
         click.echo(f"  {organization} (invited; run `valkyrie org accept {organization}`)")
+
+
+def _token_tenants(access_token: str) -> set[str] | None:
+    try:
+        payload = access_token.split(".")[1]
+        claims: Any = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (IndexError, ValueError):
+        return None
+    tenants = claims.get("tenants") if isinstance(claims, dict) else None
+    return set(cast(dict[str, object], tenants)) if isinstance(tenants, dict) else set()
+
+
+def refresh_for_new_organizations(session: LoginSession, listing: OrganizationsResponse) -> None:
+    from valkyrie.sdk import LoginSession
+
+    saved = LoginSession.load(session.tracker_url) or session
+    claimed = _token_tenants(saved.access_token)
+    if claimed is not None and any(entry.id not in claimed for entry in listing.organizations):
+        saved.model_copy(update={"expires_at": 0.0}).save()
 
 
 async def _organizations_or_identity(client: ValkyrieClient) -> OrganizationsResponse | IdentityResponse:
@@ -64,6 +85,8 @@ def login(no_browser: bool, yes: bool, output_format: str) -> None:
     if ValkyrieConfig().api_key:
         click.echo("VALKYRIE_API_KEY is set and takes precedence over this login; unset it to use the login.", err=True)
     listing = call(_organizations_or_identity, auth=SessionAuth(session))
+    if isinstance(listing, OrganizationsResponse):
+        refresh_for_new_organizations(session, listing)
     if emit(listing, output_format):
         return
     if isinstance(listing, IdentityResponse):

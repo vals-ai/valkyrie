@@ -2,25 +2,25 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 from descope.exceptions import AuthException
 from descope.management.common import AssociatedTenant
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from tracker.auth import (
-    READ_ONLY_KEY_CLAIM,
-    USER_KEY_CLAIM,
-    LoginIdentity,
-    RequestIdentity,
-    descope_access_keys,
-    descope_call,
-    get_current_login,
-    get_current_starter,
-)
+from tracker.auth.identity import LoginIdentity, RequestIdentity, get_current_login, get_current_starter
+from tracker.auth.descope import KeyClaim, descope_access_keys, descope_call
 from tracker.config import AUTH_REQUIRED, DESCOPE_BASE_URL, DESCOPE_CLI_CLIENT_ID, DESCOPE_PROJECT_ID
+from tracker.repositories.access_key_listing import AccessKeyListingRepositoryDependency
+from tracker.repositories.access_key_usage import AccessKeyUsageRepositoryDependency
+from tracker.services.access_keys import (
+    invalidate_access_key_listing,
+    listing_is_stale,
+    refresh_access_key_listing,
+    search_user_access_keys,
+)
 
 router = APIRouter(tags=["login"])
 
@@ -35,6 +35,7 @@ class LoginSettingsResponse(BaseModel):
 
 class IdentityResponse(BaseModel):
     organization: str
+    requires_project: bool = False
     email: str | None
     name: str | None
     credential: Literal["login", "access_key", "none"]
@@ -50,6 +51,64 @@ class AccessKeyResponse(BaseModel):
     key_id: str
     key: str = Field(repr=False)
     expires_at: datetime
+
+
+class AccessKeySummary(BaseModel):
+    key_id: str
+    name: str
+    created_by: str | None
+    created_at: datetime | None
+    expires_at: datetime | None
+    last_used_at: datetime | None
+    read_only: bool
+
+
+class AccessKeysResponse(BaseModel):
+    keys: list[AccessKeySummary]
+
+
+def _key_timestamp(value: Any) -> datetime | None:
+    return datetime.fromtimestamp(value, UTC) if isinstance(value, (int, float)) and value > 0 else None
+
+
+@router.get(
+    "/access-keys",
+    response_model=AccessKeysResponse,
+    description="List the logged-in user's access keys for the current organization, without their secret values.",
+)
+def list_access_keys(
+    listings: AccessKeyListingRepositoryDependency,
+    usage: AccessKeyUsageRepositoryDependency,
+    background: BackgroundTasks,
+    login: LoginIdentity = Depends(get_current_login),
+) -> AccessKeysResponse:
+    organization = login.current_organization
+    now = datetime.now(UTC)
+    listing = listings.get(organization)
+    if listing is not None and listing.keys is not None:
+        keys = listing.keys
+        if listing_is_stale(listing, now):
+            background.add_task(refresh_access_key_listing, listings.bind, organization, listing.generation)
+    else:
+        with descope_call("list the access keys"):
+            keys = search_user_access_keys(organization)
+        listings.save(organization, listing.generation if listing else None, keys, now)
+    mine = [key for key in keys if key["user_id"] == login.user_id]
+    used = usage.last_used(organization, [key["id"] for key in mine])
+    return AccessKeysResponse(
+        keys=[
+            AccessKeySummary(
+                key_id=key["id"],
+                name=key["name"],
+                created_by=key["created_by"],
+                created_at=_key_timestamp(key["created_time"]),
+                expires_at=_key_timestamp(key["expire_time"]),
+                last_used_at=used.get(key["id"]),
+                read_only=key["read_only"],
+            )
+            for key in sorted(mine, key=lambda key: key["created_time"] or 0, reverse=True)
+        ]
+    )
 
 
 @router.get(
@@ -77,6 +136,7 @@ def login_settings() -> LoginSettingsResponse:
 def current_identity(identity: RequestIdentity = Depends(get_current_starter)) -> IdentityResponse:
     return IdentityResponse(
         organization=identity.org.name,
+        requires_project=identity.org.requires_project,
         email=identity.email,
         name=identity.name,
         credential="access_key" if identity.access_key_id else "login" if identity.user_id else "none",
@@ -89,16 +149,18 @@ def current_identity(identity: RequestIdentity = Depends(get_current_starter)) -
     description="Create an expiring access key for the logged-in user's organization, for CI and other headless use.",
 )
 async def create_access_key(
-    request: CreateAccessKeyRequest, login: LoginIdentity = Depends(get_current_login)
+    request: CreateAccessKeyRequest,
+    listings: AccessKeyListingRepositoryDependency,
+    login: LoginIdentity = Depends(get_current_login),
 ) -> AccessKeyResponse:
     organization = login.current_organization
     access_keys: Any = descope_access_keys()
     expires_at = int(time.time()) + request.expires_in_days * 86400
     claims = {
         "user_id": login.user_id,
-        USER_KEY_CLAIM: True,
+        KeyClaim.USER: True,
         **({"email": login.email} if login.email else {}),
-        **({READ_ONLY_KEY_CLAIM: True} if request.read_only else {}),
+        **({KeyClaim.READ_ONLY: True} if request.read_only else {}),
     }
     with descope_call("create the access key"):
         response = await asyncio.to_thread(
@@ -109,6 +171,7 @@ async def create_access_key(
             custom_claims=claims,
             description="Created with `valkyrie token create`",
         )
+    await asyncio.to_thread(invalidate_access_key_listing, listings, organization)
     return AccessKeyResponse(
         key_id=str(response["key"]["id"]),
         key=str(response["cleartext"]),
@@ -121,7 +184,9 @@ async def create_access_key(
     status_code=204,
     description="Delete an access key the logged-in user created for this organization.",
 )
-async def revoke_access_key(key_id: str, login: LoginIdentity = Depends(get_current_login)) -> None:
+async def revoke_access_key(
+    key_id: str, listings: AccessKeyListingRepositoryDependency, login: LoginIdentity = Depends(get_current_login)
+) -> None:
     organization = login.current_organization
     access_keys: Any = descope_access_keys()
     with descope_call("load the access key"):
@@ -132,8 +197,13 @@ async def revoke_access_key(key_id: str, login: LoginIdentity = Depends(get_curr
                 raise
             raise HTTPException(status_code=404, detail="Access key does not exist") from exc
     claims = key.get("customClaims")
-    tenants = {tenant.get("tenantId") for tenant in key.get("keyTenants") or [] if isinstance(tenant, dict)}
-    if not isinstance(claims, dict) or claims.get("user_id") != login.user_id or tenants != {organization}:
+    tenants = {tenant.get("tenantId") for tenant in cast(list[dict[str, Any]], key.get("keyTenants") or [])}
+    if (
+        not isinstance(claims, dict)
+        or cast(dict[str, Any], claims).get("user_id") != login.user_id
+        or tenants != {organization}
+    ):
         raise HTTPException(status_code=404, detail="Access key does not exist")
     with descope_call("delete the access key"):
         await asyncio.to_thread(access_keys.delete, key_id)
+    await asyncio.to_thread(invalidate_access_key_listing, listings, organization)

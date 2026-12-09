@@ -53,6 +53,7 @@ def begin_maintenance(session: Session, *, target_sha: str) -> MaintenanceStopSu
         dispatch.status = ExecutorDispatchStatus.FAILED
         dispatch.finished_at = finished_at
         ExecutorDispatchRepository(session).save(dispatch)
+        ExecutorDispatchRepository(session).delete_payload(dispatch.id)
     session.flush()
     return MaintenanceStopSummary(benchmarks=len(benchmarks), tasks=len(tasks), dispatches=len(dispatches))
 

@@ -38,6 +38,7 @@ class BenchmarkDefinitionsResponse(ResponseModel):
 class DatasetResponse(ResourceResponse):
     """One saved dataset and the name of the benchmark it belongs to."""
 
+    id: UUID | None = None
     benchmark: str
 
 

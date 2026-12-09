@@ -4,6 +4,7 @@ from collections.abc import Coroutine
 from typing import Any
 
 import httpx
+from packaging.version import Version
 from benchmark_service import SandboxProviderConfig
 from benchmark_service.client import BenchmarkServiceClient, BenchmarkServiceError
 from benchmark_service.schemas import DatasetVersion
@@ -31,6 +32,7 @@ logger = get_logger(__name__)
 
 _WAKE_TIMEOUT_SECONDS = 15 * 60.0
 _WAKE_POLL_SECONDS = 15.0
+_PROVIDER_FRAMEWORK_MINIMUM = {"daytona_v2": Version("0.69.0")}
 
 
 async def fetch_sandbox_provider_config(
@@ -89,3 +91,20 @@ async def wait_for_benchmark_service(
                 raise TrackerServiceError(f"Benchmark service is not ready: {error}") from error
             logger.info("Waiting for benchmark service to start", extra={"error": str(error)})
             await asyncio.sleep(min(poll_seconds, remaining))
+
+
+async def require_provider_support(client: BenchmarkServiceClient, provider_type: str) -> None:
+    minimum = _PROVIDER_FRAMEWORK_MINIMUM.get(provider_type)
+    if minimum is None:
+        return
+    try:
+        framework = Version((await client.version()).framework_version)
+    except BenchmarkServiceError as error:
+        if error.status_code in {404, 405, 501}:
+            return
+        raise
+    if framework < minimum:
+        raise TrackerServiceError(
+            f"This benchmark service runs create-benchmark-service {framework}, which cannot use the "
+            f"{provider_type} sandbox provider. Pick another provider, or upgrade the service to {minimum} or newer."
+        )

@@ -245,6 +245,10 @@ class BenchmarkEgressPlan(BaseModel):
     run_through_proxy: bool = False
     sandbox_local_hosts: list[SandboxLocalHost] = []
     run_inspect: list[str] = Field(default=[], description="Hosts the proxy decrypts and holds to GET/HEAD")
+    strict: bool = Field(
+        default=False,
+        description="Send every allowlisted stage through the egress proxy, which decrypts every listed host",
+    )
     children: dict[ChildProfileName, ChildPolicy] = {}
 
 

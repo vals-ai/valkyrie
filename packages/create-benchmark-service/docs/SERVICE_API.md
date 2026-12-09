@@ -146,9 +146,15 @@ These Pydantic models (in `schemas.py`) make up the requests and responses.
   - `"*"` is unrestricted, `[]` denies everything, and a non-empty list is an allowlist.
   - Setup and evaluation default to `"*"`, and `run=None` leaves the benchmark with no opinion on the run stage.
   - `run_through_proxy=True` asks the caller to send the run stage through its egress proxy, which enforces `run` per request. A caller without a proxy should refuse the task.
+  - The Tracker refuses `strict` on Modal, whose sandbox DNS resolver answers any name.
   - `sandbox_local_hosts` names hosts inside the sandbox (Compose service names, say) that the run stage reaches directly rather than through the proxy.
   - `run_inspect` lists the hosts the proxy decrypts and holds to GET and HEAD. Other hosts are spliced through untouched.
   - `children` names `ChildPolicy` profiles (`egress`, `inspect`, `models`) for sandboxes the service creates itself.
+  - `strict=True` also sends setup and evaluation allowlists through the proxy and decrypts every listed host, so a `Host` that isn't on the allowlist is refused.
+  - Under `strict`, listed hosts accept GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS. Only `run_inspect` hosts stay held to GET and HEAD, and a decrypted request must then name the host it connected to.
+  - Under `strict`, `setup_task`, `run` and `evaluation` must be lists, and setup and evaluation read their proxy access as `current_child_egress("task")`. A caller without a proxy should refuse the task.
+  - Tracker revokes the strict run-stage credential before grading. A process the agent leaves in a shared sandbox can still read the evaluation credential from grader commands' environments.
+  - Daytona v2 still answers DNS queries to public resolvers on port 53 under `strict`, so DNS stays a way out there.
 - **`ChildEgress`**: one child profile's proxy URL, per-attempt credential, proxy CIDRs, and CA certificate, plus a gateway URL and token when the profile names `models`.
   - Read it with `current_child_egress(profile)` during setup or evaluation. It raises when the caller sent none.
   - `tunnel_command` starts the packaged `egress_tunnel.py` in the sandbox, falling back across `proxy_hosts` when the caller sends more than one address. That way `environment(tunnel_port=...)` also works for clients that can't speak TLS to a proxy.

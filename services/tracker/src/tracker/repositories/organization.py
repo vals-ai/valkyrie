@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -6,7 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
-from tracker.database.models import Org
+from tracker.database.models import Org, OrgBillingContact
 from tracker.database.session import get_session
 from tracker.repositories.advisory_lock import advisory_lock_key
 
@@ -25,11 +26,46 @@ class OrganizationRepository:
                 {"key": advisory_lock_key(f"org-run-capacity:{org_id}")},
             )
 
+    def lock_first_organization(self, user_id: str) -> None:
+        if self._session.get_bind().dialect.name == "postgresql":
+            self._session.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"),
+                {"key": advisory_lock_key(f"first-organization:{user_id}")},
+            )
+
+    def start_billing(self, name: str, email: str, started_at: datetime) -> None:
+        if self.get_by_name(name) is None:
+            self._session.add(Org(name=name))
+            try:
+                self._session.flush()
+            except IntegrityError:
+                self._session.rollback()
+        org = self._session.exec(select(Org).where(Org.name == name)).one()
+        self._session.merge(OrgBillingContact(org_id=org.id, email=email, started_at=started_at))
+        self._session.commit()
+
+    def billing_contacts(self) -> list[tuple[Org, OrgBillingContact]]:
+        statement = select(Org, OrgBillingContact).join(OrgBillingContact, col(Org.id) == col(OrgBillingContact.org_id))
+        return list(self._session.exec(statement).all())
+
+    def billing_contact(self, org_id: UUID) -> OrgBillingContact | None:
+        return self._session.get(OrgBillingContact, org_id)
+
     def list_ids(self) -> list[UUID]:
         return list(self._session.exec(select(Org.id).order_by(col(Org.id))).all())
 
     def get_by_name(self, name: str) -> Org | None:
         return self._session.exec(select(Org).where(Org.name == name)).first()
+
+    def lock_by_name(self, name: str) -> Org | None:
+        return self._session.exec(select(Org).where(Org.name == name).with_for_update()).first()
+
+    def lock(self, org: Org) -> None:
+        self._session.refresh(org, with_for_update=True)
+
+    def commit_and_refresh(self, org: Org) -> None:
+        self._session.commit()
+        self._session.refresh(org)
 
     def create(self, name: str) -> None:
         self._session.add(Org(name=name))
@@ -41,8 +77,7 @@ class OrganizationRepository:
     def set_storage_key(self, org: Org, storage_key: str) -> None:
         org.storage_key = storage_key
         self._session.add(org)
-        self._session.commit()
-        self._session.refresh(org)
+        self.commit_and_refresh(org)
 
 
 OrganizationRepositoryDependency = Annotated[OrganizationRepository, Depends(OrganizationRepository)]

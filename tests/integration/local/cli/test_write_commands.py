@@ -110,7 +110,9 @@ def test_agent_library_round_trip(
     result = cli_runner.invoke(cli, ["agent", "list", "--json"])
 
     assert result.exit_code == 0, result.output
-    assert json.loads(result.output) == {"agents": [{"name": "alias", "last_modified": None}]}
+    agents = json.loads(result.output)["agents"]
+    assert agents[0].pop("last_modified")
+    assert agents == [{"name": "alias", "secret_names": [], "uploaded_by": "default", "source_url": None}]
 
     result = cli_runner.invoke(cli, ["agent", "download", "alias", "--output", str(output)])
 

@@ -8,7 +8,7 @@ from tests.factories import make_benchmark
 from tests.project_service import MockProjectRoutes
 from tests.utils import TEST_ORG_ID
 from tracker.api import projects as projects_api
-from tracker.auth import RequestIdentity
+from tracker.auth.identity import RequestIdentity
 from tracker.database.models import Org, Project, RunProject
 from tracker.domain import SpendType
 from tracker.exceptions import ProjectHandleTakenError, ProjectNameTakenError

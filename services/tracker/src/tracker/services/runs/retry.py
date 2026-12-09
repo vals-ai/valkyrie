@@ -173,6 +173,7 @@ def reset_to_in_progress_status(
             if comparable_retry_started_at <= task.started_at:
                 retry_started_at = task.started_at + timedelta(microseconds=1)
             task.started_at = retry_started_at
+            task.auto_retries_counted_from = retry_started_at
             task.finished_at = None
             task.last_log_at = None
             task.build_phase_dispatch_id = None

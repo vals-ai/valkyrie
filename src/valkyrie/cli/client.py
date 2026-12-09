@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import traceback
+from importlib.metadata import version
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -38,7 +39,7 @@ def call(operation: Callable[[ValkyrieClient], Awaitable[Result]], auth: Session
     from valkyrie.sdk import ValkyrieAPIError, ValkyrieClient, ValkyrieConfig, ValkyrieSDKError
 
     async def run() -> Result:
-        async with ValkyrieClient(auth=auth) as client:
+        async with ValkyrieClient(auth=auth, user_agent=f"valkyrie-cli/{version('valkyrie-cli')}") as client:
             return await operation(client)
 
     from valkyrie.cli.display import Failure, command

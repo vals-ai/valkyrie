@@ -30,6 +30,7 @@ from daytona.v0 import (
     DaytonaNotFoundError,
     ListSandboxesQuery,
     SandboxState,
+    SessionExecuteRequest,
 )
 from daytona.v0._async.daytona import AsyncDaytona
 from daytona_api_client_async import (
@@ -53,6 +54,7 @@ from daytona.v0.common.errors import (
     DaytonaConflictError,
     DaytonaConnectionError,
     DaytonaError,
+    DaytonaFileNotFoundError,
     DaytonaRateLimitError,
     DaytonaSpotEvictedError,
     DaytonaTimeoutError,
@@ -123,7 +125,8 @@ _INVALID_UTF8_BYTES = dict.fromkeys(range(0xDC80, 0xDD00), "\ufffd")
 _PTY_CREATE_MARKER_ENV = "_CBS_PTY_CREATE_MARKER"
 _PTY_ROWS = 24
 _PTY_COLS = 80
-_STATUS_DIR = "/tmp/.sandbox-provider"
+_STATUS_DIR = "/var/tmp/.sandbox-provider"
+_DETACH = "$(command -v setsid)"
 _REMOVED_SANDBOX_STATES = (SandboxState.DESTROYING, SandboxState.DESTROYED)
 _FAILED_SANDBOX_STATES = (SandboxState.ERROR, SandboxState.BUILD_FAILED)
 _DEAD_SANDBOX_STATES = (
@@ -187,6 +190,8 @@ _ADMISSION_TIMEOUT_SECONDS = 30
 # Far above a healthy round trip, but low enough that a worst-case pass through the full
 # _PROVIDER_RETRY_DELAYS_SECONDS ladder stays under half an hour.
 _TOOLBOX_CALL_TIMEOUT_SECONDS = 120.0
+_EXEC_POLL_INITIAL_SECONDS = 0.1
+_EXEC_POLL_MAX_SECONDS = 2.0
 
 # The SDK reads wait_for_sandbox_start(timeout=0) as "wait forever". 600s matches the largest
 # create budget in this service (grading's _GRADING_CREATE_TIMEOUT_S), so a start that a concurrent
@@ -234,6 +239,13 @@ class _PtyCreateState:
     marker: str
     saw_ambiguous_create: bool = False
     owns_session: bool = False
+
+
+@dataclass
+class _ExecSession:
+    session_id: str
+    output_path: str
+    start_attempted: bool = False
 
 
 def _pty_result_summary(result: PtyResult | None) -> str:
@@ -644,13 +656,21 @@ class DaytonaSandbox(Sandbox):
     def _removed_error(self) -> SandboxNotFoundError:
         return SandboxNotFoundError(f"Sandbox not found: {self._sandbox_ref}.{self._last_seen}")
 
+    def _missing_file_error(self, remote_path: str) -> SandboxError:
+        return SandboxError(f"{remote_path} not found in sandbox {self._sandbox_ref}.")
+
     def _sandbox_error(self, exc: DaytonaError | ClientResponseError) -> SandboxError:
         kind = _error_kind(exc)
         if kind is SandboxNotFoundError:
             return self._removed_error()
         return kind(f"Sandbox operation failed for {self._sandbox_ref}: {exc}")
 
-    @_PROVIDER_RETRY
+    async def _toolbox_call(self, operation: str, awaitable: Awaitable[_T]) -> _T:
+        try:
+            return await _bounded(operation, awaitable, _TOOLBOX_CALL_TIMEOUT_SECONDS)
+        except _SANDBOX_OPERATION_ERRORS as exc:
+            raise self._sandbox_error(exc) from exc
+
     async def exec(
         self,
         command: str,
@@ -658,27 +678,82 @@ class DaytonaSandbox(Sandbox):
         cwd: str | None = None,
         timeout: float | None = None,
     ) -> ExecResult:
-        # _command enforces an explicit deadline in-sandbox, so the transport gets that budget plus
-        # a margin. Untimed stays unbounded: process.exec holds the request open for the whole
-        # command, so a ceiling would abort long installs.
-        transport_timeout = None if timeout is None else timeout + _TOOLBOX_CALL_TIMEOUT_SECONDS
-        return await self._run_exec(_command(command, cwd, timeout), transport_timeout)
+        # Async session + short polls avoid AWS NAT Gateway's 350s idle TCP drop on process.exec.
+        # Redirecting output to a file with a sentinel byte avoids session log framing, trailing
+        # newlines, and Daytona's 0-byte download_file_stream rejection.
+        session = await self._create_exec_session()
+        wrapped = (
+            f"mkdir -p {shlex.quote(_STATUS_DIR)} && printf x > {shlex.quote(session.output_path)} && "
+            f"({_DETACH} sh -c {shlex.quote(_command(command, cwd, timeout))}) "
+            f">> {shlex.quote(session.output_path)} 2>&1"
+        )
+        budget = None if timeout is None else timeout + _TOOLBOX_CALL_TIMEOUT_SECONDS
+        try:
+            cmd_id = await self._start_exec_command(session, wrapped)
+            exit_code = await _bounded("process.exec", self._poll_exec_exit_code(session.session_id, cmd_id), budget)
+            output = (await self.download_file(session.output_path))[1:].decode("utf-8", errors="replace")
+            return ExecResult(exit_code=exit_code, output=output)
+        finally:
+            await self._cleanup_exec_session(session)
+
+    async def _cleanup_exec_session(self, session: _ExecSession) -> None:
+        cleanups = (
+            ("process.delete_session", lambda: self._sandbox.process.delete_session(session.session_id)),
+            ("fs.delete_file", lambda: self._sandbox.fs.delete_file(session.output_path)),
+        )
+        for operation, call in cleanups:
+            with suppress(Exception):
+                await _bounded(operation, call(), _TOOLBOX_CALL_TIMEOUT_SECONDS)
+
+    async def _poll_exec_exit_code(self, session_id: str, cmd_id: str) -> int:
+        poll_interval = _EXEC_POLL_INITIAL_SECONDS
+        while (exit_code := await self._get_exec_exit_code(session_id, cmd_id)) is None:
+            await asyncio.sleep(poll_interval)
+            poll_interval = min(poll_interval * 2, _EXEC_POLL_MAX_SECONDS)
+        return exit_code
+
+    @_PROVIDER_RETRY
+    async def _create_exec_session(self) -> _ExecSession:
+        session_id = f"exec-{uuid.uuid4().hex}"
+        await self._toolbox_call("process.create_session", self._sandbox.process.create_session(session_id))
+        return _ExecSession(session_id=session_id, output_path=f"{_STATUS_DIR}/{session_id}.out")
+
+    @_PROVIDER_RETRY
+    async def _start_exec_command(self, session: _ExecSession, full_command: str) -> str:
+        if session.start_attempted:
+            existing = await self._toolbox_call(
+                "process.get_session", self._sandbox.process.get_session(session.session_id)
+            )
+            if existing.commands:
+                return existing.commands[0].id
+        session.start_attempted = True
+        response = await self._toolbox_call(
+            "process.execute_session_command",
+            self._sandbox.process.execute_session_command(
+                session.session_id,
+                SessionExecuteRequest(command=full_command, run_async=True),
+            ),
+        )
+        return response.cmd_id
+
+    @_PROVIDER_RETRY
+    async def _get_exec_exit_code(self, session_id: str, cmd_id: str) -> int | None:
+        return (
+            await self._toolbox_call(
+                "process.get_session_command",
+                self._sandbox.process.get_session_command(session_id, cmd_id),
+            )
+        ).exit_code
 
     @_PROVIDER_RETRY
     async def _control_exec(self, command: str) -> ExecResult:
-        """Retry control commands; each attempt stays within the toolbox transport bound."""
         return await self._control_exec_once(command)
 
     async def _control_exec_once(self, command: str) -> ExecResult:
-        """Run one bounded control command without the provider retry ladder."""
-        return await self._run_exec(_command(command, None, None), _TOOLBOX_CALL_TIMEOUT_SECONDS)
-
-    async def _run_exec(self, full_command: str, transport_timeout: float | None) -> ExecResult:
-        try:
-            result = await _bounded("process.exec", self._sandbox.process.exec(full_command), transport_timeout)
-        except _SANDBOX_OPERATION_ERRORS as exc:
-            raise self._sandbox_error(exc) from exc
-
+        result = await self._toolbox_call(
+            "process.exec",
+            self._sandbox.process.exec(_command(command, None, None)),
+        )
         return ExecResult(exit_code=result.exit_code, output=result.result or "")
 
     async def command(
@@ -724,6 +799,8 @@ class DaytonaSandbox(Sandbox):
         try:
             stream = await self._sandbox.fs.download_file_stream(remote_path)
             return b"".join([chunk async for chunk in stream])
+        except DaytonaFileNotFoundError as exc:
+            raise self._missing_file_error(remote_path) from exc
         except _SANDBOX_OPERATION_ERRORS as exc:
             raise self._sandbox_error(exc) from exc
         except _RETRYABLE_DAYTONA_CAUSES as exc:
@@ -735,6 +812,8 @@ class DaytonaSandbox(Sandbox):
             stream = await self._sandbox.fs.download_file_stream(remote_path)
             async for chunk in stream:
                 yield chunk
+        except DaytonaFileNotFoundError as exc:
+            raise self._missing_file_error(remote_path) from exc
         except _SANDBOX_OPERATION_ERRORS as exc:
             raise self._sandbox_error(exc) from exc
 

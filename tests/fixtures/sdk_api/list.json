@@ -13,7 +13,9 @@
     "order_by": "desc",
     "cursor": null,
     "limit": 25,
-    "offset": 0
+    "offset": 0,
+    "group_id": null,
+    "variant_id": null
   },
   "response": {
     "benchmarks": [
@@ -41,7 +43,9 @@
           "FINISHED": 2
         },
         "final_score": 0.75,
-        "error_message": null
+        "error_message": null,
+                "group_id": null,
+        "variant_id": null
       }
     ],
     "total_count": 1,

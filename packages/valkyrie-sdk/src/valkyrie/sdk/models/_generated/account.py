@@ -17,6 +17,7 @@ class IdentityResponse(ResponseModel):
     """The organization and user behind a request's credential."""
 
     organization: str
+    requires_project: bool = False
     email: str | None
     name: str | None
     credential: Literal["login", "access_key", "none"]

@@ -387,6 +387,7 @@ class BenchmarkServiceClient:
         on_sandbox_created: Callable[[SandboxCreatedData], None] | None = None,
         sandbox_handler: TrackerSandboxHandler | None = None,
         remote_grading_authorization: RemoteGradingAuthorization | None = None,
+        ws_idle_timeout_s: float | None = None,
     ) -> JsonValue:
         """Send a request over WebSocket and stream the response.
 
@@ -410,6 +411,11 @@ class BenchmarkServiceClient:
                 application message within the idle budget.
         """
         operation = f"WEBSOCKET /ws/{path}"
+        idle_timeout_s = (
+            self._ws_idle_timeout_s
+            if ws_idle_timeout_s is None or self._ws_idle_timeout_s is None
+            else max(self._ws_idle_timeout_s, ws_idle_timeout_s)
+        )
         headers_for_call = self._headers | (
             remote_grading_authorization.as_headers() if remote_grading_authorization is not None else {}
         )
@@ -429,7 +435,7 @@ class BenchmarkServiceClient:
                     while True:
                         done, _ = await asyncio.wait(
                             {receiving, *sandbox_calls},
-                            timeout=None if sandbox_calls else self._ws_idle_timeout_s,
+                            timeout=None if sandbox_calls else idle_timeout_s,
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                         for task in done - {receiving}:
@@ -753,6 +759,7 @@ class BenchmarkServiceClient:
         child_egress: dict[str, ChildEgress] | None = None,
         grading_token: str | None = None,
         remote_grading_authorization: RemoteGradingAuthorization | None = None,
+        ws_idle_timeout_s: float | None = None,
     ) -> JsonValue:
         """Resume evaluation from state previously streamed by the benchmark service.
 
@@ -778,6 +785,7 @@ class BenchmarkServiceClient:
             on_eval_resume_state,
             on_sandbox_created,
             remote_grading_authorization=remote_grading_authorization,
+            ws_idle_timeout_s=ws_idle_timeout_s,
         )
 
     async def evaluate_instance(
@@ -792,6 +800,7 @@ class BenchmarkServiceClient:
         child_egress: dict[str, ChildEgress] | None = None,
         grading_token: str | None = None,
         remote_grading_authorization: RemoteGradingAuthorization | None = None,
+        ws_idle_timeout_s: float | None = None,
     ) -> JsonValue:
         """Evaluate a task instance via WebSocket.
 
@@ -803,6 +812,7 @@ class BenchmarkServiceClient:
             on_eval_resume_state: Checkpoint callback; awaitable results complete before
                 the next stream chunk is received.
             on_sandbox_created: Optional callback invoked for each "sandbox_created" chunk.
+            ws_idle_timeout_s: Grading time limit; the stream may stay silent this long when it exceeds the client default.
         """
         sandbox_handler = self._sandbox_handler(sandbox_provider, instance_id)
         request = EvaluateInstanceRequest(
@@ -824,6 +834,7 @@ class BenchmarkServiceClient:
                 on_sandbox_created,
                 sandbox_handler,
                 remote_grading_authorization=remote_grading_authorization,
+                ws_idle_timeout_s=ws_idle_timeout_s,
             )
         finally:
             if sandbox_handler is not None:

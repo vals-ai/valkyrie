@@ -1,0 +1,172 @@
+import asyncio
+import hmac
+from datetime import datetime
+from decimal import Decimal
+from typing import Annotated
+from uuid import UUID
+
+import sentry_sdk
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from pydantic import AwareDatetime, BaseModel, Field
+from sqlalchemy import Engine
+from sqlmodel import Session
+
+import tracker.config as config
+from tracker.database.session import engine
+from tracker.logging import get_logger
+from tracker.repositories.organization import OrganizationRepository, OrganizationRepositoryDependency
+from tracker.repositories.run_hold import RunHoldRepositoryDependency
+from tracker.repositories.wallet import WalletRepository
+from tracker.secret_access import is_valsmith_org
+from tracker.services.costs import as_utc
+from tracker.services.run_holds import held_now
+from tracker.services.wallet.charges import charge_runs
+
+logger = get_logger(__name__)
+
+RECENT_RUNS = 50
+
+
+def usage_export_caller(authorization: Annotated[str, Header()] = "") -> None:
+    token = config.USAGE_EXPORT_TOKEN
+    if not token or not hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
+        raise HTTPException(status_code=401, detail="Invalid usage export token")
+
+
+router = APIRouter(prefix="/usage-export", include_in_schema=False, dependencies=[Depends(usage_export_caller)])
+
+
+class ContactOrg(BaseModel):
+    org_id: UUID
+    name: str
+    email: str
+    since: datetime
+
+
+class ContactOrgs(BaseModel):
+    orgs: list[ContactOrg]
+    held_org_ids: list[UUID]
+
+
+class UsageQuery(BaseModel):
+    org_id: UUID
+    since: AwareDatetime = Field(description="Runs that started before this moment are left out.")
+
+
+class UsageRequest(BaseModel):
+    orgs: list[UsageQuery]
+
+
+class RunUsage(BaseModel):
+    run_id: UUID
+    run_name: str
+    usd: Decimal
+    updated_at: datetime
+
+
+class OrgUsage(BaseModel):
+    org_id: UUID
+    name: str
+    email: str | None
+    since: datetime
+    total_usd: Decimal
+    runs: list[RunUsage]
+
+
+class UsageResponse(BaseModel):
+    orgs: list[OrgUsage]
+    unknown_org_ids: list[UUID]
+
+
+class HoldRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=500, description="Shown to callers whose run start is refused.")
+
+
+def usage_engine() -> Engine:
+    return engine
+
+
+@router.get(
+    "/orgs",
+    description="List the orgs with a usage contact, with each contact's email and start, and the orgs on hold.",
+)
+def contact_orgs(organizations: OrganizationRepositoryDependency, holds: RunHoldRepositoryDependency) -> ContactOrgs:
+    return ContactOrgs(
+        held_org_ids=holds.held_org_ids(),
+        orgs=[
+            ContactOrg(org_id=org.id, name=org.name, email=contact.email, since=as_utc(contact.started_at))
+            for org, contact in organizations.billing_contacts()
+            if not is_valsmith_org(org.name)
+        ],
+    )
+
+
+async def _org_usage(bind: Engine, query: UsageQuery, now: datetime) -> OrgUsage | None:
+    with Session(bind, expire_on_commit=False) as session:
+        organizations = OrganizationRepository(session)
+        org = organizations.get(query.org_id)
+        contact = organizations.billing_contact(query.org_id) if org is not None else None
+    if org is None or is_valsmith_org(org.name):
+        return None
+    try:
+        for run_id, error in (await charge_runs(bind, org, query.since, now)).failed.items():
+            logger.error("Pricing a run failed", extra={"run_id": str(run_id)}, exc_info=error)
+    except Exception as error:
+        logger.error("Pricing an org's runs failed", extra={"org_id": str(org.id)}, exc_info=error)
+        sentry_sdk.capture_exception(error)
+    with Session(bind) as session:
+        usage = WalletRepository(session)
+        total_usd = usage.charged_usd(org.id)
+        runs = usage.recent_run_charges(org.id, RECENT_RUNS)
+    return OrgUsage(
+        org_id=org.id,
+        name=org.name,
+        email=contact.email if contact is not None else None,
+        since=query.since,
+        total_usd=total_usd,
+        runs=[
+            RunUsage(run_id=run.run_id, run_name=run.run_name, usd=run.billed_usd, updated_at=as_utc(run.updated_at))
+            for run in runs
+        ],
+    )
+
+
+@router.post(
+    "/usage",
+    description="Price each org's runs since its start and return its all-time total with its newest runs. "
+    "Orgs that don't exist are listed in `unknown_org_ids`.",
+)
+def org_usage(request: UsageRequest, bind: Annotated[Engine, Depends(usage_engine)]) -> UsageResponse:
+    now = held_now()
+    found: list[OrgUsage] = []
+    unknown: list[UUID] = []
+    for query in request.orgs:
+        usage = asyncio.run(_org_usage(bind, query, now))
+        if usage is None:
+            unknown.append(query.org_id)
+        else:
+            found.append(usage)
+    return UsageResponse(orgs=found, unknown_org_ids=unknown)
+
+
+@router.put(
+    "/orgs/{org_id}/hold",
+    status_code=204,
+    description="Hold an org's runs. New runs are refused with the reason, and running runs are stopped.",
+)
+def hold_org(
+    org_id: UUID,
+    request: HoldRequest,
+    organizations: OrganizationRepositoryDependency,
+    holds: RunHoldRepositoryDependency,
+) -> Response:
+    if organizations.get(org_id) is None:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    holds.hold(org_id, request.reason, held_now())
+    return Response(status_code=204)
+
+
+@router.delete("/orgs/{org_id}/hold", status_code=204, description="Release an org's run hold.")
+def release_org(org_id: UUID, holds: RunHoldRepositoryDependency) -> Response:
+    holds.release(org_id)
+    return Response(status_code=204)

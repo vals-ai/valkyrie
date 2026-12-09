@@ -197,6 +197,34 @@ def test_benchmark_tasks_filter_literal_search_and_latest_error(
     assert literal_search_response.json()["tasks"][0]["task_id"] == "literal_%_match"
 
 
+@pytest.mark.description("Task error history excludes other organizations' runs, tasks, and errors.")
+def test_error_history_is_scoped_to_the_run_and_org(
+    database_session: Session,
+    example_benchmark_object: Benchmark,
+) -> None:
+    benchmark = example_benchmark_object
+    other_org = Org(id=uuid4(), name="other-org")
+    other_run = Benchmark(org_id=other_org.id, name=benchmark.name, arguments=benchmark.arguments)
+    own_task = make_task(benchmark, "own")
+    foreign_task = make_task(benchmark, "foreign")
+    foreign_task.org_id = other_org.id
+    database_session.add_all([benchmark, other_org, other_run, own_task, foreign_task])
+    database_session.flush()
+    foreign_error = make_error_result(own_task, "foreign error", benchmark.started_at)
+    foreign_error.org_id = other_org.id
+    mislinked_error = make_error_result(foreign_task, "foreign task", benchmark.started_at)
+    mislinked_error.org_id = benchmark.org_id
+    database_session.add_all([foreign_error, mislinked_error])
+    database_session.commit()
+
+    own = _client.get(f"/benchmarks/{benchmark.id}/error-history")
+    foreign = _client.get(f"/benchmarks/{other_run.id}/error-history")
+
+    assert own.status_code == 200
+    assert own.json()["events"] == []
+    assert foreign.status_code == 404
+
+
 @pytest.mark.description("A run keeps returning its saved bucket after the default bucket changes.")
 def test_single_benchmark_returns_saved_bucket_after_default_changes(
     database_session: Session,

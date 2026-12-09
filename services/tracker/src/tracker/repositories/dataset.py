@@ -45,9 +45,11 @@ class DatasetRepository:
             query = query.where(col(Dataset.archived_at).is_(None))
         return list(self._session.exec(query).all())
 
-    def update_description(self, benchmark_definition_id: UUID, name: str, description: str) -> Dataset | None:
+    def update_description(
+        self, benchmark_definition_id: UUID, name: str, description: str, *, allowed_id: UUID | None = None
+    ) -> Dataset | None:
         dataset = self.get(benchmark_definition_id, name)
-        if dataset is None:
+        if dataset is None or (allowed_id is not None and dataset.id != allowed_id):
             return None
         if dataset.archived_at is not None:
             raise ResourceArchivedError("Dataset", name)

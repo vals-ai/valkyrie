@@ -121,6 +121,16 @@ def _runs_to_price(bind: Engine | Connection, now: datetime) -> tuple[list[Bench
         return runs, {org_id: OrganizationRepository(session).get(org_id) for org_id in {run.org_id for run in runs}}
 
 
+def settled_hour(now: datetime) -> datetime:
+    return (now - MODAL_SETTLE_MARGIN).replace(minute=0, second=0, microsecond=0)
+
+
+def _running_to_price(bind: Engine | Connection) -> tuple[list[Benchmark], dict[object, Org | None]]:
+    with Session(bind) as session:
+        runs = CostRepository(session).modal_runs_in_progress()
+        return runs, {org_id: OrganizationRepository(session).get(org_id) for org_id in {run.org_id for run in runs}}
+
+
 def _write_run_cost(bind: Engine | Connection, run: Benchmark, costs: ModalRunCosts, usage_end: datetime) -> bool:
     with Session(bind) as session:
         written = CostRepository(session).replace_modal_run_costs(benchmark_id=run.id, costs=costs, usage_end=usage_end)
@@ -138,25 +148,45 @@ async def sweep_modal_costs(
         return 0
 
 
+async def _read_and_write(
+    bind: Engine | Connection,
+    org: Org,
+    run: Benchmark,
+    window: tuple[datetime, datetime],
+    usage_end: datetime,
+    read_modal_cost: ModalCostReader,
+) -> bool:
+    try:
+        async with asyncio.timeout(MODAL_READ_TIMEOUT_SECONDS):
+            costs = await read_modal_cost(org, run, *window)
+    except Exception as error:
+        logger.warning(
+            "Modal run cost unavailable",
+            extra={"org_id": str(org.id), "benchmark_id": str(run.id), "error_type": type(error).__name__},
+        )
+        return False
+    return await database_call(lambda: _write_run_cost(bind, run, costs, usage_end))
+
+
+async def _sweep_running(bind: Engine | Connection, now: datetime, read_modal_cost: ModalCostReader) -> int:
+    runs, orgs = await database_call(lambda: _running_to_price(bind))
+    end = settled_hour(now)
+    written = 0
+    for run in runs:
+        start = _as_utc(run.started_at).replace(minute=0, second=0, microsecond=0)
+        if (org := orgs[run.org_id]) is not None and start < end:
+            written += await _read_and_write(bind, org, run, (start, end), end, read_modal_cost)
+    return written
+
+
 async def _sweep(bind: Engine | Connection, now: datetime, read_modal_cost: ModalCostReader) -> int:
     runs, orgs = await database_call(lambda: _runs_to_price(bind, now))
-    written = 0
+    written = await _sweep_running(bind, now, read_modal_cost)
     for run in sorted(runs, key=lambda run: _as_utc(run.started_at)):
         org = orgs[run.org_id]
         if org is None:
             continue
-        start, end = modal_usage_window(run)
-        try:
-            async with asyncio.timeout(MODAL_READ_TIMEOUT_SECONDS):
-                costs = await read_modal_cost(org, run, start, end)
-        except Exception as error:
-            logger.warning(
-                "Modal run cost unavailable",
-                extra={"org_id": str(org.id), "benchmark_id": str(run.id), "error_type": type(error).__name__},
-            )
-            continue
         finished = _as_utc(cast(datetime, run.finished_at))
-        if await database_call(lambda: _write_run_cost(bind, run, costs, finished)):
-            written += 1
+        written += await _read_and_write(bind, org, run, modal_usage_window(run), finished, read_modal_cost)
     logger.info("Modal cost sweep complete", extra={"cost_rows_written": written, "runs_ready": len(runs)})
     return written

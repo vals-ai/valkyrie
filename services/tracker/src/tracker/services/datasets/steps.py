@@ -18,14 +18,14 @@ from tracker.services.datasets.config import (
     VerifierConfig,
     VerifierEnvironmentMode,
 )
-from tracker.services.datasets.grading import RESET_STEP_LOG_DIRS, exec_in_batches, upload_dir
+from tracker.services.datasets.folder import WORKDIR
+from tracker.services.datasets.grading import RESET_STEP_LOG_DIRS, copy_workdir
 from tracker.services.datasets.healthcheck import wait_until_healthy
 from tracker.services.datasets.rewards import RewardMap
 from tracker.services.datasets.user import run_as
 from tracker.sandbox import working_directory_command
 
 STEPS_DIR = "steps"
-STEP_WORKDIR = "workdir"
 STEP_SETUP_SCRIPT = "setup.sh"
 STEP_TESTS = "tests"
 SETUP_TIMEOUT_SEC = 600
@@ -111,13 +111,10 @@ async def prepare_step(
 ) -> None:
     await sandbox.exec(RESET_STEP_LOG_DIRS)
     await sandbox.exec(working_directory_command(cwd, user))
-    workdir = step_folder / STEP_WORKDIR
+    workdir = step_folder / WORKDIR
     if workdir.is_dir():
         say(f"Copying the files of step {step.name!r} into {cwd}")
-        await upload_dir(sandbox, workdir, cwd)
-        if user is not None:
-            files = sorted(f"{cwd.rstrip('/')}/{path.relative_to(workdir).as_posix()}" for path in workdir.rglob("*"))
-            await exec_in_batches(sandbox, f"chown {shlex.quote(user)}", files)
+        await copy_workdir(sandbox, workdir, cwd, user)
     if (workdir / STEP_SETUP_SCRIPT).is_file():
         say(f"Running the setup of step {step.name!r}")
         script = f"{cwd.rstrip('/')}/{STEP_SETUP_SCRIPT}"

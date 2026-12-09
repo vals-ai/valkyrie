@@ -1,10 +1,11 @@
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 from fastapi import Depends
-from sqlmodel import Session, col, select
+from sqlmodel import Session, col, func, select
 
 from tracker.database.session import get_session
 from tracker.database.models import BenchmarkDefinition, Dataset
@@ -44,6 +45,15 @@ class BenchmarkDefinitionRepository:
         if not include_archived:
             query = query.where(col(BenchmarkDefinition.archived_at).is_(None))
         return list(self._session.exec(query).all())
+
+    def active_dataset_counts(self, benchmark_ids: Sequence[UUID]) -> dict[UUID, int]:
+        return dict(
+            self._session.exec(
+                select(Dataset.benchmark_definition_id, func.count())
+                .where(col(Dataset.benchmark_definition_id).in_(benchmark_ids), col(Dataset.archived_at).is_(None))
+                .group_by(col(Dataset.benchmark_definition_id))
+            ).all()
+        )
 
     def update_description(self, org_id: UUID, name: str, description: str) -> BenchmarkDefinition | None:
         benchmark = self.get(org_id, name, "update")

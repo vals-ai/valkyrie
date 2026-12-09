@@ -21,6 +21,7 @@ from daytona_analytics_api_client_async import UsageApi
 from daytona_analytics_api_client_async.exceptions import ApiException
 from daytona_analytics_api_client_async.models.models_sandbox_usage import ModelsSandboxUsage
 from daytona_api_client_async import ApiClient, ApiKeysApi, ConfigApi, Configuration
+from daytona_api_client_async.exceptions import ApiException as DaytonaApiException
 from sqlalchemy import Connection, Engine
 from sqlmodel import Session
 
@@ -35,7 +36,7 @@ from tracker.repositories.provider_secret import ProviderSecretRepository
 from tracker.config import AUTH_REQUIRED
 from tracker.repositories.advisory_lock import PostgresAdvisoryLock, sandbox_cost_sweep_lock
 from tracker.outbound_security import validate_custom_service_destination, validate_service_url_syntax
-from tracker.secret_access import resolve_secret_name
+from tracker.secret_access import resolve_secret_name, tenant_secret_prefix
 
 logger = get_logger(__name__)
 
@@ -59,6 +60,10 @@ _SHUTDOWN_TIMEOUT_SECONDS = 5.0
 
 def _as_utc(moment: datetime) -> datetime:
     return moment if moment.utcoffset() is not None else moment.replace(tzinfo=ZoneInfo("UTC"))
+
+
+class DaytonaUsageAccessError(ValueError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -85,26 +90,55 @@ async def _account_provider_config(org: Org, secret_name: str) -> SandboxProvide
 _Read = TypeVar("_Read")
 
 
+def _secret_fix(org: Org, secret_name: str) -> tuple[str, str]:
+    name = secret_name.removeprefix(tenant_secret_prefix(org.id))
+    if "/" in name:
+        return name, f"update the shared secret '{name}'"
+    return name, f"run `valkyrie secret set {name} < daytona.json`"
+
+
+def _rejected_key(org: Org, secret_name: str, status: int | None) -> DaytonaUsageAccessError:
+    name, fix = _secret_fix(org, secret_name)
+    return DaytonaUsageAccessError(
+        f"Daytona rejected the API key in secret '{name}' with HTTP {status}, "
+        f"so Valkyrie can't read its sandbox costs. Put a valid DAYTONA_API_KEY in daytona.json and {fix}."
+    )
+
+
 @asynccontextmanager
 async def _usage_api(org: Org, secret_name: str) -> AsyncIterator[tuple[UsageApi, str]]:
     config = await _account_provider_config(org, secret_name)
     if not isinstance(config, DaytonaProviderConfig):
         raise TypeError(f"Expected a Daytona provider secret, got {type(config).__name__}")
     authorization = f"Bearer {config.DAYTONA_API_KEY}"
+    name, fix = _secret_fix(org, secret_name)
 
-    async with (
-        ApiClient(
-            Configuration(host=config.DAYTONA_API_URL), header_name="Authorization", header_value=authorization
-        ) as api_client,
-        asyncio.timeout(USAGE_READ_TIMEOUT_SECONDS),
-    ):
-        analytics_url = (await ConfigApi(api_client).config_controller_get_config()).analytics_api_url
-        organization_id = config.DAYTONA_ORGANIZATION_ID
-        if not organization_id:
-            api_key = await ApiKeysApi(api_client).get_current_api_key()
-            organization_id = api_key.additional_properties.get("organizationId")
-    if not analytics_url or not organization_id:
-        raise RuntimeError("Daytona did not return an analytics URL and organization for this secret")
+    try:
+        async with (
+            ApiClient(
+                Configuration(host=config.DAYTONA_API_URL), header_name="Authorization", header_value=authorization
+            ) as api_client,
+            asyncio.timeout(USAGE_READ_TIMEOUT_SECONDS),
+        ):
+            analytics_url = (await ConfigApi(api_client).config_controller_get_config()).analytics_api_url
+            organization_id = config.DAYTONA_ORGANIZATION_ID
+            if not organization_id:
+                api_key = await ApiKeysApi(api_client).get_current_api_key()
+                organization_id = api_key.additional_properties.get("organizationId")
+    except DaytonaApiException as error:
+        if error.status in (401, 403):
+            raise _rejected_key(org, secret_name, error.status) from error
+        raise
+    if not analytics_url:
+        raise DaytonaUsageAccessError(
+            f"Daytona returned no usage analytics URL for secret '{name}', so Valkyrie can't read its sandbox costs."
+        )
+    if not organization_id:
+        raise DaytonaUsageAccessError(
+            f"Daytona returned no organization for the API key in secret '{name}', "
+            "so Valkyrie can't read its sandbox costs. Add DAYTONA_ORGANIZATION_ID from your Daytona organization "
+            f"settings to daytona.json and {fix}."
+        )
     analytics_url = validate_service_url_syntax(analytics_url)
     validate_custom_service_destination(
         analytics_url, org_name=org.name, auth_required=AUTH_REQUIRED, restrict_vals_hosts=False
@@ -163,6 +197,18 @@ async def read_usage_page(
         response_data=response, response_types_map={"200": "List[ModelsSandboxUsage]"}
     ).data
     return cast(list[ModelsSandboxUsage], page)
+
+
+async def check_daytona_usage_access(org: Org, secret_name: str) -> None:
+    reference = resolve_secret_name(secret_name, org_id=org.id, org_name=org.name, auth_required=AUTH_REQUIRED)
+    async with _usage_api(org, reference) as (usage_api, organization_id):
+        end = datetime.now(UTC)
+        try:
+            await read_usage_page(usage_api, organization_id, end - USAGE_SLICE_WIDTH, end, 0)
+        except ApiException as error:
+            if error.status in (401, 403):
+                raise _rejected_key(org, reference, error.status) from error
+            raise
 
 
 @asynccontextmanager
@@ -330,6 +376,7 @@ class _CursorSweep:
                     "hour": hour.isoformat(),
                     "error_type": type(error).__name__,
                     "http_status": getattr(error, "status", None),
+                    "reason": str(error) if isinstance(error, DaytonaUsageAccessError) else None,
                 },
             )
             return False

@@ -5,9 +5,10 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from tracker.auth import (
+from tracker.audit import audited
+from tracker.auth.credentials import read_credential
+from tracker.auth.identity import (
     NOT_A_MEMBER,
-    TENANT_HEADER,
     LoginIdentity,
     RequestIdentity,
     get_current_login,
@@ -28,6 +29,7 @@ from tracker.repositories.organization import OrganizationRepository, Organizati
 from tracker.repositories.project import ProjectRepository, ProjectRepositoryDependency
 from tracker.api.secrets import secret_store
 from tracker.clients.model_gateway.machine import request_project_gateway_key
+from tracker.clients.projects import ProjectServiceUnavailableError
 from tracker.services.costs import project_budget
 from tracker.services.gateway.keys import hand_over_gateway_keys, requests_project_gateway_key
 from tracker.types import (
@@ -40,6 +42,8 @@ from tracker.types import (
     LimitRequestStatus,
     NewProjectRequest,
     ProjectBudget,
+    ProjectLimitsResponse,
+    ProjectLimitSummary,
     ProjectCreateRequest,
     ProjectIdResponse,
     ProjectLimit,
@@ -50,6 +54,7 @@ from tracker.types import (
 
 router = APIRouter(prefix="/projects")
 limit_requests_router = APIRouter(prefix="/limit-requests")
+project_limits_router = APIRouter(prefix="/project-limits")
 
 
 PROJECT_NOT_FOUND: dict[int | str, dict[str, Any]] = {
@@ -127,9 +132,16 @@ def _project_or_404(project: Project | None, handle: str | UUID) -> Project:
 
 @router.post(
     "",
+    dependencies=[audited("project.create")],
     response_model=ProjectResponse,
-    responses={409: {"description": "The handle or the name is already taken"}},
-    description="Create a project for runs with a handle and a name unique within the organization. Request its Gateway key in provision or automatic mode.",
+    responses={
+        409: {"description": "The handle or the name is already taken"},
+        503: {"model": ErrorMessage, "description": "The project service is unavailable, so no project is created."},
+    },
+    description=(
+        "Create a project for runs with a handle and a name unique within the organization, saving any budget as its "
+        "limit. Request its Gateway key in provision or automatic mode."
+    ),
 )
 def create_project(
     request: NewProjectRequest,
@@ -161,11 +173,18 @@ def _insert_project(repository: ProjectRepository, identity: RequestIdentity, re
         repository.create(project)
     except (ProjectHandleTakenError, ProjectNameTakenError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    if request.budget is not None:
+        try:
+            repository.set_limit(project, ProjectLimit(limit_dollars=request.budget, reason=request.budget_reason))
+        except ProjectServiceUnavailableError as error:
+            repository.delete(project)
+            raise HTTPException(status_code=503, detail="The project service is unavailable") from error
     return project
 
 
 @router.put(
     "/{handle}",
+    dependencies=[audited("project.update")],
     response_model=ProjectResponse,
     responses={404: {"description": "The project was not found"}, 409: {"description": "Another project has the name"}},
     description="Change a project's shared metadata. Linked spend is reclassified under the current values.",
@@ -193,6 +212,7 @@ def update_project(
 
 @router.delete(
     "/{handle}",
+    dependencies=[audited("project.delete")],
     response_model=ProjectResponse,
     responses={404: {"description": "The project was not found"}, 409: {"description": "The project has run history"}},
     description="Delete an unused project. Any historical run link keeps it for spend attribution.",
@@ -211,6 +231,7 @@ def delete_project(
 
 @router.post(
     "/{handle}/archive",
+    dependencies=[audited("project.archive")],
     response_model=ProjectResponse,
     responses={404: {"description": "The project was not found"}},
     description="Archive a project so new runs can't use it. Its runs and spend stay as they are, and unarchive brings it back.",
@@ -229,6 +250,7 @@ def archive_project(
 
 @router.post(
     "/{handle}/unarchive",
+    dependencies=[audited("project.unarchive")],
     response_model=ProjectResponse,
     responses={404: {"description": "The project was not found"}},
     description="Let new runs use an archived project again. A project that is not archived is returned as it is.",
@@ -273,6 +295,19 @@ def queue_limit_requests(
     rows = repository.limit_request_queue(status.value if status else None)
     named = [(row, organizations.get(UUID(row["org_id"]))) for row in rows]
     return [QueuedLimitRequest.model_validate(row | {"organization": org.name}) for row, org in named if org]
+
+
+@project_limits_router.get(
+    "",
+    response_model=ProjectLimitsResponse,
+    description="List the limits on the organization's projects by handle, archived projects included, "
+    "each with the time its spend starts counting. Projects without a limit are left out.",
+    responses={503: {"model": ErrorMessage, "description": "The project service is unavailable."}},
+)
+def list_project_limits(
+    repository: ProjectRepositoryDependency, org: Org = Depends(get_current_org)
+) -> ProjectLimitsResponse:
+    return ProjectLimitsResponse(limits=[ProjectLimitSummary.model_validate(row) for row in repository.limits(org.id)])
 
 
 @router.get(
@@ -326,6 +361,7 @@ def get_project_by_id(
 
 @router.put(
     "/by-id/{project_id}/limit",
+    dependencies=[audited("project.set_limit")],
     response_model=ProjectLimit,
     responses={
         403: {"model": ErrorMessage, "description": "The caller is not an admin of the org or a platform admin."},
@@ -392,7 +428,7 @@ def _require_member(login: LoginIdentity, org: Org) -> None:
 
 
 def _requested_org(request: Request, organizations: OrganizationRepository, login: LoginIdentity) -> Org:
-    tenant = request.headers.get(TENANT_HEADER)
+    tenant = read_credential(request).tenant
     name = tenant or login.current_organization
     org = (_org_by_id(organizations, tenant) if tenant else None) or organizations.get_by_name(name)
     if org is None:
@@ -409,6 +445,7 @@ def _org_by_id(organizations: OrganizationRepository, value: str) -> Org | None:
 
 @router.post(
     "/by-id/{project_id}/limit-requests",
+    dependencies=[audited("project.request_limit")],
     status_code=201,
     response_model=LimitRequest,
     responses={400: {"model": ErrorMessage, "description": "The login has no selected organization."}},
@@ -457,6 +494,7 @@ def list_limit_requests(
 
 @router.post(
     "/by-id/{project_id}/limit-requests/{request_id}/{decision}",
+    dependencies=[audited("project.decide_limit")],
     response_model=LimitRequest,
     responses={
         400: {"model": ErrorMessage, "description": "The login has no selected organization."},

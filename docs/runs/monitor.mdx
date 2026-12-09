@@ -75,6 +75,18 @@ valkyrie run task RUN_ID TASK_ID --links
 
 For scripts, add `--json` to any of these.
 
+To see failures even after a task succeeds, use `--history`, which requires `--json`.
+
+```bash
+valkyrie run errors RUN_ID --history --json
+```
+
+- Each failure has a stable `id`. Grading retries on the same task attempt reuse the agent's output and share an `attempt_id`.
+- `task_status` is the current status. `retry_scheduled` says whether Valkyrie scheduled an automatic retry.
+- Missing details are `null`. An empty `events` list means no task failures are on record, but it doesn't rule out past retries.
+- History omits error messages. If the [run logs](/runs/monitor#read-logs) are still available, look near the event's `created_at` for the original message.
+- On hosted runs, passing the event's `task_id` to `--task-id` selects only the current attempt's log stream.
+
 ## Check how long a task took
 
 ```bash

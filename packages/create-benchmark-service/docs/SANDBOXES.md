@@ -16,19 +16,37 @@ The caller (usually the Tracker) creates each task's sandbox and sends its `inst
 {"type": "vals_sandbox", "VALS_SANDBOX_API_URL": "https://...", "VALS_SANDBOX_API_KEY": "..."}
 ```
 
+### Vals Sandbox
+
 `vals_sandbox` runs sandboxes on a [Vals Sandbox](https://github.com/vals-ai/vals-sandbox) server, which places them on AWS Lambda MicroVMs or EC2:
 
 - It needs only the server URL and an org API key, and no AWS credentials.
 - Each request's config must carry both. `ValsSandboxProviderConfig.from_env()` reads them from the environment, for a service's own provider.
-- Commands and file transfers go straight to the sandbox, at an address and with a token that the server issues.
+- Commands and file transfers use the server's authenticated relay in private mode.
+- With a direct endpoint, commands and file transfers use the sandbox address and token, not the org API key.
 - `VALS_SANDBOX_TIMEOUT_SECONDS` sets the lifetime of each sandbox. The default is 8 hours.
-- Image sources work. Other sources, such as Dockerfile sources, raise `UnsupportedSandboxConfigError`.
+- Image, snapshot and Dockerfile sources work. Other sources raise `UnsupportedSandboxConfigError`.
+- A `docker:*-dind` image, the outer sandbox of a compose task, gets python3 for the sandbox agent and nested Docker. The server builds it once per org.
+- A built DinD image runs only on a MicroVM, so its lifetime must stay at 8 hours or less.
+- A raw `ComposeSource` raises `UnsupportedSandboxConfigError`. Create its outer source, start compose in it, and wrap it in `ComposeSandbox`.
 - A snapshot source must name an image that the server built for the org. It goes to the server as a built template.
+- `prepare_image(request)` starts the MicroVM image build early. Other providers do nothing.
+- A sandbox that the server fails as `retryable` is replaced by a new one, up to 3 sandboxes, within the create deadline.
+- A create that does not start in time raises `SandboxConnectionError` with the server's last reason, such as no AWS capacity.
+- A command fails with `SandboxConnectionError` when envd reports for about 60 s that the process ended without an exit event.
+- Every command has a hard deadline: its timeout plus 60 s, or the sandbox lifetime when it has no timeout.
+- Each error sets `cause_code` to a scorecard class, for example `capacity`, `create_timeout`, `envd_lost` or `exec_timeout`.
+- `provider_metadata` holds the backend, the EC2 instance type and the guest `nproc`, plus counters: create attempts, execs and their seconds, envd 429 answers, and stream reconnects.
 - A sandbox that the server has ended raises `SandboxNotFoundError` on its next command, file transfer, or egress change.
 - Queued admission charges each MicroVM sandbox its baseline memory, a quarter of its peak, against the server's quota. A sandbox that goes to EC2 charges nothing.
 - Each server and org key gets its own admission pool, because a key sees only the sandboxes of its own org.
 - `delete_sandboxes(labels)` ends every live sandbox of the org with all the labels in one call, queued ones included.
 
+- Configure the endpoint and org key in the Tracker. Services that connect directly must set their own `VALS_SANDBOX_API_URL` to the exact Tracker endpoint before accepting requests.
+- In a private cell, envd requests use the Sandbox API relay and authenticate with the same org key.
+- The organization API key authenticates control requests. Exec and file transfers go to the endpoint supplied by the server and use a sandbox-scoped token.
+- A request can start from an image, a built snapshot the server can read, or a [Dockerfile](#dockerfile-sources).
+- Set `VALS_SANDBOX_DEFAULT_EGRESS` to a comma-separated list of domains and IPv4 CIDRs to use at creation and when clearing a stage policy. It does not replace the server's egress ceiling.
 ### Provider extensions
 
 - Install a provider package in each process that accepts its configuration, including services that delegate sandbox calls to the Tracker.
@@ -94,6 +112,9 @@ These are for a caller, such as the Tracker, deciding where a sandbox fits. They
 
 - `DockerfileSource(dockerfile=...)` builds the image from an absolute Dockerfile path on the machine creating the sandbox. The folder holding the Dockerfile is the build context.
 - Daytona builds it with `Image.from_dockerfile`, Modal with `Image.from_dockerfile(context_dir=...)`, and local Docker with `docker build`.
+- Vals Sandbox uploads the context as a gzipped tar, builds a server template from it, and creates from that template. The same context and build resources give the same template, so the server reuses a ready one.
+- Vals Sandbox limits: the context must be at most 64 MiB, and `.dockerignore` is ignored. The server refuses image references with `$` and private registry images.
+- A Vals Sandbox template builds on a MicroVM of at most 16 vCPU, 32 GiB memory and 128 GiB disk. An EC2 sandbox, such as a GPU one, builds the Dockerfile again with the classic builder, so BuildKit-only syntax fails there.
 - `create_timeout` bounds the build, and the source's optional `build_timeout` adds that many seconds on top. Local Docker is different: `build_timeout` alone bounds the build, and `create_timeout` bounds the container start.
 - A failed build raises `SandboxBuildError`, a `SandboxError` whose `build_log` holds the build output. For Daytona and local Docker that's the last 64 KB of the build log, and for Modal the error text it reports.
 - Daytona's builder ignores `.dockerignore`, so it uploads everything the Dockerfile copies even when `.dockerignore` lists it. Local Docker and Modal honor it.
@@ -110,6 +131,11 @@ These are for a caller, such as the Tracker, deciding where a sandbox fits. They
 - Daytona takes a count with optional types from its `GpuType` enum (`H100`, `H200`, `RTX-PRO-6000`, `RTX-4090`, `RTX-5090`). It passes the listed types it offers in order, so Daytona pins the sandbox to the first with capacity, and refuses the request when none match.
 - Daytona rejects GPU requests for snapshot sandboxes, since a snapshot's resources are fixed when it's made.
 - Modal GPU requests always use `gvisor`, because Modal doesn't support GPUs on `vm`. CPU requests use the configured runtime.
+
+### Background processes
+
+- On Daytona, a process that `exec` starts in the background keeps running after the call returns.
+- Redirect its output, as in `dockerd >> /var/log/dockerd.log 2>&1 &`. Otherwise it writes to the call's deleted output file, which holds disk space until the process exits.
 
 ### Nested Docker
 
@@ -163,6 +189,7 @@ DOCKER_HOST=unix:///var/run/docker.sock \
 A task can opt in to getting a fresh sandbox when its provider loses the first one. It sets `sandbox_recovery` to a `SandboxRecoveryPolicy`, and the caller runs it through `BenchmarkServiceClient.run_with_sandbox_recovery(...)`, which owns the bounded retry loop.
 
 - The loop loads the task once and retries only losses the provider confirms (`SandboxNotFoundError`). Every fresh-sandbox attempt counts against one overall cap.
+- A file missing from a running sandbox raises a plain `SandboxError` that names the path, so it is not retried as a loss.
 - Callers can add setup errors that also need a fresh sandbox with `retryable_attempt_errors`.
 - `default_max_attempts` is the cap for benchmarks without a policy. With a policy, it bounds consecutive setup attempts.
 - Each attempt gets a `SandboxRecoveryAttempt`. Merge its `environment` into the sandbox environment, and call `mark_replacement_ready()` only once benchmark setup has durably recorded the outage.

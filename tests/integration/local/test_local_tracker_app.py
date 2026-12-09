@@ -1,7 +1,7 @@
 import pytest
 from fastapi import FastAPI
 from sqlmodel import Session
-from tracker.auth import get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.database.session import get_session
 
 

@@ -1,14 +1,14 @@
 import asyncio
 import io
 import tarfile
-from collections.abc import AsyncGenerator, AsyncIterator, Buffer, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Buffer, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
 from datetime import UTC, datetime
-from typing import Annotated, Any, TypeVar, cast
+from typing import Annotated, Any, NamedTuple, TypeVar, cast
 from uuid import UUID, uuid4, uuid5
 
 import httpx
@@ -23,10 +23,13 @@ from botocore.config import Config
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from opentelemetry.propagate import inject
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
 from tracker._lambda import dry_run_lambda, invoke_lambda
@@ -39,6 +42,9 @@ from tracker.api.dependencies import TrackedBenchmarkId, bind_benchmark_id, get_
 from tracker.api.dependencies import RunBenchmarkDependency, RunRuntimeDependency, get_run_runtime
 from tracker.api.costs import router as costs_router
 from tracker.api.cost_reports import router as cost_reports_router
+from tracker.api.run_costs import router as run_costs_router
+from tracker.api.billing import router as billing_router
+from tracker.api.usage_export import router as usage_export_router
 from tracker.api.project_service import router as project_service_router
 from tracker.api.filter_options import router as filter_options_router
 from tracker.api.logs import monitor_router
@@ -47,6 +53,7 @@ from tracker.api.scheduler_overview import router as scheduler_overview_router
 from tracker.api.single_benchmark import router as single_benchmark_router
 from tracker.api.single_task import router as single_task_router
 from tracker.api.run_artifacts import router as run_artifacts_router
+from tracker.api.run_groups import RUN_GROUP_NOT_FOUND, find_group, router as run_groups_router, summarize_group
 from tracker.api.providers import router as providers_router
 from tracker.repositories.provider_secret import ProviderSecretRepository
 from tracker.api.remote_grader import router as remote_grader_router
@@ -55,30 +62,38 @@ from tracker.api.benchmark_definitions import router as benchmark_definitions_ro
 from tracker.api.dataset_versions import router as dataset_versions_router
 from tracker.api.dataset_uploads import router as dataset_uploads_router
 from tracker.api.datasets import router as datasets_router
+from tracker.api.usage_tokens import router as usage_tokens_router
 from tracker.repositories.benchmark import BenchmarkRepository, BenchmarkRepositoryDependency, Order
 from tracker.repositories.executor_dispatch import ExecutorDispatchRepository
 from tracker.repositories.organization import OrganizationRepository
-from tracker.repositories.project import ProjectRepository, ProjectRepositoryDependency
+from tracker.repositories.project import DEFAULT_PROJECT_HANDLE, ProjectRepository, ProjectRepositoryDependency
+from tracker.repositories.run_group import RunGroupRepository
 from tracker.repositories.run_settings import RunSettingsRepository
+from tracker.repositories.cost import CostRepository
+from tracker.repositories.wallet import WalletRepository
+from tracker.database.models import WalletStopCleanup
+from tracker.services.run_groups import AutomaticPhaseDurations, variant_of
 from tracker.repositories.scheduler import SchedulerRepository
 from tracker.api.projects import (
     PROJECT_NOT_FOUND,
     find_project,
     limit_requests_router,
+    project_limits_router,
     preliminary_projects,
     reject_archived_project,
     reject_missing_project,
     router as projects_router,
 )
 from tracker.api.secrets import router as secrets_router, secret_store
-from tracker.auth import (
+from tracker.auth.identity import (
     RequestIdentity,
-    forward_tracker_api_key,
     get_current_identity,
     get_current_org,
     get_current_runner,
     get_current_starter,
+    restrict_acceptance_routes,
 )
+from tracker.auth.keys import forward_tracker_api_key
 from tracker.aws.resolver import (
     resolve_run_metadata_aws_runtime,
     resolve_run_aws_runtime,
@@ -101,6 +116,8 @@ from tracker.repositories.dataset import DatasetRepository
 from tracker.repositories.dataset_version import DatasetVersionRepository
 from tracker.database.models import FinalEvaluation as FinalEvaluationRow
 from tracker.runtime.artifacts import (
+    AGENT_OUTPUT,
+    AGENT_OUTPUT_ZIP,
     agent_bundle_key,
     benchmark_agent_bundle_key,
     benchmark_prefix as benchmark_artifact_prefix,
@@ -112,9 +129,11 @@ from tracker.runtime.services import RuntimeServices
 from tracker.runtime.storage import ObjectStore, StoredObjectCopy
 from tracker.agent.releases import resolve_agent_release
 from tracker.agent.schemas import AgentConfig, validate_agent_name
+from tracker.audit import audited
 from tracker.config import (
     AUTH_REQUIRED,
     ENVIRONMENT,
+    PLATFORM_ORIGINS,
     SANDBOX_QUEUE_ENABLED,
     BenchmarkServiceDestination,
     classify_benchmark_service_destination,
@@ -122,7 +141,7 @@ from tracker.config import (
 )
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
 from tracker.clients.model_gateway.machine import validate_enabled_project_gateway
-from tracker.types import AgentContractRequest, AgentReleaseSelection, AgentExecutionAttempt
+from tracker.types import AgentContractRequest, AgentReleaseSelection, AgentExecutionAttempt, ErrorMessage
 from tracker.database.models import (
     Benchmark,
     Dataset,
@@ -132,6 +151,8 @@ from tracker.database.models import (
     Org,
     Project,
     RunAccessKey,
+    RunGroup,
+    RunLaunch,
     RunProject,
 )
 from tracker.domain import BenchmarkStatus, DocentReadingStatus, ExecutorDispatchKind, RetryMode, TaskStatus
@@ -145,7 +166,13 @@ from tracker.executor.dispatch_control import (
 )
 from tracker.executor.dispatch_payload import PayloadKey, generate_payload_key, seal_payload
 from tracker.executor.launcher import launch_dispatch, stop_local_watchdogs
-from tracker.database.session import check_database_connection, configure_server_threads, database_call, get_session
+from tracker.database.session import (
+    check_database_connection,
+    configure_server_threads,
+    database_call,
+    engine,
+    get_session,
+)
 from tracker.services.datasets.oracle import ORACLE_AGENT, ORACLE_CONTRACT
 from tracker.services.datasets.ref import DatasetRef, HostedDataset, LocalDataset
 from tracker.services.datasets.scoring import scorer_for
@@ -174,7 +201,7 @@ from tracker.local.resources import LocalResources, reads_secrets_file
 from tracker.local.runtime import LocalRuntimeFactory
 from tracker.local.secrets import load_sandbox_provider_file
 from executor_protocol import ExecutorTelemetryContext
-from tracker.logging import configure_logging, get_logger, request_id_var
+from tracker.logging import add_request_fields, configure_logging, get_logger, request_id_var
 from tracker.executor.release_control import (
     MaintenanceModeError,
     ReleaseControlError,
@@ -186,6 +213,7 @@ from tracker.scheduler.coordinator import SharedPoolScheduler
 from tracker.scheduler.service_capacity import API_WAKE_SECONDS, ServiceCapacityScheduler, wake_benchmark_service
 from tracker.executor.release_retirement import AutomaticReleaseRetirement
 from tracker.middleware import (
+    JsonGZipMiddleware,
     LocalTrustedHostMiddleware,
     RequestConcurrencyLimitMiddleware,
     RequestContextMiddleware,
@@ -196,6 +224,7 @@ from tracker.secret_access import OrgSecretStore, may_use_shared_secrets, resolv
 from tracker.run_access_keys import IssuedKeys, IssuedRunKey, run_service_key
 from tracker.services.cost_reports import issued_cost_report_tokens, with_cost_report_token
 from tracker.sandbox_cost import AutomaticSandboxCost
+from tracker.services.run_holds import AutomaticRunHolds, OrgRunsHeldError, ensure_not_held
 from tracker.outbound_security import (
     validate_custom_service_destination,
     validate_service_headers,
@@ -203,8 +232,10 @@ from tracker.outbound_security import (
 )
 from tracker.executor.control_queue import queue_pool_id
 from tracker.types import (
+    RunArchiveResponse,
     AnalyzeBenchmarkRequest,
     AWSRuntimeResponse,
+    BenchmarkArguments,
     FetchBenchmarkMetadataResponse,
     FetchBenchmarkResponse,
     FetchBenchmarksRequest,
@@ -212,7 +243,11 @@ from tracker.types import (
     FetchBenchmarkTasksRequest,
     FinalEvaluation,
     FinalViewResponse,
+    LaunchCell,
+    LaunchedRun,
+    LaunchOutcome,
     ManagedExecutionContext,
+    NewRunGroupRequest,
     OrgContext,
     ProjectResponse,
     RetrieveResultsResponse,
@@ -223,6 +258,10 @@ from tracker.types import (
     RegradeBenchmarkRequest,
     RegradeBenchmarkResponse,
     RetryOrResumeBenchmarkResponse,
+    RunActionResult,
+    RunGroupActionResponse,
+    RunGroupLaunchRequest,
+    RunGroupLaunchResponse,
     S3UploadResultsResponse,
     ShedBenchmarkRequest,
     ShedBenchmarkResponse,
@@ -273,7 +312,13 @@ from tracker.services.runs.retry import (
     reset_to_in_progress_status,
 )
 from tracker.services.runs.stop import apply_shed_benchmark, commit_stop_benchmark, stop_executor_tasks
-from tracker.services.sandboxes import ForceStopError, capture_stop_sandboxes, force_stop_sandboxes, sandbox_generator
+from tracker.services.sandboxes import (
+    ForceStopError,
+    capture_stop_sandboxes,
+    cleanup_stopped_attempts,
+    force_stop_sandboxes,
+    sandbox_generator,
+)
 from tracker.services.tasks.execute import task_attempt_id
 
 configure_logging()
@@ -292,36 +337,96 @@ def _operation_id(route: APIRoute) -> str:
     return route.name
 
 
+async def _stop_held_run(benchmark_row: Benchmark, org: Org, reason: str) -> None:
+    with Session(engine, expire_on_commit=False) as session:
+        _, task_arns = await database_call(
+            lambda: _commit_stop(
+                benchmark_row.id,
+                session,
+                True,
+                org,
+                None,
+                None,
+                reason=f"Run stopped automatically because its organization is on hold. {reason}",
+                queue_cleanup=True,
+            )
+        )
+    await stop_executor_tasks(task_arns)
+
+
+async def _cleanup_wallet_run(cleanup: WalletStopCleanup, benchmark_row: Benchmark, org: Org) -> None:
+    await cleanup_stopped_attempts(
+        benchmark_row,
+        _force_stop_runtime(benchmark_row, org),
+        org,
+        set(cleanup.sandbox_ids),
+        set(cleanup.attempt_ids),
+    )
+
+
+def _hold_arguments(arguments: BenchmarkArguments, secrets: dict[str, str]) -> dict[str, Any]:
+    held = arguments.model_dump(mode="json")
+    held["contract"]["secrets"] = held["contract"].get("secrets", {}) | secrets
+    return held
+
+
+def _require_unheld_org(session: Session, org: Org, arguments: dict[str, Any]) -> None:
+    try:
+        ensure_not_held(session, org, arguments)
+    except OrgRunsHeldError as error:
+        raise HTTPException(status_code=402, detail=str(error)) from error
+
+
+_ORG_RUNS_HELD: dict[int | str, dict[str, Any]] = {
+    402: {"model": ErrorMessage, "description": "The organization's runs are on hold, and the detail says why."}
+}
+
+
 @asynccontextmanager
 async def tracker_lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    from tracker.services.access_keys import access_key_usage
+
     configure_server_threads()
     _ = project_service()
     retirement = AutomaticReleaseRetirement()
     dispatch_recovery = AutomaticDispatchRecovery()
     sandbox_cost = AutomaticSandboxCost()
+    run_holds = AutomaticRunHolds(_stop_held_run, _cleanup_wallet_run)
     scheduler = SharedPoolScheduler()
     service_capacity = ServiceCapacityScheduler()
     run_limits_refresh = AutomaticRunLimitsRefresh()
+    phase_durations = AutomaticPhaseDurations()
     run_limits_refresh.start()
+    phase_durations.start()
     retirement.start()
     dispatch_recovery.start()
     sandbox_cost.start()
+    run_holds.start()
     scheduler.start()
     service_capacity.start()
+    access_key_usage.start()
     try:
         yield
     finally:
+        access_key_usage.stop()
         if local_config.resources is not None:
             await stop_local_watchdogs()
         await service_capacity.stop()
         await scheduler.stop()
+        run_holds.stop()
         sandbox_cost.stop()
         dispatch_recovery.stop()
         retirement.stop()
         run_limits_refresh.stop()
+        phase_durations.stop()
 
 
-app = FastAPI(generate_unique_id_function=_operation_id, redirect_slashes=False, lifespan=tracker_lifespan)
+app = FastAPI(
+    generate_unique_id_function=_operation_id,
+    redirect_slashes=False,
+    lifespan=tracker_lifespan,
+    dependencies=[Depends(restrict_acceptance_routes)],
+)
 
 logfire.instrument_fastapi(app, excluded_urls="/health$")
 
@@ -329,6 +434,15 @@ app.add_middleware(RunRequestSizeLimitMiddleware)
 app.add_middleware(RequestConcurrencyLimitMiddleware)
 app.add_middleware(RequestContextMiddleware)
 app.add_middleware(LocalTrustedHostMiddleware)
+app.add_middleware(JsonGZipMiddleware, minimum_size=1000)
+if PLATFORM_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=sorted(PLATFORM_ORIGINS),
+        allow_credentials=True,
+        allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Authorization", "X-Api-Key", "X-Valkyrie-Tenant", "Content-Type"],
+    )
 
 app.include_router(agents_router)
 app.include_router(login_router)
@@ -337,6 +451,9 @@ app.include_router(benchmark_services_router)
 app.include_router(benchmarks_status_router)
 app.include_router(costs_router)
 app.include_router(cost_reports_router)
+app.include_router(run_costs_router)
+app.include_router(billing_router)
+app.include_router(usage_export_router)
 app.include_router(project_service_router)
 app.include_router(filter_options_router)
 app.include_router(logs_router)
@@ -351,6 +468,9 @@ app.include_router(secrets_router)
 app.include_router(remote_grader_router)
 app.include_router(projects_router)
 app.include_router(limit_requests_router)
+app.include_router(project_limits_router)
+app.include_router(run_groups_router)
+app.include_router(usage_tokens_router)
 v1 = APIRouter(prefix="/v1")
 v1.include_router(benchmark_definitions_router)
 v1.include_router(datasets_router)
@@ -624,6 +744,7 @@ async def project_not_found_handler(_request: Request, exc: ProjectNotFoundError
 
 @app.exception_handler(TrackerServiceError)
 async def tracker_service_error_handler(request: Request, exc: TrackerServiceError):
+    add_request_fields(error_class=type(exc).__name__)
     logger.error("Tracker service operation failed on %s %s: %s", request.method, request.url.path, exc, exc_info=exc)
     sentry_sdk.capture_exception(exc)
     if isinstance(exc, (SecretAccessDeniedError, SecretDecryptionError)):
@@ -639,6 +760,7 @@ async def benchmark_service_unauth_error_handler(_request: Request, exc: Benchma
 
 @app.exception_handler(ProjectServiceUnavailableError)
 async def project_service_unavailable_handler(request: Request, exc: ProjectServiceUnavailableError):
+    add_request_fields(error_class=type(exc).__name__)
     logger.warning("Project service unavailable on %s %s: %s", request.method, request.url.path, exc)
     sentry_sdk.capture_exception(exc)
     return JSONResponse(status_code=503, content={"detail": "Project service unavailable, try again."})
@@ -646,6 +768,7 @@ async def project_service_unavailable_handler(request: Request, exc: ProjectServ
 
 @app.exception_handler(BenchmarkServiceError)
 async def benchmark_service_error_handler(request: Request, exc: BenchmarkServiceError):
+    add_request_fields(error_class=type(exc).__name__)
     logger.error("Benchmark service request failed on %s %s: %s", request.method, request.url.path, exc, exc_info=exc)
     sentry_sdk.capture_exception(exc)
     return JSONResponse(status_code=502, content={"detail": "Benchmark service request failed"})
@@ -830,6 +953,11 @@ class RepeatedAdmissionError(Exception):
     pass
 
 
+class RunMembership(NamedTuple):
+    run_id: UUID
+    group_id: UUID
+
+
 def _commit_start(
     bind: Engine | Connection,
     benchmark_json: str,
@@ -841,6 +969,7 @@ def _commit_start(
     issued_keys: Sequence[IssuedRunKey],
     project_id: UUID | None,
     selected_project_gateway_root: bool,
+    membership: RunMembership | None = None,
 ) -> tuple[str, "AdmissionResult"]:
     payload_key = generate_payload_key(dispatch_id)
     with Session(bind, expire_on_commit=False) as session:
@@ -861,10 +990,18 @@ def _commit_start(
             linked = None
             if project_id is not None:
                 linked = projects.get_for_link(benchmark.org_id, project_id)
-            if request.admission_id is not None:
+            if request.admission_id is not None or membership is not None:
                 repository.lock_admission(benchmark.id)
                 if repository.get_by_id(benchmark.id) is not None:
                     raise RepeatedAdmissionError(str(benchmark.id))
+            if membership is not None:
+                groups = RunGroupRepository(session)
+                group = groups.get(benchmark.org_id, membership.group_id, for_update=True)
+                assert group is not None
+                if group.archived_at is not None:
+                    raise HTTPException(status_code=409, detail=f"Run group {group.id} is archived")
+                benchmark.group_id = group.id
+                benchmark.variant_id = groups.variant(variant_of(group.id, benchmark)).id
             if project_id is not None:
                 reject_archived_project(linked or projects.get_for_link(benchmark.org_id, project_id))
             repository.add_tasks(benchmark.org_id, benchmark.id, task_ids)
@@ -973,24 +1110,28 @@ async def _verify_through_benchmark_service(
 
 
 def _find_dataset(
-    bind: Engine | Connection, org_id: UUID, ref: HostedDataset
+    bind: Engine | Connection, org_id: UUID, ref: HostedDataset, allowed_dataset_id: UUID | None
 ) -> tuple[Dataset, DatasetVersion | None] | None:
     with Session(bind=bind) as session:
         benchmark = BenchmarkDefinitionRepository(session).get(org_id, ref.benchmark)
         dataset = None if benchmark is None else DatasetRepository(session).get(benchmark.id, ref.dataset)
-        if dataset is None:
+        if dataset is None or (allowed_dataset_id is not None and dataset.id != allowed_dataset_id):
             return None
         return dataset, DatasetVersionRepository(session).get(dataset.id, parse_version_ref(ref.ref))
 
 
-async def _resolve_hosted_dataset(ref: HostedDataset, bind: Engine | Connection, org_id: UUID) -> HostedDataset:
+async def _resolve_hosted_dataset(
+    ref: HostedDataset, bind: Engine | Connection, org_id: UUID, allowed_dataset_id: UUID | None = None
+) -> HostedDataset:
     try:
-        found = await asyncio.to_thread(_find_dataset, bind, org_id, ref)
+        found = await asyncio.to_thread(_find_dataset, bind, org_id, ref, allowed_dataset_id)
     except AmbiguousDigestError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     if found is None:
+        if allowed_dataset_id is not None:
+            raise HTTPException(status_code=403, detail="The acceptance client cannot launch this dataset")
         raise HTTPException(status_code=404, detail=f"Dataset '{ref.benchmark}/{ref.dataset}' not found")
     dataset, version = found
     if dataset.archived_at is not None:
@@ -1022,7 +1163,12 @@ async def _verify_dataset_task_ids(
         await service.close()
 
 
-@app.post("/start-benchmark", description="Start a benchmark run from an uploaded agent or a complete contract.")
+@app.post(
+    "/start-benchmark",
+    dependencies=[audited("run.start")],
+    responses=_ORG_RUNS_HELD,
+    description="Start a benchmark run from an uploaded agent or a complete contract.",
+)
 async def start_benchmark(
     http_request: Request,
     request: StartBenchmarkRequest,
@@ -1030,6 +1176,24 @@ async def start_benchmark(
     session: Session = Depends(get_session),
     run_starter: RequestIdentity = Depends(get_current_runner),
 ) -> StartBenchmarkResponse:
+    return await _start_run(http_request, request, issued_keys, session, run_starter, None)
+
+
+async def _start_run(
+    http_request: Request,
+    request: StartBenchmarkRequest,
+    issued_keys: list[IssuedRunKey],
+    session: Session,
+    run_starter: RequestIdentity,
+    membership: RunMembership | None,
+) -> StartBenchmarkResponse:
+    acceptance_dataset = None
+    if run_starter.acceptance_dataset_id is not None:
+        if not isinstance(request.dataset_ref, HostedDataset):
+            raise HTTPException(status_code=403, detail="The acceptance client requires its assigned dataset")
+        acceptance_dataset = await _resolve_hosted_dataset(
+            request.dataset_ref, session.get_bind(), run_starter.org.id, run_starter.acceptance_dataset_id
+        )
     if request.admission_id is not None and request.contract.agent_release is None:
         raise HTTPException(status_code=400, detail="admission_id requires an exact agent release")
     provider_file_config = None
@@ -1275,13 +1439,15 @@ async def start_benchmark(
                         "Set it to a valid Model Gateway service URL.",
                     ) from None
 
+    with Session(bind) as hold_session:
+        await asyncio.to_thread(_require_unheld_org, hold_session, run_starter.org, request.model_dump(mode="json"))
     logger.info("Starting benchmark run - contract: %s, benchmark: %s", request.contract.name, request.benchmark_name)
 
     execution_request = RunExecutionRequest.model_validate(request.model_dump(mode="python"))
     if request.dataset_ref is None:
         verify_response = await _verify_through_benchmark_service(request, execution_request)
     else:
-        execution_request.dataset_ref = (
+        execution_request.dataset_ref = acceptance_dataset or (
             request.dataset_ref
             if isinstance(request.dataset_ref, LocalDataset)
             else await _resolve_hosted_dataset(request.dataset_ref, bind, run_starter.org.id)
@@ -1295,7 +1461,9 @@ async def start_benchmark(
         run_starter,
         queue_pool_id=resolved_queue_pool_id,
     )
-    if request.admission_id is not None:
+    if membership is not None:
+        benchmark_row.id = membership.run_id
+    elif request.admission_id is not None:
         benchmark_row.id = uuid5(run_starter.org.id, str(request.admission_id))
     dispatch_id = uuid4()
     created_agent_copy: StoredObjectCopy | None = None
@@ -1320,6 +1488,7 @@ async def start_benchmark(
                 issued_keys,
                 project.id,
                 selected_project_gateway_root,
+                membership,
             )
         )
         (benchmark_json, result), cancellation = await _await_before_cancellation(commit_task)
@@ -1420,6 +1589,8 @@ async def start_benchmark(
         executor_artifact_digest=benchmark_row.executor_artifact_digest,
         executor_protocol_version=benchmark_row.executor_protocol_version,
         project=ProjectResponse.from_row(project),
+        group_id=benchmark_row.group_id,
+        variant_id=benchmark_row.variant_id,
     )
 
 
@@ -1481,7 +1652,10 @@ async def fetch_benchmark_tasks(
 
 @app.get(
     "/fetch-benchmark",
-    response_model=None,
+    response_model=FetchBenchmarkResponse,
+    responses={
+        200: {"content": {"text/event-stream": {"schema": {"$ref": "#/components/schemas/FetchBenchmarkResponse"}}}}
+    },
     description=(
         "Return a run with its progress by its ID. With `connect`, it streams the run's updates as server-sent events "
         "instead. Returns 404 when the run does not exist."
@@ -1914,6 +2088,7 @@ async def monitor_stop_receipt(
 
 @app.post(
     "/stop-benchmark/{benchmark_id}",
+    dependencies=[audited("run.stop")],
     description=(
         "Stop a run by its ID.\n"
         "\n"
@@ -2000,6 +2175,9 @@ def _commit_stop(
     org: Org,
     task_ids: list[str] | None,
     expected_attempt_ids: dict[str, str] | None,
+    *,
+    reason: str | None = None,
+    queue_cleanup: bool = False,
 ) -> tuple[Benchmark, list[str]]:
     get_executor_admission(session, for_update=True)
     benchmark_row = fetch_benchmark_row(benchmark_id, session, org, for_update=True)
@@ -2017,6 +2195,24 @@ def _commit_stop(
             task_attempt_id(task.id, task.started_at) != expected_attempt_ids[task.task_id] for task in tasks
         ):
             raise HTTPException(status_code=409, detail="Task attempt has changed")
+    if reason is not None and benchmark_row.error_message is None:
+        benchmark_row.error_message = reason
+    if queue_cleanup:
+        attempt_ids = [
+            task_attempt_id(task_id, started_at)
+            for task_id, _, started_at, _ in BenchmarkRepository(session).task_attempts(
+                org.id, benchmark_row.id, for_update=True
+            )
+        ]
+        WalletRepository(session).add_stop_cleanup(
+            WalletStopCleanup(
+                run_id=benchmark_row.id,
+                sandbox_ids=CostRepository(session).sandbox_ids(
+                    benchmark_row.id, benchmark_row.arguments.sandbox_provider, set(attempt_ids)
+                ),
+                attempt_ids=attempt_ids,
+            )
+        )
     task_arns = commit_stop_benchmark(benchmark_row, session, force, org, task_ids)
     return benchmark_row, task_arns
 
@@ -2145,6 +2341,7 @@ def patch_benchmark_concurrency(
 
 @app.post(
     "/benchmarks/{benchmark_id}/project",
+    dependencies=[audited("run.move_project")],
     description="Put a run in another project, in any run state, by adding a link. Earlier links are kept.",
 )
 def retag_benchmark(
@@ -2161,6 +2358,39 @@ def retag_benchmark(
     )
     session.commit()
     return ProjectResponse.from_row(project)
+
+
+@app.post(
+    "/benchmarks/{benchmark_id}/archive",
+    dependencies=[audited("run.archive")],
+    description="Archive a finished run by its ID. The platform hides archived runs from its default run list.",
+    responses={409: {"model": ErrorMessage, "description": "The run is still active."}},
+)
+def archive_benchmark(
+    benchmark_id: TrackedBenchmarkId,
+    session: Session = Depends(get_session),
+    identity: RequestIdentity = Depends(get_current_starter),
+) -> RunArchiveResponse:
+    benchmark_row = assert_org(BenchmarkRepository(session).lock(identity.org.id, benchmark_id), identity.org)
+    if benchmark_row.status in (BenchmarkStatus.IN_PROGRESS, BenchmarkStatus.STOPPING):
+        raise HTTPException(status_code=409, detail="Stop the run before archiving it")
+    BenchmarkRepository(session).archive(benchmark_row)
+    return RunArchiveResponse(benchmark_id=benchmark_row.id, archived_at=benchmark_row.archived_at)
+
+
+@app.post(
+    "/benchmarks/{benchmark_id}/restore",
+    dependencies=[audited("run.restore")],
+    description="Restore an archived run by its ID so it shows in run lists again.",
+)
+def restore_benchmark(
+    benchmark_id: TrackedBenchmarkId,
+    session: Session = Depends(get_session),
+    identity: RequestIdentity = Depends(get_current_starter),
+) -> RunArchiveResponse:
+    benchmark_row = assert_org(BenchmarkRepository(session).lock(identity.org.id, benchmark_id), identity.org)
+    BenchmarkRepository(session).restore(benchmark_row)
+    return RunArchiveResponse(benchmark_id=benchmark_row.id, archived_at=None)
 
 
 @dataclass(frozen=True)
@@ -2205,6 +2435,14 @@ def _rebinding_project(session: Session, benchmark: Benchmark, org: Org, state: 
     return ProjectRepository(session).get_for_run(benchmark.id, strict=True)
 
 
+def _validate_run_sandbox_provider(arguments: BenchmarkArguments) -> None:
+    if arguments.environment == "local" and (provider_file := os.environ.get("SANDBOX_PROVIDER_FILE")):
+        try:
+            load_sandbox_provider_file(Path(provider_file), arguments.sandbox_provider)
+        except InvalidSandboxConfigurationError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+
 def _prepare_recovery(
     bind: Engine | Connection,
     benchmark_id: UUID,
@@ -2220,6 +2458,7 @@ def _prepare_recovery(
         org = OrganizationRepository(session).get(org_id)
         assert org is not None
         benchmark = assert_org(BenchmarkRepository(session).get(org.id, benchmark_id), org)
+        _validate_run_sandbox_provider(benchmark.arguments)
         if benchmark.arguments.dataset_version is not None and benchmark_url is not None:
             raise HTTPException(status_code=400, detail="A pinned run cannot change its benchmark service URL")
         if benchmark.status == BenchmarkStatus.STOPPING:
@@ -2363,7 +2602,8 @@ async def _refresh_recovered_agent(
 
 @app.post(
     "/retry-or-resume-benchmark/{benchmark_id}",
-    dependencies=[Depends(get_current_runner)],
+    dependencies=[audited("run.retry_or_resume"), Depends(get_current_runner)],
+    responses=_ORG_RUNS_HELD,
     description=(
         "Retry a run's errored tasks or resume its stopped ones.\n"
         "\n"
@@ -2392,13 +2632,13 @@ async def retry_or_resume_benchmark(
         validate_service_headers(service_headers)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    project = await asyncio.to_thread(
-        ProjectRepository(session).get_for_run,
-        assert_org(BenchmarkRepository(session).get(org.id, benchmark_id), org).id,
-        strict=True,
-    )
+    run = assert_org(BenchmarkRepository(session).get(org.id, benchmark_id), org)
+    if run.archived_at is not None:
+        raise HTTPException(status_code=409, detail="Restore the archived run before retrying or resuming it")
+    project = await asyncio.to_thread(ProjectRepository(session).get_for_run, run.id, strict=True)
     if project is not None:
         reject_archived_project(project)
+    await asyncio.to_thread(_require_unheld_org, session, org, _hold_arguments(run.arguments, secrets))
     session.close()
     if benchmark_url is not None:
         try:
@@ -2476,6 +2716,10 @@ async def retry_or_resume_benchmark(
         preparation = replace(preparation, replacement_contract=replacement)
     elif update_agent and preparation.contract is not None and preparation.contract.agent_release is not None:
         raise HTTPException(status_code=400, detail="Versioned runs require an explicit replacement agent release")
+    if preparation.replacement_contract is not None:
+        replaced = run.arguments.model_copy(update={"contract": preparation.replacement_contract})
+        with Session(bind) as hold_session:
+            await asyncio.to_thread(_require_unheld_org, hold_session, org, _hold_arguments(replaced, secrets))
 
     effective_headers = service_headers
     if preparation.dataset_ref is None:
@@ -2605,6 +2849,7 @@ def _regrade_source(session: Session, org: Org, source_run_id: UUID, *, for_upda
     source = assert_org(
         repository.lock(org.id, source_run_id) if for_update else repository.get(org.id, source_run_id), org
     )
+    _validate_run_sandbox_provider(source.arguments)
     if source.status != BenchmarkStatus.FINISHED:
         raise HTTPException(
             status_code=409,
@@ -2646,6 +2891,7 @@ def _commit_regrade(
     payload_key = generate_payload_key(dispatch_id)
     with Session(bind, expire_on_commit=False) as session:
         run = Benchmark.model_validate(json.loads(run_json))
+        _validate_run_sandbox_provider(run.arguments)
         run.arguments = run.arguments.model_copy(
             update={
                 "regraded_from_run_id": source_id,
@@ -2916,6 +3162,7 @@ def _apply_recovery(
     current_project = _linked_project(projects, benchmark_id)
     get_executor_admission(session, for_update=True)
     benchmark_row = assert_org(BenchmarkRepository(session).get(org.id, benchmark_id), org)
+    _validate_run_sandbox_provider(benchmark_row.arguments)
     if selects_project_gateway_key(org) and not reads_secrets_file(benchmark_row.arguments.properties):
         if current_project is not None:
             secrets = {
@@ -3253,6 +3500,301 @@ def _apply_recovery(
     return _admission_result(executor_dispatch, verified_task_ids)
 
 
+LAUNCH_CONFLICT: dict[int | str, dict[str, Any]] = {
+    409: {
+        "model": ErrorMessage,
+        "description": "The launch ID belongs to a different request, or the group is archived or in another project.",
+    }
+}
+_GROUP_FAN_OUT = 4
+_Result = TypeVar("_Result")
+
+
+def _open_launch(
+    session: Session, request: RunGroupLaunchRequest, starter: RequestIdentity, group: RunGroup, *, adding: bool
+) -> RunGroup:
+    groups = RunGroupRepository(session)
+    launch = groups.launch(starter.org.id, request.launch_id)
+    if launch is None:
+        try:
+            groups.save(
+                group,
+                RunLaunch(
+                    id=request.launch_id,
+                    org_id=starter.org.id,
+                    group_id=group.id,
+                    request_digest=request.digest,
+                    created_by_email=starter.email,
+                ),
+            )
+            session.commit()
+        except IntegrityError as error:
+            session.rollback()
+            raise HTTPException(status_code=409, detail="This launch is already being started") from error
+        return group
+    if launch.request_digest != request.digest or (adding and launch.group_id != group.id):
+        raise HTTPException(status_code=409, detail=f"Launch {request.launch_id} was used for a different request")
+    existing = groups.get(starter.org.id, launch.group_id)
+    assert existing is not None
+    if existing.archived_at is not None:
+        raise HTTPException(status_code=409, detail=f"Run group {existing.id} is archived")
+    return existing
+
+
+def _launch_cells(request: RunGroupLaunchRequest, project: str | None) -> list[LaunchCell]:
+    try:
+        return request.cells(project)
+    except ValidationError as error:
+        raise HTTPException(
+            status_code=422, detail=json.loads(error.json(include_url=False, include_input=False))
+        ) from error
+
+
+async def _with_own_keys(
+    issued_keys: list[IssuedRunKey], act: Callable[[list[IssuedRunKey]], Awaitable[_Result]]
+) -> _Result:
+    own: list[IssuedRunKey] = []
+    try:
+        return await act(own)
+    finally:
+        issued_keys.extend(own)
+
+
+async def _launch(
+    http_request: Request,
+    request: RunGroupLaunchRequest,
+    issued_keys: list[IssuedRunKey],
+    bind: Engine | Connection,
+    starter: RequestIdentity,
+    group: RunGroup,
+    cells: list[LaunchCell],
+) -> RunGroupLaunchResponse:
+    with Session(bind) as session:
+        existing = RunGroupRepository(session).run_variants(starter.org.id, [cell.run_id for cell in cells])
+    gate = asyncio.Semaphore(_GROUP_FAN_OUT)
+
+    async def start(cell: LaunchCell) -> LaunchedRun:
+        launched = LaunchedRun(
+            run_id=cell.run_id,
+            benchmark_name=cell.benchmark_name,
+            model=cell.model,
+            trial=cell.trial,
+            outcome=LaunchOutcome.EXISTING,
+            variant_id=existing.get(cell.run_id),
+        )
+        if cell.run_id in existing:
+            return launched
+        async with gate:
+            try:
+                with Session(bind) as session:
+                    started = await _with_own_keys(
+                        issued_keys,
+                        lambda keys: _start_run(
+                            http_request, cell.request, keys, session, starter, RunMembership(cell.run_id, group.id)
+                        ),
+                    )
+            except HTTPException as error:
+                if error.status_code == 409 and isinstance(error.detail, dict):
+                    return launched
+                return launched.model_copy(update={"outcome": LaunchOutcome.FAILED, "error": str(error.detail)})
+            except Exception as error:
+                logger.exception("Failed to start a run in group %s", group.id)
+                return launched.model_copy(update={"outcome": LaunchOutcome.FAILED, "error": str(error)})
+        return launched.model_copy(
+            update={"outcome": LaunchOutcome.STARTED, "variant_id": started.variant_id, "start": started}
+        )
+
+    runs = await asyncio.gather(*(start(cell) for cell in cells))
+    with Session(bind) as session:
+        summary = await summarize_group(RunGroupRepository(session), group)
+    return RunGroupLaunchResponse(group=summary, runs=list(runs))
+
+
+@app.post(
+    "/run-groups",
+    description=(
+        "Create a named run group and start its first launch of runs, one per benchmark, model and repeat.\n"
+        "\n"
+        "Each run reports whether it started, already existed or failed. Replaying a `launch_id` starts only the runs that are missing."
+    ),
+    responses={**PROJECT_NOT_FOUND, **LAUNCH_CONFLICT},
+    dependencies=[audited("run_group.launch")],
+)
+async def create_run_group(
+    http_request: Request,
+    request: NewRunGroupRequest,
+    issued_keys: IssuedKeys,
+    session: Session = Depends(get_session),
+    run_starter: RequestIdentity = Depends(get_current_runner),
+) -> RunGroupLaunchResponse:
+    reject_missing_project(run_starter.org, request.run.project)
+    projects = ProjectRepository(session)
+    project = (
+        await preliminary_projects.get(projects, run_starter.org.id, request.run.project)
+        if request.run.project is not None
+        else None
+    ) or projects.get_or_create_default(run_starter.org.id, run_starter.email)
+    group = RunGroup(
+        org_id=run_starter.org.id, project_id=project.id, name=request.name, created_by_email=run_starter.email
+    )
+    cells = _launch_cells(request, request.run.project)
+    group = await asyncio.to_thread(_open_launch, session, request, run_starter, group, adding=False)
+    return await _launch(http_request, request, issued_keys, session.get_bind(), run_starter, group, cells)
+
+
+@app.post(
+    "/run-groups/{group_id}/runs",
+    description=(
+        "Start another launch of runs in an existing run group, one per benchmark, model and repeat.\n"
+        "\n"
+        "Runs join the group's project. Replaying a `launch_id` starts only the runs that are missing."
+    ),
+    responses={**RUN_GROUP_NOT_FOUND, **LAUNCH_CONFLICT},
+    dependencies=[audited("run_group.add_runs")],
+)
+async def add_run_group_runs(
+    group_id: UUID,
+    http_request: Request,
+    request: RunGroupLaunchRequest,
+    issued_keys: IssuedKeys,
+    session: Session = Depends(get_session),
+    run_starter: RequestIdentity = Depends(get_current_runner),
+) -> RunGroupLaunchResponse:
+    group = find_group(RunGroupRepository(session), run_starter.org.id, group_id)
+    if group.archived_at is not None:
+        raise HTTPException(status_code=409, detail=f"Run group {group_id} is archived")
+    project = ProjectRepository(session).get_by_id(run_starter.org.id, group.project_id)
+    if project is None:
+        raise HTTPException(status_code=409, detail=f"Run group {group_id} belongs to a deleted project")
+    if request.run.project not in (None, project.handle):
+        raise HTTPException(status_code=409, detail=f"Run group {group_id} belongs to project '{project.handle}'")
+    cells = _launch_cells(request, None if project.handle == DEFAULT_PROJECT_HANDLE else project.handle)
+    group = await asyncio.to_thread(_open_launch, session, request, run_starter, group, adding=True)
+    return await _launch(http_request, request, issued_keys, session.get_bind(), run_starter, group, cells)
+
+
+async def _fan_out(
+    bind: Engine | Connection,
+    org: Org,
+    group_id: UUID,
+    targets: Callable[[RunGroupRepository, UUID], list[UUID]],
+    act: Callable[[UUID, Session], Awaitable[object]],
+) -> RunGroupActionResponse:
+    with Session(bind) as session:
+        groups = RunGroupRepository(session)
+        run_ids = targets(groups, find_group(groups, org.id, group_id).id)
+    gate = asyncio.Semaphore(_GROUP_FAN_OUT)
+
+    async def one(run_id: UUID) -> RunActionResult:
+        async with gate:
+            try:
+                with Session(bind) as session:
+                    await act(run_id, session)
+            except HTTPException as error:
+                return RunActionResult(run_id=run_id, ok=False, detail=str(error.detail))
+            except Exception as error:
+                logger.exception("Group action failed for run %s", run_id)
+                return RunActionResult(run_id=run_id, ok=False, detail=str(error))
+        return RunActionResult(run_id=run_id, ok=True)
+
+    return RunGroupActionResponse(runs=list(await asyncio.gather(*(one(run_id) for run_id in run_ids))))
+
+
+@app.post(
+    "/run-groups/{group_id}/stop",
+    description="Stop every in-progress run in a run group and return each run's result.",
+    responses=RUN_GROUP_NOT_FOUND,
+    dependencies=[audited("run_group.stop")],
+)
+async def stop_run_group(
+    group_id: UUID,
+    http_request: Request,
+    force: bool = Query(default=False),
+    session: Session = Depends(get_session),
+    org: Org = Depends(get_current_org),
+) -> RunGroupActionResponse:
+    return await _fan_out(
+        session.get_bind(),
+        org,
+        group_id,
+        lambda groups, found: groups.run_ids(
+            found, [BenchmarkStatus.IN_PROGRESS, BenchmarkStatus.STOPPING] if force else [BenchmarkStatus.IN_PROGRESS]
+        ),
+        lambda run_id, run_session: stop_benchmark(run_id, http_request, force, None, None, run_session, org),
+    )
+
+
+async def _retry_or_resume_group(
+    group_id: UUID,
+    http_request: Request,
+    issued_keys: list[IssuedRunKey],
+    session: Session,
+    org: Org,
+    *,
+    retry: bool,
+) -> RunGroupActionResponse:
+    return await _fan_out(
+        session.get_bind(),
+        org,
+        group_id,
+        (lambda groups, found: groups.retryable_run_ids(found))
+        if retry
+        else (lambda groups, found: groups.run_ids(found, [BenchmarkStatus.STOPPED])),
+        lambda run_id, run_session: _with_own_keys(
+            issued_keys,
+            lambda keys: retry_or_resume_benchmark(
+                run_id,
+                http_request,
+                keys,
+                retry=retry,
+                retry_mode=RetryMode.AUTO,
+                update_agent=False,
+                agent_release=None,
+                concurrency=None,
+                task_ids=[],
+                service_headers={},
+                secrets={},
+                benchmark_url=None,
+                lambda_function=None,
+                session=run_session,
+                org=org,
+            ),
+        ),
+    )
+
+
+@app.post(
+    "/run-groups/{group_id}/retry",
+    dependencies=[audited("run_group.retry"), Depends(get_current_runner)],
+    description="Retry the errored tasks of every errored or finished run in a run group and return each run's result.",
+    responses=RUN_GROUP_NOT_FOUND,
+)
+async def retry_run_group(
+    group_id: UUID,
+    http_request: Request,
+    issued_keys: IssuedKeys,
+    session: Session = Depends(get_session),
+    org: Org = Depends(get_current_org),
+) -> RunGroupActionResponse:
+    return await _retry_or_resume_group(group_id, http_request, issued_keys, session, org, retry=True)
+
+
+@app.post(
+    "/run-groups/{group_id}/resume",
+    dependencies=[audited("run_group.resume"), Depends(get_current_runner)],
+    description="Resume every stopped run in a run group and return each run's result.",
+    responses=RUN_GROUP_NOT_FOUND,
+)
+async def resume_run_group(
+    group_id: UUID,
+    http_request: Request,
+    issued_keys: IssuedKeys,
+    session: Session = Depends(get_session),
+    org: Org = Depends(get_current_org),
+) -> RunGroupActionResponse:
+    return await _retry_or_resume_group(group_id, http_request, issued_keys, session, org, retry=False)
+
+
 @app.get(
     "/fetch-benchmarks",
     description="List runs that match the filters, a page at a time.",
@@ -3266,9 +3808,20 @@ def fetch_benchmarks(
     model: str | None = Query(default=None),
     dataset: str | None = Query(default=None),
     label: str | None = Query(default=None),
+    q: str | None = Query(
+        default=None,
+        max_length=200,
+        description="Match runs whose ID, name, dataset, agent, model, starter, label, project or group contains every word.",
+    ),
     started_after: datetime | None = Query(default=None),
     started_before: datetime | None = Query(default=None),
     project: str | None = Query(default=None),
+    archived: bool | None = Query(
+        default=None,
+        description="List only archived runs when true and only unarchived runs when false. Unset lists both.",
+    ),
+    group_id: UUID | None = Query(default=None),
+    variant_id: UUID | None = Query(default=None),
     order_by: Order = Query(default=Order.DESC),
     cursor: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=500),
@@ -3276,7 +3829,16 @@ def fetch_benchmarks(
     session: Session = Depends(get_session),
     org: Org = Depends(get_current_org),
 ) -> FetchBenchmarksResponse:
-    text_filters = [model, dataset, label, project, *(agent_name or []), *(benchmark_name or []), *(started_by or [])]
+    text_filters = [
+        model,
+        dataset,
+        label,
+        q,
+        project,
+        *(agent_name or []),
+        *(benchmark_name or []),
+        *(started_by or []),
+    ]
     if any("\x00" in value for value in text_filters if value is not None):
         raise HTTPException(status_code=400, detail="Filters must not contain NUL characters")
 
@@ -3288,9 +3850,13 @@ def fetch_benchmarks(
         model=model,
         dataset=dataset,
         label=label,
+        q=q,
         started_after=started_after,
         started_before=started_before,
         project=project,
+        archived=archived,
+        group_id=group_id,
+        variant_id=variant_id,
         order_by=order_by,
         cursor=cursor,
         limit=limit,
@@ -3361,16 +3927,31 @@ async def _output_keys(
     task_ids: list[str] | None,
     object_store: ObjectStore,
     benchmark_id: TrackedBenchmarkId,
+    include_zip_outputs: bool = True,
 ) -> AsyncIterator[str]:
     prefixes = [f"{benchmark_prefix}{task_id}/" for task_id in task_ids] if task_ids else [benchmark_prefix]
     for prefix in prefixes:
+        tarballs: set[str] = set()
+        zips_waiting_for_tarball: dict[str, str] = {}
         async for stored_object in object_store.list_objects(prefix):
-            if stored_object.key.startswith(f"{benchmark_prefix}agent-attempts/"):
+            key = stored_object.key
+            if key.startswith(f"{benchmark_prefix}agent-attempts/"):
                 continue
-            if _safe_output_tar_member(stored_object.key, benchmark_prefix) is None:
+            if _safe_output_tar_member(key, benchmark_prefix) is None:
                 logger.warning("Skipping unsafe output archive member for benchmark %s", benchmark_id)
                 continue
-            yield stored_object.key
+            if not include_zip_outputs:
+                if key.endswith(f"/{AGENT_OUTPUT}"):
+                    tarballs.add(key)
+                    zips_waiting_for_tarball.pop(key, None)
+                elif key.endswith(f"/{AGENT_OUTPUT_ZIP}"):
+                    tarball = key.removesuffix(AGENT_OUTPUT_ZIP) + AGENT_OUTPUT
+                    if tarball not in tarballs:
+                        zips_waiting_for_tarball[tarball] = key
+                    continue
+            yield key
+        for key in zips_waiting_for_tarball.values():
+            yield key
 
 
 async def _output_keys_with_first(first_key: str, keys: AsyncIterator[str]) -> AsyncIterator[str]:
@@ -3437,12 +4018,16 @@ async def fetch_run_outputs(
     session: Session = Depends(get_session),
     org: Org = Depends(get_current_org),
     task_ids: list[str] | None = Query(default=None),
+    include_zip_outputs: bool = Query(
+        default=True,
+        description="Include each task's and step's `agent_output.zip`. Pass `false` to stream only the tarball copy.",
+    ),
 ) -> StreamingResponse:
     object_store = runtime.objects
 
     benchmark_prefix = benchmark_artifact_prefix(str(benchmark_id))
 
-    keys = _output_keys(benchmark_prefix, task_ids, object_store, benchmark_id)
+    keys = _output_keys(benchmark_prefix, task_ids, object_store, benchmark_id, include_zip_outputs)
     first_key = await anext(keys, None)
     if first_key is None:
         raise HTTPException(status_code=404, detail=f"No outputs found for run '{benchmark_id}'")

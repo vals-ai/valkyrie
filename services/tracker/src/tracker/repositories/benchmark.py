@@ -1,9 +1,12 @@
-from collections.abc import Collection, Sequence
-from datetime import datetime
+import json
+from collections import defaultdict
+from collections.abc import Collection, Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, NamedTuple, cast
 from uuid import UUID
 
-from sqlalchemy import JSON, case, literal, text, tuple_, type_coerce, union_all
+from sqlalchemy import JSON, ColumnElement, String, case, label, literal, text, tuple_, type_coerce, union_all
+from sqlalchemy import cast as sa_cast
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import aliased, selectinload
@@ -25,13 +28,79 @@ from tracker.database.models import (
     EvaluationResult,
     FailureCategory,
     FinalEvaluation,
+    RunGroup,
     RunProject,
     SandboxRecord,
     Task,
     TaskStatus,
 )
-from tracker.domain import ACCOUNT_REJECTION_SOURCE, SANDBOX_REJECTED_CAUSE
-from tracker.types import BenchmarkFilters, Order
+from tracker.domain import ACCOUNT_REJECTION_SOURCE, SANDBOX_REJECTED_CAUSE, failure_cause_key
+from tracker.types import BenchmarkFilters, Order, TaskErrorEvent
+
+
+class RunProjectChange(NamedTuple):
+    run_id: UUID
+    project_id: UUID | None
+    group_id: UUID | None
+    benchmark: str
+    agent: str | None
+    member: str | None
+    updated_at: datetime
+    started_at: datetime
+    finished_at: datetime | None
+
+
+class RunFact(NamedTuple):
+    run_id: UUID
+    org_id: UUID
+    project_id: UUID | None
+    member: str | None
+    agent: str | None
+    model: str | None
+    dataset: str | None
+    status: BenchmarkStatus
+    started_at: datetime
+    finished_at: datetime | None
+    updated_at: datetime
+    tasks_total: int
+
+
+class TaskFact(NamedTuple):
+    task_id: UUID
+    run_id: UUID
+    org_id: UUID
+    status: TaskStatus
+    started_at: datetime
+    finished_at: datetime | None
+    updated_at: datetime
+    failed_attempt_causes: list[str]
+
+
+UNCATEGORIZED_FAILURE = "uncategorized"
+
+
+def _failure_bucket(category: FailureCategory | None) -> str:
+    return FailureCategory(category).value if category else UNCATEGORIZED_FAILURE
+
+
+def _run_feed_updates() -> tuple[Any, ColumnElement[Any]]:
+    ranked = (
+        cast(Any, select)(
+            col(RunProject.benchmark_id).label("benchmark_id"),
+            col(RunProject.project_id).label("project_id"),
+            col(RunProject.created_at).label("linked_at"),
+            func.row_number()
+            .over(partition_by=col(RunProject.benchmark_id), order_by=col(RunProject.id).desc())
+            .label("newest"),
+        )
+    ).subquery()
+    linked_or_started = func.coalesce(ranked.c.linked_at, col(Benchmark.started_at))
+    updated_at = case(
+        (col(Benchmark.finished_at) > linked_or_started, col(Benchmark.finished_at)),
+        else_=linked_or_started,
+    )
+    return ranked, later_of(updated_at, col(Benchmark.updated_at))
+
 
 TaskSort = Literal["task_id", "started_at", "duration", "status", "last_log_at"]
 
@@ -50,20 +119,7 @@ _STATUS_SORT_PRIORITY = case(
 )
 
 
-_ARGUMENTS = type_coerce(col(Benchmark.arguments), JSON)
-_SHOWN_DATASET = func.coalesce(
-    func.nullif(
-        case(
-            (
-                _ARGUMENTS[("dataset_ref", "revision")].as_integer().is_not(None),
-                _ARGUMENTS[("dataset_ref", "dataset")].as_string(),
-            ),
-            else_=col(Benchmark.dataset),
-        ),
-        "",
-    ),
-    "default",
-)
+_SHOWN_DATASET = col(Benchmark.shown_dataset)
 
 
 _RUNNABLE_TASK_STATUSES = (TaskStatus.PENDING, TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
@@ -86,9 +142,24 @@ class BenchmarkRepository:
     def __init__(self, session: Session = Depends(get_session)) -> None:
         self._session = session
 
+    def recorded_secret_uses(self, org_id: UUID) -> list[tuple[str, dict[str, str]]]:
+        contract = type_coerce(col(Benchmark.arguments), JSON)["contract"]
+        agent = contract["name"].as_string()
+        secrets = contract["secrets"].as_string()
+        rows = self._session.exec(
+            select(agent, secrets)
+            .where(col(Benchmark.org_id) == org_id, agent.is_not(None), secrets.is_not(None))
+            .distinct()
+        ).all()
+        return [(str(agent), json.loads(references)) for agent, references in rows]
+
     def get(self, org_id: UUID, benchmark_id: UUID) -> Benchmark | None:
         benchmark = self._session.get(Benchmark, benchmark_id)
         return benchmark if benchmark is not None and benchmark.org_id == org_id else None
+
+    def get_for_creator(self, org_id: UUID, benchmark_id: UUID, creator: str) -> Benchmark | None:
+        benchmark = self.get(org_id, benchmark_id)
+        return benchmark if benchmark is not None and benchmark.started_by_id == creator else None
 
     def lock_admission(self, benchmark_id: UUID) -> None:
         if self._session.get_bind().dialect.name == "postgresql":
@@ -124,6 +195,15 @@ class BenchmarkRepository:
             .with_for_update()
         ).all()
 
+    def archive(self, benchmark: Benchmark) -> None:
+        if benchmark.archived_at is None:
+            benchmark.archived_at = datetime.now(UTC)
+            self._session.commit()
+
+    def restore(self, benchmark: Benchmark) -> None:
+        benchmark.archived_at = None
+        self._session.commit()
+
     def lock(self, org_id: UUID, benchmark_id: UUID) -> Benchmark | None:
         return self._session.exec(
             select(Benchmark)
@@ -148,18 +228,54 @@ class BenchmarkRepository:
         return cast(Any, select)(ranked.c.benchmark_id, ranked.c.project_id).where(ranked.c.newest == 1).subquery()
 
     def _in_project(self, query: Any, org_id: UUID, project_id: UUID) -> Any:
-        current = self._current_projects(org_id)
+        linked = select(col(RunProject.benchmark_id)).where(RunProject.project_id == project_id)
+        current = self._current_projects(org_id, col(RunProject.benchmark_id).in_(linked))
         return query.join(current, current.c.benchmark_id == col(Benchmark.id)).where(
             current.c.project_id == project_id
         )
 
+    def _search_match(self, org_id: UUID, term: str, project_ids: Collection[UUID]) -> Any:
+        texts = (
+            Benchmark.name,
+            Benchmark.agent_name,
+            Benchmark.agent_model,
+            Benchmark.started_by_email,
+            Benchmark.label,
+        )
+        groups = select(RunGroup.id).where(
+            RunGroup.org_id == org_id, col(RunGroup.name).icontains(term, autoescape=True)
+        )
+        matches = [
+            sa_cast(col(Benchmark.id), String).istartswith(term, autoescape=True),
+            *(col(field).icontains(term, autoescape=True) for field in texts),
+            sa_cast(_SHOWN_DATASET, String).icontains(term, autoescape=True),
+            col(Benchmark.group_id).in_(groups),
+        ]
+        if project_ids:
+            current = self._current_projects(org_id)
+            in_projects = cast(Any, select)(current.c.benchmark_id).where(current.c.project_id.in_(project_ids))
+            matches.append(col(Benchmark.id).in_(in_projects))
+        return or_(*matches)
+
     def _filtered(
-        self, filters: BenchmarkFilters, org_id: UUID, project_id: UUID | None = None
+        self,
+        filters: BenchmarkFilters,
+        org_id: UUID,
+        project_id: UUID | None = None,
+        search_projects: Mapping[str, Collection[UUID]] | None = None,
     ) -> SelectOfScalar[Benchmark]:
         query = select(Benchmark).where(Benchmark.org_id == org_id).options(selectinload(Benchmark.final_evaluation))
 
         if project_id is not None:
             query = self._in_project(query, org_id, project_id)
+
+        if filters.archived is not None:
+            query = query.where(
+                col(Benchmark.archived_at).is_not(None) if filters.archived else col(Benchmark.archived_at).is_(None)
+            )
+
+        for term in (filters.q or "").split():
+            query = query.where(self._search_match(org_id, term, (search_projects or {}).get(term, ())))
 
         if filters.agent_name:
             query = query.where(col(Benchmark.agent_name).in_(filters.agent_name))
@@ -178,6 +294,12 @@ class BenchmarkRepository:
 
         if filters.status:
             query = query.where(col(Benchmark.status).in_(filters.status))
+
+        if filters.group_id is not None:
+            query = query.where(Benchmark.group_id == filters.group_id)
+
+        if filters.variant_id is not None:
+            query = query.where(Benchmark.variant_id == filters.variant_id)
 
         if filters.started_after is not None:
             query = query.where(Benchmark.started_at > filters.started_after)
@@ -202,8 +324,9 @@ class BenchmarkRepository:
         offset: int = 0,
         after: tuple[datetime, UUID] | None = None,
         project_id: UUID | None = None,
+        search_projects: Mapping[str, Collection[UUID]] | None = None,
     ) -> Sequence[Benchmark]:
-        query = self._filtered(filters, org_id, project_id)
+        query = self._filtered(filters, org_id, project_id, search_projects)
         if after is not None:
             position = tuple_(col(Benchmark.started_at), col(Benchmark.id))
             cursor_position = tuple_(literal(after[0]), literal(str(after[1])))
@@ -212,9 +335,16 @@ class BenchmarkRepository:
             )
         return self._session.exec(query.limit(limit).offset(offset)).all()
 
-    def count_filtered(self, filters: BenchmarkFilters, org_id: UUID, *, project_id: UUID | None = None) -> int:
+    def count_filtered(
+        self,
+        filters: BenchmarkFilters,
+        org_id: UUID,
+        *,
+        project_id: UUID | None = None,
+        search_projects: Mapping[str, Collection[UUID]] | None = None,
+    ) -> int:
         return self._session.exec(
-            select(func.count()).select_from(self._filtered(filters, org_id, project_id).subquery())
+            select(func.count()).select_from(self._filtered(filters, org_id, project_id, search_projects).subquery())
         ).one()
 
     def list_by_ids(self, org_id: UUID, benchmark_ids: Sequence[UUID]) -> list[Benchmark]:
@@ -223,6 +353,105 @@ class BenchmarkRepository:
                 select(Benchmark).where(Benchmark.org_id == org_id).where(col(Benchmark.id).in_(benchmark_ids))
             ).all()
         )
+
+    def project_changes(
+        self, after: tuple[datetime, UUID] | None, before: datetime, limit: int
+    ) -> list[RunProjectChange]:
+        ranked, updated_at = _run_feed_updates()
+        query = (
+            cast(Any, select)(
+                col(Benchmark.id),
+                ranked.c.project_id,
+                col(Benchmark.group_id),
+                col(Benchmark.name),
+                col(Benchmark.agent_name),
+                col(Benchmark.started_by_email),
+                updated_at,
+                col(Benchmark.started_at),
+                col(Benchmark.finished_at),
+            )
+            .outerjoin(ranked, (ranked.c.benchmark_id == col(Benchmark.id)) & (ranked.c.newest == 1))
+            .where(updated_at < before)
+            .order_by(updated_at, col(Benchmark.id))
+            .limit(limit)
+        )
+        if after is not None:
+            query = query.where(tuple_(updated_at, col(Benchmark.id)) > tuple_(literal(after[0]), literal(after[1])))
+        return [RunProjectChange(*row) for row in cast(Any, self._session.exec(query)).all()]
+
+    def run_fact_changes(self, after: tuple[datetime, UUID] | None, before: datetime, limit: int) -> list[RunFact]:
+        ranked, updated_at = _run_feed_updates()
+        tasks_total = (
+            select(func.count())
+            .select_from(Task)
+            .where(col(Task.benchmark) == col(Benchmark.id))
+            .correlate(Benchmark)
+            .scalar_subquery()
+        )
+        query = (
+            cast(Any, select)(
+                col(Benchmark.id),
+                col(Benchmark.org_id),
+                ranked.c.project_id,
+                func.lower(col(Benchmark.started_by_email)),
+                col(Benchmark.agent_name),
+                col(Benchmark.agent_model),
+                col(Benchmark.shown_dataset),
+                col(Benchmark.status),
+                col(Benchmark.started_at),
+                col(Benchmark.finished_at),
+                updated_at,
+                tasks_total,
+            )
+            .outerjoin(ranked, (ranked.c.benchmark_id == col(Benchmark.id)) & (ranked.c.newest == 1))
+            .where(updated_at < before)
+            .order_by(updated_at, col(Benchmark.id))
+            .limit(limit)
+        )
+        if after is not None:
+            query = query.where(tuple_(updated_at, col(Benchmark.id)) > tuple_(literal(after[0]), literal(after[1])))
+        return [RunFact(*row) for row in cast(Any, self._session.exec(query)).all()]
+
+    def task_fact_changes(self, after: tuple[datetime, UUID] | None, before: datetime, limit: int) -> list[TaskFact]:
+        latest_failure = (
+            select(func.max(col(ErrorResult.created_at)))
+            .where(col(ErrorResult.org_id) == col(Task.org_id), col(ErrorResult.task) == col(Task.id))
+            .correlate(Task)
+            .scalar_subquery()
+        )
+        updated_at = later_of(
+            later_of(later_of(col(Task.started_at), col(Task.phase_started_at)), col(Task.finished_at)), latest_failure
+        )
+        query = (
+            cast(Any, select)(
+                col(Task.id),
+                col(Task.benchmark),
+                col(Task.org_id),
+                col(Task.status),
+                col(Task.started_at),
+                col(Task.finished_at),
+                updated_at,
+            )
+            .where(updated_at < before)
+            .order_by(updated_at, col(Task.id))
+            .limit(limit)
+        )
+        if after is not None:
+            query = query.where(tuple_(updated_at, col(Task.id)) > tuple_(literal(after[0]), literal(after[1])))
+        tasks = cast(Sequence[tuple[Any, ...]], self._session.exec(query).all())
+        failures: defaultdict[UUID, list[FailureCategory | None]] = defaultdict(list)
+        if tasks:
+            errors = (
+                select(ErrorResult.task, col(ErrorResult.category))
+                .where(col(ErrorResult.task).in_([task[0] for task in tasks]))
+                .order_by(col(ErrorResult.task), col(ErrorResult.created_at), col(ErrorResult.id))
+            )
+            for task_row_id, category in self._session.exec(errors).all():
+                failures[task_row_id].append(category)
+        return [
+            TaskFact(*task, failed_attempt_causes=[_failure_bucket(category) for category in failures[task[0]]])
+            for task in tasks
+        ]
 
     def list_with_final_evaluation(self, benchmark_ids: Sequence[UUID]) -> Sequence[Benchmark]:
         return self._session.exec(
@@ -302,6 +531,36 @@ class BenchmarkRepository:
         for task_id, error_message, category in error_rows:
             failures.setdefault(task_id, (error_message or "No error message was provided", category))
         return failures
+
+    def task_error_history(self, benchmark: Benchmark, limit: int, offset: int) -> list[TaskErrorEvent]:
+        statement = (
+            sa_select(
+                col(ErrorResult.id),
+                col(Task.task_id),
+                label("task_status", col(Task.status)),
+                col(ErrorResult.attempt_id),
+                col(ErrorResult.created_at),
+                col(ErrorResult.retry_scheduled),
+                col(ErrorResult.failed_attempt_number),
+                col(ErrorResult.error_type),
+                col(ErrorResult.cause_code),
+                col(ErrorResult.phase),
+                col(ErrorResult.category),
+            )
+            .join(Task, col(ErrorResult.task) == col(Task.id))
+            .where(
+                col(Task.benchmark) == benchmark.id,
+                col(Task.org_id) == benchmark.org_id,
+                col(ErrorResult.org_id) == benchmark.org_id,
+            )
+            .order_by(col(ErrorResult.created_at), col(ErrorResult.failed_attempt_number), col(ErrorResult.id))
+            .limit(limit)
+            .offset(offset)
+        )
+        return [
+            TaskErrorEvent.model_validate(row, from_attributes=True)
+            for row in self._session.exec(cast(Select[Any], statement))
+        ]
 
     def filter_options(self, org_id: UUID, *, project_id: UUID | None = None) -> FilterOptions:
         columns = {
@@ -437,7 +696,11 @@ class BenchmarkRepository:
             "status": _STATUS_SORT_PRIORITY,
         }[sort]
         primary = sort_expr.asc() if sort_dir == "asc" else sort_expr.desc()
-        order_by = [primary.nulls_last() if sort == "last_log_at" else primary, col(Task.started_at).desc()]
+        order_by = [
+            primary.nulls_last() if sort == "last_log_at" else primary,
+            col(Task.started_at).desc(),
+            col(Task.id),
+        ]
 
         rows = self._session.exec(
             select(Task, col(ErrorResult.error_message), col(ErrorResult.category))
@@ -449,6 +712,51 @@ class BenchmarkRepository:
         ).all()
         total = self._session.exec(select(func.count()).select_from(Task).where(*base_filters)).one()
         return rows, total
+
+    def count_auto_retries(self, task_row_id: UUID) -> int:
+        return self._session.exec(
+            select(func.count())
+            .select_from(ErrorResult)
+            .join(Task, col(Task.id) == col(ErrorResult.task))
+            .where(
+                col(ErrorResult.task) == task_row_id,
+                col(ErrorResult.retry_scheduled).is_(True),
+                or_(
+                    col(Task.auto_retries_counted_from).is_(None),
+                    col(ErrorResult.created_at) >= col(Task.auto_retries_counted_from),
+                ),
+            )
+        ).one()
+
+    def last_run_failure_causes(self, benchmark: Benchmark, task_id: str) -> list[str]:
+        last_run = self._session.exec(
+            select(Benchmark.id)
+            .where(
+                col(Benchmark.org_id) == benchmark.org_id,
+                col(Benchmark.name) == benchmark.name,
+                col(Benchmark.agent_name) == benchmark.agent_name,
+                col(Benchmark.agent_model).is_not_distinct_from(benchmark.agent_model),
+                col(Benchmark.dataset).is_not_distinct_from(benchmark.dataset),
+                col(Benchmark.id) != benchmark.id,
+                col(Benchmark.started_at) < benchmark.started_at,
+            )
+            .order_by(desc(Benchmark.started_at))
+            .limit(1)
+        ).first()
+        if last_run is None:
+            return []
+        rows = self._session.exec(
+            select(ErrorResult.error_type, ErrorResult.cause_code)
+            .join(Task, col(Task.id) == col(ErrorResult.task))
+            .where(
+                col(Task.benchmark) == last_run,
+                col(Task.task_id) == task_id,
+                col(Task.status) == TaskStatus.ERROR,
+                col(ErrorResult.retry_scheduled).is_(False),
+                col(ErrorResult.created_at) >= col(Task.started_at),
+            )
+        ).all()
+        return sorted({failure_cause_key(error_type, cause_code) for error_type, cause_code in rows})
 
     def get_task_by_id(self, task_row_id: UUID) -> Task | None:
         return self._session.get(Task, task_row_id)
@@ -796,6 +1104,12 @@ class BenchmarkRepository:
 
     def save(self, *rows: SQLModel) -> None:
         self._session.add_all(rows)
+        waived = [
+            row.task for row in rows if isinstance(row, ErrorResult) and row.category == FailureCategory.INFRASTRUCTURE
+        ]
+        if waived:
+            runs = select(Task.benchmark).where(col(Task.id).in_(waived))
+            self._session.exec(update(Benchmark).where(col(Benchmark.id).in_(runs)).values(updated_at=func.now()))
 
     def add_tasks_with_errors(self, tasks: Sequence[Task], errors: Sequence[ErrorResult]) -> None:
         self._session.add_all(tasks)
@@ -861,7 +1175,9 @@ class BenchmarkRepository:
         )
         if task_ids:
             statement = statement.where(col(Task.task_id).in_(task_ids))
-        return self._session.exec(statement.values(status=TaskStatus.STOPPED, active_native_output=None)).rowcount
+        return self._session.exec(
+            statement.values(status=TaskStatus.STOPPED, active_native_output=None, phase_started_at=func.now())
+        ).rowcount
 
     def restart_evaluations(self, task_ids: Sequence[UUID], started_at: datetime) -> int:
         return self._session.exec(

@@ -4,7 +4,7 @@ from sqlmodel import Session
 
 from main import app
 from tests.utils import TEST_ORG_ID
-from tracker.auth import RequestIdentity, get_current_starter
+from tracker.auth.identity import RequestIdentity, get_current_starter
 from tracker.database.models import BenchmarkDefinition, Org
 
 _client = TestClient(app)
@@ -157,6 +157,19 @@ class TestBenchmarksApi:
 
         assert _client.post(f"{base}/child/restore").status_code == 200
         assert _client.post(base, json={"name": "other"}).status_code == 201
+
+    @pytest.mark.description("Each benchmark reports how many active datasets it has, in the list and on its own.")
+    def test_each_benchmark_counts_its_active_datasets(self) -> None:
+        for name in ("empty", "parent"):
+            _client.post(_BENCHMARKS, json={"name": name})
+        for name in ("one", "two", "gone"):
+            _client.post(f"{_BENCHMARKS}/parent/datasets", json={"name": name})
+        _client.delete(f"{_BENCHMARKS}/parent/datasets/gone")
+
+        counts = {row["name"]: row["dataset_count"] for row in _rows(_BENCHMARKS, "benchmarks")}
+
+        assert counts == {"empty": 0, "parent": 2}
+        assert _client.get(f"{_BENCHMARKS}/parent").json()["dataset_count"] == 2
 
     @pytest.mark.description("Another organization's benchmarks are invisible.")
     def test_another_organizations_benchmarks_are_invisible(self, database_session: Session) -> None:

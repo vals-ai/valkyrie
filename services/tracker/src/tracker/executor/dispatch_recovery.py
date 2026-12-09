@@ -17,7 +17,14 @@ from tracker.database.models import ExecutorDispatch
 from tracker.database.session import engine
 from tracker.domain import FailureCategory
 from tracker.egress_proxy.policy import PolicyStore
-from tracker.executor.dispatch_control import DISPATCH_CLAIM_WINDOW, record_dispatch_failure, unowned_pending_task_ids
+from tracker.executor.dispatch_control import (
+    DISPATCH_CLAIM_WINDOW,
+    REQUEUED_AWAITING_LAUNCH,
+    DispatchStop,
+    record_dispatch_failure,
+    requeue_stopped_dispatch,
+    unowned_pending_task_ids,
+)
 from tracker.executor.launcher import DefinitiveLaunchFailure, relaunch_dispatch
 from tracker.executor.release_control import share_executor_admission
 from tracker.repositories.benchmark import BenchmarkRepository
@@ -144,6 +151,22 @@ def _reconcile_stopped_tasks(session: Session) -> int:
             share_executor_admission(session)
         for task_arn, dispatch, details in failures:
             message, error_type = _STOPPED_TASK_FAILURES[dispatch.status]
+            if dispatch.status == ExecutorDispatchStatus.RUNNING:
+                stop = requeue_stopped_dispatch(
+                    session,
+                    benchmark_id=dispatch.benchmark_id,
+                    dispatch_id=dispatch.id,
+                    task_ids=dispatch.assigned_task_ids or [],
+                    stopped_task_arn=task_arn,
+                    error_message=f"{message}: {details}",
+                    error_type=error_type,
+                )
+                session.commit()
+                if stop is DispatchStop.RELAUNCH:
+                    recovered += _relaunch_requeued_dispatch(session, dispatch)
+                elif stop is DispatchStop.FAILED:
+                    recovered += 1
+                continue
             if record_dispatch_failure(
                 session,
                 benchmark_id=dispatch.benchmark_id,
@@ -161,6 +184,44 @@ def _reconcile_stopped_tasks(session: Session) -> int:
             ):
                 recovered += 1
     return recovered
+
+
+def _relaunch_requeued_dispatch(session: Session, dispatch: ExecutorDispatch) -> int:
+    try:
+        replacement_task_arn = relaunch_dispatch(dispatch)
+    except (DefinitiveLaunchFailure, BotoCoreError, ClientError, RuntimeError):
+        _logger.warning(
+            "executor_dispatch_relaunch_retry",
+            extra={"event": "executor_dispatch_relaunch_retry", "executor_dispatch_id": str(dispatch.id)},
+            exc_info=True,
+        )
+        return 0
+    share_executor_admission(session)
+    recorded = ExecutorDispatchRepository(session).record_requeued_launch(
+        dispatch.id, replacement_task_arn, REQUEUED_AWAITING_LAUNCH
+    )
+    session.commit()
+    if recorded:
+        _logger.warning(
+            "executor_dispatch_relaunched",
+            extra={
+                "event": "executor_dispatch_relaunched",
+                "executor_dispatch_id": str(dispatch.id),
+                "benchmark_id": str(dispatch.benchmark_id),
+                "ecs_task_arn": replacement_task_arn,
+                "relaunch_count": dispatch.relaunch_count + 1,
+            },
+        )
+    return int(recorded)
+
+
+def _launch_requeued_dispatches(session: Session) -> int:
+    awaiting = [
+        ExecutorDispatch.model_validate(row.model_dump())
+        for row in ExecutorDispatchRepository(session).list_awaiting_relaunch(REQUEUED_AWAITING_LAUNCH)
+    ]
+    session.commit()
+    return sum(_relaunch_requeued_dispatch(session, dispatch) for dispatch in awaiting)
 
 
 def _reconcile_expired_dispatches(session: Session) -> int:
@@ -252,6 +313,7 @@ def reconcile_dispatches_once() -> int:
         recovered = 0
         try:
             if os.environ["EXECUTOR_LAUNCHER"] == "ecs":
+                recovered += _launch_requeued_dispatches(session)
                 recovered += _reconcile_stopped_tasks(session)
                 session.commit()
         finally:

@@ -86,9 +86,40 @@ class TestListProjects:
         assert hidden == {"projects": []}
         assert [project["archived_at"] for project in shown["projects"]] == ["2026-11-02T12:00:00+00:00"]
 
+    @pytest.mark.description(
+        "The catalog lists every org's projects by org ID and handle, archived and deleted ones included."
+    )
+    def test_catalog_lists_every_project(self, client: TestClient) -> None:
+        other_org = UUID("00000000-0000-0000-0000-0000000000a0")
+        live, archived, deleted = _row(), _row(handle="old", name="Old", archived_at="2026-11-02T12:00:00Z"), _row()
+        _create(client, live)
+        _create(client, archived, other_org)
+        _create(client, deleted, other_org)
+        assert client.post(f"/orgs/{other_org}/projects/{deleted['id']}/delete", headers=TOKEN).status_code == 204
+
+        catalog = client.get("/projects", headers=TOKEN).json()["projects"]
+
+        assert [(project["id"], project["org_id"]) for project in catalog] == [
+            (archived["id"], str(other_org)),
+            (deleted["id"], str(other_org)),
+            (live["id"], str(ORG)),
+        ]
+        assert catalog[0] == {
+            "id": archived["id"],
+            "org_id": str(other_org),
+            "handle": "old",
+            "name": "Old",
+            "spend_type": "customer",
+            "created_at": "2026-11-01T12:00:00+00:00",
+            "archived_at": "2026-11-02T12:00:00+00:00",
+            "deleted_at": None,
+        }
+        assert catalog[1]["deleted_at"] is not None
+
     @pytest.mark.description("Project routes return 401 without the project service token.")
-    def test_rejects_missing_token(self, client: TestClient) -> None:
-        response = client.get(f"/orgs/{ORG}/projects")
+    @pytest.mark.parametrize("path", [f"/orgs/{ORG}/projects", "/projects"])
+    def test_rejects_missing_token(self, client: TestClient, path: str) -> None:
+        response = client.get(path)
 
         assert response.status_code == 401
 

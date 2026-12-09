@@ -17,8 +17,7 @@ postgres=$(value PostgresRepository)
 registry=${tracker%%/*}
 aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
 build_tracker() {
-    docker build --target server --platform linux/amd64 -t "$tracker:$release-base" -f "$repository/services/tracker/Dockerfile" "$repository"
-    docker build --platform linux/amd64 --build-arg "TRACKER_IMAGE=$tracker:$release-base" -t "$tracker:$release" -f "$repository/internal/valkyrie-sandboxes/docker/tracker.Dockerfile" "$repository/internal/valkyrie-sandboxes"
+    docker build --target server --platform linux/amd64 -t "$tracker:$release" -f "$repository/services/tracker/Dockerfile" "$repository"
 }
 build_tracker & tracker_build=$!
 docker build --platform linux/amd64 -t "$projects:$release" "$repository/services/projects" & projects_build=$!

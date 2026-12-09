@@ -9,6 +9,7 @@ from functools import partial
 import httpx
 from benchmark_service import Sandbox
 
+from tracker import config
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
 from tracker.clients.model_gateway.tenant import (
     GatewayLease,
@@ -32,6 +33,10 @@ GATEWAY_TOKEN_REFRESH_MARGIN_SECONDS = 2 * 60 * 60
 _ROTATION_RETRY_SECONDS = 60
 
 
+def _requires_scoped_gateway(org_name: str) -> bool:
+    return config.SAAS_MULTI_ORG or org_name in PASSKEY_ORGS
+
+
 async def validate_gateway_models(
     env_vars: dict[str, str], *, attested_model: str | None, companion_models: str | None, org_name: str
 ) -> None:
@@ -42,7 +47,7 @@ async def validate_gateway_models(
     if registry is None:
         return
     if not registry.serves(attested_model):
-        if org_name in PASSKEY_ORGS:
+        if _requires_scoped_gateway(org_name):
             raise ModelGatewayConfigurationError(
                 f"Model '{attested_model}' isn't served by the Model Gateway, and Valkyrie runs in org {org_name} "
                 "must use it. Pick a Gateway model with --model, or run in an org that allows direct provider keys."
@@ -91,12 +96,12 @@ async def task_scoped_gateway_key(
     validate_gateway_model(
         requested_model=requested_model, attested_model=attested_model, org_name=org_name, is_oracle=is_oracle
     )
-    if org_name in PASSKEY_ORGS and (not requested_model or is_oracle):
+    if is_oracle or (_requires_scoped_gateway(org_name) and not requested_model):
         yield {name: value for name, value in env_vars.items() if not name.startswith("MODEL_GATEWAY_")}
         return
     url = scoped_gateway_url(env_vars, attested_model=attested_model, org_name=org_name)
     if url is None or attested_model is None:
-        if org_name in PASSKEY_ORGS:
+        if _requires_scoped_gateway(org_name):
             raise InvalidSandboxConfigurationError(
                 f"Runs in {org_name} need a Gateway ({MODEL_GATEWAY_URL} and {MODEL_GATEWAY_API_KEY}) "
                 "and a tracker-resolved model; the sandbox gets only a task-scoped token"
@@ -106,7 +111,7 @@ async def task_scoped_gateway_key(
     api_key = env_vars[MODEL_GATEWAY_API_KEY]
     registry = await gateway_registry(url, api_key)
     if registry is not None and not registry.serves(attested_model):
-        if org_name in PASSKEY_ORGS:
+        if _requires_scoped_gateway(org_name):
             raise ModelGatewayConfigurationError(
                 f"Valkyrie runs in org {org_name} must use the Model Gateway. "
                 f"Pick a Gateway model with --model instead of '{attested_model}'."
@@ -135,6 +140,8 @@ async def task_scoped_gateway_key(
     revoke = partial(_revoke_lease, url, api_key)
     try:
         scoped = {**env_vars, MODEL_GATEWAY_API_KEY: lease.token}
+        if config.SAAS_MULTI_ORG:
+            scoped.pop("MODEL_GATEWAY_API_KEY_FILE", None)
         if (
             rotation is not None
             and lease.expires_at < time.time() + GATEWAY_TOKEN_TTL_SECONDS - GATEWAY_TOKEN_REFRESH_MARGIN_SECONDS
@@ -149,7 +156,7 @@ async def task_scoped_gateway_key(
 def validate_gateway_model(
     *, requested_model: str | None, attested_model: str | None, org_name: str, is_oracle: bool = False
 ) -> None:
-    if org_name in PASSKEY_ORGS and requested_model and not is_oracle and not attested_model:
+    if _requires_scoped_gateway(org_name) and requested_model and not is_oracle and not attested_model:
         raise InvalidSandboxConfigurationError(
             f"Runs in {org_name} that request a model need tracker-attested inference settings"
         )
@@ -216,11 +223,16 @@ async def child_gateway_token(
         yield ScopedGateway(url, token)
 
 
+def _refresh_delay(lifetime: float) -> float:
+    return max(0.0, lifetime - min(lifetime / 2, GATEWAY_TOKEN_REFRESH_MARGIN_SECONDS))
+
+
 @dataclass
 class GatewayTokenRotation:
     lease: GatewayLease | None = None
     _mint: Callable[[], Awaitable[GatewayLease]] | None = None
     _revoke: Callable[[GatewayLease], Awaitable[None]] | None = None
+    _refresh_at: float = 0.0
 
     def arm(
         self,
@@ -229,6 +241,11 @@ class GatewayTokenRotation:
         revoke: Callable[[GatewayLease], Awaitable[None]],
     ) -> None:
         self.lease, self._mint, self._revoke = lease, mint, revoke
+        self._schedule_refresh(lease)
+
+    def _schedule_refresh(self, lease: GatewayLease) -> None:
+        now = time.time()
+        self._refresh_at = now + _refresh_delay(lease.expires_at - now)
 
     @asynccontextmanager
     async def into(self, sandbox: Sandbox) -> AsyncGenerator[None]:
@@ -247,13 +264,14 @@ class GatewayTokenRotation:
     async def _rotate(self, sandbox: Sandbox) -> None:
         assert self.lease is not None and self._mint is not None and self._revoke is not None
         while True:
-            await asyncio.sleep(max(0.0, self.lease.expires_at - time.time() - GATEWAY_TOKEN_REFRESH_MARGIN_SECONDS))
+            await asyncio.sleep(max(0.0, self._refresh_at - time.time()))
             try:
                 fresh = await self._mint()
             except Exception as exc:
                 logger.warning("Could not mint a replacement gateway token: %s: %s", type(exc).__name__, exc)
                 await asyncio.sleep(_ROTATION_RETRY_SECONDS)
                 continue
+            minted_at = time.time()
             try:
                 await _write_token(sandbox, fresh.token, first=False)
             except BaseException as exc:
@@ -264,6 +282,7 @@ class GatewayTokenRotation:
                 await asyncio.sleep(_ROTATION_RETRY_SECONDS)
                 continue
             previous, self.lease = self.lease, fresh
+            self._refresh_at = minted_at + _refresh_delay(fresh.expires_at - minted_at)
             try:
                 await self._revoke(previous)
             except asyncio.CancelledError:

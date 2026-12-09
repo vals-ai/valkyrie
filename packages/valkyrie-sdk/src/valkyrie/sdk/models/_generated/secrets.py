@@ -1,4 +1,5 @@
 from __future__ import annotations
+from datetime import datetime
 from valkyrie.sdk.models._base import ResponseModel
 
 
@@ -7,6 +8,9 @@ class SecretEntry(ResponseModel):
 
     name: str
     reference: str
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    created_by: str | None = None
 
 
 class SecretsResponse(ResponseModel):

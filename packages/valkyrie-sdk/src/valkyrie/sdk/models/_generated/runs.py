@@ -78,6 +78,8 @@ class BenchmarkTableRow(ResponseModel):
     task_state_counts: dict[str, int] = {}
     final_score: float | None = None
     error_message: str | None = None
+    group_id: UUID | None = None
+    variant_id: UUID | None = None
 
 
 class DatasetVersion(ResponseModel):
@@ -232,6 +234,16 @@ class TaskStatus(str, Enum):
     ERROR = "ERROR"
 
 
+class FailurePhase(str, Enum):
+    """Task phase where a failure happened or a task is spending its time."""
+
+    ADMISSION = "admission"
+    SANDBOX = "sandbox"
+    SETUP = "setup"
+    AGENT = "agent"
+    EVALUATION = "evaluation"
+
+
 class UpdateBenchmarkConcurrencyRequest(BaseModel):
     """A positive concurrency limit for an active run."""
 
@@ -332,6 +344,8 @@ class StartBenchmarkResponse(ResponseModel):
     executor_artifact_digest: str | None = None
     executor_protocol_version: str | None = None
     project: projects.ProjectResponse | None = None
+    group_id: UUID | None = None
+    variant_id: UUID | None = None
 
 
 class FetchBenchmarkMetadataResponse(StoredArgumentsBase):
@@ -353,6 +367,8 @@ class FetchBenchmarkMetadataResponse(StoredArgumentsBase):
     regraded_from_run_id: UUID | None = None
     regrade_skipped_task_ids: list[str] | None = None
     project: projects.ProjectResponse | None = None
+    group_id: UUID | None = None
+    variant_id: UUID | None = None
 
 
 class FinalViewResponse(StoredArgumentsBase):

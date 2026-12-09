@@ -39,7 +39,7 @@ from tracker.executor.release_control import promote_release
 from tracker.types import ManagedExecutionContext, RunExecutionRequest, StartBenchmarkRequest
 from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.services.runs.start import process_benchmark
-from tracker.auth import RequestIdentity
+from tracker.auth.identity import RequestIdentity
 from tracker.services.results import fetch_final_score_inputs
 from tracker.services.runs.regrade import regrade_run, regrade_task_rows, regrade_tasks
 from tracker.services.runs.stop import initiate_stop_benchmark

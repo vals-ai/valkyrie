@@ -23,7 +23,7 @@ from main import app
 from tests.project_service import MockProjectRoutes
 from tests.conftest import TEST_ORG_ID
 from tracker import config
-from tracker.auth import RequestIdentity, get_current_runner, get_current_starter
+from tracker.auth.identity import RequestIdentity, get_current_runner, get_current_starter
 from tracker.types import AgentContractRequest, AgentReleaseSelection, RunMonitoringRules
 from tracker.database.models import FinalEvaluation
 from tracker.database.models import (

@@ -4,7 +4,9 @@ import asyncio
 import io
 import threading
 import json
+import stat
 import tarfile
+import zipfile
 from pathlib import Path
 from collections.abc import AsyncIterator
 from uuid import UUID, uuid4
@@ -325,19 +327,24 @@ async def test_run_iteration_rejects_repeated_cursor(make_client) -> None:
 
 
 @pytest.mark.description("Output download extracts nested archives.")
+@pytest.mark.parametrize("nested_name", ["agent_output.tar.gz", "agent_output.zip"])
 @pytest.mark.parametrize("unsafe", [False, True])
 @pytest.mark.parametrize("task_id", ["task", "group/task"])
 async def test_download_outputs_extracts_nested_archives(
-    make_client, tmp_path: Path, unsafe: bool, task_id: str
+    make_client, tmp_path: Path, unsafe: bool, task_id: str, nested_name: str
 ) -> None:
     nested = io.BytesIO()
-    with tarfile.open(fileobj=nested, mode="w:gz") as archive:
-        member = tarfile.TarInfo("../escape" if unsafe else "result.txt")
-        member.size = 6
-        archive.addfile(member, io.BytesIO(b"result"))
+    if nested_name.endswith(".zip"):
+        with zipfile.ZipFile(nested, "w") as zip_archive:
+            zip_archive.writestr("../escape" if unsafe else "result.txt", b"result")
+    else:
+        with tarfile.open(fileobj=nested, mode="w:gz") as archive:
+            member = tarfile.TarInfo("../escape" if unsafe else "result.txt")
+            member.size = 6
+            archive.addfile(member, io.BytesIO(b"result"))
     outer = io.BytesIO()
     with tarfile.open(fileobj=outer, mode="w") as archive:
-        member = tarfile.TarInfo(f"{task_id}/agent_output.tar.gz")
+        member = tarfile.TarInfo(f"{task_id}/{nested_name}")
         member.size = len(nested.getvalue())
         archive.addfile(member, io.BytesIO(nested.getvalue()))
         artifact = tarfile.TarInfo(f"{task_id}/model.tar.gz")
@@ -531,6 +538,58 @@ async def test_output_download_cancelled_during_publish_stays_cancelled(make_cli
             await download
 
     assert destination.is_dir()
+
+
+def _outer_archive(members: dict[str, bytes]) -> bytes:
+    outer = io.BytesIO()
+    with tarfile.open(fileobj=outer, mode="w") as archive:
+        for name, content in members.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            archive.addfile(member, io.BytesIO(content))
+    return outer.getvalue()
+
+
+@pytest.mark.description("A nested zip holding a link, special file or encrypted member is refused.")
+@pytest.mark.parametrize("kind", ["symlink", "fifo", "encrypted"])
+async def test_nested_zip_rejects_links_and_encrypted_members(make_client, tmp_path: Path, kind: str) -> None:
+    nested = io.BytesIO()
+    member = zipfile.ZipInfo("result.txt")
+    if kind == "symlink":
+        member.external_attr = (stat.S_IFLNK | 0o777) << 16
+    elif kind == "fifo":
+        member.external_attr = (stat.S_IFIFO | 0o644) << 16
+    with zipfile.ZipFile(nested, "w") as zip_archive:
+        zip_archive.writestr(member, b"/etc/passwd")
+    content = bytearray(nested.getvalue())
+    if kind == "encrypted":
+        content[content.index(b"PK\x01\x02") + 8] |= 0x1
+    destination = tmp_path / "outputs"
+    async with make_client(
+        lambda request: httpx.Response(200, content=_outer_archive({"task/agent_output.zip": bytes(content)}))
+    ) as client:
+        with pytest.raises(ValueError, match="Unsafe"):
+            await client.runs.download_outputs(uuid4(), destination)
+    assert not destination.exists()
+
+
+@pytest.mark.description("A task holding both archives gets the zip extracted and keeps the tarball as a file.")
+async def test_zip_wins_when_a_task_holds_both_archives(make_client, tmp_path: Path) -> None:
+    tarball = io.BytesIO()
+    with tarfile.open(fileobj=tarball, mode="w:gz") as archive:
+        member = tarfile.TarInfo("result.txt")
+        member.size = 3
+        archive.addfile(member, io.BytesIO(b"old"))
+    zipped = io.BytesIO()
+    with zipfile.ZipFile(zipped, "w") as zip_archive:
+        zip_archive.writestr("result.txt", b"new")
+    outer = _outer_archive({"task/agent_output.tar.gz": tarball.getvalue(), "task/agent_output.zip": zipped.getvalue()})
+    destination = tmp_path / "outputs"
+    async with make_client(lambda request: httpx.Response(200, content=outer)) as client:
+        await client.runs.download_outputs(uuid4(), destination)
+    assert (destination / "task/agent_output/result.txt").read_text() == "new"
+    assert (destination / "task/agent_output.tar.gz").read_bytes() == tarball.getvalue()
+    assert not (destination / "task/agent_output.zip").exists()
 
 
 @pytest.mark.description(

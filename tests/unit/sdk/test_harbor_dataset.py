@@ -55,6 +55,7 @@ verifier_result_file = "details.json"
 
 [agent]
 timeout_sec = 10800.0
+network_mode = "no-network"
 
 [verifier]
 environment_mode = "separate"
@@ -146,6 +147,8 @@ class TestWriteDataset:
             ({"metadata": {"category": "x"}}, "written by HarborTask"),
             ({"metadata": {"score": float("nan")}}, "round-trip"),
             ({"skills_dir": "skills"}, "absolute path"),
+            ({"agent_allowed_hosts": ["example.com"]}, "agent_network_mode='allowlist'"),
+            ({"agent_network_mode": "allowlist", "agent_allowed_hosts": ["https://example.com"]}, "not URLs"),
             ({"mcp_servers": [SEARCH, SEARCH]}, "Duplicate MCP server names"),
             ({"mcp_servers": [{"name": "calc", "transport": "stdio"}]}, "needs a command"),
             ({"mcp_servers": [{"name": "search", "transport": "sse", "command": "search-mcp"}]}, "needs a url"),
@@ -157,6 +160,44 @@ class TestWriteDataset:
     ) -> None:
         with pytest.raises(ValidationError, match=message):
             make_task(**overrides)
+
+    @pytest.mark.description(
+        "Verifier models go to `[verifier].models`, and `harbor.yaml` passes the Gateway names to plain Harbor."
+    )
+    def test_verifier_models_are_written_for_valkyrie_and_plain_harbor(self, tmp_path: Path) -> None:
+        graded = make_task(verifier=Verifier(image=GRADER, command="a2j-grade", models=["judges/rubric-judge"]))
+        root = write(tmp_path / "models", graded)
+
+        config = tomllib.loads((root / "both__case-001/task.toml").read_text())
+        assert config["verifier"]["models"] == ["judges/rubric-judge"]
+        assert "env" not in config["verifier"]
+        assert (
+            (root / "harbor.yaml")
+            .read_text()
+            .endswith(
+                'verifier:\n  env:\n    MODEL_GATEWAY_URL: "${MODEL_GATEWAY_URL}"\n'
+                '    MODEL_GATEWAY_API_KEY: "${MODEL_GATEWAY_API_KEY}"\n'
+            )
+        )
+        assert dataset_problems(root) == []
+        assert "verifier:" not in (write(tmp_path / "plain") / "harbor.yaml").read_text()
+        with pytest.raises(ValueError, match="instead of Gateway env"):
+            write(tmp_path / "mixed", graded, make_task(task_id="both__case-002", name="vals/a2j-both-case-002"))
+
+    @pytest.mark.description("Verifier models that the Tracker would refuse are refused when the verifier is built.")
+    @pytest.mark.parametrize(
+        ("fields", "message"),
+        [
+            ({"models": ["judges/a"], "env": {"MODEL_GATEWAY_API_KEY": "${MODEL_GATEWAY_API_KEY:-}"}}, "must not set"),
+            ({"models": ["judges/a", "judges/a"]}, "Duplicate verifier models"),
+            ({"models": [" judges/a"]}, "surrounding spaces"),
+        ],
+    )
+    def test_verifier_models_the_tracker_would_refuse_are_refused(
+        self, fields: dict[str, object], message: str
+    ) -> None:
+        with pytest.raises(ValidationError, match=message):
+            Verifier.model_validate({"image": GRADER, "command": "a2j-grade"} | fields)
 
     @pytest.mark.description("A grader image without a digest is refused.")
     def test_a_grader_image_without_a_digest_is_refused(self) -> None:
@@ -248,6 +289,66 @@ class TestDatasetProblems:
 
         assert len(problems) == 1
         assert message in problems[0]
+
+    @pytest.mark.description(
+        "Network policies that leave the agent open by default or that the Tracker refuses are reported."
+    )
+    def test_network_policies_left_open_or_refused_by_the_tracker_are_reported(self, tmp_path: Path) -> None:
+        open_root = write(tmp_path / "open", make_task(agent_network_mode=None))
+        assert dataset_problems(open_root) == [
+            "both__case-001: set [agent].network_mode or [environment].network_mode, or the agent gets the open internet"
+        ]
+
+        inherited = write(tmp_path / "inherited", make_task(agent_network_mode=None))
+        task_toml = inherited / "both__case-001/task.toml"
+        task_toml.write_text(
+            task_toml.read_text().replace("[agent]\n", '[environment]\nnetwork_mode = "no-network"\n\n[agent]\n')
+        )
+        assert dataset_problems(inherited) == []
+
+        refused = write(tmp_path / "refused")
+        task_toml = refused / "both__case-001/task.toml"
+        task_toml.write_text(
+            task_toml.read_text().replace(
+                'network_mode = "no-network"\n',
+                'network_mode = "no_network"\nallowed_hosts = ["https://example.com"]\n',
+            )
+        )
+        assert dataset_problems(refused) == [
+            "both__case-001: [agent].network_mode must be one of no-network, allowlist, public, got 'no_network'",
+            "both__case-001: [agent].allowed_hosts needs network_mode = 'allowlist'",
+            "both__case-001: [agent].allowed_hosts must be hostnames, not URLs",
+        ]
+
+    @pytest.mark.description("Gateway names in `[verifier].env` next to `[verifier].models` are reported.")
+    def test_gateway_env_next_to_verifier_models_is_reported(self, tmp_path: Path) -> None:
+        root = write(tmp_path / "a2j")
+        task_toml = root / "both__case-001/task.toml"
+        task_toml.write_text(
+            task_toml.read_text().replace("timeout_sec = 1800.0\n", 'timeout_sec = 1800.0\nmodels = ["judges/a"]\n')
+        )
+
+        assert dataset_problems(root) == [
+            "both__case-001: [verifier].env can't set MODEL_GATEWAY_URL, which Valkyrie sets for [verifier].models"
+        ]
+
+    @pytest.mark.parametrize(
+        ("models", "problem"),
+        [
+            ('[" judges/a"]', "must be a list of model names with no surrounding spaces"),
+            ('[""]', "must be a list of model names with no surrounding spaces"),
+            ('["judges/a", "judges/a"]', "lists a model more than once"),
+        ],
+    )
+    @pytest.mark.description("The check rejects the same malformed `[verifier].models` lists that `Verifier` rejects.")
+    def test_malformed_verifier_models_are_reported(self, tmp_path: Path, models: str, problem: str) -> None:
+        root = write(tmp_path / "a2j")
+        task_toml = root / "both__case-001/task.toml"
+        task_toml.write_text(
+            task_toml.read_text().replace("timeout_sec = 1800.0\n", f"timeout_sec = 1800.0\nmodels = {models}\n")
+        )
+
+        assert dataset_problems(root) == [f"both__case-001: [verifier].models {problem}"]
 
     @pytest.mark.description("Malformed task files are reported without stopping the check.")
     def test_malformed_task_files_are_reported_without_stopping_the_check(self, tmp_path: Path) -> None:
@@ -541,13 +642,14 @@ class TestGraderSample:
 
 @pytest.mark.description("Writing a grader's output for Harbor and Valkyrie.")
 class TestWriteGraderOutput:
-    @pytest.mark.description("The helper writes the evaluation and the rewards, and the check accepts the evaluation.")
+    @pytest.mark.description("The helper writes both files readable by any user, and the check accepts the evaluation.")
     def test_the_helper_writes_both_files_and_the_check_accepts_them(self, tmp_path: Path) -> None:
         out = tmp_path / "verifier"
 
         write_grader_output(EVALUATION, {"reward": 0.5, "accuracy": 0.5}, out)
 
         assert sorted(path.name for path in out.iterdir()) == ["details.json", "reward.json"]
+        assert {(path.stat().st_mode & 0o777) for path in out.iterdir()} == {0o644}
         assert TaskEvaluation.model_validate_json((out / "details.json").read_text()) == EVALUATION
         assert json.loads((out / "reward.json").read_text()) == {"reward": 0.5, "accuracy": 0.5}
         assert dataset_problems(write(tmp_path / "a2j", sample=False), [out / "details.json"]) == []

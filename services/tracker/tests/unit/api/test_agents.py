@@ -10,9 +10,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi.testclient import TestClient
 from botocore.exceptions import ClientError
-from tracker import auth, config
-from tracker.auth import get_current_org
-from tracker.database.models import Org
+from tracker import config
+import tracker.auth.identity as auth_identity
+from tracker.auth.identity import RequestIdentity, get_current_org, get_current_starter
+from sqlmodel import Session
+
+from tracker.database.models import AgentLibraryEntry, Org
 from tracker.local import config as local_config
 from tracker.local.resources import LocalResources
 from tracker.exceptions import S3Error
@@ -214,28 +217,60 @@ class TestAgentRoutes:
 
     @pytest.mark.description(
         (
-            "Agent listing must expose the names and timestamps returned by storage.\n"
+            "Agent listing returns the org's recorded agents from the database without listing storage.\n"
             "\n"
             "Test cases:\n"
-            "- The route serializes one stored agent and its last-modified timestamp."
+            "- Agents are sorted by name with their timestamp, secret names, uploader and source.\n"
+            "- Another org's agents are not listed."
         )
     )
-    def test_list_agents_returns_storage_metadata(
+    def test_list_agents_reads_recorded_agents(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        database_session: Session,
     ) -> None:
-
-        list_agents = AsyncMock(return_value=[("agent-a", datetime(2026, 1, 2, tzinfo=timezone.utc))])
-        monkeypatch.setattr(agents_api, "list_agents", list_agents)
-
-        response = _client.get(
-            "/agents",
+        org = app.dependency_overrides[get_current_org]()
+        other = Org(id=uuid4(), name="other")
+        database_session.add(other)
+        database_session.add_all(
+            [
+                AgentLibraryEntry(
+                    org_id=org.id,
+                    name="agent-b",
+                    secret_names=["API_KEY"],
+                    uploaded_by_email="dev@example.com",
+                    source_url="https://github.com/example/agents",
+                    last_modified=datetime(2026, 1, 2, tzinfo=timezone.utc),
+                ),
+                AgentLibraryEntry(org_id=org.id, name="agent-a", secret_names=[], uploaded_by_email="default"),
+                AgentLibraryEntry(org_id=other.id, name="agent-c", secret_names=[], uploaded_by_email="other"),
+            ]
         )
+        database_session.commit()
+        list_objects = MagicMock()
+        monkeypatch.setattr(S3ObjectStore, "list_objects", list_objects)
+
+        response = _client.get("/agents")
 
         assert response.status_code == 200
-        assert response.json() == {"agents": [{"name": "agent-a", "last_modified": "2026-01-02 00:00:00+00:00"}]}
-        list_agents.assert_awaited_once()
-        assert isinstance(list_agents.call_args.args[0], S3ObjectStore)
+        agents = response.json()["agents"]
+        assert agents[1].pop("last_modified").startswith("2026-01-02 00:00:00")
+        assert agents == [
+            {
+                "name": "agent-a",
+                "last_modified": None,
+                "secret_names": [],
+                "uploaded_by": "default",
+                "source_url": None,
+            },
+            {
+                "name": "agent-b",
+                "secret_names": ["API_KEY"],
+                "uploaded_by": "dev@example.com",
+                "source_url": "https://github.com/example/agents",
+            },
+        ]
+        list_objects.assert_not_called()
 
     @pytest.mark.description(
         (
@@ -267,6 +302,75 @@ class TestAgentRoutes:
             "agents/agent-a.zip",
             expires_in=agents_api.PRESIGNED_URL_EXPIRES_SECONDS,
         )
+
+    @pytest.mark.description(
+        (
+            "The contract route returns the stored agent's parameters and secrets for the New Run form.\n"
+            "\n"
+            "Test cases:\n"
+            "- Defaults and kwargs merge into `parameters` with their required flags and defaults.\n"
+            "- An org whose runs use project Gateway keys gets both Model Gateway env vars marked.\n"
+            "- An archive without a readable contract returns 422.\n"
+            "- A missing agent returns 404."
+        )
+    )
+    def test_agent_contract_returns_parameters_and_secrets(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        contract = (
+            "name: demo\ninstall_cmd: 'true'\nrun_cmd: 'echo {problem_statement_path}'\n"
+            "secrets:\n  OPENAI_API_KEY: openai-key\n"
+            "defaults:\n  max_turns:\n    type: int\n    required: false\n    default: 30\n"
+            "kwargs:\n  temperature:\n    type: float\n    required: true\n"
+            "  reasoning_effort:\n    type: str\n    required: false\n    choices: [low, high]\n"
+        )
+        exists = AsyncMock(return_value=True)
+        stored = {"agents/demo.zip": _agent_archive(contract=contract)}
+
+        async def get_stream(_store: S3ObjectStore, key: str):
+            content = stored[key]
+            for start in range(0, len(content), 64):
+                yield content[start : start + 64]
+
+        monkeypatch.setattr(S3ObjectStore, "exists", exists)
+        monkeypatch.setattr(S3ObjectStore, "get_stream", get_stream)
+
+        response = _client.get("/agents/demo/contract")
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "name": "demo",
+            "parameters": {
+                "max_turns": {"type": "int", "required": False, "default": 30, "choices": None, "description": None},
+                "temperature": {
+                    "type": "float",
+                    "required": True,
+                    "default": None,
+                    "choices": None,
+                    "description": None,
+                },
+                "reasoning_effort": {
+                    "type": "str",
+                    "required": False,
+                    "default": None,
+                    "choices": ["low", "high"],
+                    "description": None,
+                },
+            },
+            "secrets": {"OPENAI_API_KEY": "openai-key"},
+            "project_gateway_secrets": [],
+        }
+        exists.assert_awaited_once_with("agents/demo.zip")
+
+        monkeypatch.setattr(agents_api, "selects_project_gateway_key", lambda _org: True)
+        assert _client.get("/agents/demo/contract").json()["project_gateway_secrets"] == [
+            "MODEL_GATEWAY_URL",
+            "MODEL_GATEWAY_API_KEY",
+        ]
+
+        stored["agents/demo.zip"] = b"not a zip"
+        assert _client.get("/agents/demo/contract").status_code == 422
+
+        exists.return_value = False
+        assert _client.get("/agents/demo/contract").status_code == 404
 
     @pytest.mark.description(
         (
@@ -326,8 +430,65 @@ class TestAgentRoutes:
             assert local_client.get(download_url).status_code == 404
         with monkeypatch.context() as scoped:
             scoped.delitem(app.dependency_overrides, get_current_org)
-            scoped.setattr(auth, "AUTH_REQUIRED", True)
+            scoped.setattr(auth_identity, "AUTH_REQUIRED", True)
             assert local_client.get(download_url).status_code == 401
 
         archive.unlink()
         assert local_client.get(download_url).status_code == 404
+
+    @pytest.mark.description(
+        (
+            "An upload records the contract's secret names, uploader and GitHub source, and the list returns them.\n"
+            "\n"
+            "Test cases:\n"
+            "- A source that is not a GitHub URL is rejected with 422.\n"
+            "- A ZIP stored without a record is not listed.\n"
+            "- A record whose ZIP is gone can still be removed."
+        )
+    )
+    def test_upload_records_secret_names_and_uploader(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        org = app.dependency_overrides[get_current_org]()
+        monkeypatch.setattr(local_config, "resources", LocalResources(data_root=tmp_path))
+        monkeypatch.setitem(
+            app.dependency_overrides, get_current_starter, lambda: RequestIdentity(org=org, email="dev@example.com")
+        )
+        contract = "name: demo\ninstall_cmd: 'true'\nrun_cmd: 'echo {problem_statement_path}'\nsecrets:\n  B_KEY: b\n  A_KEY: a\n"
+        archive = _agent_archive(contract=contract)
+        local_client = TestClient(app, base_url="http://localhost")
+
+        rejected = local_client.put(
+            "/agents/demo",
+            params={"source_url": "https://example.com/agents"},
+            headers={"Content-Type": "application/zip"},
+            content=archive,
+        )
+        upload = local_client.put(
+            "/agents/demo",
+            params={"source_url": "https://github.com/example/agents"},
+            headers={"Content-Type": "application/zip"},
+            content=archive,
+        )
+        listed = local_client.get("/agents").json()["agents"]
+
+        assert rejected.status_code == 422
+        assert upload.status_code == 200, upload.text
+        assert [(agent["secret_names"], agent["uploaded_by"], agent["source_url"]) for agent in listed] == [
+            (["A_KEY", "B_KEY"], "dev@example.com", "https://github.com/example/agents")
+        ]
+        assert listed[0]["last_modified"][:19] == upload.json()["last_modified"][:19]
+
+        assert local_client.delete("/agents/demo").status_code == 200
+        stored = tmp_path / "orgs" / str(org.id) / "objects/agents/demo.zip"
+        stored.write_bytes(archive)
+
+        assert local_client.get("/agents").json()["agents"] == []
+        stored.unlink()
+        assert (
+            local_client.put("/agents/demo", headers={"Content-Type": "application/zip"}, content=archive).status_code
+            == 200
+        )
+        stored.unlink()
+
+        assert local_client.delete("/agents/demo").status_code == 200
+        assert local_client.get("/agents").json()["agents"] == []
+        assert local_client.delete("/agents/demo").status_code == 404

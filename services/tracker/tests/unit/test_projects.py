@@ -18,9 +18,10 @@ import main as main_module
 from main import app
 from tests.project_service import MockProjectRoutes
 from tests.utils import TEST_ORG_ID
-import tracker.auth as tracker_auth
+import tracker.auth.descope as auth_descope
+import tracker.auth.identity as auth_identity
 from tracker.api.projects import reject_archived_project
-from tracker.auth import RequestIdentity, get_current_org, get_current_runner, get_current_starter
+from tracker.auth.identity import RequestIdentity, get_current_org, get_current_runner, get_current_starter
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.clients.projects import ProjectServiceClient, UnavailableAwareTransport
 from tracker.config import DESCOPE_ORG_ADMIN_ROLE, PLATFORM_ADMIN_PERMISSION
@@ -535,6 +536,15 @@ def test_vals_project_creation_requests_gateway_key_with_generated_description(
     ]
     assert gateway_api.paths == ["/admin/managed-auth/machine/requests"]
     assert set(response.json()).isdisjoint({"gateway_request_id", "gateway_key_id", "budget", "budget_reason"})
+    assert client.get("/project-limits").json()["limits"] == [
+        {
+            "handle": "blog",
+            "limit_dollars": 300.0,
+            "reason": "3 runs, about 100 each",
+            "applied": False,
+            "since": project.created_at.isoformat().replace("+00:00", "Z"),
+        }
+    ]
 
 
 @pytest.mark.description(
@@ -563,8 +573,10 @@ def test_vals_project_creation_without_budget_and_reason_names_both_flags_and_fi
     assert gateway_api.requests == []
 
 
-@pytest.mark.description("A project without gateway requests is created and its budget is dropped.")
-def test_project_creation_without_gateway_requests_accepts_and_drops_budget(
+@pytest.mark.description(
+    "A project created with a budget without gateway requests keeps that budget as its limit after it is read back."
+)
+def test_project_creation_without_gateway_requests_saves_the_budget_as_its_limit(
     monkeypatch: MonkeyPatch,
     database_session: Session,
     gateway_api: GatewayAPI,
@@ -572,13 +584,57 @@ def test_project_creation_without_gateway_requests_accepts_and_drops_budget(
 ) -> None:
     monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "automatic")
 
-    response = client.post("/projects", json={**_BLOG, **_BUDGET})
+    response = client.post("/projects", json={**_BLOG, "budget": "125", "budget_reason": "one eval pass"})
 
     assert response.status_code == 200, response.text
     (project,) = project_service.projects()
     assert (project.handle, project.gateway_request_id) == ("blog", None)
     assert gateway_api.requests == []
     assert set(response.json()).isdisjoint({"budget", "budget_reason"})
+    assert project_service.limits[str(project.id)] == {
+        "limit_dollars": "125",
+        "reason": "one eval pass",
+        "applied": False,
+        "updated_at": None,
+    }
+    (limit,) = client.get("/project-limits").json()["limits"]
+    assert (limit["handle"], limit["limit_dollars"], limit["reason"]) == ("blog", 125.0, "one eval pass")
+
+
+@pytest.mark.description("A project whose budget can't be saved is removed again, so a retry can create it.")
+def test_project_creation_removes_the_project_when_its_limit_fails(
+    monkeypatch: MonkeyPatch,
+    database_session: Session,
+    gateway_api: GatewayAPI,
+    project_service: MockProjectRoutes,
+) -> None:
+    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "automatic")
+    project_service.limit_status = 502
+    payload = {**_BLOG, "budget": "125", "budget_reason": "one eval pass"}
+
+    response = client.post("/projects", json=payload)
+
+    assert response.status_code == 503, response.text
+    assert project_service.projects() == []
+    assert project_service.limits == {}
+    project_service.limit_status = 200
+    assert client.post("/projects", json=payload).status_code == 200
+
+
+@pytest.mark.description("A project created without a budget saves no limit.")
+def test_project_creation_without_a_budget_saves_no_limit(
+    monkeypatch: MonkeyPatch,
+    database_session: Session,
+    gateway_api: GatewayAPI,
+    project_service: MockProjectRoutes,
+) -> None:
+    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "automatic")
+
+    response = client.post("/projects", json=_BLOG)
+
+    assert response.status_code == 200, response.text
+    assert project_service.limits == {}
+    assert client.get("/project-limits").json()["limits"] == []
 
 
 @pytest.mark.description("An invalid project is rejected without being saved.")
@@ -854,19 +910,19 @@ def test_project_id_lookup_is_scoped_to_the_callers_org(
 @pytest.fixture
 def gateway_key_login(monkeypatch: MonkeyPatch) -> MagicMock:
     monkeypatch.delitem(app.dependency_overrides, get_current_runner)
-    monkeypatch.setattr(tracker_auth, "AUTH_REQUIRED", True)
-    monkeypatch.setattr(tracker_auth, "DESCOPE_MANAGEMENT_KEY", "management-key")
+    monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "management-key")
     monkeypatch.setattr(
-        tracker_auth,
-        "_validate_bearer",
+        auth_descope,
+        "validate_bearer",
         lambda _token: {"sub": "U-alice", "tenants": {"default": {}}},
     )
     descope = MagicMock()
     descope.mgmt.user.load_by_user_id.return_value = {
         "user": {"userId": "U-alice", "userTenants": [{"tenantId": "default", "roleNames": []}]}
     }
-    monkeypatch.setattr(tracker_auth, "_descope_client", descope)
-    monkeypatch.setattr(tracker_auth, "_descope_user_client", descope)
+    monkeypatch.setattr(auth_descope, "client", descope)
+    monkeypatch.setattr(auth_descope, "user_client", descope)
     return descope
 
 
@@ -1028,7 +1084,7 @@ def test_a_platform_admin_outside_the_org_sets_a_project_limit_by_org_id(
     monkeypatch: MonkeyPatch,
 ) -> None:
     monkeypatch.delitem(app.dependency_overrides, get_current_org)
-    monkeypatch.setattr(tracker_auth, "_validate_bearer", lambda _token: {"sub": "U-alice", "tenants": {}})
+    monkeypatch.setattr(auth_descope, "validate_bearer", lambda _token: {"sub": "U-alice", "tenants": {}})
     gateway_key_login.mgmt.user.load_by_user_id.return_value["user"].update(
         userTenants=[], roleNames=["platform-operator"]
     )
@@ -1777,6 +1833,52 @@ def test_retag_hides_missing_and_other_org_runs(
         response = client.post(f"/benchmarks/{run_id}/project", json={"project": "router-bench"})
         assert response.status_code == 404
     assert database_session.exec(select(RunProject)).all() == []
+
+
+@pytest.mark.description(
+    "An archived run leaves the default run list, shows under `archived` and refuses resume until restored."
+)
+def test_archived_runs_leave_the_default_list_until_restored(
+    monkeypatch: MonkeyPatch, database_session: Session, contract: AgentContractRequest
+) -> None:
+    benchmark = _saved_run(database_session, contract)
+    archiver = RequestIdentity(org=Org(id=TEST_ORG_ID, name="default"), email="bob@vals.ai")
+    monkeypatch.setitem(app.dependency_overrides, get_current_starter, lambda: archiver)
+
+    def listed(archived: bool) -> list[str]:
+        response = client.get("/fetch-benchmarks", params={"archived": archived})
+        assert response.status_code == 200, response.text
+        return [row["id"] for row in response.json()["benchmarks"]]
+
+    archived = client.post(f"/benchmarks/{benchmark.id}/archive")
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["archived_at"] is not None
+    assert archived.json()["archived_at"].endswith(("Z", "+00:00"))
+    assert (listed(False), listed(True)) == ([], [str(benchmark.id)])
+
+    resumed = client.post(f"/retry-or-resume-benchmark/{benchmark.id}", json={})
+    assert resumed.status_code == 409, resumed.text
+
+    restored = client.post(f"/benchmarks/{benchmark.id}/restore")
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["archived_at"] is None
+    assert (listed(False), listed(True)) == ([str(benchmark.id)], [])
+
+
+@pytest.mark.description("Archiving an active run is refused with 409, and a missing or other org's run returns 404.")
+def test_archive_refuses_active_runs_and_hides_other_org_runs(
+    database_session: Session, contract: AgentContractRequest
+) -> None:
+    active = _saved_run(database_session, contract)
+    active.status = BenchmarkStatus.IN_PROGRESS
+    active.finished_at = None
+    database_session.commit()
+    other_run = _saved_run(database_session, contract, org_id=_other_org(database_session).id)
+
+    assert client.post(f"/benchmarks/{active.id}/archive").status_code == 409
+    for run_id in (uuid4(), other_run.id):
+        assert client.post(f"/benchmarks/{run_id}/archive").status_code == 404
+        assert client.post(f"/benchmarks/{run_id}/restore").status_code == 404
 
 
 _ARCHIVED_DETAIL = "Project 'router-bench' is archived, so new runs can't use it; unarchive it first"

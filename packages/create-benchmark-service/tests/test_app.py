@@ -19,6 +19,7 @@ from benchmark_service.sandbox.types import (
     SandboxProvider,
     SandboxQuery,
 )
+from benchmark_service.sandbox.vals_sandbox import ValsSandboxProviderConfig
 from benchmark_service.schemas import (
     BenchmarkEgressPlan,
     CreditedGeneration,
@@ -134,6 +135,7 @@ def test_retrieve_task(client: TestClient) -> None:
         "run_through_proxy": False,
         "sandbox_local_hosts": [],
         "run_inspect": [],
+        "strict": False,
         "children": {},
     }
     assert data["credited_generation"] is None
@@ -222,6 +224,7 @@ def test_retrieve_task_explicit_egress_policies(monkeypatch: pytest.MonkeyPatch)
         "run_through_proxy": True,
         "sandbox_local_hosts": ["api", "db"],
         "run_inspect": [],
+        "strict": False,
         "children": {},
     }
 
@@ -440,7 +443,16 @@ def test_websocket_setup_task_resolves_sandbox_provider(
 
 
 @pytest.mark.parametrize(
-    "sandbox_provider", [None, {"type": "modal", "MODAL_TOKEN_ID": "id", "MODAL_TOKEN_SECRET": "secret"}]
+    "sandbox_provider",
+    [
+        None,
+        {"type": "modal", "MODAL_TOKEN_ID": "id", "MODAL_TOKEN_SECRET": "secret"},
+        {
+            "type": "vals_sandbox",
+            "VALS_SANDBOX_API_URL": "https://sandbox.example.invalid",
+            "VALS_SANDBOX_API_KEY": "test-key",
+        },
+    ],
 )
 def test_websocket_evaluate_response_binds_the_requests_sandbox_provider(
     monkeypatch: pytest.MonkeyPatch, sandbox_provider: dict[str, str] | None
@@ -452,10 +464,12 @@ def test_websocket_evaluate_response_binds_the_requests_sandbox_provider(
         async def stream_evaluate_response(self, request: EvaluateResponseRequest, dataset: str | None = None):
             yield StreamResultChunk(type="result", data={"bound": current_sandbox_provider() is created})
 
-    def create_provider(_config: ModalProviderConfig) -> SandboxProvider:
+    def create_provider(_config: ModalProviderConfig | ValsSandboxProviderConfig) -> SandboxProvider:
         return created
 
     monkeypatch.setattr(ModalProviderConfig, "create_provider", create_provider)
+    monkeypatch.setattr(ValsSandboxProviderConfig, "create_provider", create_provider)
+    monkeypatch.setenv("VALS_SANDBOX_API_URL", "https://sandbox.example.invalid")
     monkeypatch.delenv("AUTH_REQUIRED", raising=False)
     body: dict[str, Any] = {"task_id": "task-1", "eval_resume_state": {"s3_key": "k"}}
     if sandbox_provider is not None:
@@ -465,6 +479,33 @@ def test_websocket_evaluate_response_binds_the_requests_sandbox_provider(
         with c.websocket_connect("/ws/evaluate-response") as ws:
             ws.send_json(body)
             assert ws.receive_json() == {"type": "result", "data": {"bound": sandbox_provider is not None}}
+
+
+@pytest.mark.description("Setup rejects Vals Sandbox requests that do not match the service's configured endpoint.")
+@pytest.mark.parametrize("trusted_url", [None, "https://other.example.invalid"])
+def test_websocket_setup_task_rejects_vals_sandbox(monkeypatch: pytest.MonkeyPatch, trusted_url: str | None) -> None:
+    monkeypatch.delenv("AUTH_REQUIRED", raising=False)
+    if trusted_url is None:
+        monkeypatch.delenv("VALS_SANDBOX_API_URL", raising=False)
+    else:
+        monkeypatch.setenv("VALS_SANDBOX_API_URL", trusted_url)
+
+    with TestClient(BenchmarkServiceApp(StubBenchmark)) as client:
+        with client.websocket_connect("/ws/setup-task") as websocket:
+            websocket.send_json(
+                {
+                    "task_id": "task-1",
+                    "instance_id": "sbx-" + "a" * 32,
+                    "sandbox_provider": {
+                        "type": "vals_sandbox",
+                        "VALS_SANDBOX_API_URL": "https://sandbox.example.invalid",
+                        "VALS_SANDBOX_API_KEY": "test-key",
+                    },
+                }
+            )
+            with pytest.raises(WebSocketDisconnect) as error:
+                websocket.receive_json()
+            assert error.value.code == 1008
 
 
 def test_websocket_setup_task_falls_back_to_header_provider_config(

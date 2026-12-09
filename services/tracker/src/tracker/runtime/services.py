@@ -34,6 +34,11 @@ class RuntimeServices(ABC):
     async def run_completion_callback(self, final_view: "FinalViewResponse") -> None:
         raise NotImplementedError
 
+    async def request_trajectory_conversion(
+        self, archive_key: str, agent: str, model: str | None, task_id: str, attempt_id: str
+    ) -> None:
+        return None
+
     async def get_sandbox_provider_config(self) -> SandboxProviderConfig:
         if not self.sandbox_provider_secret_name:
             raise InvalidSandboxConfigurationError("Sandbox access requires a provider secret name")

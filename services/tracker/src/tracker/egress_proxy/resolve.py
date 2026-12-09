@@ -13,6 +13,7 @@ from tracker.exceptions import InvalidSandboxConfigurationError
 
 _OPEN_METHODS = frozenset({"GET", "HEAD", "POST"})
 _LISTED_METHODS = frozenset({"GET", "HEAD"})
+_STRICT_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
 
 def _policy_domain(entry: str) -> str:
@@ -44,6 +45,7 @@ class RunEgressProxy:
     methods: frozenset[str]
     gateway_url: str | None = None
     inspect_domains: frozenset[str] = frozenset()
+    held_domains: frozenset[str] = frozenset()
 
     @property
     def token_sha256(self) -> str:
@@ -51,26 +53,42 @@ class RunEgressProxy:
 
 
 def resolve_run_egress_proxy(
-    policy: EgressPolicy, key_id: str, gateway_url: str | None = None, inspect: Sequence[str] = ()
+    policy: EgressPolicy,
+    key_id: str,
+    gateway_url: str | None = None,
+    inspect: Sequence[str] = (),
+    *,
+    strict: bool = False,
 ) -> RunEgressProxy | None:
-    proxy = _egress_proxy(policy, key_id, gateway_url, inspect)
+    proxy = _egress_proxy(policy, key_id, gateway_url, inspect, strict=strict)
     if policy == [] and proxy.gateway_url is None:
         return None
     return proxy
 
 
-def resolve_child_egress_proxy(profile: ChildPolicy, key_id: str, gateway_url: str | None) -> RunEgressProxy:
-    return _egress_proxy(profile.egress, key_id, gateway_url, profile.inspect)
+def resolve_child_egress_proxy(
+    profile: ChildPolicy, key_id: str, gateway_url: str | None, *, strict: bool = False
+) -> RunEgressProxy:
+    return _egress_proxy(profile.egress, key_id, gateway_url, profile.inspect, strict=strict)
 
 
-def _egress_proxy(policy: EgressPolicy, key_id: str, gateway_url: str | None, inspect: Sequence[str]) -> RunEgressProxy:
+def _egress_proxy(
+    policy: EgressPolicy, key_id: str, gateway_url: str | None, inspect: Sequence[str], *, strict: bool
+) -> RunEgressProxy:
+    domains = None if policy == "*" else frozenset(_policy_domain(entry) for entry in policy)
+    inspected = frozenset(_policy_domain(entry) for entry in inspect)
+    if policy == "*":
+        methods = _OPEN_METHODS
+    else:
+        methods = _STRICT_METHODS if strict else _LISTED_METHODS
     return RunEgressProxy(
         key_id=key_id,
         token=secrets.token_urlsafe(32),
-        domains=None if policy == "*" else frozenset(_policy_domain(entry) for entry in policy),
-        methods=_OPEN_METHODS if policy == "*" else _LISTED_METHODS,
+        domains=domains,
+        methods=methods,
         gateway_url=gateway_url if gateway_url and gateway_url.startswith("https://") else None,
-        inspect_domains=frozenset(_policy_domain(entry) for entry in inspect),
+        inspect_domains=inspected | domains if strict and domains is not None else inspected,
+        held_domains=inspected if strict else frozenset(),
     )
 
 

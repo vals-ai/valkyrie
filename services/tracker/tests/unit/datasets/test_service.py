@@ -806,17 +806,45 @@ class TestSetupTask:
 
         assert sandbox.files == {"/app/instruction.md": b"Solve it.\n<!-- not a canary -->\n"}
 
-    @pytest.mark.description("The healthcheck passes before the instruction is uploaded.")
-    async def test_the_healthcheck_passes_before_the_instruction_is_uploaded(
-        self, dataset: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.description(
+        "A stored task's `workdir/` files reach the working directory before the healthcheck, and the instruction after."
+    )
+    @pytest.mark.parametrize("user", [None, "agent"])
+    async def test_the_task_workdir_is_copied_before_the_healthcheck(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user: str | None
     ) -> None:
-        (dataset / "task-a" / "task.toml").write_text(TASK_TOML + "\n[environment.healthcheck]\ncommand = 'ready?'")
+        toml = TASK_TOML + "\n[environment.healthcheck]\ncommand = 'ready?'"
+        if user is not None:
+            toml = toml.replace("timeout_sec = 600", f'timeout_sec = 600\nuser = "{user}"')
+        archive = zip_bytes(
+            {
+                "task.toml": toml,
+                "instruction.md": "Solve it.",
+                "tests/test.sh": "#!/bin/bash\n",
+                "workdir/.bootstrap/setup.sh": "git apply patch.diff",
+                "workdir/patch.diff": "diff",
+            }
+        )
+        store = FilesystemObjectStore(tmp_path / "objects", tmp_path / "staging")
+        dataset_id = uuid4()
+        source = ArchiveSource(store, dataset_id, {"task-a": await store_archive(store, dataset_id, archive)})
         sandbox = FakeSandbox()
-        service = service_for(LocalFolderSource(dataset), sandbox, monkeypatch)
+        files_at_healthcheck: list[str] = []
 
-        await service.setup_task("task-a", "sandbox-1", PROVIDER)
+        async def healthcheck(_sandbox: Sandbox, _config: HealthcheckConfig) -> None:
+            files_at_healthcheck.extend(sandbox.files)
 
-        assert sandbox.commands == [LOG_DIRS_COMMAND, "ready?", "mkdir -p /app"]
+        monkeypatch.setattr("tracker.clients.dataset_tasks.wait_until_healthy", healthcheck)
+
+        await service_for(source, sandbox, monkeypatch).setup_task("task-a", "sandbox-1", PROVIDER)
+
+        assert files_at_healthcheck == ["/app/.bootstrap/setup.sh", "/app/patch.diff"]
+        assert list(sandbox.files)[-1] == "/app/instruction.md"
+        chowned = [command for command in sandbox.commands if command.startswith("chown")]
+        if user is None:
+            assert chowned == []
+        else:
+            assert chowned == ["chown agent /app/.bootstrap /app/.bootstrap/setup.sh /app/patch.diff"]
 
     @pytest.mark.description("A compose task starts its services before the instruction reaches main.")
     @pytest.mark.parametrize("provider", [DAYTONA, MODAL_VM])
@@ -1659,3 +1687,97 @@ async def test_step_missing_result_file(tmp_path: Path, monkeypatch: pytest.Monk
 
     assert second.rewards is None and second.problem == "The verifier wrote no declared result file"
     assert result["rewards"] == {"reward": 1.0}
+
+
+SEPARATE_IMAGE_TOML = TASK_TOML.replace("[verifier]\n", "[verifier]\nenvironment_mode = 'separate'\n") + (
+    "\n[verifier.environment]\ndocker_image = 'verifier:1'\ncpus = 1\nmemory_mb = 2048\n"
+)
+
+
+@pytest.mark.description("Setup of a task with a separate verifier starts its image build without a wait for it.")
+class TestVerifierImagePrewarm:
+    @staticmethod
+    def provider(verifier: FakeSandbox) -> SimpleNamespace:
+        return SimpleNamespace(
+            get_sandbox=AsyncMock(return_value=FakeSandbox()),
+            create_sandbox=AsyncMock(return_value=verifier),
+            delete_sandbox=AsyncMock(),
+            prepare_image=AsyncMock(),
+        )
+
+    @staticmethod
+    def service(root: Path, provider: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> DatasetTaskService:
+        service = DatasetTaskService(LocalFolderSource(root))
+
+        def get_sandbox_provider(_config: object) -> SimpleNamespace:
+            return provider
+
+        monkeypatch.setattr(service, "get_sandbox_provider", get_sandbox_provider)
+        return service
+
+    @pytest.mark.description("Setup prepares the verifier image once, with the source and shape of the later create.")
+    async def test_setup_prepares_the_image_that_the_verifier_create_uses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        write_task(tmp_path, "task-a", SEPARATE_IMAGE_TOML)
+        provider = self.provider(FakeSandbox(writes={REWARD_TEXT_PATH: b"1"}))
+        service = self.service(tmp_path, provider, monkeypatch)
+
+        await service.setup_task("task-a", "sandbox-1", PROVIDER)
+        await asyncio.sleep(0)
+        await service.evaluate_instance("task-a", "sandbox-1", PROVIDER)
+
+        provider.prepare_image.assert_awaited_once()
+        (prepared,) = provider.prepare_image.await_args.args
+        (created,) = provider.create_sandbox.await_args.args
+        assert prepared.source == created.source == ImageSource(image="verifier:1")
+        assert (prepared.resources, prepared.requires_nested_docker, prepared.volumes) == (
+            created.resources,
+            created.requires_nested_docker,
+            created.volumes,
+        )
+
+    @pytest.mark.description("A failed prepare is logged, and setup still succeeds.")
+    async def test_a_failed_prepare_is_logged_and_ignored(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        write_task(tmp_path, "task-a", SEPARATE_IMAGE_TOML)
+        provider = self.provider(FakeSandbox())
+        provider.prepare_image.side_effect = RuntimeError("template quota is full")
+        service = self.service(tmp_path, provider, monkeypatch)
+
+        dataset_tasks.logger.addHandler(caplog.handler)
+        try:
+            response = await service.setup_task("task-a", "sandbox-1", PROVIDER)
+            await asyncio.sleep(0)
+        finally:
+            dataset_tasks.logger.removeHandler(caplog.handler)
+
+        assert response.status == "ok"
+        (record,) = [record for record in caplog.records if "was not prepared" in record.getMessage()]
+        assert "task-a" in record.getMessage()
+        assert str(cast(Any, record.exc_info)[1]) == "template quota is full"
+
+    @pytest.mark.description("A separate verifier that uses the agent image prepares no verifier image.")
+    async def test_a_separate_verifier_on_the_agent_image_prepares_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        write_task(tmp_path, "task-a", TASK_TOML.replace("[verifier]\n", "[verifier]\nenvironment_mode = 'separate'\n"))
+        provider = self.provider(FakeSandbox())
+        service = self.service(tmp_path, provider, monkeypatch)
+
+        await service.setup_task("task-a", "sandbox-1", PROVIDER)
+        await asyncio.sleep(0)
+
+        provider.prepare_image.assert_not_awaited()
+
+    @pytest.mark.description("A task that grades in the agent's sandbox prepares no verifier image.")
+    async def test_an_in_place_verifier_prepares_nothing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        write_task(tmp_path, "task-a")
+        provider = self.provider(FakeSandbox())
+        service = self.service(tmp_path, provider, monkeypatch)
+
+        await service.setup_task("task-a", "sandbox-1", PROVIDER)
+        await asyncio.sleep(0)
+
+        provider.prepare_image.assert_not_awaited()

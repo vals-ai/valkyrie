@@ -76,3 +76,15 @@ async def test_conversion_rejects_changed_weights() -> None:
     test.checks[1].modifiers.severity = 2
     with pytest.raises(ValueError, match="different test"):
         to_test_result(result, test, "A", {})
+
+
+async def test_labelled_results_refuse_sdk_conversion() -> None:
+    test = Test(id="saved-test", input_under_test="Question", checks=[SDKCheck(operator="custom", criteria="Rule")])
+    case = export_suite(Suite(title="saved suite", tests=[test]), OPERATORS)["saved-test"]
+    labelled = case.model_copy(
+        update={"checks": (case.checks[0].model_copy(update={"labels": ("PASS", "FAIL", "NOT_APPLICABLE")}),)}
+    )
+    reply = '{"explanation": "doesn\'t apply", "label": "NOT_APPLICABLE"}'
+    result = await CheckJudge(RecordedModel([reply])).grade_test(labelled, "Answer", {})
+    with pytest.raises(UnsupportedCheckError, match="labelled checks"):
+        to_test_result(result, test, "Answer", {})

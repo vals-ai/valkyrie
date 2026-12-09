@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
 from tracker.api.projects import PROJECT_NOT_FOUND
-from tracker.auth import get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.database.models import Org
 from tracker.repositories.benchmark import BenchmarkRepositoryDependency
 from tracker.repositories.project import ProjectRepositoryDependency

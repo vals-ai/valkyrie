@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,11 +9,12 @@ from fastapi.testclient import TestClient
 
 import tracker.api.secrets as secrets_api
 from tracker import config
-from tracker.aws.secrets import SecretBeingDeletedError, SecretsManagerStore
+from tracker.aws.secrets import ListedSecret, SecretBeingDeletedError, SecretsManagerStore
 from main import app
 from tests.utils import TEST_ORG_ID
-from tracker.auth import LOGIN_REQUIRED, LoginIdentity, get_current_org
-import tracker.auth as auth
+from tracker.auth.identity import LOGIN_REQUIRED, LoginIdentity, get_current_org
+import tracker.auth.descope as auth_descope
+import tracker.auth.identity as auth_identity
 from tracker.database.models import Org
 from tracker.exceptions import SecretAccessDeniedError, SecretDecryptionError, SecretNotFoundError, SecretsError
 from tracker.local import config as local_config
@@ -35,14 +37,14 @@ def test_secret_writes_use_real_login_dependency(
             "userTenants": [{"tenantId": "vals.ai", "roleNames": [config.DESCOPE_ORG_ADMIN_ROLE] if admin else []}]
         }
     }
-    monkeypatch.setattr(auth, "AUTH_REQUIRED", True)
-    monkeypatch.setattr(auth, "DESCOPE_MANAGEMENT_KEY", "local-fake")
-    monkeypatch.setattr(auth, "_descope_client", client)
-    monkeypatch.setattr(auth, "_descope_user_client", client)
-    monkeypatch.setattr(auth, "_validate_bearer", lambda _token: {"sub": "U-secret", "tenants": {"vals.ai": {}}})
+    monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "local-fake")
+    monkeypatch.setattr(auth_descope, "client", client)
+    monkeypatch.setattr(auth_descope, "user_client", client)
+    monkeypatch.setattr(auth_descope, "validate_bearer", lambda _token: {"sub": "U-secret", "tenants": {"vals.ai": {}}})
     monkeypatch.setattr(secrets_api, "VALKYRIE_STAGE", "bench")
-    monkeypatch.setattr(secrets_api, "get_current_login", auth.get_current_login)
-    monkeypatch.delitem(app.dependency_overrides, auth._get_credentials, raising=False)
+    monkeypatch.setattr(secrets_api, "get_current_login", auth_identity.get_current_login)
+    monkeypatch.delitem(app.dependency_overrides, auth_identity._get_credentials, raising=False)
     visits = 0
 
     def organization() -> Org:
@@ -64,7 +66,7 @@ def test_secret_writes_use_real_login_dependency(
 @pytest.fixture
 def store(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     secret_store = MagicMock(spec=SecretsManagerStore)
-    secret_store.list_names.return_value = []
+    secret_store.list_secrets.return_value = []
     secret_store.delete.return_value = True
     monkeypatch.setattr(secrets_api, "resolve_org_aws_runtime", lambda _org: MagicMock())
     monkeypatch.setattr(secrets_api, "SecretsManagerStore", lambda _clients: secret_store)
@@ -106,9 +108,15 @@ def test_set_stores_the_secret_under_the_org_prefix_with_its_tags(store: MagicMo
     response = _client.put("/secrets/daytona", json={"value": '{"api_key": "x"}'})
 
     assert response.status_code == 200
-    assert response.json() == {"name": "daytona", "reference": f"{_PREFIX}daytona"}
+    assert response.json() == {
+        "name": "daytona",
+        "reference": f"{_PREFIX}daytona",
+        "created_at": None,
+        "updated_at": None,
+        "created_by": None,
+    }
     store.put.assert_awaited_once_with(
-        f"{_PREFIX}daytona", '{"api_key": "x"}', tags={"valkyrie:org-id": str(TEST_ORG_ID)}
+        f"{_PREFIX}daytona", '{"api_key": "x"}', tags={"valkyrie:org-id": str(TEST_ORG_ID)}, created_by=None
     )
 
 
@@ -151,20 +159,36 @@ def test_set_rejects_malformed_bodies_without_echoing_them(store: MagicMock, bod
     store.put.assert_not_awaited()
 
 
-@pytest.mark.description("Listing secrets returns names and references but no values.")
+@pytest.mark.description("Listing secrets returns names, references, dates and creators but no values.")
 def test_list_returns_names_and_references_without_values(store: MagicMock) -> None:
-    store.list_names.return_value = [f"{_PREFIX}daytona", f"{_PREFIX}modal"]
+    created, changed = datetime(2026, 1, 2, tzinfo=UTC), datetime(2026, 3, 4, tzinfo=UTC)
+    store.list_secrets.return_value = [
+        ListedSecret(f"{_PREFIX}daytona", created_at=created, updated_at=changed, created_by="ada@example.com"),
+        ListedSecret(f"{_PREFIX}modal"),
+    ]
 
     response = _client.get("/secrets")
 
     assert response.status_code == 200
     assert response.json() == {
         "secrets": [
-            {"name": "daytona", "reference": f"{_PREFIX}daytona"},
-            {"name": "modal", "reference": f"{_PREFIX}modal"},
+            {
+                "name": "daytona",
+                "reference": f"{_PREFIX}daytona",
+                "created_at": "2026-01-02T00:00:00Z",
+                "updated_at": "2026-03-04T00:00:00Z",
+                "created_by": "ada@example.com",
+            },
+            {
+                "name": "modal",
+                "reference": f"{_PREFIX}modal",
+                "created_at": None,
+                "updated_at": None,
+                "created_by": None,
+            },
         ]
     }
-    store.list_names.assert_awaited_once_with(_PREFIX)
+    store.list_secrets.assert_awaited_once_with(_PREFIX)
 
 
 @pytest.mark.description("Removing a missing secret reports that it does not exist.")
@@ -203,7 +227,7 @@ def test_local_secrets_manager_tracker_lists_its_secrets(
     response = TestClient(app, base_url="http://localhost").get("/secrets")
 
     assert response.status_code == 200, response.text
-    store.list_names.assert_called_once()
+    store.list_secrets.assert_called_once()
 
 
 @pytest.mark.description("Setting a secret keeps provider endpoints off internal hosts.")
@@ -253,13 +277,14 @@ def test_hosted_set_and_list_report_the_name_runs_use(
 ) -> None:
     monkeypatch.setattr(secrets_api, "AUTH_REQUIRED", True)
     monkeypatch.setattr(config, "AWS_SHARED_SECRET_TENANTS", shared_tenants)
-    store.list_names.return_value = [f"{_PREFIX}daytona"]
+    store.list_secrets.return_value = [ListedSecret(f"{_PREFIX}daytona")]
 
     saved = _client.put("/secrets/daytona", json={"value": "v"})
     listed = _client.get("/secrets")
 
-    assert saved.json() == {"name": "daytona", "reference": reference}
-    assert listed.json() == {"secrets": [{"name": "daytona", "reference": reference}]}
+    empty = {"created_at": None, "updated_at": None, "created_by": None}
+    assert saved.json() == {"name": "daytona", "reference": reference, **empty}
+    assert listed.json() == {"secrets": [{"name": "daytona", "reference": reference, **empty}]}
 
 
 @pytest.mark.description("On bench, a non-admin change to a vals-ai secret returns 403 and writes nothing.")
@@ -279,7 +304,9 @@ def test_on_bench_only_admins_change_vals_ai_secrets(
     monkeypatch.setattr(secrets_api, "VALKYRIE_STAGE", "bench")
     vals = Org(id=TEST_ORG_ID, name="vals.ai", storage_key="test-bucket")
     monkeypatch.setitem(app.dependency_overrides, get_current_org, lambda: vals)
-    monkeypatch.setitem(app.dependency_overrides, auth._get_credentials, lambda: auth._Credentials(vals.name))
+    monkeypatch.setitem(
+        app.dependency_overrides, auth_identity._get_credentials, lambda: auth_identity._Credentials(vals.name)
+    )
     login = HTTPException(403, LOGIN_REQUIRED) if roles is None else LoginIdentity("U-1", "alice", None, roles, None)
     monkeypatch.setattr(secrets_api, "get_current_login", AsyncMock(side_effect=[login]))
 
@@ -319,7 +346,9 @@ def test_only_organization_admins_change_generated_gateway_secrets(
     monkeypatch.setattr(local_config, "resources", None)
     org = Org(id=TEST_ORG_ID, name=org_name, storage_key="test-bucket")
     monkeypatch.setitem(app.dependency_overrides, get_current_org, lambda: org)
-    monkeypatch.setitem(app.dependency_overrides, auth._get_credentials, lambda: auth._Credentials(org.name))
+    monkeypatch.setitem(
+        app.dependency_overrides, auth_identity._get_credentials, lambda: auth_identity._Credentials(org.name)
+    )
     roles = {org_name: (config.DESCOPE_ORG_ADMIN_ROLE,) if admin else ()}
     monkeypatch.setattr(
         secrets_api, "get_current_login", AsyncMock(return_value=LoginIdentity("U-1", "alice", None, roles, None))
@@ -335,9 +364,19 @@ def test_only_organization_admins_change_generated_gateway_secrets(
         store.put.assert_not_awaited()
         store.delete.assert_not_awaited()
     else:
-        assert saved.json() == removed.json() == {"name": name, "reference": f"{_PREFIX}{name}"}
+        assert (
+            saved.json()
+            == removed.json()
+            == {
+                "name": name,
+                "reference": f"{_PREFIX}{name}",
+                "created_at": None,
+                "updated_at": None,
+                "created_by": None,
+            }
+        )
         store.put.assert_awaited_once_with(
-            f"{_PREFIX}{name}", "replacement", tags={"valkyrie:org-id": str(TEST_ORG_ID)}
+            f"{_PREFIX}{name}", "replacement", tags={"valkyrie:org-id": str(TEST_ORG_ID)}, created_by=None
         )
         store.delete.assert_awaited_once_with(f"{_PREFIX}{name}")
 
@@ -351,3 +390,22 @@ def test_other_organizations_and_stages_need_no_admin(monkeypatch: pytest.Monkey
 
     assert _client.put("/secrets/daytona", json={"value": "v"}).status_code == 200
     assert _client.delete("/secrets/daytona").status_code == 200
+
+
+@pytest.mark.description("A save passes the saver's email as the creator, and a save without an email passes none.")
+@pytest.mark.parametrize("email", ["ada@example.com", None])
+def test_set_passes_the_creator_email_when_known(
+    store: MagicMock, monkeypatch: pytest.MonkeyPatch, email: str | None
+) -> None:
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        auth_identity._get_credentials,
+        lambda: auth_identity._Credentials(tenant_name="default", email=email),
+    )
+
+    response = _client.put("/secrets/daytona", json={"value": "v"})
+
+    assert response.status_code == 200, response.text
+    store.put.assert_awaited_once_with(
+        f"{_PREFIX}daytona", "v", tags={"valkyrie:org-id": str(TEST_ORG_ID)}, created_by=email
+    )

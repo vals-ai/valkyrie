@@ -4,11 +4,12 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
+from pydantic import BaseModel
 
-from tracker.auth import _Credentials, _get_credentials, LoginIdentity, get_current_login, get_current_org
+from tracker.auth.identity import _Credentials, _get_credentials, LoginIdentity, get_current_login, get_current_org
 from tracker.aws.clients import AWSClientProvider
 from tracker.aws.resolver import resolve_org_aws_runtime
-from tracker.aws.secrets import SecretBeingDeletedError, SecretsManagerStore
+from tracker.aws.secrets import ListedSecret, SecretBeingDeletedError, SecretsManagerStore
 from tracker.aws.tags import ORG_ID_TAG
 from tracker.database.models import DEFAULT_ORG_NAME, Org
 from tracker.config import AUTH_REQUIRED, DESCOPE_ORG_ADMIN_ROLE, VALKYRIE_STAGE
@@ -16,6 +17,7 @@ from tracker.exceptions import SecretAccessDeniedError, SecretNotFoundError
 from tracker.local import config as local_config
 from tracker.outbound_security import validate_custom_service_destination, validate_service_url_syntax
 from tracker.services.gateway.keys import automatic_project_gateway
+from tracker.repositories.benchmark import BenchmarkRepositoryDependency
 from tracker.secret_access import (
     is_generated_project_gateway_secret_name,
     may_use_shared_secrets,
@@ -30,6 +32,15 @@ SecretName = Annotated[str, Path(pattern=r"^[A-Za-z0-9_+=.@-]{1,128}$")]
 _MAX_VALUE_BYTES = 65536
 _PROVIDER_URL_FIELDS = ("DAYTONA_API_URL",)
 ADMINS_ONLY = {"description": "This organization lets only signed-in admins change its secrets"}
+
+
+class SecretUse(BaseModel):
+    agent: str
+    env: str
+
+
+class SecretUsesResponse(BaseModel):
+    secrets: dict[str, list[SecretUse]]
 
 
 async def secret_writer_login(
@@ -92,10 +103,16 @@ def _check_provider_urls(value: str, org: Org) -> None:
             raise HTTPException(status_code=400, detail=f"{field} is not an allowed destination") from error
 
 
-def _entry(name: str, org: Org) -> SecretEntry:
+def _entry(name: str, org: Org, listed: ListedSecret | None = None) -> SecretEntry:
     stored = f"{tenant_secret_prefix(org.id)}{name}"
     resolved = resolve_secret_name(name, org_id=org.id, org_name=org.name, auth_required=AUTH_REQUIRED)
-    return SecretEntry(name=name, reference=name if resolved == stored else stored)
+    return SecretEntry(
+        name=name,
+        reference=name if resolved == stored else stored,
+        created_at=listed.created_at if listed else None,
+        updated_at=listed.updated_at if listed else None,
+        created_by=listed.created_by if listed else None,
+    )
 
 
 def secret_store(org: Org) -> SecretsManagerStore:
@@ -124,12 +141,38 @@ async def require_own_secret(name: str, org: Org) -> None:
 
 
 @router.get(
-    "", response_model=SecretsResponse, description="List the organization's secrets by name, never their values."
+    "",
+    response_model=SecretsResponse,
+    responses={400: {"description": "This Tracker reads secrets from its secrets file"}},
+    description=(
+        "List the organization's secrets by name, never their values. "
+        "Entries include when each was created and last changed, and who created it, when known."
+    ),
 )
 async def list_secrets_endpoint(org: Org = Depends(get_current_org)) -> SecretsResponse:
     prefix = tenant_secret_prefix(org.id)
-    references = await secret_store(org).list_names(prefix)
-    return SecretsResponse(secrets=[_entry(reference.removeprefix(prefix), org) for reference in references])
+    secrets = await secret_store(org).list_secrets(prefix)
+    return SecretsResponse(secrets=[_entry(secret.name.removeprefix(prefix), org, secret) for secret in secrets])
+
+
+@router.get(
+    "/usage",
+    response_model=SecretUsesResponse,
+    description="List agent and environment-variable references to secrets in the organization's recorded run contracts.",
+)
+def list_secret_uses(
+    repository: BenchmarkRepositoryDependency, org: Org = Depends(get_current_org)
+) -> SecretUsesResponse:
+    prefix = tenant_secret_prefix(org.id)
+    references: dict[str, set[tuple[str, str]]] = {}
+    for agent, secrets in repository.recorded_secret_uses(org.id):
+        for env, reference in secrets.items():
+            references.setdefault(reference.removeprefix(prefix), set()).add((agent, env))
+    return SecretUsesResponse(
+        secrets={
+            name: [SecretUse(agent=agent, env=env) for agent, env in sorted(uses)] for name, uses in references.items()
+        }
+    )
 
 
 @router.put(
@@ -140,10 +183,16 @@ async def list_secrets_endpoint(org: Org = Depends(get_current_org)) -> SecretsR
         403: ADMINS_ONLY,
         409: {"description": "A secret with this name is still being deleted"},
     },
-    description="Create the secret or replace its value. Runs reference it by the returned reference.",
+    description=(
+        "Create the secret or replace its value. Runs reference it by the returned reference. "
+        "A new secret records the saver's email as its creator."
+    ),
 )
 async def set_secret_endpoint(
-    name: SecretName, body: SecretValueRequest, org: Org = Depends(require_named_secret_writer)
+    name: SecretName,
+    body: SecretValueRequest,
+    org: Org = Depends(require_named_secret_writer),
+    credentials: _Credentials | None = Depends(_get_credentials),
 ) -> SecretEntry:
     try:
         size = len(body.value.encode())
@@ -154,7 +203,12 @@ async def set_secret_endpoint(
     _check_provider_urls(body.value, org)
     reference = f"{tenant_secret_prefix(org.id)}{name}"
     try:
-        await secret_store(org).put(reference, body.value, tags={ORG_ID_TAG: str(org.id)})
+        await secret_store(org).put(
+            reference,
+            body.value,
+            tags={ORG_ID_TAG: str(org.id)},
+            created_by=credentials.email if credentials is not None else None,
+        )
     except SecretBeingDeletedError as error:
         raise HTTPException(status_code=409, detail=f"Secret '{name}' is still being deleted; retry shortly") from error
     logger.info("Saved secret %s", reference)

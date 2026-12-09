@@ -8,7 +8,7 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 MAX_RUN_REQUEST_BYTES = 1024 * 1024
-_RUN_REQUEST_PATH = re.compile(r"/(start-benchmark|retry-or-resume-benchmark/[^/]+)")
+_RUN_REQUEST_PATH = re.compile(r"/(start-benchmark|retry-or-resume-benchmark/[^/]+|run-groups|run-groups/[^/]+/runs)")
 _TOO_LARGE_DETAIL = f"Request body exceeds {MAX_RUN_REQUEST_BYTES} bytes"
 
 

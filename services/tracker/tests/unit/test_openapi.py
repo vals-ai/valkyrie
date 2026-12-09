@@ -13,6 +13,20 @@ def test_openapi_snapshot_matches_generator() -> None:
     assert snapshot_path.read_text() == expected
 
 
+@pytest.mark.description("Run snapshots and task logs document the data payloads of their SSE responses.")
+def test_openapi_documents_event_stream_payloads() -> None:
+    paths = build_openapi()["paths"]
+    run = paths["/fetch-benchmark"]["get"]["responses"]["200"]["content"]
+    logs = paths["/benchmarks/{benchmark_id}/logs/stream"]["get"]["responses"]["200"]["content"]
+
+    assert (
+        run["application/json"]["schema"]
+        == run["text/event-stream"]["schema"]
+        == {"$ref": "#/components/schemas/FetchBenchmarkResponse"}
+    )
+    assert logs == {"text/event-stream": {"schema": {"$ref": "#/components/schemas/LogEventResponse"}}}
+
+
 @pytest.mark.description("Project update and delete routes document 404, and delete documents 409.")
 def test_openapi_documents_project_maintenance_missing_and_linked_states() -> None:
     operations = build_openapi()["paths"]["/projects/{handle}"]

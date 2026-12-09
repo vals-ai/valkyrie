@@ -57,7 +57,7 @@ class RunsResource:
     def __init__(self, client: ValkyrieClient) -> None:
         self._sdk = client
 
-    async def start(
+    def request(
         self,
         agent: str | AgentContractRequest,
         benchmark: str,
@@ -80,8 +80,8 @@ class RunsResource:
         ignore_custom_services: bool = False,
         project: str | None = None,
         monitoring: RunMonitoring | None = None,
-    ) -> StartBenchmarkResponse:
-        """Start a run from an uploaded agent name or complete contract, in the project whose handle is ``project``."""
+    ) -> StartBenchmarkRequest:
+        """Build the request `start()` sends, to pass to a run group launch."""
         check_start_options(concurrency, priority, task_ids, slice_str)
         if not benchmark.strip():
             raise ValkyrieRunError("benchmark must not be blank")
@@ -109,7 +109,58 @@ class RunsResource:
             project=project,
             monitoring=monitoring,
         )
-        return await post_start(self._sdk, payload)
+        return payload
+
+    async def start(
+        self,
+        agent: str | AgentContractRequest,
+        benchmark: str,
+        *,
+        model: str | None = None,
+        agent_release: AgentReleaseSelection | None = None,
+        admission_id: UUID | None = None,
+        concurrency: int = 5,
+        priority: int | None = None,
+        task_ids: Sequence[str] | None = None,
+        slice_str: str | None = None,
+        dataset: str | None = None,
+        dataset_version: str | None = None,
+        label: str | None = None,
+        lambda_function: str | None = None,
+        provider: str | None = None,
+        agent_kwargs: Mapping[str, str] | None = None,
+        secrets: Mapping[str, str] | None = None,
+        service_headers: Mapping[str, str] | None = None,
+        ignore_custom_services: bool = False,
+        project: str | None = None,
+        monitoring: RunMonitoring | None = None,
+    ) -> StartBenchmarkResponse:
+        """Start a run from an uploaded agent name or complete contract, in the project whose handle is ``project``."""
+        return await post_start(
+            self._sdk,
+            self.request(
+                agent,
+                benchmark,
+                model=model,
+                agent_release=agent_release,
+                admission_id=admission_id,
+                concurrency=concurrency,
+                priority=priority,
+                task_ids=task_ids,
+                slice_str=slice_str,
+                dataset=dataset,
+                dataset_version=dataset_version,
+                label=label,
+                lambda_function=lambda_function,
+                provider=provider,
+                agent_kwargs=agent_kwargs,
+                secrets=secrets,
+                service_headers=service_headers,
+                ignore_custom_services=ignore_custom_services,
+                project=project,
+                monitoring=monitoring,
+            ),
+        )
 
     async def fetch(self, run_id: UUID) -> FetchBenchmarkResponse:
         """Fetch the latest state of a run."""

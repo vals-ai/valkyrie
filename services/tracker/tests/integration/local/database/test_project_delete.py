@@ -14,7 +14,7 @@ from main import app
 from tests.factories import make_benchmark
 from tests.project_service import MockProjectRoutes
 from tests.utils import TEST_ORG_ID
-from tracker.auth import RequestIdentity, get_current_org, get_current_starter
+from tracker.auth.identity import RequestIdentity, get_current_org, get_current_starter
 from tracker.database.models import DEFAULT_ORG_NAME, Org, Project, RunProject, SpendType
 from tracker.clients.projects import ProjectServiceClient
 from tracker.database.session import get_session

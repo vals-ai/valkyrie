@@ -12,6 +12,14 @@ executor_dispatch_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("
 attempt_started_at_var: contextvars.ContextVar[str] = contextvars.ContextVar("attempt_started_at", default="")
 sandbox_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("sandbox_id", default="")
 sandbox_provider_var: contextvars.ContextVar[str] = contextvars.ContextVar("sandbox_provider", default="")
+request_fields_var: contextvars.ContextVar[dict[str, str | int | float | bool] | None] = contextvars.ContextVar(
+    "request_fields", default=None
+)
+
+
+def add_request_fields(**fields: str | int | float | bool | None) -> None:
+    if (current := request_fields_var.get()) is not None:
+        current.update({key: value for key, value in fields.items() if value is not None})
 
 
 def get_context_tags() -> dict[str, str]:

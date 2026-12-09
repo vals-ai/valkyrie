@@ -53,11 +53,15 @@ Show stored run and current task error messages, one line each. Add `-v` for ful
 ```bash Syntax
 valkyrie run errors \
   <RUN_ID> \
+  [--history] \
   [--json]
 ```
 
 ```bash Example
-valkyrie run errors 123e4567-e89b-12d3-a456-426614174000
+valkyrie run errors \
+  123e4567-e89b-12d3-a456-426614174000 \
+  --history \
+  --json
 ```
 
 **Arguments**
@@ -67,6 +71,11 @@ valkyrie run errors 123e4567-e89b-12d3-a456-426614174000
 </div>
 
 **Options**
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--history"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"boolean"}</code> · default: <code>{"False"}</code></span></div>
+  <p className="mb-0 mt-1">{"List recorded task failures and scheduled retries without messages. Requires `--json`."}</p>
+</div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--json"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"boolean"}</code> · default: <code>{"False"}</code></span></div>
@@ -130,6 +139,8 @@ valkyrie run list \
   [--status <CHOICE>] \
   [--order <CHOICE>] \
   [--started-by <TEXT>] \
+  [--group <UUID>] \
+  [--variant <UUID>] \
   [--json] \
   [--limit <INTEGER>] \
   [--page-size <INTEGER>] \
@@ -185,6 +196,16 @@ valkyrie run list \
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--started-by"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"text"}</code> · default: <code>{"None"}</code></span></div>
   <p className="mb-0 mt-1">{"Comma-separated list of starter emails (e.g., alice@example.com,bob@example.com). Case-insensitive."}</p>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--group"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"UUID"}</code> · default: <code>{"None"}</code></span></div>
+  <p className="mb-0 mt-1">{"Run group ID whose runs to list."}</p>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--variant"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"UUID"}</code> · default: <code>{"None"}</code></span></div>
+  <p className="mb-0 mt-1">{"Run group variant ID whose trials to list."}</p>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
@@ -770,7 +791,7 @@ valkyrie run start \
   --agent <TEXT> \
   [--agent-release <TEXT>] \
   [--agent-sha256 <TEXT>] \
-  [--model <TEXT>] \
+  [--model <TEXT>...] \
   [--benchmark <TEXT>] \
   [--concurrency <INTEGER>] \
   [--lambda <TEXT>] \
@@ -789,6 +810,8 @@ valkyrie run start \
   [--follow] \
   [--monitor] \
   [--count <INTEGER>] \
+  [--group-name <TEXT>] \
+  [--group <UUID>] \
   [--jsonl] \
   [--json]
 ```
@@ -819,8 +842,8 @@ valkyrie run start \
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
-  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--model"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"text"}</code></span></div>
-  <p className="mb-0 mt-1">{"Model key (e.g., openai/gpt-4o)."}</p>
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--model"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"text"}</code> · constraints: {"repeatable"}</span></div>
+  <p className="mb-0 mt-1">{"Model key the agent calls. Repeat it to start one run group across several models."}</p>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
@@ -910,7 +933,17 @@ valkyrie run start \
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--count"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"integer"}</code> · default: <code>{"1"}</code> · constraints: {">= 1; <= 10"}</span></div>
-  <p className="mb-0 mt-1">{"Number of independent runs to start."}</p>
+  <p className="mb-0 mt-1">{"Trials to start for each model. More than one starts them together as a run group."}</p>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--group-name"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"text"}</code> · default: <code>{"None"}</code></span></div>
+  <p className="mb-0 mt-1">{"Name of a new run group to start the runs in."}</p>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--group"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"UUID"}</code> · default: <code>{"None"}</code></span></div>
+  <p className="mb-0 mt-1">{"ID of an existing run group to add the runs to."}</p>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">

@@ -1,22 +1,40 @@
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlmodel import Session
+from sqlmodel import Session, col, func, select
 
 import tracker.config as config_module
-from tests.factories import make_benchmark
+from tests.factories import make_benchmark, make_error_result, make_task
+from tests.project_service import MockProjectRoutes
 from tests.utils import TEST_ORG_ID
-from tracker.database.models import BenchmarkStatus, Org, RunCost, RunProject
+from tracker.database.models import (
+    Benchmark,
+    BenchmarkStatus,
+    Org,
+    OrgProviderSecret,
+    Project,
+    RunCost,
+    RunGroup,
+    RunProject,
+    SandboxUnmatchedUsage,
+    Task,
+    TaskStatus,
+)
 from tracker.database.session import get_session
-from tracker.domain import SandboxResource
+from tracker.domain import FailureCategory, SandboxResource, SpendType
 from tracker.repositories import cost as cost_repository
-from tracker.repositories.cost import SANDBOX_COST_TYPE, SEARCH_COST_TYPE
+from tracker.repositories.benchmark import BenchmarkRepository
+from tracker.repositories.cost import SANDBOX_COST_TYPE, SEARCH_COST_TYPE, CostRepository
+from tracker.secret_access import tenant_secret_prefix
+from tracker.services.wallet import price
 
 TOKEN = "project-service-token"
+USAGE_TOKEN = "usage-feed-token"
+_AUTH = {"Authorization": f"Bearer {TOKEN}"}
 STAMP = datetime(2026, 10, 20, tzinfo=UTC)
 _LAST_YEAR = datetime(2025, 1, 15, tzinfo=UTC)
 
@@ -31,7 +49,7 @@ def machine_client(local_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> Gener
 
 def _run(session: Session, costs: list[tuple[str, float, datetime | None]], org_id: UUID = TEST_ORG_ID) -> UUID:
     benchmark = make_benchmark(status=BenchmarkStatus.FINISHED, started_at=STAMP, org_id=org_id, session=session)
-    benchmark.finished_at = STAMP
+    benchmark.finished_at = benchmark.updated_at = STAMP
     for cost_type, amount, usage_end in costs:
         session.add(
             RunCost(
@@ -404,3 +422,611 @@ class TestLinkedRuns:
         )
 
         assert response.status_code == 401
+
+
+@pytest.mark.description(
+    "Every run's current project, group, benchmark, agent, and starter, paged by when its project last changed.\n"
+    "\n"
+    "Test cases:\n"
+    "- A run moved to another project appears once, under its newest project and link time.\n"
+    "- A run with a group carries its `group_id`, benchmark, agent, and starter.\n"
+    "- Runs with the same `updated_at` are ordered by run ID, and `next` resumes after the last row.\n"
+    "- A link made in the last five minutes waits for the next poll.\n"
+    "- An empty page hands back the cursor it was given."
+)
+def test_run_projects_pages_by_project_change(machine_client: TestClient, database_session: Session) -> None:
+    first, second = uuid4(), uuid4()
+    group = RunGroup(org_id=TEST_ORG_ID, project_id=first, name="sweep")
+    database_session.add(group)
+    database_session.commit()
+    untagged = make_benchmark(
+        status=BenchmarkStatus.FINISHED,
+        started_at=STAMP,
+        started_by_email="alice@vals.ai",
+        session=database_session,
+    )
+    untagged.finished_at = untagged.updated_at = STAMP
+    untagged.group_id = group.id
+    tagged = _run(database_session, [])
+    other = _run(database_session, [])
+    _link(database_session, tagged, first)
+    _link(database_session, other, first)
+    moved = _run(database_session, [])
+    _link(database_session, moved, first, second)
+    fresh = _run(database_session, [])
+    database_session.add(RunProject(benchmark_id=fresh, project_id=first))
+    database_session.commit()
+
+    page = machine_client.get("/project-service/run-projects", params={"limit": 3}, headers=_AUTH).json()
+    rest = machine_client.get("/project-service/run-projects", params={"after": page["next"]}, headers=_AUTH).json()
+    done = machine_client.get("/project-service/run-projects", params={"after": rest["next"]}, headers=_AUTH).json()
+
+    stamp = STAMP.isoformat().replace("+00:00", "Z")
+    rows = {row["run_id"]: row for row in page["runs"] + rest["runs"]}
+    assert list(rows) == [str(run) for run in sorted([untagged.id, tagged, other])] + [str(moved)]
+    assert rows[str(untagged.id)] == {
+        "run_id": str(untagged.id),
+        "project_id": None,
+        "group_id": str(group.id),
+        "benchmark": untagged.name,
+        "agent": untagged.agent_name,
+        "member": "alice@vals.ai",
+        "updated_at": stamp,
+        "started_at": stamp,
+        "finished_at": stamp,
+    }
+    assert (rows[str(tagged)]["project_id"], rows[str(other)]["project_id"]) == (str(first), str(first))
+    assert (rows[str(moved)]["project_id"], rows[str(moved)]["updated_at"]) == (
+        str(second),
+        (STAMP + timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+    )
+    assert done == {"runs": [], "next": rest["next"]}
+
+    untagged.finished_at = untagged.updated_at = STAMP + timedelta(minutes=2)
+    database_session.add(untagged)
+    database_session.commit()
+    after_finish = machine_client.get(
+        "/project-service/run-projects", params={"after": rest["next"]}, headers=_AUTH
+    ).json()
+    assert [(row["run_id"], row["finished_at"]) for row in after_finish["runs"]] == [
+        (str(untagged.id), (STAMP + timedelta(minutes=2)).isoformat().replace("+00:00", "Z"))
+    ]
+
+
+@pytest.mark.description(
+    "Each changed run's counted costs page by newest cost update and skip fresh rows.\n"
+    "\n"
+    "Test cases:\n"
+    "- Counted sandbox, search, and reported rows appear under their run with `placed_at` fallback.\n"
+    "- Uncounted cost types stay out of the feed.\n"
+    "- Runs updated in the last five minutes wait for the next poll.\n"
+    "- Pagination resumes cleanly after `next` and an empty page echoes the cursor."
+)
+def test_run_costs_pages_by_run_update(machine_client: TestClient, database_session: Session) -> None:
+    first_run = make_benchmark(status=BenchmarkStatus.FINISHED, started_at=STAMP, session=database_session)
+    first_run.finished_at = STAMP + timedelta(minutes=5)
+    second_run = make_benchmark(status=BenchmarkStatus.FINISHED, started_at=STAMP, session=database_session)
+    second_run.finished_at = STAMP + timedelta(minutes=10)
+    fresh_run = make_benchmark(status=BenchmarkStatus.FINISHED, started_at=STAMP, session=database_session)
+    database_session.add_all(
+        [
+            RunCost(
+                benchmark_id=first_run.id,
+                cost_type=SANDBOX_COST_TYPE,
+                source_id="sb-1",
+                provider="daytona",
+                resource="cpu",
+                amount_usd=1.25,
+                quantity=100.0,
+                unit="vcpu_second",
+                usage_end=STAMP + timedelta(minutes=2),
+                updated_at=STAMP + timedelta(minutes=1),
+            ),
+            RunCost(
+                benchmark_id=first_run.id,
+                cost_type="unclassified",
+                source_id="ign-1",
+                provider="other",
+                amount_usd=9.0,
+                updated_at=STAMP + timedelta(minutes=1),
+            ),
+            RunCost(
+                benchmark_id=first_run.id,
+                cost_type=SEARCH_COST_TYPE,
+                source_id="srch-fresh-on-busy-run",
+                provider="tavily",
+                amount_usd=7.0,
+                usage_end=STAMP + timedelta(minutes=3),
+                updated_at=datetime.now(UTC),
+            ),
+            RunCost(
+                benchmark_id=second_run.id,
+                cost_type=SEARCH_COST_TYPE,
+                source_id="srch-1",
+                provider="tavily",
+                amount_usd=0.5,
+                usage_end=None,
+                updated_at=STAMP + timedelta(minutes=2),
+            ),
+            RunCost(
+                benchmark_id=fresh_run.id,
+                cost_type=SANDBOX_COST_TYPE,
+                source_id="sb-fresh",
+                provider="daytona",
+                amount_usd=3.0,
+                usage_end=STAMP,
+                updated_at=datetime.now(UTC),
+            ),
+        ]
+    )
+    database_session.commit()
+
+    page = machine_client.get("/project-service/run-costs", params={"limit": 1}, headers=_AUTH).json()
+    rest = machine_client.get("/project-service/run-costs", params={"after": page["next"]}, headers=_AUTH).json()
+    done = machine_client.get("/project-service/run-costs", params={"after": rest["next"]}, headers=_AUTH).json()
+
+    assert [entry["run_id"] for entry in page["runs"]] == [str(first_run.id)]
+    first_costs = {cost["provider"]: cost for cost in page["runs"][0]["costs"]}
+    assert {provider: cost["amount_usd"] for provider, cost in first_costs.items()} == {
+        "daytona": 1.25,
+        "tavily": 7.0,
+    }
+    assert first_costs["daytona"]["placed_at"] == (STAMP + timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+    assert [entry["run_id"] for entry in rest["runs"]] == [str(second_run.id)]
+    assert rest["runs"][0]["costs"][0]["placed_at"] == (STAMP + timedelta(minutes=10)).isoformat().replace(
+        "+00:00", "Z"
+    )
+    assert done == {"runs": [], "next": rest["next"]}
+
+
+def _iso(moment: datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+@pytest.fixture
+def sandbox_markup(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(config_module, "AWS_SHARED_SECRET_TENANTS", "default")
+    monkeypatch.setattr(config_module, "BILLING_MARKUP_PERCENT", '{"sandboxes": 20}')
+    price.markup.cache_clear()
+    yield
+    price.markup.cache_clear()
+
+
+@pytest.mark.usefixtures("sandbox_markup")
+@pytest.mark.description(
+    "Each run cost carries the customer charge for it next to its raw cost.\n"
+    "\n"
+    "Test cases:\n"
+    "- A $10 sandbox row bills $12 with markup and a $1 search row bills at cost.\n"
+    "- A $4 sandbox row from an attempt lost to infrastructure bills $0.\n"
+    "- A $5 sandbox row on the org's own provider account bills $0."
+)
+def test_run_costs_carry_billed_usd(postgres_machine_client: TestClient, control_postgres_session: Session) -> None:
+    session = control_postgres_session
+    billed_run = make_benchmark(status=BenchmarkStatus.FINISHED, started_at=STAMP, session=session)
+    billed_run.finished_at = STAMP + timedelta(hours=1)
+    task = make_task(billed_run, "task-1", started_at=STAMP)
+    own_run = make_benchmark(status=BenchmarkStatus.FINISHED, started_at=STAMP)
+    own_run.arguments = own_run.arguments.model_copy(
+        update={"sandbox_provider_secret_name": f"{tenant_secret_prefix(TEST_ORG_ID)}daytona"}
+    )
+    own_run.finished_at = STAMP + timedelta(hours=1)
+    session.add_all([task, own_run])
+    session.commit()
+    lost, kept = _attempt(task.id, STAMP), _attempt(task.id, STAMP + timedelta(minutes=30))
+    session.add(
+        make_error_result(task, "sandbox died", STAMP + timedelta(minutes=10), category=FailureCategory.INFRASTRUCTURE)
+    )
+    for run, cost_type, amount, attempt_id in [
+        (billed_run, SANDBOX_COST_TYPE, 4.0, lost),
+        (billed_run, SANDBOX_COST_TYPE, 10.0, kept),
+        (billed_run, SEARCH_COST_TYPE, 1.0, kept),
+        (own_run, SANDBOX_COST_TYPE, 5.0, None),
+    ]:
+        session.add(
+            RunCost(
+                benchmark_id=run.id,
+                cost_type=cost_type,
+                source_id=str(uuid4()),
+                provider="daytona",
+                amount_usd=amount,
+                attempt_id=attempt_id,
+                updated_at=STAMP + timedelta(hours=1),
+            )
+        )
+    session.commit()
+
+    response = postgres_machine_client.get("/project-service/run-costs", headers=_AUTH)
+
+    assert response.status_code == 200, response.text
+    billed = {
+        (entry["run_id"], cost["amount_usd"]): cost["billed_usd"]
+        for entry in response.json()["runs"]
+        for cost in entry["costs"]
+    }
+    assert billed == {
+        (str(billed_run.id), 4.0): 0.0,
+        (str(billed_run.id), 10.0): 12.0,
+        (str(billed_run.id), 1.0): 1.0,
+        (str(own_run.id), 5.0): 0.0,
+    }
+
+
+def _attempt(task_row_id: UUID, started_at: datetime) -> str:
+    return f"{task_row_id.hex}-{int(started_at.timestamp() * 1_000_000):x}"
+
+
+@pytest.mark.description(
+    "Every run's analytics facts page by `updated_at` with the Admin explorer's dimensions.\n"
+    "\n"
+    "Test cases:\n"
+    "- A run carries its org, newest project, lowercased starter, agent, model, shown dataset, status and task count.\n"
+    "- Runs page in `updated_at` order, and `next` resumes after the last row.\n"
+    "- A run started in the last five minutes waits for the next poll.\n"
+    "- An empty page hands back the cursor it was given."
+)
+def test_run_facts_pages_runs(postgres_machine_client: TestClient, control_postgres_session: Session) -> None:
+    session = control_postgres_session
+    project = uuid4()
+    run = make_benchmark(
+        "terminal-bench",
+        status=BenchmarkStatus.FINISHED,
+        started_at=STAMP,
+        started_by_email="Alice@Vals.ai",
+        agent_name="coder",
+        model="acme/model-a",
+        dataset="hard",
+        session=session,
+    )
+    run.finished_at = run.updated_at = STAMP + timedelta(minutes=10)
+    session.add_all([make_task(run, "task-1", started_at=STAMP), make_task(run, "task-2", started_at=STAMP)])
+    session.commit()
+    _link(session, run.id, project)
+    idle = make_benchmark(started_at=STAMP, session=session)
+    make_benchmark(started_at=datetime.now(UTC), session=session)
+
+    page = postgres_machine_client.get("/project-service/run-facts", params={"limit": 1}, headers=_AUTH).json()
+    rest = postgres_machine_client.get(
+        "/project-service/run-facts", params={"after": page["next"]}, headers=_AUTH
+    ).json()
+    done = postgres_machine_client.get(
+        "/project-service/run-facts", params={"after": rest["next"]}, headers=_AUTH
+    ).json()
+
+    session.refresh(run)
+    assert [(row["run_id"], row["tasks_total"], row["member"]) for row in page["runs"]] == [(str(idle.id), 0, None)]
+    assert rest["runs"] == [
+        {
+            "run_id": str(run.id),
+            "org_id": str(TEST_ORG_ID),
+            "project_id": str(project),
+            "member": "alice@vals.ai",
+            "agent": "coder",
+            "model": "acme/model-a",
+            "dataset": run.shown_dataset,
+            "status": "FINISHED",
+            "started_at": _iso(STAMP),
+            "finished_at": _iso(STAMP + timedelta(minutes=10)),
+            "updated_at": _iso(STAMP + timedelta(minutes=10)),
+            "tasks_total": 2,
+        }
+    ]
+    assert run.shown_dataset == "hard"
+    assert done == {"runs": [], "next": rest["next"]}
+
+
+@pytest.mark.description(
+    "Every task's latest attempt pages by `updated_at` with its failed attempts by cause and turnaround.\n"
+    "\n"
+    "Test cases:\n"
+    "- A finished task after one infrastructure retry has two attempts and the explorer's turnaround seconds.\n"
+    "- A failed task's cause is its last failed attempt's category, and every cause is counted.\n"
+    "- A failed attempt with no category counts as `uncategorized`.\n"
+    "- A task queued in the last five minutes waits, and an empty page echoes its cursor."
+)
+def test_task_facts_pages_tasks(postgres_machine_client: TestClient, control_postgres_session: Session) -> None:
+    session = control_postgres_session
+    run = make_benchmark(status=BenchmarkStatus.FINISHED, started_at=STAMP, session=session)
+    queued = make_task(run, "queued", started_at=STAMP)
+    finished = make_task(run, "finished", status=TaskStatus.FINISHED, started_at=STAMP + timedelta(seconds=30))
+    failed = make_task(run, "failed", status=TaskStatus.ERROR, started_at=STAMP + timedelta(minutes=1))
+    session.add_all([queued, finished, failed, make_task(run, "fresh", started_at=datetime.now(UTC))])
+    session.commit()
+    queued.phase_started_at = STAMP
+    for task, finished_at in [
+        (finished, STAMP + timedelta(seconds=120, microseconds=250)),
+        (failed, STAMP + timedelta(minutes=3)),
+    ]:
+        task.phase_started_at = task.finished_at = finished_at
+    session.commit()
+    infrastructure = FailureCategory.INFRASTRUCTURE
+    session.add_all(
+        [
+            make_error_result(queued, "lost", STAMP + timedelta(seconds=5), retry_scheduled=True),
+            make_error_result(finished, "died", STAMP + timedelta(seconds=20), category=infrastructure),
+            make_error_result(failed, "died", STAMP + timedelta(seconds=50), category=infrastructure),
+            make_error_result(failed, "quit", STAMP + timedelta(minutes=3), category=FailureCategory.AGENT),
+        ]
+    )
+    session.commit()
+
+    page = postgres_machine_client.get("/project-service/task-facts", params={"limit": 2}, headers=_AUTH).json()
+    rest = postgres_machine_client.get(
+        "/project-service/task-facts", params={"after": page["next"]}, headers=_AUTH
+    ).json()
+    done = postgres_machine_client.get(
+        "/project-service/task-facts", params={"after": rest["next"]}, headers=_AUTH
+    ).json()
+
+    explorer_seconds = session.exec(
+        select(func.extract("epoch", col(Task.finished_at) - col(Task.started_at))).where(col(Task.id) == finished.id)
+    ).one()
+    rows = {row["task_id"]: row for row in page["tasks"] + rest["tasks"]}
+    assert list(rows) == [str(queued.id), str(finished.id), str(failed.id)]
+    assert rows[str(finished.id)] == {
+        "task_id": str(finished.id),
+        "run_id": str(run.id),
+        "org_id": str(TEST_ORG_ID),
+        "status": "FINISHED",
+        "failure_cause": "infrastructure",
+        "failed_attempts_by_cause": {"infrastructure": 1},
+        "attempts": 2,
+        "failed_attempts": 1,
+        "queued_at": _iso(STAMP + timedelta(seconds=30)),
+        "started_at": _iso(STAMP + timedelta(seconds=30)),
+        "finished_at": _iso(STAMP + timedelta(seconds=120, microseconds=250)),
+        "turnaround_seconds": 90.00025,
+        "updated_at": _iso(STAMP + timedelta(seconds=120, microseconds=250)),
+    }
+    assert float(explorer_seconds) == rows[str(finished.id)]["turnaround_seconds"]
+    assert {
+        key: rows[str(failed.id)][key]
+        for key in ("failure_cause", "failed_attempts_by_cause", "attempts", "failed_attempts", "turnaround_seconds")
+    } == {
+        "failure_cause": "agent",
+        "failed_attempts_by_cause": {"infrastructure": 1, "agent": 1},
+        "attempts": 2,
+        "failed_attempts": 2,
+        "turnaround_seconds": None,
+    }
+    assert [rows[str(queued.id)][key] for key in ("status", "failure_cause", "attempts", "finished_at")] == [
+        "PENDING",
+        "uncategorized",
+        2,
+        None,
+    ]
+    assert done == {"tasks": [], "next": rest["next"]}
+
+
+@pytest.mark.description(
+    "Unmatched sandbox cost rows page by `updated_at`, stay attributed to Daytona, and are not duplicated."
+)
+def test_unmatched_sandbox_costs_pages_by_update(machine_client: TestClient, database_session: Session) -> None:
+    database_session.add_all(
+        [
+            OrgProviderSecret(org_id=TEST_ORG_ID, provider="modal", secret_name="sec-shared"),
+            OrgProviderSecret(org_id=TEST_ORG_ID, provider="daytona", secret_name="sec-shared"),
+            SandboxUnmatchedUsage(
+                org_id=TEST_ORG_ID,
+                secret_name="sec-daytona",
+                hour=STAMP,
+                amount_usd=2.5,
+                sandboxes=3,
+                unpriced_sandboxes=0,
+                updated_at=STAMP + timedelta(minutes=1),
+            ),
+            SandboxUnmatchedUsage(
+                org_id=TEST_ORG_ID,
+                secret_name="sec-shared",
+                hour=STAMP + timedelta(hours=1),
+                amount_usd=4.0,
+                sandboxes=2,
+                unpriced_sandboxes=1,
+                updated_at=STAMP + timedelta(minutes=2),
+            ),
+            SandboxUnmatchedUsage(
+                org_id=TEST_ORG_ID,
+                secret_name="sec-fresh",
+                hour=STAMP + timedelta(hours=2),
+                amount_usd=9.0,
+                sandboxes=1,
+                unpriced_sandboxes=0,
+                updated_at=datetime.now(UTC),
+            ),
+        ]
+    )
+    database_session.commit()
+
+    page = machine_client.get("/project-service/unmatched-sandbox-costs", params={"limit": 1}, headers=_AUTH).json()
+    rest = machine_client.get(
+        "/project-service/unmatched-sandbox-costs", params={"after": page["next"]}, headers=_AUTH
+    ).json()
+    done = machine_client.get(
+        "/project-service/unmatched-sandbox-costs", params={"after": rest["next"]}, headers=_AUTH
+    ).json()
+
+    assert [(row["secret_name"], row["provider"], row["amount_usd"]) for row in page["rows"]] == [
+        ("sec-daytona", "daytona", 2.5)
+    ]
+    assert [(row["secret_name"], row["provider"], row["amount_usd"]) for row in rest["rows"]] == [
+        ("sec-shared", "daytona", 4.0)
+    ]
+    assert done == {"rows": [], "next": rest["next"]}
+
+
+@pytest.mark.description("Every feed route refuses a cursor it never returned with 400.")
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/project-service/run-projects",
+        "/project-service/run-costs",
+        "/project-service/run-facts",
+        "/project-service/task-facts",
+        "/project-service/unmatched-sandbox-costs",
+    ],
+)
+def test_feed_routes_reject_a_bad_cursor(machine_client: TestClient, path: str) -> None:
+    response = machine_client.get(path, params={"after": "nope"}, headers=_AUTH)
+
+    assert response.status_code == 400
+
+
+@pytest.mark.description(
+    "An exported task comes back in the task feed after a later failed attempt or a stop.\n"
+    "\n"
+    "Test cases:\n"
+    "- A grading failure recorded without a phase change moves the task past the cursor.\n"
+    "- A bulk stop moves the task past the cursor with its `STOPPED` status."
+)
+def test_task_facts_resend_failed_and_stopped_tasks(control_postgres_session: Session) -> None:
+    session = control_postgres_session
+    run = make_benchmark(status=BenchmarkStatus.IN_PROGRESS, started_at=STAMP, session=session)
+    task = make_task(run, "graded", status=TaskStatus.EVALUATING, started_at=STAMP)
+    session.add(task)
+    session.commit()
+    task.phase_started_at = STAMP
+    session.commit()
+    repository = BenchmarkRepository(session)
+    later = datetime.now(UTC) + timedelta(minutes=10)
+    exported = repository.task_fact_changes(None, later, 1000)
+    cursor = (exported[-1].updated_at, exported[-1].task_id)
+    session.add(make_error_result(task, "grader", STAMP + timedelta(minutes=1), retry_scheduled=True))
+    session.commit()
+
+    regraded = repository.task_fact_changes(cursor, later, 1000)
+    repository.stop_tasks(TEST_ORG_ID, run.id, [TaskStatus.EVALUATING])
+    session.commit()
+    stopped = repository.task_fact_changes((regraded[-1].updated_at, task.id), later, 1000)
+
+    assert [(fact.task_id, fact.updated_at) for fact in exported] == [(task.id, STAMP)]
+    assert [(fact.task_id, fact.failed_attempt_causes) for fact in regraded] == [(task.id, ["uncategorized"])]
+    assert [(fact.task_id, fact.status) for fact in stopped] == [(task.id, TaskStatus.STOPPED)]
+
+
+@pytest.mark.description(
+    "An exported run comes back in the run and cost feeds after a retry or a later infrastructure failure.\n"
+    "\n"
+    "Test cases:\n"
+    "- A retried run comes back in the run facts as `IN_PROGRESS` with no finish time.\n"
+    "- An infrastructure failure that waives a cost brings the run's costs back."
+)
+def test_feeds_resend_retried_and_waived_runs(control_postgres_session: Session) -> None:
+    session = control_postgres_session
+    run_id = _run(session, [(SANDBOX_COST_TYPE, 4.0, STAMP)])
+    run = session.get_one(Benchmark, run_id)
+    runs, costs = BenchmarkRepository(session), CostRepository(session)
+    later = datetime.now(UTC) + timedelta(minutes=10)
+    exported_run = runs.run_fact_changes(None, later, 1000)[-1]
+    exported_cost = costs.cost_changes(None, later, 1000)[-1]
+    run.status = BenchmarkStatus.IN_PROGRESS
+    run.finished_at = None
+    session.commit()
+    retried = runs.run_fact_changes((exported_run.updated_at, exported_run.run_id), later, 1000)
+    task = make_task(run, "lost", started_at=STAMP)
+    session.add(task)
+    session.commit()
+    runs.save(make_error_result(task, "died", STAMP, category=FailureCategory.INFRASTRUCTURE))
+    session.commit()
+
+    waived = costs.cost_changes((exported_cost.updated_at, exported_cost.run_id), later, 1000)
+
+    assert [(fact.run_id, fact.status, fact.finished_at) for fact in retried] == [
+        (run_id, BenchmarkStatus.IN_PROGRESS, None)
+    ]
+    assert [change.run_id for change in waived] == [run_id]
+    assert waived[0].updated_at > exported_cost.updated_at
+
+
+@pytest.mark.usefixtures("sandbox_markup")
+@pytest.mark.description("Billing markups list every pricing part's percent, with 0 for parts without a markup.")
+def test_billing_markups_list_every_part(machine_client: TestClient) -> None:
+    response = machine_client.get("/project-service/billing-markups", headers=_AUTH)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "markup_percent": {"sandboxes": 20.0, "search": 0.0, "service": 0.0, "model_calls": 0.0, "grading": 0.0}
+    }
+    assert machine_client.get("/project-service/billing-markups").status_code == 401
+
+
+@pytest.mark.description(
+    "The project catalog lists every org's projects with archived and deleted ones included.\n"
+    "\n"
+    "Test cases:\n"
+    "- Each project carries its org ID, handle, name, spend type and lifecycle times.\n"
+    "- A caller without the project service token gets 401."
+)
+def test_project_catalog_lists_every_project(machine_client: TestClient, project_service: MockProjectRoutes) -> None:
+    other_org = uuid4()
+    live = Project(org_id=TEST_ORG_ID, handle="router", name="Router", spend_type=SpendType.CUSTOMER, created_at=STAMP)
+    archived = Project(
+        org_id=other_org,
+        handle="old",
+        name="Old",
+        spend_type=SpendType.INTERNAL,
+        created_at=STAMP,
+        archived_at=STAMP + timedelta(days=1),
+    )
+    project_service.seed(live, archived)
+    project_service.rows[str(archived.id)]["deleted_at"] = "2026-10-22T00:00:00Z"
+
+    response = machine_client.get("/project-service/projects", headers=_AUTH)
+
+    stamp = STAMP.isoformat().replace("+00:00", "Z")
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "projects": [
+            {
+                "id": str(live.id),
+                "org_id": str(TEST_ORG_ID),
+                "handle": "router",
+                "name": "Router",
+                "spend_type": "customer",
+                "created_at": stamp,
+                "archived_at": None,
+                "deleted_at": None,
+            },
+            {
+                "id": str(archived.id),
+                "org_id": str(other_org),
+                "handle": "old",
+                "name": "Old",
+                "spend_type": "internal",
+                "created_at": stamp,
+                "archived_at": "2026-10-21T00:00:00Z",
+                "deleted_at": "2026-10-22T00:00:00Z",
+            },
+        ]
+    }
+    assert machine_client.get("/project-service/projects").status_code == 401
+
+
+@pytest.mark.description(
+    "The Usage feed token reads the feed routes and is refused on the POST route and outside them."
+)
+@pytest.mark.parametrize(
+    ("method", "path", "status"),
+    [
+        ("GET", "/project-service/run-projects", 200),
+        ("GET", "/project-service/run-costs", 200),
+        ("GET", "/project-service/run-facts", 200),
+        ("GET", "/project-service/task-facts", 200),
+        ("GET", "/project-service/billing-markups", 200),
+        ("GET", "/project-service/unmatched-sandbox-costs", 200),
+        ("GET", "/project-service/projects", 200),
+        ("POST", f"/project-service/orgs/{TEST_ORG_ID}/linked-runs", 401),
+        ("GET", "/benchmarks/status", 401),
+    ],
+)
+def test_usage_feed_token_reads_only_the_feeds(
+    machine_client: TestClient, monkeypatch: pytest.MonkeyPatch, method: str, path: str, status: int
+) -> None:
+    monkeypatch.setattr(config_module, "USAGE_FEED_TOKEN", USAGE_TOKEN)
+    response = machine_client.request(
+        method,
+        path,
+        json={"run_ids": []} if method == "POST" else None,
+        headers={"Authorization": f"Bearer {USAGE_TOKEN}"},
+    )
+
+    assert response.status_code == status, response.text

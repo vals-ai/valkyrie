@@ -50,11 +50,14 @@ def _now(session: Session) -> datetime:
 
 def _payload(dispatch: ExecutorDispatch, payload: dict[str, object]) -> dict[str, object]:
     execution_context = payload.get("execution_context_json")
-    task_ids = (execution_context if execution_context is not None else payload).get("verified_task_ids")
-    if executor_payload_benchmark_id(payload) != str(dispatch.benchmark_id) or set(task_ids or []) != set(
-        dispatch.assigned_task_ids or []
-    ):
+    context = execution_context if isinstance(execution_context, dict) else payload
+    task_ids = list(context.get("verified_task_ids") or [])
+    assigned = set(dispatch.assigned_task_ids or [])
+    matches = assigned <= set(task_ids) if dispatch.relaunch_count > 0 else assigned == set(task_ids)
+    if executor_payload_benchmark_id(payload) != str(dispatch.benchmark_id) or not matches:
         raise HTTPException(status_code=409, detail="Dispatch payload does not match assignment")
+    if dispatch.assigned_task_ids is not None:
+        context["verified_task_ids"] = [task_id for task_id in task_ids if task_id in assigned]
     payload.update(
         executor_dispatch_id=str(dispatch.id),
         executor_release_id=dispatch.executor_release_id,
@@ -181,7 +184,7 @@ def claim_dispatch(
 @router.post(
     "/ack_dispatch",
     response_model=AckDispatchResponse,
-    description="Acknowledge a claimed dispatch and delete its sealed payload.",
+    description="Acknowledge a claimed dispatch. Its sealed payload stays until the dispatch ends, so a replacement executor can claim it.",
 )
 def ack_dispatch(
     request: AckDispatchRequest,
@@ -195,7 +198,6 @@ def ack_dispatch(
     )
     if dispatch.benchmark_id != request.ref.benchmark_id:
         raise HTTPException(status_code=403)
-    ExecutorDispatchRepository(session).delete_payload(dispatch.id)
     session.commit()
     return complete_response(session, AckDispatchResponse(acknowledged=True))
 
@@ -312,6 +314,7 @@ def finish_dispatch(
     dispatch.status = ExecutorDispatchStatus.FINISHED
     dispatch.finished_at = dispatch_storage_time(now)
     ExecutorDispatchRepository(session).save(dispatch)
+    ExecutorDispatchRepository(session).delete_payload(dispatch.id)
     session.flush()
     if not ExecutorDispatchRepository(session).has_active(benchmark.id):
         if benchmark.status == BenchmarkStatus.IN_PROGRESS:

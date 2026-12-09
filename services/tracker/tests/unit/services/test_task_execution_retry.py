@@ -43,6 +43,7 @@ from tracker.executor.control_queue import QueueControl
 from tracker.runtime.services import RuntimeServices
 from tracker.database.models import (
     ErrorResult,
+    EgressProxyPolicy,
     EvaluationResult,
     ExecutorDispatch,
     Task,
@@ -51,6 +52,7 @@ from executor_protocol import ExecutorDispatchStatus
 from tracker.types import AgentContractRequest
 from tracker.domain import FailureCategory, FailurePhase, TaskStatus
 from tracker.egress import EgressPolicy
+from tracker.egress_proxy.settings import EgressProxyEndpoint
 from tracker.exceptions import (
     AgentRunFailedError,
     ControlledGenerationTerminationUnconfirmedError,
@@ -64,16 +66,60 @@ from tracker.sandbox import DependencySetupMode, apply_egress_policy, create_san
 from tracker.executor import control_task_api as control_task_api_module
 from tracker.executor.control_protocol import TaskRef
 from tracker.services.tasks.execute import TrackedTask
+from tracker.services.failures import AUTO_RETRY_LIMIT
 import tracker.services.tasks.execute as task_execution_module
 
 
 @pytest.mark.description("Task execution retries, callbacks, and transition spans.")
 class TestTaskExecutionRetry:
+    @pytest.mark.description("A strict grading checkpoint receives a fresh evaluation proxy grant when resumed.")
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_resume_recreates_strict_evaluation_grant(
+        self,
+        contract: AgentContractRequest,
+        control_postgres_session: Session,
+        bound_controls: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        request, task, benchmark_id, control = create_task_environment(
+            contract, control_postgres_session, bound_controls
+        )
+        task.status = TaskStatus.EVALUATING
+        task.eval_resume_state = {"artifact_prefix": "s3://bucket/run"}
+        task.credited_wall_deadline_at = datetime.now(UTC) + timedelta(seconds=60)
+        control_postgres_session.add(task)
+        control_postgres_session.commit()
+        data = make_retrieve_task_response().model_copy(
+            update={"egress": BenchmarkEgressPlan(strict=True, setup_task=[], run=[], evaluation=["pypi.org"])}
+        )
+        monkeypatch.setattr(BenchmarkServiceClient, "retrieve_task", AsyncMock(return_value=data))
+        monkeypatch.setattr(
+            task_execution_module, "EGRESS_PROXY", EgressProxyEndpoint(("proxy.test",), 3128, ("192.0.2.1/32",), "ca")
+        )
+
+        async def resume(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+            assert kwargs["child_egress"]["task"].proxy_url.endswith("@proxy.test:3128")
+            grants = control_postgres_session.exec(
+                select(EgressProxyPolicy).where(EgressProxyPolicy.benchmark_id == benchmark_id)
+            ).all()
+            assert [(grant.domains, grant.gateway_url) for grant in grants] == [(["pypi.org"], None)]
+            return {"status": "success", "score": 1.0}
+
+        monkeypatch.setattr(BenchmarkServiceClient, "resume_evaluation", resume)
+
+        assert await run_process_task(request, task, benchmark_id, runtime_services, control) == {
+            "task_0": {"status": "success", "score": 1.0}
+        }
+        assert not control_postgres_session.exec(
+            select(EgressProxyPolicy).where(EgressProxyPolicy.benchmark_id == benchmark_id)
+        ).all()
+
     @pytest.mark.description(
         "A discovery outage while resuming evaluation preserves the saved evaluation without restarting generation."
     )
     @pytest.mark.usefixtures("process_benchmark_env")
-    @pytest.mark.parametrize("status_code", [503, 408, 429])
+    @pytest.mark.parametrize("status_code", [503, 408])
     async def test_resumed_evaluation_survives_discovery_outage(
         self,
         contract: AgentContractRequest,
@@ -119,9 +165,51 @@ class TestTaskExecutionRetry:
         resume.assert_awaited_once()
         assert resume.await_args.kwargs["eval_resume_state"] == saved_state
         assert task.evaluation_phase_token is not None
-        retrieve.assert_not_awaited()
+        assert retrieve.await_count <= 1
         create.assert_not_called()
-        assert control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task.id)).all() == []
+        create.assert_not_called()
+        rows = control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task.id)).all()
+        assert [row.retry_scheduled for row in rows] == [True]
+
+    @pytest.mark.description(
+        "A rate-limited discovery call while resuming evaluation ends in ERROR and spends no retry."
+    )
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_rate_limited_discovery_on_resume_spends_no_retry(
+        self,
+        contract: AgentContractRequest,
+        control_postgres_session: Session,
+        bound_controls: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        contract = contract.model_copy(
+            update={"secrets": {"MODEL_GATEWAY_URL": "gateway", "MODEL_GATEWAY_API_KEY": "gateway"}}
+        )
+        request, task, benchmark_id, control = create_task_environment(
+            contract, control_postgres_session, bound_controls
+        )
+        task.status = TaskStatus.EVALUATING
+        task.eval_resume_state = {"artifact_prefix": "s3://bucket/run"}
+        control_postgres_session.add(task)
+        control_postgres_session.commit()
+        resume = AsyncMock(return_value={"status": "success", "score": 1.0})
+        monkeypatch.setattr(task_execution_module, "selected_project_gateway_reference", Mock(return_value="gateway"))
+        monkeypatch.setitem(task_execution_module.WORKER_SERVICE_FOR_BENCHMARK, request.benchmark_name, "vcb")
+        monkeypatch.setattr(
+            BenchmarkServiceClient,
+            "grading_requirements_response",
+            AsyncMock(side_effect=BenchmarkServiceError("Too Many Requests", status_code=429)),
+        )
+        monkeypatch.setattr(BenchmarkServiceClient, "resume_evaluation", resume)
+
+        await run_process_task(request, task, benchmark_id, runtime_services, control)
+
+        control_postgres_session.refresh(task)
+        assert task.status == TaskStatus.ERROR
+        resume.assert_not_awaited()
+        rows = control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task.id)).all()
+        assert [row.retry_scheduled for row in rows] == [False]
 
     @pytest.mark.description(
         "Remote grading discovery retries a transient pre-agent outage and ignores missing capabilities."
@@ -387,19 +475,11 @@ class TestTaskExecutionRetry:
             for call in error_log.call_args_list
             if "event" in call.kwargs.get("extra", {})
         ]
-        if isinstance(second_error, SandboxSetupError):
-            assert failed_events == ["task.unhandled_error"]
-        else:
-            assert failed_events == (["task.failed"] if expected_status is TaskStatus.ERROR else [])
+        assert failed_events == (["task.failed"] if expected_status is TaskStatus.ERROR else [])
 
         expected_result = None if expected_status is TaskStatus.ERROR else {"status": "success", "score": 1.0}
         assert result == {"task_0": expected_result}
-        if expected_status is not TaskStatus.ERROR:
-            expected_outcome = "completed"
-        elif isinstance(second_error, SandboxSetupError):
-            expected_outcome = "unhandled_error"
-        else:
-            expected_outcome = "failed"
+        expected_outcome = "completed" if expected_status is not TaskStatus.ERROR else "failed"
         assert [tags["outcome"] for tags in outcome_tags] == [expected_outcome]
         if expected_outcome == "failed":
             assert outcome_tags[0]["failure_phase"] == "setup"
@@ -441,7 +521,7 @@ class TestTaskExecutionRetry:
             assert terminal_result.transient == getattr(second_error, "transient")
             assert terminal_result.error_type == type(second_error).__name__
             assert terminal_result.cause_code is None
-            assert terminal_result.failed_attempt_number is None
+            assert terminal_result.failed_attempt_number == 2
         else:
             assert terminal_results == []
 
@@ -962,12 +1042,12 @@ class TestTaskExecutionRetry:
 
     @pytest.mark.description(
         (
-            "A setup failure on both sandboxes ends in ERROR, with the same cause_code on the retry and final rows.\n"
+            "A setup failure on every sandbox ends in ERROR at the retry cap, with the same cause_code on every row.\n"
             "\n"
             "Test cases:\n"
             "- setup_task reports Docker not ready, or an unclassified compose failure, on every call.\n"
-            "- The task gets one fresh sandbox, then ends in ERROR through TrackedTask, like the executor runs it.\n"
-            "- Both ErrorResult rows carry the failure's cause_code."
+            "- The task gets three fresh sandboxes, then ends in ERROR through TrackedTask, like the executor runs it.\n"
+            "- Every ErrorResult row carries the failure's cause_code."
         )
     )
     @pytest.mark.parametrize(
@@ -1031,13 +1111,13 @@ class TestTaskExecutionRetry:
         )
 
         assert result == {"task_0": None}
-        assert sandbox_entry_count == 2
+        assert sandbox_entry_count == AUTO_RETRY_LIMIT + 1
         control_postgres_session.refresh(task_row)
         assert task_row.status == TaskStatus.ERROR
         error_results = control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).all()
         assert sorted((row.retry_scheduled, row.cause_code) for row in error_results) == [
             (False, cause_code),
-            (True, cause_code),
+            *[(True, cause_code)] * AUTO_RETRY_LIMIT,
         ]
 
     @pytest.mark.description(
@@ -1047,7 +1127,7 @@ class TestTaskExecutionRetry:
             "Test cases:\n"
             "- The agent fails and the gateway does not resolve: one rerun that finishes, with a `sandbox_dns_resolution` row.\n"
             "- The agent fails but the gateway resolves: no rerun, the task ends in ERROR.\n"
-            "- DNS is broken on both runs: one rerun only, and both rows read `sandbox_dns_resolution`."
+            "- DNS is broken on two runs: a rerun each time under the shared cap, finishing on the third sandbox."
         )
     )
     @pytest.mark.parametrize(
@@ -1057,10 +1137,10 @@ class TestTaskExecutionRetry:
             pytest.param([True], TaskStatus.ERROR, 1, [(False, None)], id="dns-fine"),
             pytest.param(
                 [False, False],
-                TaskStatus.ERROR,
-                2,
-                [(False, "sandbox_dns_resolution"), (True, "sandbox_dns_resolution")],
-                id="dns-broken-on-both-runs",
+                TaskStatus.FINISHED,
+                3,
+                [(True, "sandbox_dns_resolution"), (True, "sandbox_dns_resolution")],
+                id="dns-broken-on-two-runs",
             ),
         ],
     )
@@ -1631,7 +1711,7 @@ class TestTaskExecutionRetry:
             control_postgres_session.exec(select(ErrorResult).where(col(ErrorResult.task) == task_row.id)).all() == []
         )
 
-    @pytest.mark.description("Sandbox recovery is limited before the agent starts and final after.")
+    @pytest.mark.description("Sandbox recovery before and after the agent starts stops at the task's attempt limit.")
     @pytest.mark.parametrize(
         "failure_stage,agent_timeout,max_attempts,failures,expected_attempts,expected_status",
         [
@@ -1639,10 +1719,10 @@ class TestTaskExecutionRetry:
             ("setup", None, 3, 2, 3, TaskStatus.FINISHED),
             ("setup", None, 2, 2, 2, TaskStatus.ERROR),
             ("setup", None, None, 1, 1, TaskStatus.ERROR),
-            ("agent", None, None, 1, 1, TaskStatus.ERROR),
-            ("agent", None, 3, 1, 1, TaskStatus.ERROR),
-            ("agent", 10.0, 2, 1, 1, TaskStatus.ERROR),
-            ("agent_setup", None, 3, 1, 1, TaskStatus.ERROR),
+            ("agent", None, None, 1, AUTO_RETRY_LIMIT + 1, TaskStatus.ERROR),
+            ("agent", None, 3, 1, 3, TaskStatus.ERROR),
+            ("agent", 10.0, 2, 1, 2, TaskStatus.ERROR),
+            ("agent_setup", None, 3, 1, 3, TaskStatus.ERROR),
         ],
     )
     async def test_sandbox_recovery_is_bounded_before_agent_start_and_terminal_after(
@@ -1729,15 +1809,18 @@ class TestTaskExecutionRetry:
             task_execution_module.task_attempt_id(task_row.id, task_row.started_at)
         }
         assert "VALKYRIE_SANDBOX_OUTAGE_ID" not in sandbox_envs[0]
-        for env in sandbox_envs[1:]:
+        for env in sandbox_envs[1:] if failure_stage == "setup" else []:
             assert env["VALKYRIE_SANDBOX_OUTAGE_STARTED_EPOCH"] == "1234.5"
             assert env["VALKYRIE_SANDBOX_OUTAGE_ID"] == (f"{benchmark_id}:task_0:1:00000000000000000000000000000001")
 
         control_postgres_session.refresh(task_row)
         assert task_row.status == expected_status
         if failure_stage in ("agent", "agent_setup"):
-            error = control_postgres_session.exec(select(ErrorResult).where(col(ErrorResult.task) == task_row.id)).one()
-            assert error.retry_scheduled is False
+            rows = control_postgres_session.exec(
+                select(ErrorResult).where(col(ErrorResult.task) == task_row.id).order_by(col(ErrorResult.created_at))
+            ).all()
+            assert [row.retry_scheduled for row in rows] == [True] * (expected_attempts - 1) + [False]
+            error = rows[-1]
             assert error.operation == "sandbox_recovery"
             if failure_stage == "agent_setup":
                 assert error.producer == "sandbox_provider"
@@ -1829,6 +1912,11 @@ class TestTaskExecutionRetry:
 
         monkeypatch.setattr(task_execution_module.TaskLogBuffer, "buffer_logs", Mock())
         monkeypatch.setattr(BenchmarkServiceClient, "resume_evaluation", stalled_resume, raising=False)
+        monkeypatch.setattr(
+            BenchmarkServiceClient,
+            "retrieve_task",
+            AsyncMock(return_value=make_retrieve_task_response(problem_path="/tmp/problem.txt")),
+        )
 
         result = await asyncio.wait_for(
             run_process_task(request, task_row, benchmark_id, runtime_services, control), timeout=3
@@ -1920,7 +2008,10 @@ class TestTaskExecutionRetry:
         control_postgres_session.refresh(task_row)
         assert task_row.status == TaskStatus.ERROR
         assert task_row.credited_wall_deadline_at is not None
-        error = control_postgres_session.exec(select(ErrorResult).where(col(ErrorResult.task) == task_row.id)).one()
+        retry, error = control_postgres_session.exec(
+            select(ErrorResult).where(col(ErrorResult.task) == task_row.id).order_by(col(ErrorResult.created_at))
+        ).all()
+        assert retry.retry_scheduled is True
         assert error.cause_code == "credited_task_wall_time_exceeded"
         assert error.retry_scheduled is False
 
@@ -2143,9 +2234,9 @@ class TestTaskExecutionRetry:
         monkeypatch.setattr(task_execution_module, "capture_exception", capture_exception)
         monkeypatch.setattr(BenchmarkServiceClient, "retrieve_task", _failed_policy_lookup)
 
-        with pytest.raises(SandboxSetupError, match="policy lookup failed"):
-            await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, control)
+        result = await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, control)
 
+        assert result == {"task_0": None}
         assert events[:2] == ["keep", "retrieve"]
         assert capture_exception.call_args_list[0].args == (copy_failure,)
 

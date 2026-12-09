@@ -30,7 +30,8 @@ from pytest import MonkeyPatch
 from sqlmodel import Session, select
 
 import main as main_module
-import tracker.auth as auth_module
+import tracker.auth.descope as auth_descope
+import tracker.auth.identity as auth_identity
 import tracker.services.gateway.tokens as tokens
 from tracker.clients.model_gateway import tenant
 from tracker import config
@@ -44,7 +45,7 @@ from main import (
 )
 from tests.storage_lifecycle_support import MemoryS3
 from tests.utils import TEST_ORG_ID, FakeAccessKeys, async_iterator
-from tracker.auth import RequestIdentity, get_current_identity, get_current_org, get_current_runner
+from tracker.auth.identity import RequestIdentity, get_current_identity, get_current_org, get_current_runner
 from tracker.aws.clients import AWSClientProvider
 from tracker.aws.cloudwatch_logs import CloudWatchBenchmarkLogSink
 from tracker.aws.runtime import AWSResources, AWSRuntime
@@ -198,11 +199,11 @@ class TestNoStartRoleHTTP:
     ) -> None:
         monkeypatch.delitem(app.dependency_overrides, get_current_runner)
         monkeypatch.delitem(app.dependency_overrides, get_current_org)
-        monkeypatch.setattr(auth_module, "AUTH_REQUIRED", True)
-        monkeypatch.setattr(auth_module, "DESCOPE_MANAGEMENT_KEY", "management-key")
+        monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+        monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "management-key")
         descope = MagicMock()
-        monkeypatch.setattr(auth_module, "_descope_client", descope)
-        monkeypatch.setattr(auth_module, "_descope_user_client", descope)
+        monkeypatch.setattr(auth_descope, "client", descope)
+        monkeypatch.setattr(auth_descope, "user_client", descope)
         descope.validate_session.return_value = {"sub": "U-alice", "tenants": {"default": {}}}
         if credential.startswith("key-derived-bearer"):
             descope.validate_session.return_value = {
@@ -708,6 +709,13 @@ class TestTrackerAPI:
         assert response.status_code == 200
 
         assert response.json() == {"status": "ok"}
+
+    @pytest.mark.description("A large JSON response is gzip-compressed for a client that accepts gzip.")
+    def test_large_responses_are_gzipped(self) -> None:
+        response = client.get("/openapi.json", headers={"Accept-Encoding": "gzip"})
+
+        assert (response.status_code, response.headers["content-encoding"]) == (200, "gzip")
+        assert int(response.headers["content-length"]) < len(response.content)
 
     @pytest.mark.description("`GET /executor-releases` returns 404.")
     def test_executor_release_status_is_not_exposed_over_http(self) -> None:
@@ -3969,6 +3977,63 @@ class TestTrackerAPI:
             assert task_file is not None
             assert task_file.read() == b"output contents"
 
+    @pytest.mark.description(
+        "Run output downloads leave out each `agent_output.zip` that has its tarball beside it, including under "
+        "task IDs with slashes, only when `include_zip_outputs` is false."
+    )
+    @pytest.mark.parametrize("include", [None, "false"])
+    async def test_fetch_run_outputs_can_leave_out_zip_copies(
+        self,
+        include: str | None,
+        monkeypatch: MonkeyPatch,
+        database_session: Session,
+        example_benchmark_object: Benchmark,
+    ) -> None:
+        database_session.add(example_benchmark_object)
+        database_session.commit()
+        names = [
+            "task_1/agent_output.tar.gz",
+            "task_1/agent_output.zip",
+            "task_1/steps/one/agent_output.tar.gz",
+            "task_1/steps/one/agent_output.zip",
+            "task_1/artifacts/data/agent_output.zip",
+            "task_1/artifacts/steps/one/agent_output.zip",
+            "group/task/agent_output.tar.gz",
+            "group/task/agent_output.zip",
+            "group/task/steps/one/agent_output.tar.gz",
+            "group/task/steps/one/agent_output.zip",
+        ]
+
+        async def _mock_list_objects(_store: object, prefix: str) -> AsyncIterator[StoredObject]:
+            for name in names:
+                key = f"benchmarks/{example_benchmark_object.id}/{name}"
+                if key.startswith(prefix):
+                    yield StoredObject(key=key, size=0)
+
+        async def _mock_get_many(_store: object, keys: AsyncIterator[str]) -> AsyncIterator[tuple[str, bytes]]:
+            async for key in keys:
+                yield key, b"x"
+
+        monkeypatch.setattr(main_module.S3ObjectStore, "list_objects", _mock_list_objects)
+        monkeypatch.setattr(main_module.S3ObjectStore, "get_many", _mock_get_many)
+
+        params: dict[str, str | list[str]] = {"task_ids": ["task_1", "group/task"]}
+        if include is not None:
+            params["include_zip_outputs"] = include
+        response = client.get(f"/fetch-run-outputs/{example_benchmark_object.id}", params=params)
+
+        assert response.status_code == 200
+        with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:") as tar:
+            streamed = tar.getnames()
+        zip_copies = {
+            "task_1/agent_output.zip",
+            "task_1/steps/one/agent_output.zip",
+            "group/task/agent_output.zip",
+            "group/task/steps/one/agent_output.zip",
+        }
+        left_out = zip_copies if include == "false" else set()
+        assert streamed == [name for name in names if name not in left_out]
+
     @pytest.mark.description("Current output downloads exclude saved outputs from earlier attempts.")
     async def test_fetch_run_outputs_excludes_retained_attempts(
         self,
@@ -4484,7 +4549,12 @@ async def test_local_start_persists_server_root_without_credentials(
 @pytest.mark.description("A local run uses its provider file ahead of saved defaults and rejects a different provider.")
 @pytest.mark.parametrize(
     ("provider_file", "explicit_provider", "expected"),
-    [(True, None, "ecs_nitro"), (True, "ecs_nitro", "ecs_nitro"), (True, "docker", None), (False, None, "docker")],
+    [
+        (True, None, "vals_sandbox"),
+        (True, "vals_sandbox", "vals_sandbox"),
+        (True, "docker", None),
+        (False, None, "docker"),
+    ],
 )
 async def test_local_provider_file_default(
     tmp_path: Path,
@@ -4508,17 +4578,9 @@ async def test_local_provider_file_default(
     source.write_text(
         json.dumps(
             {
-                "type": "ecs_nitro",
-                "region": "us-east-1",
-                "cluster": "sandbox",
-                "capacity_provider": "nitro",
-                "vpc_id": "vpc-test",
-                "subnet_ids": ["subnet-test"],
-                "control_security_group_id": "sg-control",
-                "execution_role_arn": "arn:aws:iam::123456789012:role/execution",
-                "agent_image": "agent:test",
-                "agent_token_key": "a" * 32,
-                "egress_ceiling_cidrs": ["10.0.0.0/8"],
+                "type": "vals_sandbox",
+                "VALS_SANDBOX_API_URL": "https://sandbox.test",
+                "VALS_SANDBOX_API_KEY": "fake-org-key",
             }
         )
     )
@@ -4542,7 +4604,7 @@ async def test_local_provider_file_default(
         benchmark = database_session.get(Benchmark, UUID(response.json()["benchmark_id"]))
         assert benchmark is not None
         assert benchmark.arguments.sandbox_provider == expected
-        assert "agent_token_key" not in benchmark.model_dump_json()
+        assert "fake-org-key" not in benchmark.model_dump_json()
         queued = mock_launcher.queued_calls[0]["execution_context_json"]["start_benchmark_request"]
         assert queued["sandbox_provider"] == expected
 

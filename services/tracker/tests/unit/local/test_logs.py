@@ -48,6 +48,22 @@ async def test_attempts_pagination_filters_and_reopening(tmp_path: Path) -> None
     assert reopened.benchmark_location(str(run_id)) == str(tmp_path / str(run_id) / "logs.jsonl")
 
 
+@pytest.mark.description("A local task tail returns the newest lines across pages, and a missing file is unavailable.")
+async def test_tail_returns_newest_lines_across_pages(tmp_path: Path) -> None:
+    logs = FilesystemLogs(tmp_path)
+    run_id = uuid4()
+    started = datetime.now(UTC)
+    await logs.create_benchmark(str(run_id), retention_days=30)
+    logs.write(f"{run_id}:{task_log_stream_name('task', started)}", _lines(*(str(index) for index in range(10_005))))
+
+    page = await logs.tail_task(TaskLogReference(run_id, "task", started), limit=3)
+    missing = await logs.tail_task(TaskLogReference(uuid4(), "task", started), limit=3)
+
+    assert [event.message for event in page.events] == ["10002", "10003", "10004"]
+    assert page.next_cursor is None
+    assert not missing.events and not missing.available
+
+
 @pytest.mark.description("Concurrent log writes are all read, including while following.")
 async def test_concurrent_writes_and_follow(tmp_path: Path) -> None:
     logs = FilesystemLogs(tmp_path)

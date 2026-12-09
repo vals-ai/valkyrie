@@ -407,6 +407,7 @@ def collect_sdk_reference() -> SDKReference:
         DatasetsResource,
         DatasetVersionsResource,
     )
+    from valkyrie.sdk.resources.groups import GroupsResource  # pyright: ignore[reportMissingImports]
     from valkyrie.sdk.resources.logs import LogsResource  # pyright: ignore[reportMissingImports]
     from valkyrie.sdk.resources.projects import ProjectsResource  # pyright: ignore[reportMissingImports]
     from valkyrie.sdk.resources.runs import RunsResource  # pyright: ignore[reportMissingImports]
@@ -414,12 +415,14 @@ def collect_sdk_reference() -> SDKReference:
     from valkyrie.sdk.resources.secrets import SecretsResource  # pyright: ignore[reportMissingImports]
     from valkyrie.sdk.resources.settings import ProvidersResource, SettingsResource  # pyright: ignore[reportMissingImports]
     from valkyrie.sdk.resources.services import BenchmarkServicesResource  # pyright: ignore[reportMissingImports]
+    from valkyrie.sdk.resources.usage import UsageResource  # pyright: ignore[reportMissingImports]
 
     sdk_exports: list[str] = getattr(sdk, "__all__")
 
     resource_types = (
         ("ArtifactsResource", "client.artifacts", ArtifactsResource),
         ("RunsResource", "client.runs", RunsResource),
+        ("GroupsResource", "client.groups", GroupsResource),
         ("BenchmarksResource", "client.benchmarks", BenchmarksResource),
         ("AgentsResource", "client.agents", AgentsResource),
         ("BenchmarkServicesResource", "client.services", BenchmarkServicesResource),
@@ -434,6 +437,7 @@ def collect_sdk_reference() -> SDKReference:
         ("ProvidersResource", "client.providers", ProvidersResource),
         ("SettingsResource", "client.settings", SettingsResource),
         ("AccountResource", "client.account", AccountResource),
+        ("UsageResource", "client.usage", UsageResource),
     )
     resources = tuple(_collect_resource(name, attribute, resource) for name, attribute, resource in resource_types)
 

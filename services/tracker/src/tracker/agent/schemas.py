@@ -3,7 +3,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ValidationError, create_model, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, create_model, field_validator, model_validator
 
 from tracker.egress import EgressPolicy
 from tracker.exceptions import ContractValidationError
@@ -13,6 +13,7 @@ from tracker.types import AgentTurns, OutputArtifact, OutputArtifactSpec
 __all__ = [
     "AgentConfig",
     "AgentContract",
+    "AgentContractSummary",
     "OutputArtifact",
     "OutputArtifactSpec",
     "Parameter",
@@ -49,6 +50,16 @@ class Parameter(BaseModel):
     default: float | bool | dict[str, Any] | int | str | None = None
     choices: list[str] | None = None
     description: str | None = None
+
+
+class AgentContractSummary(BaseModel):
+    name: str
+    parameters: dict[str, Parameter] = {}
+    secrets: dict[str, str] = {}
+    project_gateway_secrets: list[str] = Field(
+        default=[],
+        description="Env var names that Valkyrie fills from the selected project's Model Gateway key at launch.",
+    )
 
 
 class AgentContract(BaseModel):

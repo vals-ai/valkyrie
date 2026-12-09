@@ -11,7 +11,7 @@ This page documents all 5 public types in the `Costs` family in source order. Us
 
 A project's model spend in one UTC month.
 
-Costs model · 2 fields
+Costs model · 3 fields
 
 **Fields**
 
@@ -23,11 +23,15 @@ Costs model · 2 fields
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"amount_usd"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · float</span></div>
 </div>
 
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"grading_usd"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · float | None · default: <code>{"None"}</code></span></div>
+</div>
+
 ---
 
 ## `CostsByProjectResponse` {#costs-by-project-response}
 
-Spend grouped by month, vendor and project over a time window, with the runs behind it.
+Spend grouped by month, cost type, vendor and project over a time window, with the runs behind it.
 
 Costs model · 4 fields
 
@@ -53,14 +57,18 @@ Costs model · 4 fields
 
 ## `ProjectCostRow` {#project-cost-row}
 
-Spend in one month for one vendor and project, with the number of runs that incurred it.
+Spend in one month for one cost type, vendor and project, with the number of runs that incurred it.
 
-Costs model · 9 fields
+Costs model · 10 fields
 
 **Fields**
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"month"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · str</span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"cost_type"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · str | None · default: <code>{"None"}</code></span></div>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
@@ -101,7 +109,7 @@ Costs model · 9 fields
 
 A project's model spend per UTC month, with its key's spend on no project's run.
 
-Costs model · 5 fields
+Costs model · 6 fields
 
 **Fields**
 
@@ -119,6 +127,10 @@ Costs model · 5 fields
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"unattributed_usd"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · float</span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"unattributed_grading_usd"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · float | None · default: <code>{"None"}</code></span></div>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">

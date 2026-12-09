@@ -94,6 +94,20 @@ def test_every_provider_defines_fit() -> None:
     assert not inherited
 
 
+@pytest.mark.description(
+    "Only the vals_sandbox provider prepares images; every other provider keeps the no-op default."
+)
+def test_only_vals_sandbox_prepares_images() -> None:
+    preparing = [
+        implementation.__name__
+        for implementation in SandboxProvider.__subclasses__()
+        if implementation.__module__.startswith("benchmark_service.sandbox.")
+        and implementation.prepare_image is not SandboxProvider.prepare_image
+    ]
+
+    assert preparing == ["ValsSandboxProvider"]
+
+
 @pytest.mark.description("A fitted shape never shrinks the request, and fitting it again returns the same shape.")
 @pytest.mark.parametrize("provider_type", sorted(_CONFORMANCE_CONFIGS))
 @pytest.mark.parametrize(

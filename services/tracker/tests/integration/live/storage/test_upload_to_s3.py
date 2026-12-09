@@ -10,7 +10,7 @@ from tests.utils import random_task_id, unexpected_sandbox_record
 from tracker.aws.runtime import AWSRuntime
 from tracker.aws.s3 import S3ObjectStore, delete_from_s3
 from tracker.database.models import Benchmark
-from tracker.runtime.artifacts import task_artifact_key
+from tracker.runtime.artifacts import step_output_name, task_artifact_key, zip_output_key
 from tracker.sandbox import SandboxCreationState, archive_and_upload_output, create_sandbox
 
 
@@ -59,8 +59,8 @@ class TestUploadToS3:
         task_id = random_task_id()
         aws_runtime = live_aws_runtime
         object_store = S3ObjectStore(aws_runtime)
-        file_s3_key = task_artifact_key(str(example_benchmark_object.id), task_id, "test_output.json")
-        dir_s3_key = task_artifact_key(str(example_benchmark_object.id), task_id, "test_output_dir")
+        file_s3_key = task_artifact_key(str(example_benchmark_object.id), task_id, step_output_name("file"))
+        dir_s3_key = task_artifact_key(str(example_benchmark_object.id), task_id, step_output_name("dir"))
 
         try:
             async with create_sandbox(
@@ -89,5 +89,6 @@ class TestUploadToS3:
                 assert _member_content(dir_members, "tmp/test_output_dir/file2.txt") == b"file2 content\n"
                 assert _member_content(dir_members, "tmp/test_output_dir/nested/file3.txt") == b"nested content\n"
         finally:
-            await delete_from_s3(file_s3_key, aws_runtime)
-            await delete_from_s3(dir_s3_key, aws_runtime)
+            for key in (file_s3_key, dir_s3_key):
+                await delete_from_s3(key, aws_runtime)
+                await delete_from_s3(zip_output_key(key), aws_runtime)

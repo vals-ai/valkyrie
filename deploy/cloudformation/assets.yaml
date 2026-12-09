@@ -1,5 +1,12 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: Customer-owned immutable image repositories and bootstrap artifact storage.
+Parameters:
+  CellRepositoryPrefix:
+    Type: String
+    Default: ''
+    AllowedPattern: '([a-z][a-z0-9-]*[a-z0-9]|[a-z])?'
+Conditions:
+  UseCellRepositoryPrefix: !Not [!Equals [!Ref CellRepositoryPrefix, '']]
 Resources:
   Artifacts:
     Type: AWS::S3::Bucket
@@ -33,7 +40,12 @@ Resources:
   Tracker:
     Type: AWS::ECR::Repository
     Properties:
-      RepositoryName: !Join ['/', [valkyrie, !Select [2, !Split ['/', !Ref 'AWS::StackId']], tracker]]
+      RepositoryName: !If
+        - UseCellRepositoryPrefix
+        - !Sub '${CellRepositoryPrefix}/tracker'
+        - !Join ['/', [valkyrie, !Select [2, !Split ['/', !Ref 'AWS::StackId']], tracker]]
+      Tags:
+        - !If [UseCellRepositoryPrefix, {Key: 'valsmith:deployment', Value: !Ref CellRepositoryPrefix}, !Ref 'AWS::NoValue']
       ImageTagMutability: IMMUTABLE
       ImageScanningConfiguration:
         ScanOnPush: true
@@ -41,7 +53,12 @@ Resources:
   Projects:
     Type: AWS::ECR::Repository
     Properties:
-      RepositoryName: !Join ['/', [valkyrie, !Select [2, !Split ['/', !Ref 'AWS::StackId']], projects]]
+      RepositoryName: !If
+        - UseCellRepositoryPrefix
+        - !Sub '${CellRepositoryPrefix}/projects'
+        - !Join ['/', [valkyrie, !Select [2, !Split ['/', !Ref 'AWS::StackId']], projects]]
+      Tags:
+        - !If [UseCellRepositoryPrefix, {Key: 'valsmith:deployment', Value: !Ref CellRepositoryPrefix}, !Ref 'AWS::NoValue']
       ImageTagMutability: IMMUTABLE
       ImageScanningConfiguration:
         ScanOnPush: true
@@ -49,7 +66,12 @@ Resources:
   Postgres:
     Type: AWS::ECR::Repository
     Properties:
-      RepositoryName: !Join ['/', [valkyrie, !Select [2, !Split ['/', !Ref 'AWS::StackId']], postgres]]
+      RepositoryName: !If
+        - UseCellRepositoryPrefix
+        - !Sub '${CellRepositoryPrefix}/postgres'
+        - !Join ['/', [valkyrie, !Select [2, !Split ['/', !Ref 'AWS::StackId']], postgres]]
+      Tags:
+        - !If [UseCellRepositoryPrefix, {Key: 'valsmith:deployment', Value: !Ref CellRepositoryPrefix}, !Ref 'AWS::NoValue']
       ImageTagMutability: IMMUTABLE
       ImageScanningConfiguration:
         ScanOnPush: true
@@ -57,7 +79,12 @@ Resources:
   EgressProxy:
     Type: AWS::ECR::Repository
     Properties:
-      RepositoryName: !Join ['/', [valkyrie, !Select [2, !Split ['/', !Ref 'AWS::StackId']], egress-proxy]]
+      RepositoryName: !If
+        - UseCellRepositoryPrefix
+        - !Sub '${CellRepositoryPrefix}/egress-proxy'
+        - !Join ['/', [valkyrie, !Select [2, !Split ['/', !Ref 'AWS::StackId']], egress-proxy]]
+      Tags:
+        - !If [UseCellRepositoryPrefix, {Key: 'valsmith:deployment', Value: !Ref CellRepositoryPrefix}, !Ref 'AWS::NoValue']
       ImageTagMutability: IMMUTABLE
       ImageScanningConfiguration:
         ScanOnPush: true
@@ -65,7 +92,12 @@ Resources:
   GatewayAdapter:
     Type: AWS::ECR::Repository
     Properties:
-      RepositoryName: !Join ['/', [valkyrie, !Select [2, !Split ['/', !Ref 'AWS::StackId']], gateway-adapter]]
+      RepositoryName: !If
+        - UseCellRepositoryPrefix
+        - !Sub '${CellRepositoryPrefix}/gateway-adapter'
+        - !Join ['/', [valkyrie, !Select [2, !Split ['/', !Ref 'AWS::StackId']], gateway-adapter]]
+      Tags:
+        - !If [UseCellRepositoryPrefix, {Key: 'valsmith:deployment', Value: !Ref CellRepositoryPrefix}, !Ref 'AWS::NoValue']
       ImageTagMutability: IMMUTABLE
       ImageScanningConfiguration:
         ScanOnPush: true
@@ -74,7 +106,10 @@ Outputs:
   ArtifactBucket:
     Value: !Ref Artifacts
   RegistryRepositoryPrefix:
-    Value: !Join ['/', [valkyrie, !Select [2, !Split ['/', !Ref 'AWS::StackId']]]]
+    Value: !If
+      - UseCellRepositoryPrefix
+      - !Ref CellRepositoryPrefix
+      - !Join ['/', [valkyrie, !Select [2, !Split ['/', !Ref 'AWS::StackId']]]]
   TrackerRepository:
     Value: !GetAtt Tracker.RepositoryUri
   ProjectsRepository:

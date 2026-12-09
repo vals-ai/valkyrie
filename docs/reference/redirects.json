@@ -216,6 +216,38 @@
     "destination": "/reference/cli/run#task"
   },
   {
+    "source": "/reference/cli/group/list",
+    "destination": "/reference/cli/group#list"
+  },
+  {
+    "source": "/reference/cli/group/show",
+    "destination": "/reference/cli/group#show"
+  },
+  {
+    "source": "/reference/cli/group/errors",
+    "destination": "/reference/cli/group#errors"
+  },
+  {
+    "source": "/reference/cli/group/long-running",
+    "destination": "/reference/cli/group#long-running"
+  },
+  {
+    "source": "/reference/cli/group/stop",
+    "destination": "/reference/cli/group#stop"
+  },
+  {
+    "source": "/reference/cli/group/retry",
+    "destination": "/reference/cli/group#retry"
+  },
+  {
+    "source": "/reference/cli/group/resume",
+    "destination": "/reference/cli/group#resume"
+  },
+  {
+    "source": "/reference/cli/group/archive",
+    "destination": "/reference/cli/group#archive"
+  },
+  {
     "source": "/reference/cli/agent/install",
     "destination": "/reference/cli/agent#install"
   },
@@ -428,6 +460,10 @@
     "destination": "/reference/sdk/artifacts#download"
   },
   {
+    "source": "/reference/sdk/runs/request",
+    "destination": "/reference/sdk/runs#request"
+  },
+  {
     "source": "/reference/sdk/runs/start",
     "destination": "/reference/sdk/runs#start"
   },
@@ -520,12 +556,60 @@
     "destination": "/reference/sdk/runs#regrade"
   },
   {
+    "source": "/reference/sdk/groups/create",
+    "destination": "/reference/sdk/groups#create"
+  },
+  {
+    "source": "/reference/sdk/groups/add",
+    "destination": "/reference/sdk/groups#add"
+  },
+  {
+    "source": "/reference/sdk/groups/list",
+    "destination": "/reference/sdk/groups#list"
+  },
+  {
+    "source": "/reference/sdk/groups/fetch",
+    "destination": "/reference/sdk/groups#fetch"
+  },
+  {
+    "source": "/reference/sdk/groups/errors",
+    "destination": "/reference/sdk/groups#errors"
+  },
+  {
+    "source": "/reference/sdk/groups/long_running",
+    "destination": "/reference/sdk/groups#long-running"
+  },
+  {
+    "source": "/reference/sdk/groups/stop",
+    "destination": "/reference/sdk/groups#stop"
+  },
+  {
+    "source": "/reference/sdk/groups/retry",
+    "destination": "/reference/sdk/groups#retry"
+  },
+  {
+    "source": "/reference/sdk/groups/resume",
+    "destination": "/reference/sdk/groups#resume"
+  },
+  {
+    "source": "/reference/sdk/groups/archive",
+    "destination": "/reference/sdk/groups#archive"
+  },
+  {
+    "source": "/reference/sdk/groups/restore",
+    "destination": "/reference/sdk/groups#restore"
+  },
+  {
     "source": "/reference/sdk/benchmarks/fetch",
     "destination": "/reference/sdk/benchmarks#fetch"
   },
   {
     "source": "/reference/sdk/benchmarks/statuses",
     "destination": "/reference/sdk/benchmarks#statuses"
+  },
+  {
+    "source": "/reference/sdk/benchmarks/error_history",
+    "destination": "/reference/sdk/benchmarks#error-history"
   },
   {
     "source": "/reference/sdk/benchmarks/tasks",
@@ -812,6 +896,22 @@
     "destination": "/reference/sdk/account#remove-member"
   },
   {
+    "source": "/reference/sdk/usage/token",
+    "destination": "/reference/sdk/usage#token"
+  },
+  {
+    "source": "/reference/sdk/usage/view",
+    "destination": "/reference/sdk/usage#view"
+  },
+  {
+    "source": "/reference/sdk/usage/aggregate",
+    "destination": "/reference/sdk/usage#aggregate"
+  },
+  {
+    "source": "/reference/sdk/usage/catalog",
+    "destination": "/reference/sdk/usage#catalog"
+  },
+  {
     "source": "/reference/sdk/models/account/access-key-response",
     "destination": "/reference/sdk/models/account#access-key-response"
   },
@@ -834,6 +934,18 @@
   {
     "source": "/reference/sdk/models/costs/month-model-cost",
     "destination": "/reference/sdk/models/costs#month-model-cost"
+  },
+  {
+    "source": "/reference/sdk/models/usage/usage-tile",
+    "destination": "/reference/sdk/models/usage#usage-tile"
+  },
+  {
+    "source": "/reference/sdk/models/usage/usage-token-response",
+    "destination": "/reference/sdk/models/usage#usage-token-response"
+  },
+  {
+    "source": "/reference/sdk/models/usage/usage-view",
+    "destination": "/reference/sdk/models/usage#usage-view"
   },
   {
     "source": "/reference/sdk/models/account/organization-entry",
@@ -926,6 +1038,74 @@
   {
     "source": "/reference/sdk/models/runs/failure-category",
     "destination": "/reference/sdk/models/runs#failure-category"
+  },
+  {
+    "source": "/reference/sdk/models/runs/failure-phase",
+    "destination": "/reference/sdk/models/runs#failure-phase"
+  },
+  {
+    "source": "/reference/sdk/models/groups/launch-benchmark",
+    "destination": "/reference/sdk/models/groups#launch-benchmark"
+  },
+  {
+    "source": "/reference/sdk/models/groups/launch-outcome",
+    "destination": "/reference/sdk/models/groups#launch-outcome"
+  },
+  {
+    "source": "/reference/sdk/models/groups/launched-run",
+    "destination": "/reference/sdk/models/groups#launched-run"
+  },
+  {
+    "source": "/reference/sdk/models/groups/long-running-task",
+    "destination": "/reference/sdk/models/groups#long-running-task"
+  },
+  {
+    "source": "/reference/sdk/models/groups/long-running-tasks-response",
+    "destination": "/reference/sdk/models/groups#long-running-tasks-response"
+  },
+  {
+    "source": "/reference/sdk/models/groups/new-run-group-request",
+    "destination": "/reference/sdk/models/groups#new-run-group-request"
+  },
+  {
+    "source": "/reference/sdk/models/groups/run-action-result",
+    "destination": "/reference/sdk/models/groups#run-action-result"
+  },
+  {
+    "source": "/reference/sdk/models/groups/run-group-action-response",
+    "destination": "/reference/sdk/models/groups#run-group-action-response"
+  },
+  {
+    "source": "/reference/sdk/models/groups/run-group-detail-response",
+    "destination": "/reference/sdk/models/groups#run-group-detail-response"
+  },
+  {
+    "source": "/reference/sdk/models/groups/run-group-error",
+    "destination": "/reference/sdk/models/groups#run-group-error"
+  },
+  {
+    "source": "/reference/sdk/models/groups/run-group-errors-response",
+    "destination": "/reference/sdk/models/groups#run-group-errors-response"
+  },
+  {
+    "source": "/reference/sdk/models/groups/run-group-launch-request",
+    "destination": "/reference/sdk/models/groups#run-group-launch-request"
+  },
+  {
+    "source": "/reference/sdk/models/groups/run-group-launch-response",
+    "destination": "/reference/sdk/models/groups#run-group-launch-response"
+  },
+  {
+    "source": "/reference/sdk/models/groups/run-group-response",
+    "destination": "/reference/sdk/models/groups#run-group-response"
+  },
+  {
+    "source": "/reference/sdk/models/groups/run-groups-response",
+    "destination": "/reference/sdk/models/groups#run-groups-response"
+  },
+  {
+    "source": "/reference/sdk/models/groups/run-variant-response",
+    "destination": "/reference/sdk/models/groups#run-variant-response"
   },
   {
     "source": "/reference/sdk/models/runs/fetch-benchmark-response",
@@ -1136,8 +1316,16 @@
     "destination": "/reference/sdk/models/runs#update-benchmark-concurrency-response"
   },
   {
+    "source": "/reference/sdk/models/benchmarks/run-error-history-page",
+    "destination": "/reference/sdk/models/benchmarks#run-error-history-page"
+  },
+  {
     "source": "/reference/sdk/models/benchmarks/task-artifacts-response",
     "destination": "/reference/sdk/models/benchmarks#task-artifacts-response"
+  },
+  {
+    "source": "/reference/sdk/models/benchmarks/task-error-event",
+    "destination": "/reference/sdk/models/benchmarks#task-error-event"
   },
   {
     "source": "/reference/sdk/models/benchmarks/tasks-response",

@@ -15,7 +15,7 @@ from tracker.api.datasets import ARCHIVED, DatasetRepositoryDependency
 from tracker.api.dependencies import AgentLibraryRuntimeDependency
 from tracker.api.download import local_file_response, resolve_download_url
 from tracker.api.storage_errors import storage_errors
-from tracker.auth import RequestIdentity, get_current_starter
+from tracker.auth.identity import RequestIdentity, get_current_starter
 from tracker.database.models import Dataset, DatasetVersion
 from tracker.database.session import get_session
 from tracker.services.datasets.digest import DIGEST_PATTERN
@@ -98,9 +98,16 @@ PathDigest = Annotated[str, Path(pattern=f"^{DIGEST_PATTERN}$")]
 
 
 def get_dataset(
-    benchmark: BenchmarkDefinitionDependency, name: ResourceName, datasets: DatasetRepositoryDependency
+    benchmark: BenchmarkDefinitionDependency,
+    name: ResourceName,
+    datasets: DatasetRepositoryDependency,
+    request: Request,
 ) -> Dataset:
     dataset = datasets.get(benchmark.id, name)
+    if (acceptance := getattr(request.state, "install_acceptance", None)) is not None and (
+        dataset is None or dataset.id != acceptance.acceptance_dataset_id
+    ):
+        raise HTTPException(status_code=403, detail="The acceptance client cannot access this dataset")
     if dataset is None:
         raise HTTPException(status_code=404, detail=f"Dataset '{name}' not found")
     return dataset
@@ -138,23 +145,10 @@ def _resolve(versions: DatasetVersionRepository, dataset: Dataset, text: str) ->
     return version
 
 
-def _version_response(benchmark: str, dataset: str, version: DatasetVersion, tags: list[str]) -> DatasetVersionResponse:
-    return DatasetVersionResponse(
-        benchmark=benchmark,
-        dataset=dataset,
-        revision=version.revision,
-        digest=version.digest,
-        task_count=version.task_count,
-        tags=tags,
-        created_by_email=version.created_by_email,
-        created_at=version.created_at,
-    )
-
-
 def _detail_response(
     benchmark: str, dataset: str, versions: DatasetVersionRepository, version: DatasetVersion
 ) -> DatasetVersionDetailResponse:
-    summary = _version_response(benchmark, dataset, version, versions.tags_of([version.id])[version.id])
+    summary = DatasetVersionResponse.from_row(benchmark, dataset, version, versions.tags_of([version.id])[version.id])
     manifest = None if version.manifest is None else ManifestInfo.model_validate(version.manifest)
     return DatasetVersionDetailResponse(**summary.model_dump(), metric_digest=version.metric_digest, manifest=manifest)
 
@@ -316,7 +310,7 @@ def list_versions(
     rows = versions.list_all(dataset.id)
     tags = versions.tags_of([row.id for row in rows])
     return DatasetVersionsResponse(
-        versions=[_version_response(benchmark.name, dataset.name, row, tags[row.id]) for row in rows]
+        versions=[DatasetVersionResponse.from_row(benchmark.name, dataset.name, row, tags[row.id]) for row in rows]
     )
 
 
@@ -534,7 +528,9 @@ def put_tag(
         versions.point_tag(dataset.id, tag, version.id, request.force)
     except TagExistsError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    return _version_response(benchmark.name, dataset.name, version, versions.tags_of([version.id])[version.id])
+    return DatasetVersionResponse.from_row(
+        benchmark.name, dataset.name, version, versions.tags_of([version.id])[version.id]
+    )
 
 
 @router.delete(
@@ -557,4 +553,6 @@ def delete_tag(
     version = versions.remove_tag(dataset.id, tag)
     if version is None:
         raise HTTPException(status_code=404, detail=f"Tag '{tag}' of dataset '{dataset.name}' not found")
-    return _version_response(benchmark.name, dataset.name, version, versions.tags_of([version.id])[version.id])
+    return DatasetVersionResponse.from_row(
+        benchmark.name, dataset.name, version, versions.tags_of([version.id])[version.id]
+    )

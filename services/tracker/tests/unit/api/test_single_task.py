@@ -13,8 +13,8 @@ from sqlmodel import Session
 
 from tracker.aws.s3 import S3ObjectStore
 from tracker.runtime.storage import StoredObject
-from tracker import auth
-from tracker.auth import get_current_org
+import tracker.auth.identity as auth_identity
+from tracker.auth.identity import get_current_org
 from tracker.local.resources import LocalResources
 from main import app
 from tests.factories import make_error_result, make_evaluation_result, make_task
@@ -181,7 +181,7 @@ def test_task_artifacts_only_presign_existing_output(
     database_session.add_all([benchmark, task])
     database_session.commit()
 
-    object_exists = AsyncMock(return_value=True)
+    object_exists = AsyncMock(side_effect=lambda key: key.endswith("/agent_output.tar.gz"))
     create_presigned_url = AsyncMock(return_value="https://example.test/presigned")
 
     async def no_objects(_store: S3ObjectStore, _prefix: str) -> AsyncIterator[StoredObject]:
@@ -195,7 +195,7 @@ def test_task_artifacts_only_presign_existing_output(
     found_response = _client.get(
         f"/benchmarks/{benchmark.id}/tasks/{task.task_id}/artifacts",
     )
-    object_exists.return_value = False
+    object_exists.side_effect = lambda _key: False
     missing_response = _client.get(
         f"/benchmarks/{benchmark.id}/tasks/{task.task_id}/artifacts",
     )
@@ -204,11 +204,13 @@ def test_task_artifacts_only_presign_existing_output(
     assert found_response.status_code == 200
     assert found_response.json()["agent_output_url"] == "https://example.test/presigned"
     assert found_response.json()["agent_output_expires_in"] == 300
+    assert found_response.json()["agent_output_zip_url"] is None
+    assert found_response.json()["agent_output_zip_expires_in"] is None
     cloudwatch_url = found_response.json()["cloudwatch_url"]
     assert "logsV2:log-groups/log-group/" in cloudwatch_url
     assert str(benchmark.id) in cloudwatch_url
     assert ("/log-events/" in cloudwatch_url) is (task_id == "task-with-output")
-    object_exists.assert_awaited_with(expected_key)
+    object_exists.assert_any_await(expected_key)
     create_presigned_url.assert_awaited_once_with(
         expected_key,
         expires_in=300,
@@ -216,22 +218,56 @@ def test_task_artifacts_only_presign_existing_output(
     assert missing_response.status_code == 200
     assert missing_response.json()["agent_output_url"] is None
     assert missing_response.json()["agent_output_expires_in"] is None
+    assert missing_response.json()["agent_output_zip_url"] is None
+    assert missing_response.json()["agent_output_zip_expires_in"] is None
     assert create_presigned_url.await_count == 1
 
 
-@pytest.mark.description("Task artifacts link the newest step output when the task has none of its own.")
+@pytest.mark.description(
+    (
+        "The ZIP link comes from the same folder as the tarball link, and only a task without tarballs links a ZIP alone.\n"
+        "\n"
+        "Test cases:\n"
+        "- Step tarballs are chosen by newest modification time and link the ZIP beside them.\n"
+        "- A newer step without a ZIP links no older step's ZIP.\n"
+        "- A task with only ZIPs links the newest step ZIP.\n"
+        "- A root ZIP is ignored while the tarball comes from a step.\n"
+        "- A root tarball and ZIP are linked ahead of any step archive.\n"
+        "- A task without archives has no links."
+    )
+)
 @pytest.mark.parametrize(
-    ("status", "root_present"),
+    ("status", "root_outputs", "step_kinds", "expected_tar", "expected_zip"),
     [
-        (TaskStatus.FINISHED, False),
-        (TaskStatus.ERROR, False),
-        (TaskStatus.IN_PROGRESS, False),
-        (TaskStatus.FINISHED, True),
+        (TaskStatus.FINISHED, (), ("tar", "zip"), "steps/zeta/agent_output.tar.gz", "steps/zeta/agent_output.zip"),
+        (TaskStatus.ERROR, (), ("tar", "zip"), "steps/zeta/agent_output.tar.gz", "steps/zeta/agent_output.zip"),
+        (TaskStatus.IN_PROGRESS, (), ("tar", "zip"), "steps/zeta/agent_output.tar.gz", "steps/zeta/agent_output.zip"),
+        (TaskStatus.FINISHED, (), ("tar", "older-zips"), "steps/zeta/agent_output.tar.gz", None),
+        (TaskStatus.FINISHED, (), ("zip",), None, "steps/omega/agent_output.zip"),
+        (
+            TaskStatus.FINISHED,
+            ("agent_output.zip",),
+            ("tar", "zip"),
+            "steps/zeta/agent_output.tar.gz",
+            "steps/zeta/agent_output.zip",
+        ),
+        (TaskStatus.FINISHED, ("agent_output.tar.gz",), ("tar",), "agent_output.tar.gz", None),
+        (
+            TaskStatus.FINISHED,
+            ("agent_output.tar.gz", "agent_output.zip"),
+            ("tar", "zip"),
+            "agent_output.tar.gz",
+            "agent_output.zip",
+        ),
+        (TaskStatus.FINISHED, (), (), None, None),
     ],
 )
-def test_task_artifacts_link_the_newest_steps_output_when_the_task_has_none_of_its_own(
+def test_task_artifacts_link_the_zip_beside_the_tarball(
     status: TaskStatus,
-    root_present: bool,
+    root_outputs: tuple[str, ...],
+    step_kinds: tuple[str, ...],
+    expected_tar: str | None,
+    expected_zip: str | None,
     database_session: Session,
     example_benchmark_object: Benchmark,
     monkeypatch: pytest.MonkeyPatch,
@@ -242,17 +278,34 @@ def test_task_artifacts_link_the_newest_steps_output_when_the_task_has_none_of_i
     database_session.commit()
     prefix = f"benchmarks/{benchmark.id}/{task.task_id}/"
     now = datetime.now(ZoneInfo("UTC"))
-    stored = [
+    step_tars = [
         StoredObject(f"{prefix}steps/beta/agent_output.tar.gz", now - timedelta(minutes=1), size=1),
         StoredObject(f"{prefix}steps/alpha/agent_output.tar.gz", now - timedelta(minutes=3), size=1),
         StoredObject(f"{prefix}steps/epsilon/agent_output.tar.gz", None, size=1),
         StoredObject(f"{prefix}steps/beta/artifacts/agent_output.tar.gz", now, size=1),
         StoredObject(f"{prefix}steps/delta/agent_output.tar.gz.old", now, size=1),
         StoredObject(f"{prefix}steps/gamma/agent_output.tar.gz", now - timedelta(minutes=2), size=1),
+        StoredObject(f"{prefix}steps/zeta/agent_output.tar.gz", now - timedelta(seconds=30), size=1),
+    ]
+    step_zips = [
+        StoredObject(f"{prefix}steps/alpha/agent_output.zip", now - timedelta(minutes=3), size=1),
+        StoredObject(f"{prefix}steps/beta/artifacts/agent_output.zip", now + timedelta(minutes=1), size=1),
+        StoredObject(f"{prefix}steps/zeta/agent_output.zip", now - timedelta(seconds=30), size=1),
+        StoredObject(f"{prefix}steps/zeta/agent_output.zip.old", now + timedelta(minutes=1), size=1),
+        StoredObject(f"{prefix}steps/omega/agent_output.zip", now, size=1),
+    ]
+    older_zips = [item for item in step_zips if "/zeta/" not in item.key]
+    stored = [
+        *(step_tars if "tar" in step_kinds else []),
+        *(step_zips if "zip" in step_kinds else []),
+        *(older_zips if "older-zips" in step_kinds else []),
     ]
 
-    async def exists(_store: S3ObjectStore, _key: str) -> bool:
-        return root_present
+    async def exists(_store: S3ObjectStore, key: str) -> bool:
+        return key in {f"{prefix}{name}" for name in root_outputs} or any(item.key == key for item in stored)
+
+    async def stat(_store: S3ObjectStore, key: str) -> StoredObject:
+        raise AssertionError(f"artifact links never inspect objects: {key}")
 
     async def list_objects(_store: S3ObjectStore, listed: str) -> AsyncIterator[StoredObject]:
         assert listed == f"{prefix}steps/"
@@ -261,15 +314,23 @@ def test_task_artifacts_link_the_newest_steps_output_when_the_task_has_none_of_i
 
     create_presigned_url = AsyncMock(return_value="https://example.test/presigned")
     monkeypatch.setattr(S3ObjectStore, "exists", exists)
+    monkeypatch.setattr(S3ObjectStore, "stat", stat)
     monkeypatch.setattr(S3ObjectStore, "list_objects", list_objects)
     monkeypatch.setattr(S3ObjectStore, "temporary_download_url", create_presigned_url)
 
     response = _client.get(f"/benchmarks/{benchmark.id}/tasks/{task.task_id}/artifacts")
 
-    expected = f"{prefix}agent_output.tar.gz" if root_present else f"{prefix}steps/beta/agent_output.tar.gz"
+    body = response.json()
+    expected_links = [name for name in (expected_tar, expected_zip) if name is not None]
     assert response.status_code == 200
-    assert response.json()["agent_output_url"] == "https://example.test/presigned"
-    create_presigned_url.assert_awaited_once_with(expected, expires_in=300)
+    assert (body["agent_output_url"] is not None) is (expected_tar is not None)
+    assert (body["agent_output_expires_in"] == 300) is (expected_tar is not None)
+    assert (body["agent_output_zip_url"] is not None) is (expected_zip is not None)
+    assert (body["agent_output_zip_expires_in"] == 300) is (expected_zip is not None)
+    assert [call.args for call in create_presigned_url.await_args_list] == [
+        (f"{prefix}{name}",) for name in expected_links
+    ]
+    assert all(call.kwargs == {"expires_in": 300} for call in create_presigned_url.await_args_list)
 
 
 @pytest.mark.description("Run artifacts are scoped to the run, and storage errors map to HTTP statuses.")
@@ -348,6 +409,8 @@ def test_run_artifacts_are_scoped_and_storage_errors_are_mapped(
         "\n"
         "Test cases:\n"
         "- Task and run download links return the existing artifact bytes.\n"
+        "- The task response links the tarball and the ZIP, and both links download their bytes.\n"
+        "- A ZIP alone yields only a ZIP link.\n"
         "- Traversal and symlink escapes fail without exposing files.\n"
         "- Other organizations, unauthenticated requests, and missing files cannot download."
     )
@@ -377,8 +440,18 @@ def test_local_task_artifacts_use_existing_files(
     download_url = response.json()["agent_output_url"]
     assert download_url.startswith("http://testserver/")
     assert _client.get(download_url).content == b"archive"
-    path = f"{task.task_id}/agent_output.tar.gz"
     artifact_endpoint = f"/benchmarks/{benchmark.id}/artifacts/download-url"
+    zipped = output.with_name("agent_output.zip")
+    zipped.write_bytes(b"zip")
+    both = _client.get(endpoint).json()
+    assert _client.get(both["agent_output_url"]).content == b"archive"
+    assert _client.get(both["agent_output_zip_url"]).content == b"zip"
+    assert both["agent_output_zip_expires_in"] == 0
+    zip_link = _client.get(artifact_endpoint, params={"path": f"{task.task_id}/agent_output.zip"})
+    assert zip_link.status_code == 200, zip_link.text
+    assert _client.get(zip_link.json()["download_url"]).content == b"zip"
+
+    path = f"{task.task_id}/agent_output.tar.gz"
     artifact_link = _client.get(artifact_endpoint, params={"path": path})
     assert artifact_link.status_code == 200, artifact_link.text
     assert artifact_link.json()["expires_in"] == 0
@@ -398,13 +471,15 @@ def test_local_task_artifacts_use_existing_files(
         assert _client.get(download_url).status_code == 404
     with monkeypatch.context() as scoped:
         scoped.delitem(app.dependency_overrides, get_current_org)
-        scoped.setattr(auth, "AUTH_REQUIRED", True)
+        scoped.setattr(auth_identity, "AUTH_REQUIRED", True)
         assert _client.get(download_url).status_code == 401
     assert response.json()["agent_output_expires_in"] == 0
     assert response.json()["cloudwatch_url"].startswith("http://testserver/")
     assert _client.get(response.json()["cloudwatch_url"]).status_code == 200
     output.unlink()
-    assert _client.get(endpoint).json()["agent_output_url"] is None
+    zip_only = _client.get(endpoint).json()
+    assert zip_only["agent_output_url"] is None
+    assert _client.get(zip_only["agent_output_zip_url"]).content == b"zip"
     assert _client.get(download_url).status_code == 404
     step_output = output.parent / "steps" / "v1.2" / "agent_output.tar.gz"
     step_output.parent.mkdir(parents=True)

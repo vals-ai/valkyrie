@@ -33,6 +33,7 @@ from tracker.services.datasets.folder import (
     ENVIRONMENT_DIR,
     INSTRUCTION_FILE,
     TEST_SCRIPT,
+    WORKDIR,
     SandboxKind,
     sandbox_kind,
 )
@@ -286,6 +287,9 @@ def _step_problems(task_dir: Path, config: TaskConfig | None) -> list[str]:
     if config is None or not config.steps:
         return [f"{name} is missing" for name in (INSTRUCTION_FILE, TEST_SCRIPT) if not (task_dir / name).is_file()]
     problems: list[str] = []
+    if (task_dir / WORKDIR).exists():
+        problems.append(f"{WORKDIR}/ is for a task without steps. A step's files go in {STEPS_DIR}/<name>/{WORKDIR}/")
+
     for step in config.steps:
         folder = task_dir / STEPS_DIR / step.name
         if not (folder / INSTRUCTION_FILE).is_file():
@@ -345,5 +349,5 @@ def validate_archive(archive: zipfile.ZipFile) -> TaskReport:
     with tempfile.TemporaryDirectory(prefix="task-") as scratch:
         task_dir = Path(scratch) / ARCHIVE_TASK_ID
         task_dir.mkdir()
-        extract(archive, TASK_FILES, task_dir)
+        extract(archive, [*TASK_FILES, WORKDIR], task_dir)
         return validate_task(task_dir)

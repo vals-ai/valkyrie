@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 from benchmark_service.schemas import DatasetVersion
 from sqlmodel import Session, col, select
 
@@ -1317,16 +1318,19 @@ def local_payload_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("EXECUTOR_PAYLOAD_KMS_KEY_ID", raising=False)
 
 
-def _queue_claimable_dispatch(session: Session, benchmark: Benchmark) -> tuple[ExecutorRelease, ExecutorDispatch]:
+def _queue_claimable_dispatch(
+    session: Session, benchmark: Benchmark, sealed_task_ids: list[str] | None = None, relaunch_count: int = 0
+) -> tuple[ExecutorRelease, ExecutorDispatch]:
     release = _release("claimable")
     register_release(session, release)
     pin_benchmark_to_release(benchmark, release)
     dispatch = create_executor_dispatch(
         benchmark.id, release, ExecutorDispatchKind.START, dispatch_id=uuid4(), task_ids=["task-1"]
     )
+    dispatch.relaunch_count = relaunch_count
     sealed = seal_payload(
         dispatch.id,
-        {"benchmark_id_str": str(benchmark.id), "verified_task_ids": ["task-1"]},
+        {"benchmark_id_str": str(benchmark.id), "verified_task_ids": sealed_task_ids or ["task-1"]},
         generate_payload_key(dispatch.id),
     )
     payload = ExecutorDispatchPayload(
@@ -1341,7 +1345,9 @@ def _queue_claimable_dispatch(session: Session, benchmark: Benchmark) -> tuple[E
 
 
 @pytest.mark.usefixtures("local_payload_key")
-@pytest.mark.description("A Control claim replays for its owner and retains payload until acknowledgement.")
+@pytest.mark.description(
+    "A Control claim replays for its owner and keeps the payload after acknowledgement for a replacement."
+)
 def test_claim_replays_for_owner_and_acknowledges_payload(
     control_postgres_session: Session, example_benchmark_object: Benchmark
 ) -> None:
@@ -1375,7 +1381,32 @@ def test_claim_replays_for_owner_and_acknowledges_payload(
         database_session,
     )
     assert acknowledged.acknowledged
-    assert database_session.get(ExecutorDispatchPayload, dispatch.id) is None
+    assert database_session.get(ExecutorDispatchPayload, dispatch.id) is not None
+
+
+@pytest.mark.usefixtures("local_payload_key")
+@pytest.mark.description(
+    "A replacement executor claims a sealed payload that lists tasks since moved elsewhere and gets only its own, "
+    "while a first claim still needs an exact match."
+)
+@pytest.mark.parametrize(("relaunch_count", "claimed"), [(1, True), (0, False)])
+def test_replacement_claim_returns_only_the_tasks_its_dispatch_still_owns(
+    control_postgres_session: Session, example_benchmark_object: Benchmark, relaunch_count: int, claimed: bool
+) -> None:
+    _, dispatch = _queue_claimable_dispatch(
+        control_postgres_session, example_benchmark_object, ["task-1", "task-2"], relaunch_count
+    )
+
+    if not claimed:
+        with pytest.raises(HTTPException) as refused:
+            _claim_dispatch(control_postgres_session, dispatch)
+        assert refused.value.status_code == 409
+        return
+    response = _claim_dispatch(control_postgres_session, dispatch)
+
+    assert response.claimed
+    assert response.payload is not None
+    assert response.payload["verified_task_ids"] == ["task-1"]
 
 
 @pytest.mark.usefixtures("local_payload_key")

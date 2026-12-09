@@ -7,7 +7,7 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Request
 import httpx
 
-from tracker.auth import get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.config import AUTH_REQUIRED, BENCHMARK_CATALOG_URL
 from tracker.database.models import Org
 from tracker.outbound_security import validate_custom_service_destination

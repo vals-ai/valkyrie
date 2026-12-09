@@ -10,7 +10,7 @@ from sqlmodel import Session
 from tests.factories import link_run_project, make_benchmark, make_project
 from tests.project_service import MockProjectRoutes
 from tests.utils import TEST_ORG_ID
-from tracker.auth import RequestIdentity
+from tracker.auth.identity import RequestIdentity
 from tracker.database.models import (
     Benchmark,
     Org,

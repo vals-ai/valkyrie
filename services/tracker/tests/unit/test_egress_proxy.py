@@ -468,12 +468,53 @@ async def test_proxy_run_stage_revokes_the_credential_when_the_stage_fails(
     assert control_postgres_session.get(EgressProxyPolicy, "attempt-1") is None
 
 
+@pytest.mark.description("A strict task-stage grant does not inherit the agent gateway.")
+async def test_task_stage_does_not_inherit_agent_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_run_stage, "apply_egress_policy", AsyncMock())
+    monkeypatch.setattr(proxy_run_stage, "install_proxy_ca", AsyncMock())
+    monkeypatch.setattr(proxy_run_stage, "start_proxy_tunnel", AsyncMock(return_value=True))
+    control = AsyncMock(spec=TaskControl)
+    attempt = RunAttempt(uuid4(), uuid4(), "attempt-1", datetime.now(UTC), gateway_url="https://gateway.test")
+
+    async with EgressProxy(_ENDPOINT, control).task_stage(
+        cast(Any, object()), "setup", ["api.openai.com"], attempt
+    ) as grants:
+        assert grants["task"].gateway_url is None
+        policy = control.grant_egress_policy.call_args.args[0]
+        assert policy.gateway_url is None
+        assert policy.domains == frozenset({"api.openai.com"})
+
+
 @pytest.mark.description("Inspected URLs are saved as lowercase hostnames.")
 def test_inspected_hosts_are_stored_as_hostnames(database_session: Session) -> None:
     proxy = resolve_run_egress_proxy(["pypi.org", "github.com"], "attempt-1", inspect=["https://PyPI.org/simple"])
 
     assert proxy is not None
     assert proxy.inspect_domains == frozenset({"pypi.org"})
+
+
+@pytest.mark.description(
+    "A strict policy inspects every listed host and holds only the hosts the task names to GET and HEAD."
+)
+def test_strict_policy_holds_only_named_hosts() -> None:
+    proxy = resolve_run_egress_proxy(["pypi.org", "github.com"], "attempt-1", inspect=["pypi.org"], strict=True)
+
+    assert proxy is not None
+    assert proxy.inspect_domains == frozenset({"pypi.org", "github.com"})
+    assert proxy.held_domains == frozenset({"pypi.org"})
+    assert {"POST", "PUT", "DELETE"} <= proxy.methods
+
+
+@pytest.mark.description("A policy outside strict mode holds no host and keeps listed hosts to GET and HEAD.")
+def test_default_policy_holds_no_host() -> None:
+    proxy = resolve_run_egress_proxy(["pypi.org", "github.com"], "attempt-1", inspect=["pypi.org"])
+
+    assert proxy is not None
+    assert (proxy.methods, proxy.inspect_domains, proxy.held_domains) == (
+        frozenset({"GET", "HEAD"}),
+        frozenset({"pypi.org"}),
+        frozenset(),
+    )
 
 
 @pytest.mark.description("Wildcard and leading-dot egress entries fail the attempt instead of never matching.")

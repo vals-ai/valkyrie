@@ -250,17 +250,26 @@ async def test_an_approved_identity_org_never_gets_the_raw_key(
     assert gateway.requests == []
 
 
-@pytest.mark.description("A passkey-only task without a model receives no gateway settings and keeps other variables.")
+@pytest.mark.description(
+    "Oracle tasks and passkey-only tasks without a model receive no Gateway settings and keep other variables."
+)
 @pytest.mark.parametrize(
-    ("requested_model", "is_oracle", "attested_model"),
-    [(None, False, None), ("", False, None), (MODEL, True, None), (MODEL, True, MODEL)],
+    ("org_name", "requested_model", "is_oracle", "attested_model"),
+    [
+        ("passkey-org", None, False, None),
+        ("passkey-org", "", False, None),
+        ("passkey-org", MODEL, True, None),
+        ("passkey-org", MODEL, True, MODEL),
+        ("vals.ai", None, True, None),
+    ],
 )
 @pytest.mark.parametrize(
     "gateway_env", [{}, _env(MODEL_GATEWAY_API_KEY_FILE="/private/key", MODEL_GATEWAY_EXTRA="value")]
 )
-async def test_no_model_passkey_task_strips_gateway_settings(
+async def test_oracle_and_model_free_passkey_tasks_strip_gateway_settings(
     monkeypatch: pytest.MonkeyPatch,
     gateway_env: dict[str, str],
+    org_name: str,
     requested_model: str | None,
     is_oracle: bool,
     attested_model: str | None,
@@ -268,16 +277,19 @@ async def test_no_model_passkey_task_strips_gateway_settings(
     gateway = RecordingGateway()
     gateway.install(monkeypatch)
     monkeypatch.setattr(tokens, "PASSKEY_ORGS", frozenset({"passkey-org"}))
+    monkeypatch.setattr(config, "SAAS_MULTI_ORG", False)
     env = {**gateway_env, "OTHER": "keep"}
     original = env.copy()
+
     async with _scoped(
         env,
-        org_name="passkey-org",
+        org_name=org_name,
         requested_model=requested_model,
         is_oracle=is_oracle,
         attested_model=attested_model,
     ) as scoped:
         assert scoped == {"OTHER": "keep"}
+
     assert env == original
     assert gateway.requests == []
 
@@ -306,6 +318,24 @@ async def test_an_approved_identity_org_task_runs_on_a_scoped_token(monkeypatch:
     async with _scoped(_env(), org_name="passkey-org") as scoped:
         assert scoped["MODEL_GATEWAY_API_KEY"] == TOKEN
     assert [path for path, _, _ in gateway.requests] == ["/service-auth", "/service-auth/revoke"]
+
+
+@pytest.mark.description("A SaaS buyer receives a scoped token or no Gateway credential, never the root key.")
+@pytest.mark.parametrize("requested_model", [None, MODEL])
+async def test_saas_buyer_never_receives_root_gateway_credentials(
+    monkeypatch: pytest.MonkeyPatch, requested_model: str | None
+) -> None:
+    gateway = RecordingGateway()
+    gateway.install(monkeypatch)
+    monkeypatch.setattr(tokens, "PASSKEY_ORGS", frozenset({"operator"}))
+    monkeypatch.setattr(config, "SAAS_MULTI_ORG", True)
+    env = _env(MODEL_GATEWAY_API_KEY_FILE="/private/root-key")
+
+    async with _scoped(
+        env, org_name="buyer", requested_model=requested_model, attested_model=requested_model
+    ) as scoped:
+        assert scoped.get("MODEL_GATEWAY_API_KEY") == (TOKEN if requested_model else None)
+        assert "MODEL_GATEWAY_API_KEY_FILE" not in scoped
 
 
 @pytest.mark.description("Transient Gateway mint responses remain HTTP errors and prevent sandbox creation.")
@@ -690,7 +720,7 @@ async def test_a_shortened_lease_is_rotated_through_the_token_file(monkeypatch: 
     lifetime = 12 * 60 * 60
     gateway = RecordingGateway(lease_seconds=lifetime)
     gateway.install(monkeypatch)
-    monkeypatch.setattr(tokens, "GATEWAY_TOKEN_REFRESH_MARGIN_SECONDS", lifetime - 0.05)
+    monkeypatch.setattr(tokens, "_refresh_delay", lambda _: 0.05)
     rotation = GatewayTokenRotation()
     sandbox = RecordingSandbox()
 
@@ -718,7 +748,7 @@ async def test_a_rotation_cancelled_mid_write_revokes_the_fresh_lease(monkeypatc
     lifetime = 12 * 60 * 60
     gateway = RecordingGateway(lease_seconds=lifetime)
     gateway.install(monkeypatch)
-    monkeypatch.setattr(tokens, "GATEWAY_TOKEN_REFRESH_MARGIN_SECONDS", lifetime)
+    monkeypatch.setattr(tokens, "_refresh_delay", lambda _: 0.0)
     writing = asyncio.Event()
     real_write = tokens._write_token  # pyright: ignore[reportPrivateUsage]
 
@@ -738,3 +768,10 @@ async def test_a_rotation_cancelled_mid_write_revokes_the_fresh_lease(monkeypatc
 
     assert gateway.minted == ["lease-1", "lease-2"]
     assert sorted(gateway.revoked) == ["lease-1", "lease-2"]
+
+
+@pytest.mark.parametrize("lifetime", [60.0, 3600.0, 7200.0, 86400.0])
+@pytest.mark.description("A short or long issuer lease spends time in use before Tracker refreshes it.")
+def test_gateway_refresh_delay_is_bounded_by_the_lease_lifetime(lifetime: float) -> None:
+    expected = lifetime - min(lifetime / 2, tokens.GATEWAY_TOKEN_REFRESH_MARGIN_SECONDS)
+    assert tokens._refresh_delay(lifetime) == expected  # pyright: ignore[reportPrivateUsage]

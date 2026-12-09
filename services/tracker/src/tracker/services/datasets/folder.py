@@ -7,6 +7,7 @@ from tracker.services.datasets.config import TaskConfig
 CONFIG_FILE = "task.toml"
 INSTRUCTION_FILE = "instruction.md"
 ENVIRONMENT_DIR = "environment"
+WORKDIR = "workdir"
 TEST_SCRIPT = "tests/test.sh"
 REQUIRED_FILES = (CONFIG_FILE, INSTRUCTION_FILE, TEST_SCRIPT)
 DOCKERFILE = "Dockerfile"

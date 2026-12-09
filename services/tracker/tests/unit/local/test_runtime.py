@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 from sqlmodel import Session
-from valkyrie_sandboxes.ecs_nitro.config import EcsNitroProviderConfig
+from benchmark_service.sandbox import ValsSandboxProviderConfig
 
 from executor_protocol import source_executor_artifact_uri
 from tracker.database.models import ExecutorAdmission, ExecutorRelease
@@ -21,7 +21,8 @@ from tracker.local.secrets import InMemorySecretStore, load_sandbox_provider_fil
 
 @pytest.mark.description("A provider file without a valid type cannot supply a run default.")
 @pytest.mark.parametrize(
-    "content", ["not-json", "[]", "{}", '{"type": "unknown"}', '{"type": "ecs_nitro", "agent_token_key": "private"}']
+    "content",
+    ["not-json", "[]", "{}", '{"type": "unknown"}', '{"type": "vals_sandbox", "VALS_SANDBOX_API_KEY": "private"}'],
 )
 def test_invalid_provider_file_default(tmp_path: Path, content: str) -> None:
     source = tmp_path / "provider.json"
@@ -33,54 +34,41 @@ def test_invalid_provider_file_default(tmp_path: Path, content: str) -> None:
     assert "private" not in str(error.value)
 
 
-@pytest.mark.description("A provider JSON file preserves structured Nitro settings without exposing task secrets.")
-async def test_nitro_provider_file_preserves_structured_settings(
+@pytest.mark.description("A provider JSON file preserves Vals Sandbox credentials without exposing task secrets.")
+async def test_vals_sandbox_provider_credentials_stay_out_of_task_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = tmp_path / "provider.json"
     source.write_text(
         json.dumps(
             {
-                "region": "us-east-1",
-                "cluster": "sandbox",
-                "capacity_provider": "nitro",
-                "vpc_id": "vpc-test",
-                "subnet_ids": ["subnet-a", "subnet-b"],
-                "control_security_group_id": "sg-control",
-                "execution_role_arn": "arn:aws:iam::123456789012:role/execution",
-                "agent_image": "agent:test",
-                "agent_token_key": "a" * 32,
-                "egress_ceiling_cidrs": ["10.0.0.0/8"],
-                "task_family_prefix": "deployment-sandbox",
-                "resource_tags": {"valkyrie:deployment": "test"},
+                "VALS_SANDBOX_API_URL": "https://sandbox.test",
+                "VALS_SANDBOX_API_KEY": "fake-key",
             }
         )
     )
     monkeypatch.setenv("SANDBOX_PROVIDER_FILE", str(source))
     runtime = LocalRuntimeFactory.create_runtime(
-        LocalResources(data_root=tmp_path), uuid4(), sandbox_provider="ecs_nitro"
+        LocalResources(data_root=tmp_path), uuid4(), sandbox_provider="vals_sandbox"
     )
 
     provider = await runtime.get_sandbox_provider_config()
 
-    assert isinstance(provider, EcsNitroProviderConfig)
-    assert provider.subnet_ids == ["subnet-a", "subnet-b"]
-    assert provider.egress_ceiling_cidrs == ["10.0.0.0/8"]
-    assert provider.task_family_prefix == "deployment-sandbox"
-    assert provider.resource_tags == {"valkyrie:deployment": "test"}
+    assert isinstance(provider, ValsSandboxProviderConfig)
+    assert provider.VALS_SANDBOX_API_URL == "https://sandbox.test"
     with pytest.raises(SecretNotFoundError):
-        await runtime.secrets.get("agent_token_key")
+        await runtime.secrets.get("VALS_SANDBOX_API_KEY")
     assert "sandbox_provider_file" not in runtime.resources.model_dump()
 
 
 @pytest.mark.description("Invalid provider files fail without including credential values in the error.")
-@pytest.mark.parametrize("content", ["not-json", "[]", "{}", '{"agent_token_key": "private"}'])
+@pytest.mark.parametrize("content", ["not-json", "[]", "{}", '{"VALS_SANDBOX_API_KEY": "private"}'])
 async def test_invalid_provider_file(tmp_path: Path, content: str, monkeypatch: pytest.MonkeyPatch) -> None:
     source = tmp_path / "provider.json"
     source.write_text(content)
     monkeypatch.setenv("SANDBOX_PROVIDER_FILE", str(source))
     runtime = LocalRuntimeFactory.create_runtime(
-        LocalResources(data_root=tmp_path), uuid4(), sandbox_provider="ecs_nitro"
+        LocalResources(data_root=tmp_path), uuid4(), sandbox_provider="vals_sandbox"
     )
 
     with pytest.raises(InvalidSandboxConfigurationError) as error:
@@ -118,7 +106,7 @@ async def test_provider_file_and_legacy_dotenv(
 async def test_invalid_provider_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: bool) -> None:
     monkeypatch.setenv("SANDBOX_PROVIDER_FILE", "provider.json" if relative else str(tmp_path / "missing.json"))
     runtime = LocalRuntimeFactory.create_runtime(
-        LocalResources(data_root=tmp_path), uuid4(), sandbox_provider="ecs_nitro"
+        LocalResources(data_root=tmp_path), uuid4(), sandbox_provider="vals_sandbox"
     )
 
     with pytest.raises(InvalidSandboxConfigurationError, match="absolute path" if relative else "as JSON"):
@@ -132,16 +120,18 @@ async def test_invalid_provider_path(tmp_path: Path, monkeypatch: pytest.MonkeyP
         "Test cases:\n"
         "- Without a file, the server runs AWS execution and registers no release.\n"
         "- With a file, the server runs local execution and activates a source release for this checkout."
+        "\n- The private listener binds beyond loopback and trusts forwarded headers from its VPC CIDRs."
     )
 )
-@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize(("local", "host"), [(False, None), (True, None), (True, "0.0.0.0")])
 def test_server_configuration_selects_execution_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, database_session: Session, local: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, database_session: Session, local: bool, host: str | None
 ) -> None:
     from tracker import serve
     from tracker.local import config
 
     monkeypatch.setattr(config, "resources", None)
+    monkeypatch.delenv("TRACKER_FORWARDED_ALLOW_IPS", raising=False)
     local_key = base64.b64encode(b"local-test-control-key".ljust(32, b"0")).decode()
     if local:
         monkeypatch.setenv("EXECUTOR_PAYLOAD_LOCAL_KEY", local_key)
@@ -152,6 +142,9 @@ def test_server_configuration_selects_execution_mode(
         configuration = tmp_path / "server.yaml"
         configuration.write_text(f"data_root: {tmp_path}\n")
         argv.extend(["--config", str(configuration)])
+    if host is not None:
+        argv.extend(["--host", host])
+        monkeypatch.setenv("TRACKER_FORWARDED_ALLOW_IPS", "10.0.0.0/16,10.1.0.0/16")
     monkeypatch.setattr("sys.argv", argv)
     monkeypatch.setattr("tracker.database.session.engine", database_session.bind)
     monkeypatch.setattr("tracker.executor.dispatch_recovery.engine", database_session.bind)
@@ -171,11 +164,16 @@ def test_server_configuration_selects_execution_mode(
     if config.resources is not None:
         assert config.resources.data_root == tmp_path.resolve()
         assert config.resources.secrets_file is None
-        assert server.call_args.args[0].host == "127.0.0.1"
+        assert server.call_args.args[0].host == (host or "127.0.0.1")
+        assert server.call_args.args[0].workers == 1
+        assert server.call_args.args[0].proxy_headers is True
+        if host is not None:
+            assert server.call_args.args[0].forwarded_allow_ips == "10.0.0.0/16,10.1.0.0/16"
         assert not run.called
     else:
-        assert run.call_args.kwargs["host"] == "0.0.0.0"
+        assert run.call_args.kwargs["host"] == (host or "0.0.0.0")
         assert run.call_args.kwargs["workers"] == 2
+        assert run.call_args.kwargs["forwarded_allow_ips"] is None
         assert not server.called
 
     database_session.expire_all()

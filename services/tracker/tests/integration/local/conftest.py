@@ -9,11 +9,12 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session
 
 import main as main_module
-import tracker.auth as auth_module
+import tracker.auth.descope as auth_descope
+import tracker.auth.identity as auth_identity
 import tracker.config as config_module
 from main import app
 from tests.utils import TEST_ORG_ID
-from tracker.auth import get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.database.models import DEFAULT_ORG_NAME, Org
 from tracker.database.session import get_session
 
@@ -46,7 +47,8 @@ def local_app(
     monkeypatch.setattr(config_module, "AUTH_REQUIRED", True)
     monkeypatch.setattr(config_module, "DESCOPE_PROJECT_ID", "P_fake")
 
-    importlib.reload(auth_module)
+    importlib.reload(auth_descope)
+    importlib.reload(auth_identity)
     importlib.reload(main_module)
 
     for key, value in {
@@ -72,7 +74,7 @@ def local_app(
 
 @pytest.fixture
 def access_key_auth(local_app: FastAPI) -> Generator[None, None, None]:
-    with patch.object(auth_module, "_descope_client") as mock_client:
+    with patch.object(auth_descope, "client") as mock_client:
         mock_client.exchange_access_key.return_value = {
             "tenants": {"default": {}},
             "keyId": "K_caller",
@@ -81,15 +83,15 @@ def access_key_auth(local_app: FastAPI) -> Generator[None, None, None]:
             "user_id": "U_caller",
             "email": "caller@example.com",
         }
-        with patch.object(auth_module, "_descope_user_client", mock_client):
+        with patch.object(auth_descope, "user_client", mock_client):
             yield
 
 
 @pytest.fixture
 def session_client(local_app: FastAPI) -> Generator[TestClient, None, None]:
-    with patch.object(auth_module, "_descope_client") as mock_client:
+    with patch.object(auth_descope, "client") as mock_client:
         mock_client.validate_session.return_value = {"tenants": {"default": {}}}
-        with patch.object(auth_module, "_descope_user_client", mock_client), TestClient(local_app) as test_client:
+        with patch.object(auth_descope, "user_client", mock_client), TestClient(local_app) as test_client:
             yield test_client
 
 
