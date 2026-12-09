@@ -14,6 +14,7 @@ import boto3
 from aiobotocore.credentials import AioDeferredRefreshableCredentials
 from aiobotocore.session import AioSession
 from botocore.config import Config
+from botocore.loaders import Loader, create_loader
 
 from tracker.aws.tags import ORG_ID_TAG, SECRET_SCOPE_TAG
 
@@ -44,6 +45,11 @@ _TENANT_ROLE_MAXIMUM_PRESIGN_TTL_SECONDS = 600
 _loop_sessions_lock = Lock()
 _ecs_client_lock = Lock()
 _loop_sessions: dict[asyncio.AbstractEventLoop, dict[Hashable, aioboto3.Session]] = {}
+
+
+@lru_cache
+def _shared_data_loader(data_path: str | None) -> Loader:
+    return create_loader(data_path)
 
 
 def _loop_session(key: Hashable, create: Callable[[], aioboto3.Session]) -> aioboto3.Session:
@@ -129,7 +135,11 @@ class TenantRoleAWSClientProvider(AWSClientProvider):
         botocore_session._credentials = AioDeferredRefreshableCredentials(  # pyright: ignore[reportAttributeAccessIssue]
             refresh_using=self._assume_role, method="sts-assume-role"
         )
-        return aioboto3.Session(botocore_session=botocore_session, region_name=self.region)
+        session = aioboto3.Session(botocore_session=botocore_session, region_name=self.region)
+        botocore_session.register_component(
+            "data_loader", _shared_data_loader(botocore_session.get_config_variable("data_path"))
+        )
+        return session
 
     async def _assume_role(self) -> dict[str, str]:
         async with self._task_session().client("sts") as sts:  # pyright: ignore[reportUnknownMemberType]

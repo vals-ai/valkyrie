@@ -252,6 +252,21 @@ class TestTenantRoleAWSClientProvider:
         assert self._provider().cloudwatch_logs_client() is other.cloudwatch_logs_client()
         assert getattr(self._provider(), "_task_session")() is getattr(other, "_task_session")()
 
+    @pytest.mark.description(
+        "Tenant sessions for different orgs share one loaded copy of the AWS service models without repeating search paths."
+    )
+    async def test_tenant_sessions_share_service_models(self) -> None:
+        other = TenantRoleAWSClientProvider(
+            region="us-east-1", role_arn=self._ROLE_ARN, org_id="org-2", shared_secrets=False
+        )
+        sessions = [getattr(provider, "_data_session")() for provider in (self._provider(), other)]
+
+        loaders = [session._session.get_component("data_loader") for session in sessions]  # pyright: ignore[reportPrivateUsage]
+
+        assert sessions[0] is not sessions[1]
+        assert loaders[0] is loaders[1]
+        assert len(set(loaders[0].search_paths)) == len(loaders[0].search_paths)
+
     @pytest.mark.description("Sessions are reused within an event loop and released once that loop closes.")
     def test_sessions_are_released_with_their_event_loop(self) -> None:
         provider = self._provider()
