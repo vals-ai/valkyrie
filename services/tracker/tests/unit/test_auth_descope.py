@@ -292,6 +292,22 @@ class TestDescopeIdentityResolution:
             assert identity is not None and identity.tenant_name == "test-tenant"
             validate.assert_called_once_with("browser-session")
 
+    @pytest.mark.description(
+        "A Tracker reads only its stage's session cookie, so a prod cookie sent alongside it never replaces it."
+    )
+    async def test_browser_cookie_uses_stage_name(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+        monkeypatch.setattr(auth_identity.config, "SESSION_COOKIE", "DS_dev")
+        validate = MagicMock(return_value={"sub": "user", "tenants": {"test-tenant": {}}})
+        monkeypatch.setattr(auth_descope, "validate_bearer", validate)
+        headers = [(b"cookie", b"DS_dev=dev-session; DS=prod-session"), (b"x-valkyrie-tenant", b"test-tenant")]
+        request = Request({"type": "http", "method": "GET", "headers": headers, "query_string": b""})
+
+        identity = await auth_identity._get_credentials(request)
+
+        assert identity is not None and identity.tenant_name == "test-tenant"
+        validate.assert_called_once_with("dev-session")
+
     @pytest.mark.description("An org missing from the database resolves to no identity.")
     def test_org_not_in_db_returns_none(self, empty_database_session: Session) -> None:
         org = OrganizationRepository(empty_database_session).get_by_name("nonexistent-org")

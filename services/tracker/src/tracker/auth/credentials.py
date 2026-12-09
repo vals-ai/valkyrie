@@ -8,7 +8,6 @@ from tracker import config
 READ_METHODS = frozenset({"GET", "HEAD"})
 TENANT_HEADER = "x-valkyrie-tenant"
 TENANT_QUERY = "tenant"
-SESSION_COOKIE = "DS"
 
 
 class CredentialKind(StrEnum):
@@ -49,7 +48,7 @@ def read_credential(request: Request) -> Credential:
         return Credential(
             kind=CredentialKind.API_KEY, transport=Transport.HEADER, token=SecretStr(api_key), tenant=tenant
         )
-    if not (cookie := request.cookies.get(SESSION_COOKIE)):
+    if not (cookie := request.cookies.get(config.SESSION_COOKIE)):
         raise HTTPException(status_code=401, detail="Missing Authorization or x-api-key header")
     if request.method not in READ_METHODS and not _trusted_origin(request):
         raise HTTPException(status_code=403, detail="Request origin is not allowed")

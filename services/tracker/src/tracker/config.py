@@ -149,6 +149,7 @@ SANDBOX_QUEUE_ENABLED = os.environ.get("SANDBOX_QUEUE_ENABLED", "false").lower()
 SANDBOX_BUILD_RATE_PER_MINUTE = int(os.environ.get("SANDBOX_BUILD_RATE_PER_MINUTE", "0"))
 DESCOPE_PROJECT_ID = os.environ.get("DESCOPE_PROJECT_ID", "")
 DESCOPE_MANAGEMENT_KEY = os.environ.get("DESCOPE_MANAGEMENT_KEY", "")
+SESSION_COOKIE = os.environ.get("SESSION_COOKIE_NAME") or "DS"
 PLATFORM_ORIGINS = frozenset(
     origin.strip() for origin in os.environ.get("PLATFORM_CORS_ORIGINS", "").split(",") if origin.strip()
 )
