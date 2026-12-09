@@ -1473,6 +1473,12 @@ class NativeOutputFilesResponse(BaseModel):
     files: list[NativeOutputFile]
 
 
+class TaskTrajectoryResponse(BaseModel):
+    path: str
+    size_bytes: int
+    trajectory: dict[str, Any]
+
+
 class TaskArtifactsResponse(BaseModel):
     cloudwatch_url: str | None
     agent_output_url: str | None

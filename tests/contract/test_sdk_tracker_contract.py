@@ -520,6 +520,8 @@ INTERNAL_ROUTES = {
     ("/monitor/runs", "get"),
     ("/benchmarks/{benchmark_id}/tasks/{task_id}/native-output/files", "get"),
     ("/benchmarks/{benchmark_id}/tasks/{task_id}/native-output/file", "get"),
+    ("/benchmarks/{benchmark_id}/tasks/{task_id}/trajectory", "get"),
+    ("/benchmarks/{benchmark_id}/artifacts/preview", "get"),
     ("/costs/by-email", "get"),
     ("/costs/model-by-project", "get"),
     ("/costs/project-daytona", "get"),

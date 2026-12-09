@@ -41,6 +41,15 @@ _UNCOPIED_PROJECTS = text(
     f"ORDER BY p.org_id, p.id LIMIT {_UNCOPIED_PROJECT_LIMIT}"
 )
 _ALL_PROJECTS = text(f"SELECT org_id, id FROM project ORDER BY org_id, id LIMIT {_UNCOPIED_PROJECT_LIMIT}")
+_RUN_GROUPS_PARENT_REVISION = "b7e2c4a91f30"
+_RUN_GROUPS_REVISION = "3b9e7c41d2a8"
+_RUN_GROUPS_TABLES = ("run_group", "run_variant", "run_launch", "phase_duration")
+_RUN_GROUPS_COLUMNS = (("task", "phase_started_at"), ("benchmark", "group_id"), ("benchmark", "variant_id"))
+_RUN_GROUPS_INDEXES = (("ix_benchmark_group_id", "group_id"), ("ix_benchmark_variant_id", "variant_id"))
+_INDEX_VALID = text(
+    "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+    "WHERE c.relname = :name AND c.relnamespace = current_schema()::regnamespace"
+)
 
 # other values from the config, defined by the needs of env.py,
 # can be acquired:
@@ -103,6 +112,52 @@ def _refuse_incomplete_project_copy(connection: Connection) -> None:
         )
 
 
+def _upgrade_resumes_run_groups(connection: Connection) -> bool:
+    migration = context.get_context()
+    destination = migration.opts.get("destination_rev")
+    if (
+        destination is None
+        or migration.get_current_heads() != (_RUN_GROUPS_PARENT_REVISION,)
+        or not inspect(connection).has_table("run_group")
+    ):
+        return False
+    script = ScriptDirectory.from_config(config)
+    try:
+        pending = script.iterate_revisions(destination, _RUN_GROUPS_PARENT_REVISION)
+        return any(step.revision == _RUN_GROUPS_REVISION for step in pending)
+    except RevisionError:
+        return False
+
+
+def _resume_committed_run_groups(connection: Connection) -> None:
+    inspector = inspect(connection)
+    missing = [table for table in _RUN_GROUPS_TABLES if not inspector.has_table(table)] + [
+        f"{table}.{column}"
+        for table, column in _RUN_GROUPS_COLUMNS
+        if column not in {existing["name"] for existing in inspector.get_columns(table)}
+    ]
+    if missing:
+        raise RuntimeError(
+            f"Revision {_RUN_GROUPS_REVISION} is partly committed but is missing {', '.join(missing)}. "
+            "Drop its committed objects or create the missing ones, then rerun the migration."
+        )
+    valid = {
+        name: connection.execute(_INDEX_VALID, {"name": name}).scalar_one_or_none() for name, _ in _RUN_GROUPS_INDEXES
+    }
+    connection.commit()
+    with connection.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as autocommit:
+        for name, column in _RUN_GROUPS_INDEXES:
+            if valid[name] is False:
+                autocommit.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {name}"))
+            if valid[name] is not True:
+                autocommit.execute(text(f"CREATE INDEX CONCURRENTLY {name} ON benchmark ({column})"))
+    connection.execute(
+        text("UPDATE alembic_version SET version_num = :revision WHERE version_num = :parent"),
+        {"revision": _RUN_GROUPS_REVISION, "parent": _RUN_GROUPS_PARENT_REVISION},
+    )
+    connection.commit()
+
+
 def run_migrations_online() -> None:
     """Run migrations in 'online' mode.
 
@@ -124,6 +179,9 @@ def run_migrations_online() -> None:
         connection.commit()
         try:
             context.configure(connection=connection, target_metadata=target_metadata)
+            if _upgrade_resumes_run_groups(connection):
+                _resume_committed_run_groups(connection)
+            connection.commit()
 
             with context.begin_transaction():
                 _refuse_incomplete_project_copy(connection)

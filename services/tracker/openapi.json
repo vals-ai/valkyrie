@@ -2673,6 +2673,89 @@
         }
       }
     },
+    "/benchmarks/{benchmark_id}/tasks/{task_id}/trajectory": {
+      "get": {
+        "summary": "Get Task Trajectory",
+        "description": "Return the newest ATIF trajectory saved for a task.",
+        "operationId": "get_task_trajectory",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Task Id"
+            }
+          },
+          {
+            "name": "benchmark_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Benchmark Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskTrajectoryResponse"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "No trajectory is saved for the task."
+          },
+          "404": {
+            "description": "The task is not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The trajectory is too large to return.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The saved trajectory is not a JSON object.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/benchmarks/{benchmark_id}/artifacts": {
       "get": {
         "summary": "List Run Artifacts",
@@ -2820,6 +2903,89 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RunArtifactDownloadResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/benchmarks/{benchmark_id}/artifacts/preview": {
+      "get": {
+        "summary": "Preview Run Artifact",
+        "description": "Preview up to 64 KiB of an exact artifact in the authorized run. Binary files return no content.",
+        "operationId": "preview_run_artifact",
+        "parameters": [
+          {
+            "name": "benchmark_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Benchmark Id"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Path"
+            }
+          },
+          {
+            "name": "attempts",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Read artifacts kept from task attempts replaced by a retry.",
+              "default": false,
+              "title": "Attempts"
+            },
+            "description": "Read artifacts kept from task attempts replaced by a retry."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunArtifactPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The artifact path is not a relative file path.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The artifact is not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             }
@@ -15683,6 +15849,42 @@
         "title": "RunArtifactEntry",
         "description": "An object stored beneath one run's artifact directory."
       },
+      "RunArtifactPreview": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "size": {
+            "type": "integer",
+            "title": "Size"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated"
+          }
+        },
+        "type": "object",
+        "required": [
+          "path",
+          "size",
+          "content",
+          "truncated"
+        ],
+        "title": "RunArtifactPreview",
+        "description": "The start of one run artifact, decoded as UTF-8 text when it is text."
+      },
       "RunArtifactsResponse": {
         "properties": {
           "artifacts": {
@@ -18517,6 +18719,30 @@
           "finished_at"
         ],
         "title": "TaskSummary"
+      },
+      "TaskTrajectoryResponse": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "title": "Size Bytes"
+          },
+          "trajectory": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Trajectory"
+          }
+        },
+        "type": "object",
+        "required": [
+          "path",
+          "size_bytes",
+          "trajectory"
+        ],
+        "title": "TaskTrajectoryResponse"
       },
       "TasksResponse": {
         "properties": {

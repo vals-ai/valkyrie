@@ -174,7 +174,7 @@ class FilesystemObjectStore:
             entries.append(stored)
         return entries, None
 
-    async def temporary_download_url(self, key: str, *, expires_in: int) -> None:
+    async def temporary_download_url(self, key: str, *, expires_in: int, filename: str | None = None) -> None:
         return None
 
     async def temporary_upload_form(self, key: str, *, size: int, sha256: str, expires_in: int) -> None:

@@ -119,6 +119,63 @@ def test_access_key_listing_migration_round_trip(migration_database_url: str) ->
         engine.dispose()
 
 
+@pytest.mark.parametrize("dropped_index", [None, "ix_benchmark_variant_id"])
+@pytest.mark.description(
+    "An upgrade resumes after an interrupted attempt committed the run group schema without stamping its revision."
+)
+def test_run_group_migration_resumes_after_partial_commit(
+    migration_database_url: str, dropped_index: str | None
+) -> None:
+    result = _run_alembic(migration_database_url, "upgrade", "3b9e7c41d2a8")
+    assert result.returncode == 0, result.stderr
+    engine = create_engine(migration_database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("UPDATE alembic_version SET version_num = 'b7e2c4a91f30'"))
+            if dropped_index is not None:
+                connection.execute(text(f"DROP INDEX {dropped_index}"))
+        result = _run_alembic(migration_database_url, "upgrade", "head")
+        assert result.returncode == 0, result.stderr
+        indexes = {index["name"] for index in inspect(engine).get_indexes("benchmark")}
+        assert {"ix_benchmark_group_id", "ix_benchmark_variant_id"} <= indexes
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.description("Reading the current revision leaves a partly committed run group schema unstamped.")
+def test_run_group_resume_only_runs_on_upgrade(migration_database_url: str) -> None:
+    result = _run_alembic(migration_database_url, "upgrade", "3b9e7c41d2a8")
+    assert result.returncode == 0, result.stderr
+    engine = create_engine(migration_database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("UPDATE alembic_version SET version_num = 'b7e2c4a91f30'"))
+        with patch.dict(os.environ, {"DATABASE_URL": migration_database_url}), patch("logging.config.fileConfig"):
+            command.current(Config(str(_ALEMBIC_INI)))
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "b7e2c4a91f30"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.description(
+    "A partly committed run group schema with a missing table stops the upgrade with the missing objects."
+)
+def test_run_group_migration_refuses_incomplete_partial_commit(migration_database_url: str) -> None:
+    result = _run_alembic(migration_database_url, "upgrade", "3b9e7c41d2a8")
+    assert result.returncode == 0, result.stderr
+    engine = create_engine(migration_database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("UPDATE alembic_version SET version_num = 'b7e2c4a91f30'"))
+            connection.execute(text("DROP TABLE phase_duration"))
+        result = _run_alembic(migration_database_url, "upgrade", "head")
+        assert result.returncode == 1
+        assert "missing phase_duration" in result.stderr
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.description("Wallet cleanup jobs upgrade and downgrade with a cascading run foreign key.")
 def test_wallet_stop_cleanup_migration_round_trip(migration_database_url: str) -> None:
     result = _run_alembic(migration_database_url, "upgrade", "e9f5a2c7d6b1")

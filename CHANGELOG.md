@@ -1,5 +1,12 @@
 # Changelog
 
+## v2026.12.8.3
+
+### Tracker
+
+- Return a task's ATIF trajectory and a 64 KiB preview of any run artifact.
+- Serve run artifact download links as file downloads.
+
 ## v2026.12.8
 
 ### CLI

@@ -69,6 +69,6 @@ class MemoryS3:
 
     async def generate_presigned_url(self, operation: str, *, Params: dict[str, str], ExpiresIn: int) -> str:
         assert operation == "get_object"
-        assert set(Params) == {"Bucket", "Key"}
+        assert {"Bucket", "Key"} <= set(Params) <= {"Bucket", "Key", "ResponseContentDisposition"}
         self.calls.append(("presign", Params))
         return f"https://{Params['Bucket']}.example/{Params['Key']}?expires={ExpiresIn}"

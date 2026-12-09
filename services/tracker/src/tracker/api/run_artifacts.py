@@ -1,3 +1,4 @@
+import codecs
 from typing import Annotated
 
 from datetime import datetime
@@ -11,6 +12,7 @@ from tracker.api.dependencies import RunRuntimeDependency, TrackedBenchmarkId
 from tracker.api.download import local_file_response, resolve_download_url
 from tracker.api.storage_errors import storage_errors
 from tracker.runtime.artifacts import benchmark_prefix, run_attempts_prefix
+from tracker.types import ErrorMessage
 
 router = APIRouter(prefix="/benchmarks")
 
@@ -37,6 +39,18 @@ class RunArtifactDownloadResponse(BaseModel):
     expires_in: int
     size: int
 
+
+class RunArtifactPreview(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"description": "The start of one run artifact, decoded as UTF-8 text when it is text."}
+    )
+    path: str
+    size: int
+    content: str | None
+    truncated: bool
+
+
+MAX_ARTIFACT_PREVIEW_BYTES = 64 * 1024
 
 AttemptsQuery = Annotated[bool, Query(description="Read artifacts kept from task attempts replaced by a retry.")]
 
@@ -109,5 +123,41 @@ async def get_run_artifact_url(
             route_params={"benchmark_id": benchmark_id},
             query_params={"path": path, "attempts": "true"} if attempts else {"path": path},
             expires_in=300,
+            filename=Path(path).name,
         )
     return RunArtifactDownloadResponse(path=path, download_url=url, expires_in=ttl, size=metadata.size)
+
+
+def _preview_text(content: bytes, truncated: bool) -> str | None:
+    if b"\x00" in content:
+        return None
+    try:
+        return codecs.getincrementaldecoder("utf-8")().decode(content, final=not truncated)
+    except UnicodeDecodeError:
+        return None
+
+
+@router.get(
+    "/{benchmark_id}/artifacts/preview",
+    response_model=RunArtifactPreview,
+    responses={
+        400: {"model": ErrorMessage, "description": "The artifact path is not a relative file path."},
+        404: {"model": ErrorMessage, "description": "The artifact is not found."},
+    },
+    description="Preview up to 64 KiB of an exact artifact in the authorized run. Binary files return no content.",
+)
+async def preview_run_artifact(
+    benchmark_id: TrackedBenchmarkId,
+    run_context: RunRuntimeDependency,
+    path: str = Query(min_length=1),
+    attempts: AttemptsQuery = False,
+) -> RunArtifactPreview:
+    path = _path(path)
+    key = _root(str(benchmark_id), attempts) + path
+    with storage_errors("Artifact"):
+        metadata = await run_context.objects.stat(key)
+        content = await run_context.objects.get_range(key, 0, min(metadata.size, MAX_ARTIFACT_PREVIEW_BYTES))
+    truncated = metadata.size > MAX_ARTIFACT_PREVIEW_BYTES
+    return RunArtifactPreview(
+        path=path, size=metadata.size, content=_preview_text(content, truncated), truncated=truncated
+    )

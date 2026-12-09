@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import re
 from uuid import UUID
 
 from benchmark_service.sandbox.types import SandboxNotFoundError
@@ -13,6 +15,7 @@ from tracker.api.dependencies import (
     load_task_for_benchmark_or_404,
 )
 from tracker.api.download import resolve_download_url
+from tracker.api.storage_errors import storage_errors
 from tracker.auth.identity import get_current_org
 from tracker.runtime.logs import task_log_stream_name
 from tracker.aws.s3 import S3_BENCHMARKS_PREFIX
@@ -26,18 +29,29 @@ from tracker.domain import TaskStatus
 from tracker.database.session import database_call, get_session
 from tracker.repositories.benchmark import BenchmarkRepository, BenchmarkRepositoryDependency
 from tracker.types import (
+    ErrorMessage,
     ActiveNativeOutput,
     NativeOutputFile,
     NativeOutputFilesResponse,
     SingleTaskResponse,
     TaskArtifactsResponse,
     TaskBreakdown as TaskBreakdownResponse,
+    TaskTrajectoryResponse,
 )
-from tracker.runtime.artifacts import AGENT_OUTPUT, AGENT_OUTPUT_ZIP, latest_step_output, zip_output_key
+from tracker.runtime.artifacts import (
+    AGENT_OUTPUT,
+    AGENT_OUTPUT_ZIP,
+    EPOCH,
+    latest_step_output,
+    zip_output_key,
+)
 from tracker.runtime.native_output import discover_native_files, valid_native_path
 from tracker.sandbox import runtime_sandbox
 
 router = APIRouter(prefix="/benchmarks")
+
+MAX_TRAJECTORY_BYTES = 25 * 1024 * 1024
+_TRAJECTORY_PATH = re.compile(r"(?:steps/[^/]+/)?atif/(?:converted/(?:[^/]+/)?)?trajectory\.json")
 
 
 def _load_task_or_404(
@@ -294,4 +308,50 @@ async def get_native_output_file(
         content=content,
         media_type="application/octet-stream",
         headers={"X-Native-Output-Generation": generation, "Cache-Control": "no-store"},
+    )
+
+
+@router.get(
+    "/{benchmark_id}/tasks/{task_id}/trajectory",
+    response_model=TaskTrajectoryResponse,
+    responses={
+        204: {"description": "No trajectory is saved for the task."},
+        404: {"model": ErrorMessage, "description": "The task is not found."},
+        413: {"model": ErrorMessage, "description": "The trajectory is too large to return."},
+        502: {"model": ErrorMessage, "description": "The saved trajectory is not a JSON object."},
+    },
+    description="Return the newest ATIF trajectory saved for a task.",
+)
+async def get_task_trajectory(
+    repository: BenchmarkRepositoryDependency,
+    benchmark_id: TrackedBenchmarkId,
+    task_id: str,
+    benchmark: RunBenchmarkDependency,
+    runtime: RunRuntimeDependency,
+    org: Org = Depends(get_current_org),
+) -> TaskTrajectoryResponse | Response:
+    await database_call(lambda: load_task_for_benchmark_or_404(benchmark, task_id, org, repository))
+    prefix = _task_prefix(benchmark_id, task_id)
+    with storage_errors("Trajectory"):
+        saved = [
+            stored
+            async for stored in runtime.objects.list_objects(prefix)
+            if _TRAJECTORY_PATH.fullmatch(stored.key.removeprefix(prefix))
+        ]
+        if not saved:
+            return Response(status_code=204)
+        latest = max(saved, key=lambda stored: (stored.last_modified or EPOCH, stored.key))
+        if latest.size > MAX_TRAJECTORY_BYTES:
+            raise HTTPException(status_code=413, detail="Trajectory is too large to show")
+        content = await runtime.objects.get_bytes(latest.key)
+    try:
+        trajectory = json.loads(content)
+    except ValueError as error:
+        raise HTTPException(status_code=502, detail="Saved trajectory is not valid JSON") from error
+    if not isinstance(trajectory, dict):
+        raise HTTPException(status_code=502, detail="Saved trajectory is not a JSON object")
+    return TaskTrajectoryResponse(
+        path=f"{task_id}/{latest.key.removeprefix(prefix)}",
+        size_bytes=latest.size,
+        trajectory=trajectory,
     )

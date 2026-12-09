@@ -427,7 +427,11 @@ async def test_managed_run_artifact_calls_guard_aws_without_changing_presigned_u
     )
     client.generate_presigned_url.assert_awaited_once_with(
         "get_object",
-        Params={"Bucket": "test-bucket", "Key": root + "result.json"},
+        Params={
+            "Bucket": "test-bucket",
+            "Key": root + "result.json",
+            "ResponseContentDisposition": "attachment; filename*=UTF-8''result.json",
+        },
         ExpiresIn=300,
     )
     assert isinstance(response, RunArtifactDownloadResponse)
@@ -815,3 +819,19 @@ async def test_small_copy_rejection_is_not_retried_in_parts(
     with pytest.raises(S3Error):
         await copy_s3_object("source", "destination", aws_runtime)
     client.create_multipart_upload.assert_not_awaited()
+
+
+@pytest.mark.description("A presigned URL with a filename makes S3 serve the object as an attachment with that name.")
+async def test_presigned_get_with_filename_forces_attachment(
+    monkeypatch: pytest.MonkeyPatch,
+    aws_runtime: AWSRuntime,
+) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    monkeypatch.setattr("tracker.aws.clients._S3_CLIENT_CONFIG", Config(signature_version="s3v4"))
+    runtime = AWSRuntime(resources=aws_runtime.resources, clients=AWSClientProvider(region="us-east-1"))
+    url = await create_presigned_url("benchmarks/run/task/trajectory.json", runtime, filename="trajectory.json")
+
+    assert parse_qs(urlparse(url).query)["response-content-disposition"] == [
+        "attachment; filename*=UTF-8''trajectory.json"
+    ]

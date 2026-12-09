@@ -386,7 +386,11 @@ def test_run_artifacts_are_scoped_and_storage_errors_are_mapped(
     assert response.json()["download_url"] == "https://download.test/file"
     client.generate_presigned_url.assert_awaited_once_with(
         "get_object",
-        Params={"Bucket": "test-bucket", "Key": root + f"{task_id}/result.json"},
+        Params={
+            "Bucket": "test-bucket",
+            "Key": root + f"{task_id}/result.json",
+            "ResponseContentDisposition": "attachment; filename*=UTF-8''result.json",
+        },
         ExpiresIn=300,
     )
     for endpoint, params in (("artifacts", {}), ("artifacts/download-url", {"path": "file"})):
@@ -485,3 +489,124 @@ def test_local_task_artifacts_use_existing_files(
     step_output.parent.mkdir(parents=True)
     step_output.write_bytes(b"step archive")
     assert _client.get(_client.get(endpoint).json()["agent_output_url"]).content == b"step archive"
+
+
+@pytest.mark.description(
+    (
+        "A task's trajectory route returns the newest saved ATIF trajectory.\n"
+        "\n"
+        "Test cases:\n"
+        "- The newest native or converted trajectory under the task wins.\n"
+        "- Files outside the trajectory layout are ignored.\n"
+        "- A task without a trajectory returns 204.\n"
+        "- An oversized trajectory returns 413 without being read.\n"
+        "- A trajectory that is not a valid JSON object returns 502."
+    )
+)
+def test_task_trajectory_returns_newest_saved_trajectory(
+    database_session: Session,
+    example_benchmark_object: Benchmark,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    benchmark = example_benchmark_object
+    task = make_task(benchmark, "task-with-trace")
+    database_session.add_all([benchmark, task])
+    database_session.commit()
+    prefix = f"benchmarks/{benchmark.id}/{task.task_id}/"
+    now = datetime(2026, 1, 1, tzinfo=ZoneInfo("UTC"))
+    stored = [
+        StoredObject(f"{prefix}atif/trajectory.json", now, size=10),
+        StoredObject(
+            f"{prefix}steps/agent/atif/converted/attempt-2/trajectory.json", now + timedelta(minutes=2), size=20
+        ),
+        StoredObject(
+            f"{prefix}steps/agent/atif/converted/attempt-2/conversion.json", now + timedelta(minutes=3), size=5
+        ),
+        StoredObject(f"{prefix}output/trajectory.json", now + timedelta(minutes=4), size=5),
+    ]
+
+    async def list_objects(_store: S3ObjectStore, list_prefix: str) -> AsyncIterator[StoredObject]:
+        assert list_prefix == prefix
+        for item in stored:
+            yield item
+
+    get_bytes = AsyncMock(return_value=b'{"agent": {"name": "terminus2", "version": "1"}, "steps": []}')
+    monkeypatch.setattr(S3ObjectStore, "list_objects", list_objects)
+    monkeypatch.setattr(S3ObjectStore, "get_bytes", get_bytes)
+    endpoint = f"/benchmarks/{benchmark.id}/tasks/{task.task_id}/trajectory"
+
+    response = _client.get(endpoint)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "path": f"{task.task_id}/steps/agent/atif/converted/attempt-2/trajectory.json",
+        "size_bytes": 20,
+        "trajectory": {"agent": {"name": "terminus2", "version": "1"}, "steps": []},
+    }
+    get_bytes.assert_awaited_once_with(f"{prefix}steps/agent/atif/converted/attempt-2/trajectory.json")
+
+    stored[:] = [StoredObject(f"{prefix}result.json", now, size=2)]
+    assert _client.get(endpoint).status_code == 204
+
+    stored[:] = [StoredObject(f"{prefix}atif/trajectory.json", now, size=26 * 1024 * 1024)]
+    assert _client.get(endpoint).status_code == 413
+    assert get_bytes.await_count == 1
+
+    stored[:] = [StoredObject(f"{prefix}atif/trajectory.json", now, size=9)]
+    get_bytes.return_value = b'{"steps":'
+    assert _client.get(endpoint).status_code == 502
+
+    get_bytes.return_value = b"[]"
+    assert _client.get(endpoint).status_code == 502
+
+
+@pytest.mark.description(
+    (
+        "An artifact preview returns the start of a saved file as text and leaves binary files without content.\n"
+        "\n"
+        "Test cases:\n"
+        "- A small text file returns all of its content.\n"
+        "- A file over 64 KiB returns its first 64 KiB and is marked truncated.\n"
+        "- A binary file returns its size and no content.\n"
+        "- Traversal paths fail and missing files return 404."
+    )
+)
+def test_artifact_preview_returns_text_start(
+    database_session: Session, example_benchmark_object: Benchmark, tmp_path: Path
+) -> None:
+    benchmark = example_benchmark_object
+    benchmark.arguments = LocalBenchmarkArguments.model_validate(
+        {
+            **benchmark.arguments.model_dump(),
+            "environment": "local",
+            "properties": LocalResources(data_root=tmp_path),
+            "sandbox_provider": "docker",
+        }
+    )
+    task = make_task(benchmark, "task-with-files")
+    database_session.add_all([benchmark, task])
+    database_session.commit()
+    folder = tmp_path / "orgs" / str(benchmark.org_id) / "objects" / "benchmarks" / str(benchmark.id) / task.task_id
+    folder.mkdir(parents=True)
+    (folder / "result.json").write_text('{"reward": 1}')
+    (folder / "long.log").write_text("é" * (40 * 1024))
+    (folder / "output.bin").write_bytes(b"\x00\x01\x02")
+    endpoint = f"/benchmarks/{benchmark.id}/artifacts/preview"
+
+    small = _client.get(endpoint, params={"path": f"{task.task_id}/result.json"})
+    assert small.status_code == 200, small.text
+    assert small.json() == {
+        "path": f"{task.task_id}/result.json",
+        "size": 13,
+        "content": '{"reward": 1}',
+        "truncated": False,
+    }
+
+    long = _client.get(endpoint, params={"path": f"{task.task_id}/long.log"}).json()
+    assert (long["size"], long["truncated"], long["content"]) == (80 * 1024, True, "é" * (32 * 1024))
+
+    binary = _client.get(endpoint, params={"path": f"{task.task_id}/output.bin"}).json()
+    assert (binary["size"], binary["content"], binary["truncated"]) == (3, None, False)
+
+    assert _client.get(endpoint, params={"path": "../outside"}).status_code == 400
+    assert _client.get(endpoint, params={"path": f"{task.task_id}/missing.txt"}).status_code == 404

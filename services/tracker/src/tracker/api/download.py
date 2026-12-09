@@ -22,8 +22,13 @@ async def resolve_download_url(
     route_params: dict[str, object],
     query_params: dict[str, str] | None = None,
     expires_in: int,
+    filename: str | None = None,
 ) -> tuple[str, int]:
-    url = await objects.temporary_download_url(key, expires_in=expires_in)
+    url = (
+        await objects.temporary_download_url(key, expires_in=expires_in)
+        if filename is None
+        else await objects.temporary_download_url(key, expires_in=expires_in, filename=filename)
+    )
     if url is not None:
         return url, expires_in
 

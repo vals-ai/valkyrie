@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import wraps
 from typing import Any, ParamSpec, TypeVar
+from urllib.parse import quote
 
 import logfire
 from botocore.exceptions import BotoCoreError, ClientError
@@ -257,13 +258,16 @@ async def s3_object_exists(s3_key: str, runtime: AWSRuntime) -> bool:
 
 
 @handle_s3_error(message="Failed to create presigned URL")
-async def create_presigned_url(s3_key: str, runtime: AWSRuntime, expiration: int = 86400) -> str:
+async def create_presigned_url(
+    s3_key: str, runtime: AWSRuntime, expiration: int = 86400, filename: str | None = None
+) -> str:
     actual_expiration = runtime.clients.maximum_presign_ttl(expiration)
+    params = {"Bucket": runtime.resources.s3_bucket, "Key": s3_key}
+    if filename is not None:
+        params["ResponseContentDisposition"] = f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
     async with runtime.clients.s3_client() as client:
         presigned_url: str = await client.generate_presigned_url(
-            "get_object",
-            Params={"Bucket": runtime.resources.s3_bucket, "Key": s3_key},
-            ExpiresIn=actual_expiration,
+            "get_object", Params=params, ExpiresIn=actual_expiration
         )
 
     return presigned_url
@@ -483,8 +487,8 @@ class S3ObjectStore:
             for item in response.get("Contents", [])
         ], response.get("NextContinuationToken")
 
-    async def temporary_download_url(self, key: str, *, expires_in: int) -> str:
-        return await create_presigned_url(key, self._runtime, expiration=expires_in)
+    async def temporary_download_url(self, key: str, *, expires_in: int, filename: str | None = None) -> str:
+        return await create_presigned_url(key, self._runtime, expiration=expires_in, filename=filename)
 
     async def temporary_upload_form(self, key: str, *, size: int, sha256: str, expires_in: int) -> UploadForm:
         return await create_upload_form(self._runtime, key, size=size, sha256=sha256, expires_in=expires_in)
