@@ -1,3 +1,4 @@
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -5,7 +6,7 @@ from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
 from fastapi import Depends
-from sqlalchemy import ColumnElement, String, and_, case, literal_column, or_
+from sqlalchemy import ColumnElement, Float, String, and_, case, literal_column, or_
 from sqlalchemy import cast as sql_cast
 from sqlalchemy import select as sa_select
 from sqlmodel import Session, col, func, select
@@ -20,6 +21,8 @@ ACTIVE_RUN_STATUSES = (BenchmarkStatus.IN_PROGRESS, BenchmarkStatus.STOPPING)
 SETTLED_TASK_STATUSES = (TaskStatus.FINISHED, TaskStatus.ERROR)
 REPORTING_ZONE_NAME = "America/Los_Angeles"
 DURATION_BINS = 16
+LN2 = math.log(2)
+BIN_EPSILON = 1e-9
 OPTION_LIMIT = 200
 
 Step = Literal["5m", "1h", "1d", "1w"]
@@ -122,6 +125,24 @@ class FleetAmount:
     amount: float
 
 
+@dataclass(frozen=True)
+class FleetRunRow:
+    id: UUID
+    name: str
+    org_id: UUID
+    email: str | None
+    agent: str | None
+    model: str | None
+    dataset: str | None
+    status: BenchmarkStatus
+    started_at: datetime
+    finished_at: datetime | None
+    tasks_finished: int
+    tasks_errored: int
+    tasks_total: int
+    spend_usd: float
+
+
 def _bucket(moment: Any, step: Step, naive: bool) -> ColumnElement[Any]:
     if naive:
         moment = func.timezone("UTC", moment)
@@ -171,7 +192,13 @@ def _scope(span: FleetSpan) -> list[ColumnElement[bool]]:
 
 
 def _task_seconds() -> ColumnElement[Any]:
-    return func.extract("epoch", col(Task.finished_at) - col(Task.started_at))
+    return sql_cast(func.extract("epoch", col(Task.finished_at) - col(Task.started_at)), Float)
+
+
+def _with_runs(statement: Any, span: FleetSpan) -> Any:
+    if span.filters or span.by:
+        return statement.join(Benchmark, col(Benchmark.id) == col(Task.benchmark))
+    return statement
 
 
 def _spend_category() -> ColumnElement[str]:
@@ -266,6 +293,18 @@ class FleetRepository:
             for org_id, email, cost_type, provider, amount, incurred in rows
         ]
 
+    def spend_total(self, start: datetime, end: datetime) -> float:
+        incurred_at = func.coalesce(col(RunCost.usage_end), col(Benchmark.finished_at), col(Benchmark.started_at))
+        total = self._session.exec(
+            cast(
+                Select[tuple[Any]],
+                sa_select(func.sum(col(RunCost.amount_usd)))
+                .join(Benchmark, col(Benchmark.id) == col(RunCost.benchmark_id))
+                .where(col(RunCost.updated_at) >= start, incurred_at >= start, incurred_at < end),
+            )
+        ).one()[0]
+        return float(total or 0)
+
     def failures_since(self, since: datetime) -> list[FleetFailure]:
         count = func.count()
         rows = self._session.exec(
@@ -328,12 +367,14 @@ class FleetRepository:
     def task_counts(self, span: FleetSpan) -> list[FleetTaskCounts]:
         columns, grouping = _grouping(span, col(Task.finished_at))
         statement = (
-            sa_select(
-                *columns,
-                func.count().filter(col(Task.status) == TaskStatus.FINISHED),
-                func.count().filter(col(Task.status) == TaskStatus.ERROR),
+            _with_runs(
+                sa_select(
+                    *columns,
+                    func.count().filter(col(Task.status) == TaskStatus.FINISHED),
+                    func.count().filter(col(Task.status) == TaskStatus.ERROR),
+                ),
+                span,
             )
-            .join(Benchmark, col(Benchmark.id) == col(Task.benchmark))
             .where(*self._settled(span), col(Task.status).in_(SETTLED_TASK_STATUSES))
             .group_by(*grouping)
         )
@@ -346,14 +387,16 @@ class FleetRepository:
         columns, grouping = _grouping(span, col(Task.finished_at))
         seconds = _task_seconds()
         statement = (
-            sa_select(
-                *columns,
-                func.percentile_cont(0.5).within_group(seconds),
-                func.percentile_cont(0.9).within_group(seconds),
-                func.percentile_cont(0.99).within_group(seconds),
-                func.count(),
+            _with_runs(
+                sa_select(
+                    *columns,
+                    func.percentile_cont(0.5).within_group(seconds),
+                    func.percentile_cont(0.9).within_group(seconds),
+                    func.percentile_cont(0.99).within_group(seconds),
+                    func.count(),
+                ),
+                span,
             )
-            .join(Benchmark, col(Benchmark.id) == col(Task.benchmark))
             .where(*self._settled(span), col(Task.status) == TaskStatus.FINISHED)
             .group_by(*grouping)
         )
@@ -365,10 +408,9 @@ class FleetRepository:
     def duration_histogram(self, span: FleetSpan) -> list[FleetAmount]:
         columns, grouping = _grouping(span, col(Task.finished_at))
         seconds = func.greatest(_task_seconds(), 1)
-        bin_index = func.least(func.floor(func.log(2.0, seconds)), DURATION_BINS - 1)
+        bin_index = func.least(func.floor(func.ln(seconds) / LN2 + BIN_EPSILON), DURATION_BINS - 1)
         statement = (
-            sa_select(*columns, sql_cast(bin_index, String), func.count())
-            .join(Benchmark, col(Benchmark.id) == col(Task.benchmark))
+            _with_runs(sa_select(*columns, sql_cast(bin_index, String), func.count()), span)
             .where(*self._settled(span), col(Task.status) == TaskStatus.FINISHED)
             .group_by(*grouping, bin_index)
         )
@@ -416,6 +458,13 @@ class FleetRepository:
             for bucket, key, group, amount in self._rows(statement)
         ]
 
+    def run_keys(self, span: FleetSpan) -> list[tuple[UUID, datetime | None, str | None]]:
+        columns, _ = _grouping(span, col(Benchmark.started_at))
+        statement = sa_select(col(Benchmark.id), *columns).where(
+            col(Benchmark.started_at) >= span.start, col(Benchmark.started_at) < span.end, *_scope(span)
+        )
+        return [(run_id, bucket, key) for run_id, bucket, key in self._rows(statement)]
+
     def dimension_values(self, span: FleetSpan, dimension: Dimension) -> list[tuple[str, int]]:
         value = _dimension(dimension)
         count = func.count()
@@ -432,6 +481,84 @@ class FleetRepository:
             .limit(OPTION_LIMIT)
         )
         return [(str(key), int(total)) for key, total in self._rows(statement)]
+
+    def run_list(
+        self, span: FleetSpan, status: BenchmarkStatus | None, limit: int, offset: int
+    ) -> tuple[list[FleetRunRow], int]:
+        scope = [col(Benchmark.started_at) >= span.start, col(Benchmark.started_at) < span.end, *_scope(span)]
+        if status:
+            scope.append(col(Benchmark.status) == status)
+        total = self._session.exec(select(func.count()).select_from(Benchmark).where(*scope)).one()
+        newest_first = (col(Benchmark.started_at).desc(), col(Benchmark.id))
+        page = (
+            sa_select(col(Benchmark.id).label("id"))
+            .where(*scope)
+            .order_by(*newest_first)
+            .limit(limit)
+            .offset(offset)
+            .subquery()
+        )
+        tasks = (
+            sa_select(
+                col(Task.benchmark).label("benchmark_id"),
+                func.count().filter(col(Task.status) == TaskStatus.FINISHED).label("finished"),
+                func.count().filter(col(Task.status) == TaskStatus.ERROR).label("errored"),
+                func.count().label("total"),
+            )
+            .where(col(Task.benchmark).in_(sa_select(page.c.id)))
+            .group_by(col(Task.benchmark))
+            .subquery()
+        )
+        costs = (
+            sa_select(col(RunCost.benchmark_id).label("benchmark_id"), func.sum(col(RunCost.amount_usd)).label("spend"))
+            .where(col(RunCost.benchmark_id).in_(sa_select(page.c.id)))
+            .group_by(col(RunCost.benchmark_id))
+            .subquery()
+        )
+        statement = (
+            sa_select(
+                col(Benchmark.id),
+                col(Benchmark.name),
+                col(Benchmark.org_id),
+                func.lower(col(Benchmark.started_by_email)),
+                col(Benchmark.agent_name),
+                col(Benchmark.agent_model),
+                col(Benchmark.shown_dataset),
+                col(Benchmark.status),
+                col(Benchmark.started_at),
+                col(Benchmark.finished_at),
+                func.coalesce(tasks.c.finished, 0),
+                func.coalesce(tasks.c.errored, 0),
+                func.coalesce(tasks.c.total, 0),
+                func.coalesce(costs.c.spend, 0),
+            )
+            .join(page, page.c.id == col(Benchmark.id))
+            .outerjoin(tasks, tasks.c.benchmark_id == col(Benchmark.id))
+            .outerjoin(costs, costs.c.benchmark_id == col(Benchmark.id))
+            .order_by(*newest_first)
+        )
+        rows = [
+            FleetRunRow(
+                run_id,
+                name,
+                org_id,
+                email,
+                agent,
+                model,
+                dataset,
+                BenchmarkStatus(run_status),
+                started_at,
+                finished_at,
+                int(finished),
+                int(errored),
+                int(task_total),
+                float(spend or 0),
+            )
+            for run_id, name, org_id, email, agent, model, dataset, run_status, started_at, finished_at, finished, errored, task_total, spend in self._rows(
+                statement
+            )
+        ]
+        return rows, int(total)
 
     def _settled(self, span: FleetSpan) -> list[ColumnElement[bool]]:
         return [col(Task.finished_at) >= span.start, col(Task.finished_at) < span.end, *_scope(span)]

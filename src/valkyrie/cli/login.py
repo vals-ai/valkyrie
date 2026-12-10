@@ -157,7 +157,10 @@ def token_create(name: str, expires_in_days: int, output_format: str) -> None:
     created = call(lambda client: client.account.create_access_key(name, expires_in_days=expires_in_days))
     if emit(created, output_format):
         return
-    click.echo(f"Created access key {created.key_id}, expiring {utc_isoformat(created.expires_at)}.", err=True)
+    if created.expires_at is None:
+        click.echo(f"Created access key {created.key_id}, with no expiration.", err=True)
+    else:
+        click.echo(f"Created access key {created.key_id}, expiring {utc_isoformat(created.expires_at)}.", err=True)
     click.echo("It is shown only once:", err=True)
     click.echo(created.key)
 

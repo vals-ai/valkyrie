@@ -15,6 +15,7 @@ from sqlalchemy import Engine
 
 from tracker.aws.resolver import deployment_aws_runtime
 from tracker.aws.s3 import S3ObjectStore
+from tracker.clients.dataset_uploads import UploadNotifications
 from tracker.database.models import DatasetUpload
 from tracker.database.session import engine
 from tracker.exceptions import DatasetUploadConflictError, ResourceArchivedError, TagExistsError
@@ -29,7 +30,8 @@ from tracker.services.datasets.worker import UploadWork, process_upload, with_up
 from tracker.types import OrgContext
 
 logger = get_logger(__name__)
-_POLL_SECONDS = 5
+_RECOVERY_SECONDS = 30
+_MAINTENANCE_SECONDS = 5
 _CLEANUP_SECONDS = 30
 
 
@@ -160,17 +162,37 @@ async def clean_uploads(database: Engine) -> None:
             logger.exception("Upload %s temporary archive cleanup failed", upload.id)
 
 
-async def run_worker(database: Engine, configuration: Path | None = None) -> None:
+async def _maintain_uploads(database: Engine) -> None:
     while True:
         try:
             await with_upload_repository(database, lambda repository: repository.expire_uploads())
             await clean_uploads(database)
-            upload = await with_upload_repository(database, lambda repository: repository.claim_upload())
-            if upload is not None:
-                await run_claimed_upload(database, upload, configuration)
         except Exception:
-            logger.exception("Dataset worker iteration failed")
-        await asyncio.sleep(_POLL_SECONDS)
+            logger.exception("Dataset upload maintenance failed")
+        await asyncio.sleep(_MAINTENANCE_SECONDS)
+
+
+async def run_worker(database: Engine, configuration: Path | None = None) -> None:
+    maintenance = asyncio.create_task(_maintain_uploads(database))
+    try:
+        async with UploadNotifications(database).watch() as changed:
+            while True:
+                changed.clear()
+                try:
+                    upload = await with_upload_repository(database, lambda repository: repository.claim_upload())
+                    if upload is not None:
+                        await run_claimed_upload(database, upload, configuration)
+                        continue
+                    try:
+                        await asyncio.wait_for(changed.wait(), _RECOVERY_SECONDS)
+                    except TimeoutError:
+                        pass
+                except Exception:
+                    logger.exception("Dataset worker iteration failed")
+                    await asyncio.sleep(_MAINTENANCE_SECONDS)
+    finally:
+        maintenance.cancel()
+        await asyncio.gather(maintenance, return_exceptions=True)
 
 
 async def _main(

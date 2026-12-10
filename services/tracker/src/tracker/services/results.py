@@ -23,6 +23,7 @@ from tracker.database.models import (
 from tracker.domain import BenchmarkStatus, TaskStatus
 from tracker.database.session import database_call
 from tracker.repositories.benchmark import BenchmarkRepository, FinishedEvaluationRow
+from tracker.repositories.fuzzy import fuzzy_matches_term, fuzzy_terms
 from tracker.repositories.project import ProjectRepository
 from tracker.logging import get_logger
 from tracker.observability.sentry import capture_exception
@@ -336,16 +337,13 @@ def fetch_filtered_benchmark_rows(
 
 
 def _search_projects(projects: ProjectRepository, org_id: UUID, q: str | None) -> dict[str, list[UUID]]:
-    if not (terms := (q or "").split()):
+    if not (terms := fuzzy_terms(q)):
         return {}
     try:
         rows = projects.list_all(org_id, include_archived=True)
     except ProjectServiceUnavailableError:
         return {}
-    return {
-        term: [row.id for row in rows if term.lower() in row.handle.lower() or term.lower() in row.name.lower()]
-        for term in terms
-    }
+    return {term: [row.id for row in rows if fuzzy_matches_term(f"{row.handle} {row.name}", term)] for term in terms}
 
 
 def _task_subsets(repository: BenchmarkRepository, org_id: UUID, benchmarks: Sequence[Benchmark]) -> dict[UUID, bool]:

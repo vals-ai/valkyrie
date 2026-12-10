@@ -42,7 +42,7 @@ build:
 	@$(COMPOSE) build
 .PHONY: executor-image
 executor-image:
-	docker build --target executor --platform linux/arm64 -f Dockerfile -t "$(EXECUTOR_IMAGE)" ../..
+	docker build --target executor --platform linux/arm64 --build-arg APT_UPGRADE_DATE="$$(date -u +%F)" -f Dockerfile -t "$(EXECUTOR_IMAGE)" ../..
 run:
 	@echo "Starting services with docker-compose..."
 	@$(COMPOSE) up -d

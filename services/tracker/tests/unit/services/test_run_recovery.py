@@ -2381,10 +2381,17 @@ class TestRunRecovery:
             service_headers: dict[str, str] | None = None,
             dataset_version: object | None = None,
             sandbox_provider: str | None = None,
+            *,
+            pin_public_ips: bool = False,
         ) -> BenchmarkServiceClient:
             verified_urls.append(url)
             assert dataset_version is None
-            return original_create_benchmark_service_client(url, service_headers, sandbox_provider=sandbox_provider)
+            return original_create_benchmark_service_client(
+                url,
+                service_headers,
+                sandbox_provider=sandbox_provider,
+                pin_public_ips=pin_public_ips,
+            )
 
         async def _verify_task_ids(
             benchmark_service: BenchmarkServiceClient,

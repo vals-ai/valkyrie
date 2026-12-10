@@ -13,6 +13,7 @@ from tracker.database.models import Org
 from tracker.domain import TaskStatus
 from tracker.repositories.cost import CostRepositoryDependency
 from tracker.services.costs import RunCosts, run_spend
+from tracker.services.datasets.rewards import headline_reward
 from tracker.repositories.benchmark import BenchmarkRepositoryDependency, TaskSort
 from tracker.types import OrgContext, RunErrorHistoryPage, SingleBenchmarkResponse, TasksResponse, TaskSummary
 
@@ -127,6 +128,8 @@ def get_run_error_history(
         "\n"
         "sort=status desc puts errors first. The default order is newest started first.\n"
         "\n"
+        "`outcome` keeps solved tasks with a headline reward of 1 or more, unsolved ones below 1, or unscored ones.\n"
+        "\n"
         "Returns 422 when `status` names an unknown task status."
     ),
 )
@@ -139,13 +142,33 @@ def get_benchmark_tasks(
     sort_dir: Literal["asc", "desc"] = Query(default="desc"),
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    outcome: Literal["solved", "unsolved", "unscored"] | None = Query(default=None),
     org: Org = Depends(get_current_org),
 ) -> TasksResponse:
     try:
         statuses = parse_csv(status, TaskStatus)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    rows, total = repository.page_tasks(org.id, benchmark.id, statuses, task_id_search, sort, sort_dir, limit, offset)
+    rewards = {
+        task_id: headline_reward(task_rewards)
+        for task_id, task_rewards in repository.task_rewards(org.id, benchmark.id).items()
+    }
+    outcomes = {
+        "solved": {task_id for task_id, reward in rewards.items() if reward is not None and reward >= 1},
+        "unsolved": {task_id for task_id, reward in rewards.items() if reward is not None and reward < 1},
+    }
+    rows, total = repository.page_tasks(
+        org.id,
+        benchmark.id,
+        statuses,
+        task_id_search,
+        sort,
+        sort_dir,
+        limit,
+        offset,
+        outcomes[outcome] if outcome in outcomes else None,
+        outcomes["solved"] | outcomes["unsolved"] if outcome == "unscored" else (),
+    )
 
     return TasksResponse(
         tasks=[
@@ -158,8 +181,12 @@ def get_benchmark_tasks(
                 last_log_at=task.last_log_at,
                 error_message=error_message if task.status == TaskStatus.ERROR else None,
                 failure_category=category if task.status == TaskStatus.ERROR else None,
+                reward=rewards.get(task.task_id),
             )
             for task, error_message, category in rows
         ],
         total_count=total,
+        solved_count=len(outcomes["solved"]),
+        unsolved_count=len(outcomes["unsolved"]),
+        score_stderr=repository.final_score_stderr(benchmark),
     )

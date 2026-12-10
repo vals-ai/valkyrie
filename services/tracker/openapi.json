@@ -33,6 +33,34 @@
             "BearerAuth": []
           }
         ]
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Change Staff Access",
+        "description": "Return whether the signed-in login may make staff admin changes. Write checks such as the request origin apply.",
+        "operationId": "change_staff_access",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StaffAccessResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
       }
     },
     "/admin/overview": {
@@ -82,6 +110,36 @@
                 }
               }
             }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/live": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin Live",
+        "description": "Return the runs in progress and the tasks running and queued across every organization right now.",
+        "operationId": "admin_live",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminLive"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
           }
         },
         "security": [
@@ -325,6 +383,20 @@
             "description": "What to group runs by."
           },
           {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "description": "How many rows to return.",
+              "default": 25,
+              "title": "Limit"
+            },
+            "description": "How many rows to return."
+          },
+          {
             "name": "last",
             "in": "query",
             "required": false,
@@ -495,6 +567,256 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AdminBreakdownResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/explore/runs": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin Runs",
+        "description": "List runs started in a window across every organization, newest first, with task counts and spend.",
+        "operationId": "admin_runs",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/BenchmarkStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only list runs in this status.",
+              "title": "Status"
+            },
+            "description": "Only list runs in this status."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "description": "How many runs to return.",
+              "default": 50,
+              "title": "Limit"
+            },
+            "description": "How many runs to return."
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "How many runs to skip.",
+              "default": 0,
+              "title": "Offset"
+            },
+            "description": "How many runs to skip."
+          },
+          {
+            "name": "last",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 34560000,
+                  "minimum": 300
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Trailing window in seconds that ends now.",
+              "title": "Last"
+            },
+            "description": "Trailing window in seconds that ends now."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Start of a fixed window. Overrides `last`.",
+              "title": "Start"
+            },
+            "description": "Start of a fixed window. Overrides `last`."
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "End of a fixed window. Defaults to now.",
+              "title": "End"
+            },
+            "description": "End of a fixed window. Defaults to now."
+          },
+          {
+            "name": "organization",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs from these organization IDs.",
+              "title": "Organization"
+            },
+            "description": "Only count runs from these organization IDs."
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs started by these emails.",
+              "title": "User"
+            },
+            "description": "Only count runs started by these emails."
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agents.",
+              "title": "Agent"
+            },
+            "description": "Only count runs of these agents."
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agent models.",
+              "title": "Model"
+            },
+            "description": "Only count runs of these agent models."
+          },
+          {
+            "name": "dataset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these datasets.",
+              "title": "Dataset"
+            },
+            "description": "Only count runs of these datasets."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminRunsResponse"
                 }
               }
             }
@@ -731,7 +1053,7 @@
           "admin"
         ],
         "summary": "List Incidents",
-        "description": "Return the status.vals.ai services and the most recent incidents with their updates.",
+        "description": "Return the status.vals.ai services, the most recent incidents with their updates, and every Better Stack monitor.",
         "operationId": "list_incidents",
         "responses": {
           "200": {
@@ -897,11 +1219,984 @@
         ]
       }
     },
+    "/org/explore": {
+      "get": {
+        "tags": [
+          "org"
+        ],
+        "summary": "Org Explore",
+        "description": "Return the caller's organization's time series for a window, with the window before it. Spend is what the organization is billed for the runs started in each bucket.",
+        "operationId": "org_explore",
+        "parameters": [
+          {
+            "name": "last",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 34560000,
+                  "minimum": 300
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Trailing window in seconds that ends now.",
+              "title": "Last"
+            },
+            "description": "Trailing window in seconds that ends now."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Start of a fixed window. Overrides `last`.",
+              "title": "Start"
+            },
+            "description": "Start of a fixed window. Overrides `last`."
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "End of a fixed window. Defaults to now.",
+              "title": "End"
+            },
+            "description": "End of a fixed window. Defaults to now."
+          },
+          {
+            "name": "organization",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs from these organization IDs.",
+              "title": "Organization"
+            },
+            "description": "Only count runs from these organization IDs."
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs started by these emails.",
+              "title": "User"
+            },
+            "description": "Only count runs started by these emails."
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agents.",
+              "title": "Agent"
+            },
+            "description": "Only count runs of these agents."
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agent models.",
+              "title": "Model"
+            },
+            "description": "Only count runs of these agent models."
+          },
+          {
+            "name": "dataset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these datasets.",
+              "title": "Dataset"
+            },
+            "description": "Only count runs of these datasets."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminExploreResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is not an admin of the organization"
+          },
+          "404": {
+            "description": "The organization usage console is not open on this Tracker"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/org/explore/breakdown": {
+      "get": {
+        "tags": [
+          "org"
+        ],
+        "summary": "Org Breakdown",
+        "description": "Return the caller's organization's top users, agents, models, or datasets in a window by billed spend.",
+        "operationId": "org_breakdown",
+        "parameters": [
+          {
+            "name": "dimension",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "user",
+                "agent",
+                "model",
+                "dataset"
+              ],
+              "type": "string",
+              "description": "What to group runs by.",
+              "default": "user",
+              "title": "Dimension"
+            },
+            "description": "What to group runs by."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "description": "How many rows to return.",
+              "default": 25,
+              "title": "Limit"
+            },
+            "description": "How many rows to return."
+          },
+          {
+            "name": "last",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 34560000,
+                  "minimum": 300
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Trailing window in seconds that ends now.",
+              "title": "Last"
+            },
+            "description": "Trailing window in seconds that ends now."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Start of a fixed window. Overrides `last`.",
+              "title": "Start"
+            },
+            "description": "Start of a fixed window. Overrides `last`."
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "End of a fixed window. Defaults to now.",
+              "title": "End"
+            },
+            "description": "End of a fixed window. Defaults to now."
+          },
+          {
+            "name": "organization",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs from these organization IDs.",
+              "title": "Organization"
+            },
+            "description": "Only count runs from these organization IDs."
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs started by these emails.",
+              "title": "User"
+            },
+            "description": "Only count runs started by these emails."
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agents.",
+              "title": "Agent"
+            },
+            "description": "Only count runs of these agents."
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agent models.",
+              "title": "Model"
+            },
+            "description": "Only count runs of these agent models."
+          },
+          {
+            "name": "dataset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these datasets.",
+              "title": "Dataset"
+            },
+            "description": "Only count runs of these datasets."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminBreakdownResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is not an admin of the organization"
+          },
+          "404": {
+            "description": "The organization usage console is not open on this Tracker"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/org/explore/runs": {
+      "get": {
+        "tags": [
+          "org"
+        ],
+        "summary": "Org Runs",
+        "description": "List the caller's organization's runs started in a window, newest first, with task counts and billed spend.",
+        "operationId": "org_runs",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/BenchmarkStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only list runs in this status.",
+              "title": "Status"
+            },
+            "description": "Only list runs in this status."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "description": "How many runs to return.",
+              "default": 50,
+              "title": "Limit"
+            },
+            "description": "How many runs to return."
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "How many runs to skip.",
+              "default": 0,
+              "title": "Offset"
+            },
+            "description": "How many runs to skip."
+          },
+          {
+            "name": "last",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 34560000,
+                  "minimum": 300
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Trailing window in seconds that ends now.",
+              "title": "Last"
+            },
+            "description": "Trailing window in seconds that ends now."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Start of a fixed window. Overrides `last`.",
+              "title": "Start"
+            },
+            "description": "Start of a fixed window. Overrides `last`."
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "End of a fixed window. Defaults to now.",
+              "title": "End"
+            },
+            "description": "End of a fixed window. Defaults to now."
+          },
+          {
+            "name": "organization",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs from these organization IDs.",
+              "title": "Organization"
+            },
+            "description": "Only count runs from these organization IDs."
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs started by these emails.",
+              "title": "User"
+            },
+            "description": "Only count runs started by these emails."
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agents.",
+              "title": "Agent"
+            },
+            "description": "Only count runs of these agents."
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agent models.",
+              "title": "Model"
+            },
+            "description": "Only count runs of these agent models."
+          },
+          {
+            "name": "dataset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these datasets.",
+              "title": "Dataset"
+            },
+            "description": "Only count runs of these datasets."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminRunsResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is not an admin of the organization"
+          },
+          "404": {
+            "description": "The organization usage console is not open on this Tracker"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/org/explore/options": {
+      "get": {
+        "tags": [
+          "org"
+        ],
+        "summary": "Org Explore Options",
+        "description": "List the caller's organization's users, agents, models, and datasets with runs in a window, busiest first.",
+        "operationId": "org_explore_options",
+        "parameters": [
+          {
+            "name": "last",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 34560000,
+                  "minimum": 300
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Trailing window in seconds that ends now.",
+              "title": "Last"
+            },
+            "description": "Trailing window in seconds that ends now."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Start of a fixed window. Overrides `last`.",
+              "title": "Start"
+            },
+            "description": "Start of a fixed window. Overrides `last`."
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "End of a fixed window. Defaults to now.",
+              "title": "End"
+            },
+            "description": "End of a fixed window. Defaults to now."
+          },
+          {
+            "name": "organization",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs from these organization IDs.",
+              "title": "Organization"
+            },
+            "description": "Only count runs from these organization IDs."
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs started by these emails.",
+              "title": "User"
+            },
+            "description": "Only count runs started by these emails."
+          },
+          {
+            "name": "agent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agents.",
+              "title": "Agent"
+            },
+            "description": "Only count runs of these agents."
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these agent models.",
+              "title": "Model"
+            },
+            "description": "Only count runs of these agent models."
+          },
+          {
+            "name": "dataset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only count runs of these datasets.",
+              "title": "Dataset"
+            },
+            "description": "Only count runs of these datasets."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminExploreOptionsResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is not an admin of the organization"
+          },
+          "404": {
+            "description": "The organization usage console is not open on this Tracker"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/members": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin Members",
+        "description": "Return Descope member totals, weekly member growth over the last `weeks` weeks, and how many organizations have members.",
+        "operationId": "admin_members",
+        "parameters": [
+          {
+            "name": "weeks",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 52,
+              "minimum": 1,
+              "description": "Number of trailing weeks of member growth.",
+              "default": 12,
+              "title": "Weeks"
+            },
+            "description": "Number of trailing weeks of member growth."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminMembersResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          },
+          "503": {
+            "description": "Descope is not configured or could not be reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
     "/agents": {
       "get": {
         "summary": "List Agents Endpoint",
-        "description": "List the agents in the organization's agent library with each agent's secret names and uploader.",
+        "description": "List the agents in the organization's agent library with each agent's secret names and uploader, with optional fuzzy search.",
         "operationId": "list_agents_endpoint",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -909,6 +2204,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AgentsResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -1172,7 +2477,7 @@
           "login"
         ],
         "summary": "Create Access Key",
-        "description": "Create an expiring access key for the logged-in user's organization, for CI and other headless use.",
+        "description": "Create an access key for the logged-in user's organization, for CI and other headless use.",
         "operationId": "create_access_key",
         "requestBody": {
           "content": {
@@ -1424,7 +2729,7 @@
           "organizations"
         ],
         "summary": "Invite Member",
-        "description": "Invite someone to the organization this admin acts for. They join only after signing in and accepting.\n\nAn invitee without a login gets one, so they can sign in. Inviting again restarts the invitation's 14 days.",
+        "description": "Invite someone to the organization this admin acts for. They join only after signing in and accepting.\n\nAn invitee without a login gets one, so they can sign in. Inviting again restarts the invitation's 14 days. Each invite emails the invitee when the Tracker has an email sender configured.",
         "operationId": "invite_member",
         "requestBody": {
           "content": {
@@ -1447,6 +2752,9 @@
               }
             }
           },
+          "429": {
+            "description": "Too many invitations sent recently or too many pending invitations."
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -1466,6 +2774,62 @@
       }
     },
     "/orgs/members/{email}": {
+      "patch": {
+        "tags": [
+          "organizations"
+        ],
+        "summary": "Update Member Role",
+        "description": "Grant or revoke the organization admin role for an active member of the current organization.",
+        "operationId": "update_member_role",
+        "parameters": [
+          {
+            "name": "email",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Email"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateMemberRoleRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberEntry"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
       "delete": {
         "tags": [
           "organizations"
@@ -2621,6 +3985,35 @@
         }
       }
     },
+    "/models": {
+      "get": {
+        "summary": "Get Models",
+        "description": "List available model IDs from the public catalog for the New Run picker. Internal models are included only for `vals.ai` in `dev`.",
+        "operationId": "get_models",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelsResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The model catalog service is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/benchmarks/{benchmark_id}/monitor/tasks": {
       "get": {
         "summary": "Get Monitor Tasks",
@@ -3200,7 +4593,7 @@
     "/benchmarks/{benchmark_id}/tasks": {
       "get": {
         "summary": "Get Benchmark Tasks",
-        "description": "List a run's tasks a page at a time, filtered by status or task ID.\n\nsort=status desc puts errors first. The default order is newest started first.\n\nReturns 422 when `status` names an unknown task status.",
+        "description": "List a run's tasks a page at a time, filtered by status or task ID.\n\nsort=status desc puts errors first. The default order is newest started first.\n\n`outcome` keeps solved tasks with a headline reward of 1 or more, unsolved ones below 1, or unscored ones.\n\nReturns 422 when `status` names an unknown task status.",
         "operationId": "get_benchmark_tasks",
         "parameters": [
           {
@@ -3291,6 +4684,27 @@
               "minimum": 0,
               "default": 0,
               "title": "Offset"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "solved",
+                    "unsolved",
+                    "unscored"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Outcome"
             }
           }
         ],
@@ -3651,7 +5065,7 @@
     "/benchmarks/{benchmark_id}/artifacts": {
       "get": {
         "summary": "List Run Artifacts",
-        "description": "List an exact artifact path or its descendants within the authorized run.",
+        "description": "List an exact artifact path or its descendants within the authorized run. With `inline`, small text files also return their content.",
         "operationId": "list_run_artifacts",
         "parameters": [
           {
@@ -3713,6 +5127,18 @@
               "title": "Attempts"
             },
             "description": "Read artifacts kept from task attempts replaced by a retry."
+          },
+          {
+            "name": "inline",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Return the text of up to 32 text files of at most 16 KiB each in `content`.",
+              "default": false,
+              "title": "Inline"
+            },
+            "description": "Return the text of up to 32 text files of at most 16 KiB each in `content`."
           }
         ],
         "responses": {
@@ -3849,6 +5275,22 @@
               "title": "Attempts"
             },
             "description": "Read artifacts kept from task attempts replaced by a retry."
+          },
+          {
+            "name": "if-none-match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-None-Match"
+            }
           }
         ],
         "responses": {
@@ -3861,6 +5303,9 @@
                 }
               }
             }
+          },
+          "304": {
+            "description": "The artifact still matches the `If-None-Match` ETag."
           },
           "400": {
             "description": "The artifact path is not a relative file path.",
@@ -3953,7 +5398,7 @@
             }
           },
           "403": {
-            "description": "This organization lets only signed-in admins change its secrets"
+            "description": "Only organization admins can change secrets"
           },
           "404": {
             "description": "Secret does not exist"
@@ -4001,7 +5446,7 @@
             }
           },
           "403": {
-            "description": "This organization lets only signed-in admins change its secrets"
+            "description": "Only organization admins can change secrets"
           },
           "404": {
             "description": "Provider is not mapped"
@@ -4118,7 +5563,7 @@
             }
           },
           "403": {
-            "description": "Not a signed-in user, or the URL is not an allowed destination"
+            "description": "Not a signed-in user, not an organization admin for secret auth, or the URL is not an allowed destination"
           },
           "404": {
             "description": "Secret does not exist"
@@ -4263,7 +5708,7 @@
             "description": "Invalid secret value"
           },
           "403": {
-            "description": "This organization lets only signed-in admins change its secrets"
+            "description": "Only organization admins can change secrets"
           },
           "409": {
             "description": "A secret with this name is still being deleted"
@@ -4308,7 +5753,7 @@
             }
           },
           "403": {
-            "description": "This organization lets only signed-in admins change its secrets"
+            "description": "Only organization admins can change secrets"
           },
           "404": {
             "description": "Secret does not exist"
@@ -4544,7 +5989,7 @@
       },
       "get": {
         "summary": "List Projects",
-        "description": "List the organization's projects by handle, leaving out archived ones unless include_archived is set.",
+        "description": "List the organization's projects by handle, with optional archive, creator, and fuzzy search filters.",
         "operationId": "list_projects",
         "parameters": [
           {
@@ -4555,6 +6000,57 @@
               "type": "boolean",
               "default": false,
               "title": "Include Archived"
+            }
+          },
+          {
+            "name": "archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Archived"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "name": "created_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Created By"
             }
           }
         ],
@@ -5879,7 +7375,7 @@
           "usage"
         ],
         "summary": "Create Usage Token",
-        "description": "Issue a 15-minute `usage:read` token for the current organization's usage data. Pass `project_ids` to limit it to those projects. Read-only access keys may call it.",
+        "description": "Issue a 15-minute `usage:read` token for the current organization's usage data. Org admins also get `usage:admin` when `project_ids` is omitted. Read-only access keys may call it.",
         "operationId": "create_usage_token",
         "requestBody": {
           "content": {
@@ -6051,7 +7547,7 @@
       },
       "get": {
         "summary": "List Benchmark Definitions",
-        "description": "List the organization's benchmarks by name with their active dataset counts, leaving out archived ones unless include_archived is set.",
+        "description": "List the organization's benchmarks by name with their active dataset counts, with optional archive and fuzzy search filters.",
         "operationId": "list_benchmark_definitions",
         "parameters": [
           {
@@ -6062,6 +7558,38 @@
               "type": "boolean",
               "default": false,
               "title": "Include Archived"
+            }
+          },
+          {
+            "name": "archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Archived"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
             }
           }
         ],
@@ -6191,7 +7719,7 @@
       },
       "delete": {
         "summary": "Archive Benchmark Definition",
-        "description": "Archive a benchmark and return it. It stays readable and keeps its name, and restore brings it back.",
+        "description": "Archive a benchmark and all its datasets, and return the benchmark. Their names, versions, and past runs stay readable, and each resource can be restored.",
         "operationId": "archive_benchmark_definition",
         "parameters": [
           {
@@ -6219,9 +7747,6 @@
           },
           "404": {
             "description": "The organization has no benchmark with this name"
-          },
-          "409": {
-            "description": "The benchmark still has active datasets; archive them first"
           },
           "422": {
             "description": "Validation Error",
@@ -6340,7 +7865,7 @@
       },
       "get": {
         "summary": "List Datasets",
-        "description": "List the benchmark's datasets by name with each one's newest version, leaving out archived ones unless include_archived is set.",
+        "description": "List the benchmark's datasets by name with each one's newest version, with optional archive and fuzzy search filters.",
         "operationId": "list_datasets",
         "parameters": [
           {
@@ -6362,6 +7887,38 @@
               "type": "boolean",
               "default": false,
               "title": "Include Archived"
+            }
+          },
+          {
+            "name": "archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Archived"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
             }
           }
         ],
@@ -7837,19 +9394,9 @@
     "/v1/benchmarks/{benchmark}/datasets/{name}/uploads/{upload_id}": {
       "put": {
         "summary": "Create Upload",
-        "description": "Reserve an upload ID for one archive checksum and size. Repeating the same request returns the saved upload.",
+        "description": "Reserve an upload ID for one archive checksum and size, creating the dataset when `create_dataset` is set. A new dataset stays hidden until this upload publishes.",
         "operationId": "create_upload",
         "parameters": [
-          {
-            "name": "upload_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Upload Id"
-            }
-          },
           {
             "name": "name",
             "in": "path",
@@ -7859,6 +9406,16 @@
               "maxLength": 64,
               "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
               "title": "Name"
+            }
+          },
+          {
+            "name": "upload_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Upload Id"
             }
           },
           {
@@ -7915,7 +9472,7 @@
             }
           },
           "409": {
-            "description": "The benchmark or dataset is archived, the upload ID is already reserved for another request, or the dataset has three active uploads.",
+            "description": "The benchmark or dataset is archived, the dataset name is taken, the upload ID is already reserved for another request, or the dataset has three active uploads.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8092,6 +9649,94 @@
           },
           "404": {
             "description": "The benchmark or dataset does not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/benchmarks/{benchmark}/datasets/{name}/uploads/{upload_id}/events": {
+      "get": {
+        "summary": "Upload Events",
+        "description": "Stream the caller's upload status until validation or publication finishes.",
+        "operationId": "upload_events",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+              "title": "Name"
+            }
+          },
+          {
+            "name": "benchmark",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+              "title": "Benchmark"
+            }
+          },
+          {
+            "name": "upload_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Upload Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The stream sends the current upload and each committed status change.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetUploadResponse"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetUploadResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller needs an identifiable user or access key with permission for this operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The benchmark or dataset does not exist, or the caller has no upload with this ID.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8683,6 +10328,36 @@
                   },
                   "type": "object",
                   "title": "Response Health Check"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "summary": "Readiness Check",
+        "description": "Return whether the database, scheduler, dispatch recovery and background jobs of this Tracker are working.",
+        "operationId": "readiness_check",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readiness"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "At least one check is failing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readiness"
                 }
               }
             }
@@ -10548,8 +12223,15 @@
             "title": "Key"
           },
           "expires_at": {
-            "type": "string",
-            "format": "date-time",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Expires At"
           }
         },
@@ -10891,6 +12573,11 @@
           },
           "heatmap": {
             "$ref": "#/components/schemas/ExploreHeatmap"
+          },
+          "model_spend_pending": {
+            "type": "integer",
+            "title": "Model Spend Pending",
+            "default": 0
           }
         },
         "type": "object",
@@ -10959,13 +12646,21 @@
             },
             "type": "array",
             "title": "Incidents"
+          },
+          "monitors": {
+            "items": {
+              "$ref": "#/components/schemas/Monitor"
+            },
+            "type": "array",
+            "title": "Monitors"
           }
         },
         "type": "object",
         "required": [
           "configured",
           "resources",
-          "incidents"
+          "incidents",
+          "monitors"
         ],
         "title": "AdminIncidentsResponse"
       },
@@ -11004,6 +12699,56 @@
           "oldest_queued_at"
         ],
         "title": "AdminLive"
+      },
+      "AdminMembersResponse": {
+        "properties": {
+          "generated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Generated At"
+          },
+          "total_members": {
+            "type": "integer",
+            "title": "Total Members"
+          },
+          "staff_members": {
+            "type": "integer",
+            "title": "Staff Members"
+          },
+          "organizations": {
+            "type": "integer",
+            "title": "Organizations"
+          },
+          "organizations_with_members": {
+            "type": "integer",
+            "title": "Organizations With Members"
+          },
+          "weeks": {
+            "items": {
+              "$ref": "#/components/schemas/MemberWeek"
+            },
+            "type": "array",
+            "title": "Weeks"
+          },
+          "top_organizations": {
+            "items": {
+              "$ref": "#/components/schemas/MemberOrganization"
+            },
+            "type": "array",
+            "title": "Top Organizations"
+          }
+        },
+        "type": "object",
+        "required": [
+          "generated_at",
+          "total_members",
+          "staff_members",
+          "organizations",
+          "organizations_with_members",
+          "weeks",
+          "top_organizations"
+        ],
+        "title": "AdminMembersResponse"
       },
       "AdminMonth": {
         "properties": {
@@ -11280,6 +13025,38 @@
           "samples"
         ],
         "title": "AdminPhase"
+      },
+      "AdminRunsResponse": {
+        "properties": {
+          "generated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Generated At"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/ExploreRun"
+            },
+            "type": "array",
+            "title": "Rows"
+          },
+          "model_spend_pending": {
+            "type": "integer",
+            "title": "Model Spend Pending",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "generated_at",
+          "total",
+          "rows"
+        ],
+        "title": "AdminRunsResponse"
       },
       "AdminSpendCosts": {
         "properties": {
@@ -12818,12 +14595,18 @@
             "type": "boolean",
             "title": "Billing Admin",
             "description": "Whether the caller may change how the organization pays."
+          },
+          "org_console": {
+            "type": "boolean",
+            "title": "Org Console",
+            "description": "Whether the organization usage console is open to the caller."
           }
         },
         "type": "object",
         "required": [
           "org_id",
-          "billing_admin"
+          "billing_admin",
+          "org_console"
         ],
         "title": "BillingOrg"
       },
@@ -13040,9 +14823,16 @@
             "title": "Name"
           },
           "expires_in_days": {
-            "type": "integer",
-            "maximum": 90.0,
-            "minimum": 1.0,
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 90.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Expires In Days",
             "default": 30
           },
@@ -13365,6 +15155,19 @@
             "type": "integer",
             "exclusiveMinimum": 0.0,
             "title": "Archive Size"
+          },
+          "create_dataset": {
+            "type": "boolean",
+            "title": "Create Dataset",
+            "description": "Create the dataset with this upload. It stays hidden, with its name reserved, until this upload publishes.",
+            "default": false
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 2000,
+            "title": "Description",
+            "description": "The new dataset's description.",
+            "default": ""
           }
         },
         "type": "object",
@@ -14001,6 +15804,125 @@
           "runs"
         ],
         "title": "ExploreOption"
+      },
+      "ExploreRun": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "organization_id": {
+            "type": "string",
+            "title": "Organization Id"
+          },
+          "organization": {
+            "type": "string",
+            "title": "Organization"
+          },
+          "user": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User"
+          },
+          "agent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "dataset": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset"
+          },
+          "status": {
+            "$ref": "#/components/schemas/BenchmarkStatus"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Started At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "tasks_finished": {
+            "type": "integer",
+            "title": "Tasks Finished"
+          },
+          "tasks_errored": {
+            "type": "integer",
+            "title": "Tasks Errored"
+          },
+          "tasks_total": {
+            "type": "integer",
+            "title": "Tasks Total"
+          },
+          "spend_usd": {
+            "type": "number",
+            "title": "Spend Usd"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "organization_id",
+          "organization",
+          "user",
+          "agent",
+          "model",
+          "dataset",
+          "status",
+          "started_at",
+          "finished_at",
+          "tasks_finished",
+          "tasks_errored",
+          "tasks_total",
+          "spend_usd"
+        ],
+        "title": "ExploreRun"
       },
       "ExploreSeries": {
         "properties": {
@@ -14962,6 +16884,11 @@
           "requires_project": {
             "type": "boolean",
             "title": "Requires Project",
+            "default": false
+          },
+          "project_gateway_enabled": {
+            "type": "boolean",
+            "title": "Project Gateway Enabled",
             "default": false
           },
           "email": {
@@ -16117,6 +18044,53 @@
         ],
         "title": "MemberEntry"
       },
+      "MemberOrganization": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "members": {
+            "type": "integer",
+            "title": "Members"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "members"
+        ],
+        "title": "MemberOrganization"
+      },
+      "MemberWeek": {
+        "properties": {
+          "week_start": {
+            "type": "string",
+            "format": "date",
+            "title": "Week Start"
+          },
+          "new_members": {
+            "type": "integer",
+            "title": "New Members"
+          },
+          "total_members": {
+            "type": "integer",
+            "title": "Total Members"
+          }
+        },
+        "type": "object",
+        "required": [
+          "week_start",
+          "new_members",
+          "total_members"
+        ],
+        "title": "MemberWeek"
+      },
       "MembersResponse": {
         "properties": {
           "organization": {
@@ -16163,6 +18137,75 @@
           "unavailable"
         ],
         "title": "ModelCalls"
+      },
+      "ModelsResponse": {
+        "properties": {
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Models"
+          }
+        },
+        "type": "object",
+        "required": [
+          "models"
+        ],
+        "title": "ModelsResponse"
+      },
+      "Monitor": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "last_checked_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Checked At"
+          },
+          "public": {
+            "type": "boolean",
+            "title": "Public"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "url",
+          "status",
+          "last_checked_at",
+          "public"
+        ],
+        "title": "Monitor"
       },
       "MonitorTaskResponse": {
         "properties": {
@@ -16757,6 +18800,11 @@
               }
             ],
             "title": "Description"
+          },
+          "matches_model_default": {
+            "type": "boolean",
+            "title": "Matches Model Default",
+            "default": false
           }
         },
         "type": "object",
@@ -17625,6 +19673,35 @@
         ],
         "title": "QueuedLimitRequest"
       },
+      "Readiness": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "degraded"
+            ],
+            "title": "Status"
+          },
+          "checks": {
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "ok",
+                "failing"
+              ]
+            },
+            "type": "object",
+            "title": "Checks"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "checks"
+        ],
+        "title": "Readiness"
+      },
       "RegradeBenchmarkRequest": {
         "properties": {
           "dataset": {
@@ -18152,6 +20229,30 @@
               }
             ],
             "title": "Last Modified"
+          },
+          "etag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Etag",
+            "description": "The storage version tag of the object."
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content",
+            "description": "The whole file as UTF-8 text when `inline` was requested and the file is small text."
           }
         },
         "type": "object",
@@ -19120,6 +21221,18 @@
               }
             ],
             "title": "Final Score"
+          },
+          "started_by_email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started By Email",
+            "description": "Email of the user who started the run."
           }
         },
         "type": "object",
@@ -21064,6 +23177,18 @@
                 "type": "null"
               }
             ]
+          },
+          "reward": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reward",
+            "description": "Headline reward from a finished task's latest evaluation."
           }
         },
         "type": "object",
@@ -21112,6 +23237,30 @@
           "total_count": {
             "type": "integer",
             "title": "Total Count"
+          },
+          "solved_count": {
+            "type": "integer",
+            "title": "Solved Count",
+            "description": "Tasks in the run whose headline reward is 1 or more.",
+            "default": 0
+          },
+          "unsolved_count": {
+            "type": "integer",
+            "title": "Unsolved Count",
+            "description": "Tasks in the run whose headline reward is below 1.",
+            "default": 0
+          },
+          "score_stderr": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score Stderr",
+            "description": "Standard error of a final score that is the mean headline reward, counting unscored tasks as 0."
           }
         },
         "type": "object",
@@ -21157,6 +23306,19 @@
           "concurrency"
         ],
         "title": "UpdateBenchmarkConcurrencyResponse"
+      },
+      "UpdateMemberRoleRequest": {
+        "properties": {
+          "admin": {
+            "type": "boolean",
+            "title": "Admin"
+          }
+        },
+        "type": "object",
+        "required": [
+          "admin"
+        ],
+        "title": "UpdateMemberRoleRequest"
       },
       "UsageTokenRequest": {
         "properties": {

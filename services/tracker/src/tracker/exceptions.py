@@ -211,11 +211,6 @@ class BenchmarkNameTakenError(TrackerServiceError):
         super().__init__(f"Benchmark '{name}' already exists")
 
 
-class BenchmarkHasDatasetsError(TrackerServiceError):
-    def __init__(self, name: str) -> None:
-        super().__init__(f"Benchmark '{name}' still has active datasets")
-
-
 class ResourceArchivedError(TrackerServiceError):
     def __init__(self, kind: str, name: str) -> None:
         super().__init__(f"{kind} '{name}' is archived; restore it first")

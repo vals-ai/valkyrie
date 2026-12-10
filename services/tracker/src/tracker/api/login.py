@@ -21,6 +21,7 @@ from tracker.services.access_keys import (
     refresh_access_key_listing,
     search_user_access_keys,
 )
+from tracker.services.gateway.keys import selects_project_gateway_key
 
 router = APIRouter(tags=["login"])
 
@@ -36,6 +37,7 @@ class LoginSettingsResponse(BaseModel):
 class IdentityResponse(BaseModel):
     organization: str
     requires_project: bool = False
+    project_gateway_enabled: bool = False
     email: str | None
     name: str | None
     credential: Literal["login", "access_key", "none"]
@@ -43,14 +45,14 @@ class IdentityResponse(BaseModel):
 
 class CreateAccessKeyRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    expires_in_days: int = Field(default=30, ge=1, le=90)
+    expires_in_days: int | None = Field(default=30, ge=1, le=90)
     read_only: bool = Field(default=False, description="Refuse the key for anything but GET and HEAD requests.")
 
 
 class AccessKeyResponse(BaseModel):
     key_id: str
     key: str = Field(repr=False)
-    expires_at: datetime
+    expires_at: datetime | None
 
 
 class AccessKeySummary(BaseModel):
@@ -137,6 +139,7 @@ def current_identity(identity: RequestIdentity = Depends(get_current_starter)) -
     return IdentityResponse(
         organization=identity.org.name,
         requires_project=identity.org.requires_project,
+        project_gateway_enabled=selects_project_gateway_key(identity.org),
         email=identity.email,
         name=identity.name,
         credential="access_key" if identity.access_key_id else "login" if identity.user_id else "none",
@@ -146,7 +149,7 @@ def current_identity(identity: RequestIdentity = Depends(get_current_starter)) -
 @router.post(
     "/access-keys",
     response_model=AccessKeyResponse,
-    description="Create an expiring access key for the logged-in user's organization, for CI and other headless use.",
+    description="Create an access key for the logged-in user's organization, for CI and other headless use.",
 )
 async def create_access_key(
     request: CreateAccessKeyRequest,
@@ -155,7 +158,7 @@ async def create_access_key(
 ) -> AccessKeyResponse:
     organization = login.current_organization
     access_keys: Any = descope_access_keys()
-    expires_at = int(time.time()) + request.expires_in_days * 86400
+    expires_at = int(time.time()) + request.expires_in_days * 86400 if request.expires_in_days is not None else 0
     claims = {
         "user_id": login.user_id,
         KeyClaim.USER: True,
@@ -175,7 +178,7 @@ async def create_access_key(
     return AccessKeyResponse(
         key_id=str(response["key"]["id"]),
         key=str(response["cleartext"]),
-        expires_at=datetime.fromtimestamp(expires_at).astimezone(),
+        expires_at=datetime.fromtimestamp(expires_at).astimezone() if expires_at else None,
     )
 
 

@@ -23,7 +23,7 @@ For examples, see the [Python SDK guide](/sdk/resources).
 
 ## `client.account.create_access_key` {#create-access-key}
 
-Create an access key for the current organization that expires after 1 to 90 days.
+Create an access key for the current organization that expires after 1 to 90 days, or pass `None` for no expiry.
 
 A `read_only` key is refused for anything but GET and HEAD requests. The returned `key` is shown only once. Needs a login, not an access key.
 
@@ -31,7 +31,7 @@ A `read_only` key is refused for anything but GET and HEAD requests. The returne
 async def create_access_key(
     name: str,
     *,
-    expires_in_days: int = 30,
+    expires_in_days: int | None = 30,
     read_only: bool = False,
 ) -> AccessKeyResponse
 ```
@@ -43,7 +43,7 @@ async def create_access_key(
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
-  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"expires_in_days"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · int · default: <code>{"30"}</code></span></div>
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"expires_in_days"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · int | None · default: <code>{"30"}</code></span></div>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">

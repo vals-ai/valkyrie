@@ -164,6 +164,33 @@ class TestExplore:
         assert sum(rows[0]["runs_series"]) == rows[0]["runs_started"] == 1
         assert rows[1]["previous_spend_usd"] == pytest.approx(2.0)
 
+    @pytest.mark.description("The breakdown returns only as many rows as `limit` asks for.")
+    def test_breakdown_honors_the_limit(self, fleet: Session) -> None:
+        response = _client.get("/admin/explore/breakdown", params={"last": 86400, "limit": 1})
+
+        assert [row["label"] for row in response.json()["rows"]] == ["acme"]
+
+    @pytest.mark.description("The run list shows every organization's runs newest first, with task counts and spend.")
+    def test_runs_list_newest_first(self, fleet: Session) -> None:
+        response = _client.get("/admin/explore/runs", params={"last": 86400})
+
+        body = response.json()
+        assert body["total"] == 2
+        assert [(row["agent"], row["organization"], row["user"]) for row in body["rows"]] == [
+            ("agent-b", "default", "ada@vals.ai"),
+            ("agent-a", "acme", "bob@acme.com"),
+        ]
+        assert (body["rows"][1]["tasks_finished"], body["rows"][1]["tasks_total"]) == (2, 2)
+        assert body["rows"][1]["spend_usd"] == pytest.approx(4.5)
+
+    @pytest.mark.description("The run list narrows by status and pages with `limit` and `offset`.")
+    def test_runs_filter_by_status_and_page(self, fleet: Session) -> None:
+        errored = _client.get("/admin/explore/runs", params={"last": 172800, "status": "ERROR"}).json()
+        page = _client.get("/admin/explore/runs", params={"last": 172800, "limit": 1, "offset": 1}).json()
+
+        assert [row["agent"] for row in errored["rows"]] == ["agent-b"]
+        assert (page["total"], [row["agent"] for row in page["rows"]]) == (3, ["agent-a"])
+
     @pytest.mark.description("The options list each agent with runs in the window, busiest first.")
     def test_options_list_values_in_the_window(self, fleet: Session) -> None:
         response = _client.get("/admin/explore/options", params={"last": 172800})

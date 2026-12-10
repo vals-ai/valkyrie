@@ -20,7 +20,8 @@ from benchmark_service.schemas import ResolveDatasetResponse, VerifyTaskIdsRespo
 from benchmark_service.schemas import DatasetVersion as BenchmarkDatasetVersion
 from tracker.clients.projects import ProjectServiceUnavailableError
 from botocore.config import Config
-from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
@@ -36,6 +37,8 @@ from tracker._lambda import dry_run_lambda, invoke_lambda
 from tracker.api.admin import router as admin_router
 from tracker.api.admin_explore import router as admin_explore_router
 from tracker.api.admin_incidents import router as admin_incidents_router
+from tracker.api.org_explore import router as org_explore_router
+from tracker.api.admin_members import router as admin_members_router
 from tracker.api.login import router as login_router
 from tracker.api.organizations import router as organizations_router
 from tracker.api.agents import router as agents_router
@@ -50,6 +53,7 @@ from tracker.api.billing import router as billing_router
 from tracker.api.usage_export import router as usage_export_router
 from tracker.api.project_service import router as project_service_router
 from tracker.api.filter_options import router as filter_options_router
+from tracker.api.models import router as models_router
 from tracker.api.logs import monitor_router
 from tracker.api.logs import router as logs_router
 from tracker.api.scheduler_overview import router as scheduler_overview_router
@@ -60,7 +64,11 @@ from tracker.api.run_groups import RUN_GROUP_NOT_FOUND, find_group, router as ru
 from tracker.api.providers import router as providers_router
 from tracker.repositories.provider_secret import ProviderSecretRepository
 from tracker.api.remote_grader import router as remote_grader_router
-from tracker.api.run_settings import router as run_settings_router, user_run_settings
+from tracker.api.run_settings import (
+    require_service_secret_admin,
+    router as run_settings_router,
+    user_run_settings,
+)
 from tracker.api.benchmark_definitions import router as benchmark_definitions_router
 from tracker.api.dataset_versions import router as dataset_versions_router
 from tracker.api.dataset_uploads import router as dataset_uploads_router
@@ -141,6 +149,8 @@ from tracker.config import (
     BenchmarkServiceDestination,
     classify_benchmark_service_destination,
     create_benchmark_service_url,
+    default_sandbox_provider,
+    is_default_sandbox_provider_secret,
 )
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
 from tracker.clients.model_gateway.machine import validate_enabled_project_gateway
@@ -169,6 +179,13 @@ from tracker.executor.dispatch_control import (
 )
 from tracker.executor.dispatch_payload import PayloadKey, generate_payload_key, seal_payload
 from tracker.executor.launcher import launch_dispatch, stop_local_watchdogs
+from tracker.services.health import (
+    Readiness,
+    background_jobs_running,
+    dispatches_recovered,
+    readiness,
+    scheduler_running,
+)
 from tracker.database.session import (
     check_database_connection,
     configure_server_threads,
@@ -223,12 +240,19 @@ from tracker.middleware import (
     RunRequestSizeLimitMiddleware,
 )
 from tracker.observability import configure_observability
-from tracker.secret_access import OrgSecretStore, may_use_shared_secrets, resolve_secret_name, validate_secret_names
+from tracker.secret_access import (
+    OrgSecretStore,
+    may_use_shared_secrets,
+    resolve_secret_name,
+    validate_contract_secrets,
+    validate_secret_names,
+)
 from tracker.run_access_keys import IssuedKeys, IssuedRunKey, run_service_key
 from tracker.services.cost_reports import issued_cost_report_tokens, with_cost_report_token
 from tracker.sandbox_cost import AutomaticSandboxCost
 from tracker.services.run_holds import AutomaticRunHolds, OrgRunsHeldError, ensure_not_held
 from tracker.outbound_security import (
+    should_restrict_custom_destination,
     validate_custom_service_destination,
     validate_service_headers,
     validate_service_url_syntax,
@@ -431,7 +455,7 @@ app = FastAPI(
     dependencies=[Depends(restrict_acceptance_routes)],
 )
 
-logfire.instrument_fastapi(app, excluded_urls="/health$")
+logfire.instrument_fastapi(app, excluded_urls="/health(/ready)?$")
 
 app.add_middleware(RunRequestSizeLimitMiddleware)
 app.add_middleware(RequestConcurrencyLimitMiddleware)
@@ -450,6 +474,8 @@ if PLATFORM_ORIGINS:
 app.include_router(admin_router)
 app.include_router(admin_explore_router)
 app.include_router(admin_incidents_router)
+app.include_router(org_explore_router)
+app.include_router(admin_members_router)
 app.include_router(agents_router)
 app.include_router(login_router)
 app.include_router(organizations_router)
@@ -462,6 +488,7 @@ app.include_router(billing_router)
 app.include_router(usage_export_router)
 app.include_router(project_service_router)
 app.include_router(filter_options_router)
+app.include_router(models_router)
 app.include_router(logs_router)
 app.include_router(monitor_router)
 app.include_router(scheduler_overview_router)
@@ -820,6 +847,26 @@ def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get(
+    "/health/ready",
+    description="Return whether the database, scheduler, dispatch recovery and background jobs of this Tracker are working.",
+    responses={503: {"model": Readiness, "description": "At least one check is failing."}},
+)
+async def readiness_check(response: Response) -> Readiness:
+    database = await run_in_threadpool(check_database_connection)
+    result = readiness(
+        {
+            "database": database,
+            "scheduler": scheduler_running(),
+            "dispatch_recovery": database and await run_in_threadpool(dispatches_recovered),
+            "background_jobs": background_jobs_running(),
+        }
+    )
+    if result.status != "ok":
+        response.status_code = 503
+    return result
+
+
 def _org_context(org: Org) -> OrgContext:
     return OrgContext(id=org.id, name=org.name, storage_key=org.storage_key)
 
@@ -862,6 +909,10 @@ def _authorize_custom_benchmark_destination(url: str, org: Org) -> None:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
+async def _authorize_custom_benchmark_destination_async(url: str, org: Org) -> None:
+    await asyncio.to_thread(_authorize_custom_benchmark_destination, url, org)
+
+
 def _replace_headers(headers: Mapping[str, str], replacements: Mapping[str, str]) -> dict[str, str]:
     names = {name.lower() for name in replacements}
     return {name: value for name, value in headers.items() if name.lower() not in names} | dict(replacements)
@@ -877,24 +928,82 @@ def _org_secrets(store: SecretStore, names: Iterable[str], org: Org) -> SecretSt
     return OrgSecretStore(store, names, org_id=org.id, org_name=org.name, auth_required=True)
 
 
-def _authorize_secret_names(request: StartBenchmarkRequest, org: Org) -> StartBenchmarkRequest:
+def _allowed_gateway_secrets(reference: str | None) -> dict[str, str]:
+    if not reference:
+        return {}
+    return {MODEL_GATEWAY_URL: reference, MODEL_GATEWAY_API_KEY: reference}
+
+
+def _authorize_secret_names(
+    request: StartBenchmarkRequest,
+    org: Org,
+    *,
+    provider_secret_names: Iterable[str] = (),
+    allowed_gateway_secrets: Mapping[str, str] | None = None,
+) -> StartBenchmarkRequest:
     secrets = {env_name: _resolve_secret_name(name, org) for env_name, name in request.contract.secrets.items()}
+    uses_default_provider_secret = is_default_sandbox_provider_secret(request.sandbox_provider_secret_name)
+    service_auth_secret_name = request.service_auth_secret_name and _resolve_secret_name(
+        request.service_auth_secret_name, org
+    )
+    for resolved_name in (
+        *secrets.values(),
+        *([service_auth_secret_name] if service_auth_secret_name else []),
+    ):
+        if is_default_sandbox_provider_secret(resolved_name):
+            raise HTTPException(status_code=404, detail=f"Secret '{resolved_name}' does not exist")
     request = request.model_copy(
         update={
             "contract": request.contract.model_copy(update={"secrets": secrets}),
-            "sandbox_provider_secret_name": request.sandbox_provider_secret_name
-            and _resolve_secret_name(request.sandbox_provider_secret_name, org),
-            "service_auth_secret_name": request.service_auth_secret_name
-            and _resolve_secret_name(request.service_auth_secret_name, org),
+            "sandbox_provider_secret_name": (
+                request.sandbox_provider_secret_name
+                if uses_default_provider_secret
+                else request.sandbox_provider_secret_name
+                and _resolve_secret_name(request.sandbox_provider_secret_name, org)
+            ),
+            "service_auth_secret_name": service_auth_secret_name,
         }
     )
+    resolved_provider_secrets = [
+        *provider_secret_names,
+        *(
+            [request.sandbox_provider_secret_name]
+            if request.sandbox_provider_secret_name and not uses_default_provider_secret
+            else []
+        ),
+    ]
+    resolved_allowed_gateway = {
+        env_name: _resolve_secret_name(name, org) for env_name, name in (allowed_gateway_secrets or {}).items()
+    }
+    try:
+        validate_contract_secrets(
+            secrets,
+            org_id=org.id,
+            provider_secret_names=resolved_provider_secrets,
+            allowed_gateway_secrets=resolved_allowed_gateway,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     names = [*secrets.values()]
-    names += [name for name in (request.sandbox_provider_secret_name, request.service_auth_secret_name) if name]
+    if request.sandbox_provider_secret_name and not uses_default_provider_secret:
+        names.append(request.sandbox_provider_secret_name)
+    if request.service_auth_secret_name:
+        names.append(request.service_auth_secret_name)
     try:
         validate_secret_names(names, org_id=org.id, org_name=org.name, auth_required=AUTH_REQUIRED)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return request
+
+
+def _uses_project_gateway_key(project: Project | None, org: Org) -> bool:
+    if project is None or not selects_project_gateway_key(org):
+        return False
+    return (
+        project.handle != DEFAULT_PROJECT_HANDLE
+        or project.gateway_request_id is not None
+        or project.gateway_key_id is not None
+    )
 
 
 async def _with_project_gateway_secrets(
@@ -929,6 +1038,24 @@ async def _wake_hosted_service(
 def _reject_docker_with_hosted_service(sandbox_provider: str, destination: BenchmarkServiceDestination) -> None:
     if sandbox_provider == "docker" and destination == BenchmarkServiceDestination.HOSTED:
         raise HTTPException(status_code=400, detail="The Docker sandbox provider requires a local benchmark service")
+
+
+def _reject_default_provider_with_custom_service(
+    request: StartBenchmarkRequest, destination: BenchmarkServiceDestination, org: Org
+) -> None:
+    if (
+        destination == BenchmarkServiceDestination.CUSTOM
+        and is_default_sandbox_provider_secret(request.sandbox_provider_secret_name)
+        and not may_use_shared_secrets(org.name)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Custom benchmark services cannot use the Valkyrie default {request.sandbox_provider} provider; "
+                f"connect your own secret with `valkyrie provider set {request.sandbox_provider} SECRET` "
+                "or choose another provider."
+            ),
+        )
 
 
 class _StartAdmissionRollbackError(Exception):
@@ -987,6 +1114,9 @@ def _commit_start(
                 "dataset_ref": request.dataset_ref,
                 "selected_project_gateway_secret_ref": (
                     request.contract.secrets[MODEL_GATEWAY_API_KEY] if selected_project_gateway_root else None
+                ),
+                "uses_default_sandbox_provider": is_default_sandbox_provider_secret(
+                    request.sandbox_provider_secret_name
                 ),
             }
         )
@@ -1067,7 +1197,9 @@ async def _resolve_dataset_version(
 async def _verify_through_benchmark_service(
     request: StartBenchmarkRequest, execution_request: RunExecutionRequest
 ) -> VerifyTaskIdsResponse:
-    benchmark_service = request.benchmark_service
+    benchmark_service = request.benchmark_service_client(
+        restrict_custom_destination=execution_request.restrict_custom_destination
+    )
 
     try:
         try:
@@ -1214,11 +1346,20 @@ async def _start_run(
             raise HTTPException(status_code=400, detail=str(error)) from error
         request.sandbox_provider = provider_file_config.type
     settings = await asyncio.to_thread(user_run_settings, RunSettingsRepository(session), run_starter)
+    org_provider_secrets = await asyncio.to_thread(ProviderSecretRepository(session).list_all, run_starter.org.id)
+    provider_secret_names = tuple(org_provider_secrets.values())
+    configured_default = default_sandbox_provider()
     request.use_settings(
-        settings, await asyncio.to_thread(ProviderSecretRepository(session).list_all, run_starter.org.id)
+        settings,
+        {configured_default[0]: configured_default[1], **org_provider_secrets}
+        if configured_default is not None
+        else org_provider_secrets,
     )
     if request.custom_benchmark_service is not None:
-        _authorize_custom_benchmark_destination(request.custom_benchmark_service, run_starter.org)
+        await _authorize_custom_benchmark_destination_async(request.custom_benchmark_service, run_starter.org)
+    if request.service_auth_header_name and request.service_auth_secret_name:
+        session.close()
+        await require_service_secret_admin(run_starter, auth_required=AUTH_REQUIRED)
     try:
         validate_agent_name(request.contract.name)
         validate_service_headers(request.service_headers)
@@ -1240,6 +1381,7 @@ async def _start_run(
     )
     project = named_project or projects.get_or_create_default(run_starter.org.id, run_starter.email)
     selected_project_gateway_root = False
+    allowed_gateway_secrets: dict[str, str] = {}
 
     bind = session.get_bind()
     session.close()
@@ -1259,10 +1401,23 @@ async def _start_run(
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         if not reads_secrets_file(local_config.resources):
-            if named_project is not None and await asyncio.to_thread(selects_project_gateway_key, run_starter.org):
+            request = _authorize_secret_names(
+                request,
+                run_starter.org,
+                provider_secret_names=provider_secret_names,
+            )
+            if named_project is not None and await asyncio.to_thread(
+                _uses_project_gateway_key, named_project, run_starter.org
+            ):
                 request = await _with_project_gateway_secrets(request, named_project, run_starter.org, bind)
                 selected_project_gateway_root = True
-            request = _authorize_secret_names(request, run_starter.org)
+                allowed_gateway_secrets = _allowed_gateway_secrets(request.contract.secrets.get(MODEL_GATEWAY_API_KEY))
+                request = _authorize_secret_names(
+                    request,
+                    run_starter.org,
+                    provider_secret_names=provider_secret_names,
+                    allowed_gateway_secrets=allowed_gateway_secrets,
+                )
         runtime = LocalRuntimeFactory.create_runtime(
             local_config.resources,
             run_starter.org.id,
@@ -1298,10 +1453,23 @@ async def _start_run(
             validate_managed_execution_request(request)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if named_project is not None and await asyncio.to_thread(selects_project_gateway_key, run_starter.org):
+        request = _authorize_secret_names(
+            request,
+            run_starter.org,
+            provider_secret_names=provider_secret_names,
+        )
+        if named_project is not None and await asyncio.to_thread(
+            _uses_project_gateway_key, named_project, run_starter.org
+        ):
             request = await _with_project_gateway_secrets(request, named_project, run_starter.org, bind)
             selected_project_gateway_root = True
-        request = _authorize_secret_names(request, run_starter.org)
+            allowed_gateway_secrets = _allowed_gateway_secrets(request.contract.secrets.get(MODEL_GATEWAY_API_KEY))
+            request = _authorize_secret_names(
+                request,
+                run_starter.org,
+                provider_secret_names=provider_secret_names,
+                allowed_gateway_secrets=allowed_gateway_secrets,
+            )
 
         try:
             await asyncio.to_thread(_validate_start_release, bind)
@@ -1321,6 +1489,7 @@ async def _start_run(
     if request.dataset_ref is None:
         destination = classify_benchmark_service_destination(request.benchmark_name, request.custom_benchmark_service)
         _reject_docker_with_hosted_service(request.sandbox_provider, destination)
+        _reject_default_provider_with_custom_service(request, destination, run_starter.org)
         run_key = await run_service_key(http_request, run_starter.org, destination, service_headers, issued_keys)
         service_headers = forward_tracker_api_key(service_headers, run_key, destination=destination)
         service_headers = with_cost_report_token(service_headers)
@@ -1389,7 +1558,12 @@ async def _start_run(
         if aws_runtime is not None:
             validate_managed_execution_request(request)
         if not reads_secrets_file(request.properties):
-            request = _authorize_secret_names(request, run_starter.org)
+            request = _authorize_secret_names(
+                request,
+                run_starter.org,
+                provider_secret_names=provider_secret_names,
+                allowed_gateway_secrets=allowed_gateway_secrets,
+            )
 
     if (
         request.contract.agent_release is None
@@ -1410,7 +1584,12 @@ async def _start_run(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not reads_secrets_file(request.properties):
-            request = _authorize_secret_names(request, run_starter.org)
+            request = _authorize_secret_names(
+                request,
+                run_starter.org,
+                provider_secret_names=provider_secret_names,
+                allowed_gateway_secrets=allowed_gateway_secrets,
+            )
 
     if request.contract.inference_settings_attested and request.contract.model:
         gateway_secrets = {
@@ -1434,6 +1613,7 @@ async def _start_run(
                         gateway_env,
                         attested_model=request.contract.model,
                         companion_models=request.contract.kwargs.get("companion_models"),
+                        model_defaults=request.contract.model_defaults(),
                         org_name=run_starter.org.name,
                     )
                 except ModelGatewayConfigurationError as exc:
@@ -1449,7 +1629,14 @@ async def _start_run(
         await asyncio.to_thread(_require_unheld_org, hold_session, run_starter.org, request.model_dump(mode="json"))
     logger.info("Starting benchmark run - contract: %s, benchmark: %s", request.contract.name, request.benchmark_name)
 
-    execution_request = RunExecutionRequest.model_validate(request.model_dump(mode="python"))
+    execution_request = RunExecutionRequest.model_validate(
+        {
+            **request.model_dump(mode="python"),
+            "restrict_custom_destination": should_restrict_custom_destination(
+                run_starter.org.name, auth_required=AUTH_REQUIRED
+            ),
+        }
+    )
     if request.dataset_ref is None:
         verify_response = await _verify_through_benchmark_service(request, execution_request)
     else:
@@ -1613,10 +1800,11 @@ async def fetch_benchmark_tasks(
     )
     session.close()
     if request.custom_benchmark_service is not None:
-        _authorize_custom_benchmark_destination(request.custom_benchmark_service, identity.org)
+        await _authorize_custom_benchmark_destination_async(request.custom_benchmark_service, identity.org)
 
     service_headers = dict(request.service_headers)
     if credential:
+        await require_service_secret_admin(identity, auth_required=AUTH_REQUIRED)
         header, name = credential
         org = identity.org
         reference = _resolve_secret_name(name, org)
@@ -1637,6 +1825,8 @@ async def fetch_benchmark_tasks(
         benchmark_service = create_benchmark_service_client(
             url=request.custom_benchmark_service or create_benchmark_service_url(request.benchmark_name),
             service_headers=forward_tracker_api_key(service_headers, service_key, destination=destination),
+            pin_public_ips=bool(request.custom_benchmark_service)
+            and should_restrict_custom_destination(identity.org.name, auth_required=AUTH_REQUIRED),
         )
         try:
             await _wake_hosted_service(
@@ -1814,12 +2004,13 @@ async def _recompute_final_evaluation(
         )
 
     if benchmark_row.custom_benchmark_service is not None:
-        _authorize_custom_benchmark_destination(benchmark_row.custom_benchmark_service, org)
+        await _authorize_custom_benchmark_destination_async(benchmark_row.custom_benchmark_service, org)
 
     destination = classify_benchmark_service_destination(benchmark_row.name, benchmark_row.custom_benchmark_service)
     service_key = await run_service_key(http_request, org, destination, None, issued_keys, for_run=False)
     benchmark_service = benchmark_row.benchmark_service(
-        service_headers=forward_tracker_api_key(None, service_key, destination=destination)
+        service_headers=forward_tracker_api_key(None, service_key, destination=destination),
+        restrict_custom_destination=should_restrict_custom_destination(org.name, auth_required=AUTH_REQUIRED),
     )
     try:
         await _wake_hosted_service(
@@ -2742,6 +2933,8 @@ async def retry_or_resume_benchmark(
                 effective_headers,
                 preparation.dataset_version,
                 sandbox_provider=preparation.sandbox_provider,
+                pin_public_ips=bool(preparation.service_url)
+                and should_restrict_custom_destination(org.name, auth_required=AUTH_REQUIRED),
             )
             try:
                 await _wake_hosted_service(preparation.benchmark_name, preparation.service_url, service)
@@ -2922,10 +3115,17 @@ def _commit_regrade(
                 repository.save(
                     RunProject(benchmark_id=run.id, project_id=project.id, created_by_email=run.started_by_email)
                 )
+            restrict_destination = should_restrict_custom_destination(org.name, auth_required=AUTH_REQUIRED)
             request = (
-                run.local_start_benchmark_request(service_headers=service_headers)
+                run.local_start_benchmark_request(
+                    service_headers=service_headers,
+                    restrict_custom_destination=restrict_destination,
+                )
                 if run.arguments.environment == "local"
-                else run.managed_start_benchmark_request(service_headers=service_headers)
+                else run.managed_start_benchmark_request(
+                    service_headers=service_headers,
+                    restrict_custom_destination=restrict_destination,
+                )
             )
             _persist_dispatch_payload(
                 session,
@@ -2955,15 +3155,22 @@ async def _service_regrade(
 ) -> tuple[Benchmark, dict[str, str]]:
     org, arguments = run_starter.org, source.run.arguments
     if source.run.custom_benchmark_service is not None:
-        _authorize_custom_benchmark_destination(source.run.custom_benchmark_service, org)
+        await _authorize_custom_benchmark_destination_async(source.run.custom_benchmark_service, org)
     destination = classify_benchmark_service_destination(source.run.name, source.run.custom_benchmark_service)
     _reject_docker_with_hosted_service(arguments.sandbox_provider, destination)
     run_key = await run_service_key(http_request, org, destination, request.service_headers, issued_keys)
     service_headers = forward_tracker_api_key(request.service_headers, run_key, destination=destination)
     service_headers = with_cost_report_token(service_headers)
     benchmark_url = source.run.custom_benchmark_service or create_benchmark_service_url(source.run.name)
+    pin_public_ips = bool(source.run.custom_benchmark_service) and should_restrict_custom_destination(
+        org.name, auth_required=AUTH_REQUIRED
+    )
     service = create_benchmark_service_client(
-        benchmark_url, service_headers, None, sandbox_provider=arguments.sandbox_provider
+        benchmark_url,
+        service_headers,
+        None,
+        sandbox_provider=arguments.sandbox_provider,
+        pin_public_ips=pin_public_ips,
     )
     try:
         await _wake_hosted_service(source.run.name, source.run.custom_benchmark_service, service)
@@ -2975,7 +3182,11 @@ async def _service_regrade(
         if dataset_version is not None:
             await service.close()
             service = create_benchmark_service_client(
-                benchmark_url, service_headers, dataset_version, sandbox_provider=arguments.sandbox_provider
+                benchmark_url,
+                service_headers,
+                dataset_version,
+                sandbox_provider=arguments.sandbox_provider,
+                pin_public_ips=pin_public_ips,
             )
         verified = await service.verify_task_ids(task_ids=source.tasks.task_ids, slice_str=None, dataset=dataset)
     except BenchmarkServiceUnauthenticatedError:
@@ -3067,7 +3278,18 @@ async def regrade_benchmark(
                 validate_managed_execution_request(prospective_request)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        _ = _authorize_secret_names(prospective_request, org)
+
+        def _list_regrade_provider_secrets() -> tuple[str, ...]:
+            with Session(bind) as provider_session:
+                return tuple(ProviderSecretRepository(provider_session).list_all(org.id).values())
+
+        regrade_provider_secrets = await asyncio.to_thread(_list_regrade_provider_secrets)
+        _ = _authorize_secret_names(
+            prospective_request,
+            org,
+            provider_secret_names=regrade_provider_secrets,
+            allowed_gateway_secrets=_allowed_gateway_secrets(run.arguments.selected_project_gateway_secret_ref),
+        )
     try:
         await validate_regrade(
             run,
@@ -3169,13 +3391,12 @@ def _apply_recovery(
     get_executor_admission(session, for_update=True)
     benchmark_row = assert_org(BenchmarkRepository(session).get(org.id, benchmark_id), org)
     _validate_run_sandbox_provider(benchmark_row.arguments)
-    if selects_project_gateway_key(org) and not reads_secrets_file(benchmark_row.arguments.properties):
-        if current_project is not None:
-            secrets = {
-                env_name: name
-                for env_name, name in secrets.items()
-                if env_name not in {MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL}
-            }
+    if _uses_project_gateway_key(current_project, org) and not reads_secrets_file(benchmark_row.arguments.properties):
+        secrets = {
+            env_name: name
+            for env_name, name in secrets.items()
+            if env_name not in {MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL}
+        }
     secrets = {env_name: _resolve_secret_name(name, org) for env_name, name in secrets.items()}
 
     if benchmark_row.status == BenchmarkStatus.STOPPING:
@@ -3328,7 +3549,15 @@ def _apply_recovery(
                     validate_managed_execution_request(prospective_request)
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
-            authorized_request = _authorize_secret_names(prospective_request, org)
+            recovery_provider_secrets = tuple(ProviderSecretRepository(session).list_all(org.id).values())
+            authorized_request = _authorize_secret_names(
+                prospective_request,
+                org,
+                provider_secret_names=recovery_provider_secrets,
+                allowed_gateway_secrets=_allowed_gateway_secrets(
+                    benchmark_row.arguments.selected_project_gateway_secret_ref
+                ),
+            )
             if preparation.replacement_contract is not None:
                 preparation = replace(preparation, replacement_contract=authorized_request.contract)
 
@@ -3371,10 +3600,8 @@ def _apply_recovery(
             if pre_action_status == BenchmarkStatus.IN_PROGRESS:
                 raise HTTPException(status_code=409, detail=_UPDATE_AGENT_IN_PROGRESS)
             replacement_contract = preparation.replacement_contract
-            if (
-                current_project is not None
-                and selects_project_gateway_key(org)
-                and not reads_secrets_file(benchmark_row.arguments.properties)
+            if _uses_project_gateway_key(current_project, org) and not reads_secrets_file(
+                benchmark_row.arguments.properties
             ):
                 replacement_secrets = dict(replacement_contract.secrets)
                 for name in (MODEL_GATEWAY_URL, MODEL_GATEWAY_API_KEY):
@@ -3456,8 +3683,12 @@ def _apply_recovery(
 
         _rebind_recovery_gateway(benchmark_row, projects, preparation)
 
+        restrict_destination = should_restrict_custom_destination(org.name, auth_required=AUTH_REQUIRED)
         if benchmark_row.arguments.environment == "local":
-            resume_request = benchmark_row.local_start_benchmark_request(service_headers=service_headers)
+            resume_request = benchmark_row.local_start_benchmark_request(
+                service_headers=service_headers,
+                restrict_custom_destination=restrict_destination,
+            )
         else:
             if benchmark_row.arguments.properties is None:
                 if preparation.resolved_properties is None:
@@ -3468,6 +3699,7 @@ def _apply_recovery(
 
             resume_request = benchmark_row.managed_start_benchmark_request(
                 service_headers=service_headers,
+                restrict_custom_destination=restrict_destination,
             )
         dispatch_kind = ExecutorDispatchKind.RETRY if retry else ExecutorDispatchKind.RESUME
         executor_dispatch = admit_recovery_dispatch(

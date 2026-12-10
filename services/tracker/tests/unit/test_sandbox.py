@@ -4312,7 +4312,10 @@ print(json.dumps({"orchestrator_gateway": os.environ["MODEL_GATEWAY_URL"], "slot
             archive.assert_awaited_once()
             assert archive.await_args.args[1] == "/workspace/.valkyrie/slots"
             assert workload.kill_calls == 0
-            assert any("evaluation will proceed" in message for message in messages)
+            assert any(
+                "has reached the designated generation allowance for this task: `1.0`" in message
+                for message in messages
+            )
         finally:
             workload.closed.set()
             assert workload.wait_release is not None

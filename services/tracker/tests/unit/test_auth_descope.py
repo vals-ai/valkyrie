@@ -59,12 +59,10 @@ def reset_access_key_state() -> Generator[None, None, None]:
     auth_keys.exchange_and_normalize_access_key.cache_clear()
     auth_descope._live_user_cache.clear()
     auth_descope._project_roles_cache.clear()
-    auth_descope._valsmith_tenant_cache.clear()
     yield
     auth_keys.exchange_and_normalize_access_key.cache_clear()
     auth_descope._live_user_cache.clear()
     auth_descope._project_roles_cache.clear()
-    auth_descope._valsmith_tenant_cache.clear()
 
 
 @pytest.fixture
@@ -293,20 +291,26 @@ class TestDescopeIdentityResolution:
             validate.assert_called_once_with("browser-session")
 
     @pytest.mark.description(
-        "A Tracker reads only its stage's session cookie, so a prod cookie sent alongside it never replaces it."
+        "A Tracker prefers its stage's session cookie and falls back to `DS` only when the stage cookie is missing."
     )
-    async def test_browser_cookie_uses_stage_name(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize(
+        ("cookies", "session"),
+        [(b"DS_dev=dev-session; DS=prod-session", "dev-session"), (b"DS=dev-session", "dev-session")],
+    )
+    async def test_browser_cookie_uses_stage_name(
+        self, monkeypatch: pytest.MonkeyPatch, cookies: bytes, session: str
+    ) -> None:
         monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
         monkeypatch.setattr(auth_identity.config, "SESSION_COOKIE", "DS_dev")
         validate = MagicMock(return_value={"sub": "user", "tenants": {"test-tenant": {}}})
         monkeypatch.setattr(auth_descope, "validate_bearer", validate)
-        headers = [(b"cookie", b"DS_dev=dev-session; DS=prod-session"), (b"x-valkyrie-tenant", b"test-tenant")]
+        headers = [(b"cookie", cookies), (b"x-valkyrie-tenant", b"test-tenant")]
         request = Request({"type": "http", "method": "GET", "headers": headers, "query_string": b""})
 
         identity = await auth_identity._get_credentials(request)
 
         assert identity is not None and identity.tenant_name == "test-tenant"
-        validate.assert_called_once_with("dev-session")
+        validate.assert_called_once_with(session)
 
     @pytest.mark.description("An org missing from the database resolves to no identity.")
     def test_org_not_in_db_returns_none(self, empty_database_session: Session) -> None:
@@ -578,53 +582,6 @@ class TestCurrentStarterResolution:
         )
         assert record.exc_info is not None
         assert isinstance(record.exc_info[1], ConnectionError)
-
-
-class TestValsmithTenant:
-    @pytest.mark.description("Only a tenant whose `valsmith` custom attribute is `true` is a ValSmith tenant.")
-    @pytest.mark.parametrize(
-        ("tenant", "expected"),
-        [
-            ({"customAttributes": {"valsmith": True}}, True),
-            ({"customAttributes": {"valsmith": "true"}}, False),
-            ({"customAttributes": {"valsmith": False}}, False),
-            ({}, False),
-            (AuthException(404), False),
-        ],
-        ids=["true", "string", "false", "no-attributes", "missing"],
-    )
-    def test_reads_the_tenant_attribute(
-        self,
-        mock_descope: MagicMock,
-        monkeypatch: pytest.MonkeyPatch,
-        tenant: dict[str, object] | AuthException,
-        expected: bool,
-    ) -> None:
-        monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "management-key")
-        load = mock_descope.mgmt.tenant.load
-        if isinstance(tenant, AuthException):
-            load.side_effect = tenant
-        else:
-            load.return_value = tenant
-
-        assert auth_descope.valsmith_tenant("customer-org") is expected
-
-        load.assert_called_once_with("customer-org")
-
-    @pytest.mark.description("A tenant lookup is cached, and a failed lookup is a 503 that the next call retries.")
-    def test_caches_results_but_not_failures(self, mock_descope: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "management-key")
-        load = mock_descope.mgmt.tenant.load
-        load.side_effect = [AuthException(503), {"customAttributes": {"valsmith": True}}]
-
-        with pytest.raises(HTTPException) as raised:
-            auth_descope.valsmith_tenant("customer-org")
-
-        assert raised.value.status_code == 503
-
-        assert auth_descope.valsmith_tenant("customer-org")
-        assert auth_descope.valsmith_tenant("customer-org")
-        assert load.call_count == 2
 
 
 class TestLiveUser:

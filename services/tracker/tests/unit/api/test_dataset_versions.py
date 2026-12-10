@@ -427,7 +427,9 @@ class TestManifest:
         assert published["manifest"] == fetched["manifest"] == manifest
         assert [task["source_name"] for task in _tasks()] == ["org/task-a"]
         searched = _client.get(f"{_BASE}/versions/{published['digest']}/search", params={"query": "ORG/"}).json()
+        fuzzy_source = _client.get(f"{_BASE}/versions/{published['digest']}/search", params={"query": "ogta"}).json()
         assert [task["task_id"] for task in searched["tasks"]] == ["task-a"]
+        assert [task["task_id"] for task in fuzzy_source["tasks"]] == ["task-a"]
 
     @pytest.mark.description("Tasks are listed in pages in task ID order and the last page has no cursor.")
     def test_tasks_are_listed_in_pages_in_task_id_order_and_the_last_page_has_no_cursor(self) -> None:
@@ -629,10 +631,13 @@ class TestUnknownAndArchived:
             assert _client.delete(f"{base}/tags/stable").status_code == 404
 
     @pytest.mark.description("An archived datasets versions stay readable but cannot change until it is restored.")
-    def test_an_archived_datasets_versions_stay_readable_but_cannot_change_until_it_is_restored(self) -> None:
+    @pytest.mark.parametrize("archive_path", [_BASE, "/v1/benchmarks/swe-bench"])
+    def test_an_archived_datasets_versions_stay_readable_but_cannot_change_until_it_is_restored(
+        self, archive_path: str
+    ) -> None:
         body = _archive("kept")
         publish_version(_client, _BASE, {"task-a": body})
-        _client.delete(_BASE)
+        assert _client.delete(archive_path).status_code == 200
 
         assert _client.get(f"{_BASE}/versions/1").json()["task_count"] == 1
         assert _client.get(_client.get(f"{_BASE}/versions/1/tasks/task-a").json()["download_url"]).content == body
@@ -649,6 +654,8 @@ class TestUnknownAndArchived:
         assert [refusal.status_code for refusal in refusals] == [409, 409, 409, 409]
         assert "restore it first" in refusals[0].json()["detail"]
 
-        _client.post(f"{_BASE}/restore")
+        if archive_path != _BASE:
+            assert _client.post(f"{archive_path}/restore").status_code == 200
+        assert _client.post(f"{_BASE}/restore").status_code == 200
 
         assert _client.put(f"{_BASE}/blobs/{digest}", content=other, headers=_ZIP).status_code == 201

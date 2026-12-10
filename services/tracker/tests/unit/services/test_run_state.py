@@ -1070,6 +1070,8 @@ class TestFetchSearch:
         ("q", "expected"),
         [
             ("SONNET", {"oracle"}),
+            ("clsn", {"oracle"}),
+            ("rsch", {"project"}),
             ("oracle sonnet", {"oracle"}),
             ("codex swe", {"group", "project"}),
             ("alice", {"oracle"}),

@@ -8,7 +8,9 @@ from sqlmodel import Session, col, select
 
 from tracker.database.session import get_session
 from tracker.database.models import Dataset
+from tracker.repositories.dataset_upload import DatasetUploadRepository
 from tracker.exceptions import DatasetNameTakenError, ResourceArchivedError
+from tracker.repositories.fuzzy import fuzzy_any_column_match, fuzzy_terms, session_dialect
 
 
 def _now() -> datetime:
@@ -22,6 +24,23 @@ class DatasetRepository:
     def create(
         self, benchmark_definition_id: UUID, name: str, description: str, created_by_email: str | None
     ) -> Dataset:
+        abandoned = self._session.exec(
+            select(Dataset)
+            .where(
+                col(Dataset.benchmark_definition_id) == benchmark_definition_id,
+                col(Dataset.name) == name,
+                col(Dataset.pending),
+            )
+            .with_for_update()
+        ).first()
+        if abandoned is not None and DatasetUploadRepository(self._session).lock_active_uploads(abandoned.id) == []:
+            abandoned.pending = False
+            abandoned.description = description
+            abandoned.created_by_email = created_by_email
+            abandoned.archived_at = None
+            abandoned.created_at = abandoned.updated_at = _now()
+            self._session.commit()
+            return abandoned
         dataset = Dataset(
             benchmark_definition_id=benchmark_definition_id,
             name=name,
@@ -36,13 +55,28 @@ class DatasetRepository:
             raise DatasetNameTakenError(name) from error
         return dataset
 
-    def get(self, benchmark_definition_id: UUID, name: str) -> Dataset | None:
-        return self._session.exec(self._of(benchmark_definition_id).where(col(Dataset.name) == name)).first()
+    def get(self, benchmark_definition_id: UUID, name: str, *, include_pending: bool = False) -> Dataset | None:
+        return self._session.exec(
+            self._of(benchmark_definition_id, include_pending).where(col(Dataset.name) == name)
+        ).first()
 
-    def list_all(self, benchmark_definition_id: UUID, include_archived: bool = False) -> list[Dataset]:
+    def list_all(
+        self,
+        benchmark_definition_id: UUID,
+        include_archived: bool = False,
+        archived: bool | None = None,
+        q: str | None = None,
+    ) -> list[Dataset]:
         query = self._of(benchmark_definition_id).order_by(col(Dataset.name))
-        if not include_archived:
+        if archived is True:
+            query = query.where(col(Dataset.archived_at).is_not(None))
+        elif archived is False or not include_archived:
             query = query.where(col(Dataset.archived_at).is_(None))
+        if terms := fuzzy_terms(q):
+            dialect = session_dialect(self._session)
+            columns = (col(Dataset.name), col(Dataset.description))
+            for term in terms:
+                query = query.where(fuzzy_any_column_match(columns, term, dialect=dialect))
         return list(self._session.exec(query).all())
 
     def update_description(
@@ -76,8 +110,9 @@ class DatasetRepository:
         return dataset
 
     @staticmethod
-    def _of(benchmark_definition_id: UUID):
-        return select(Dataset).where(col(Dataset.benchmark_definition_id) == benchmark_definition_id)
+    def _of(benchmark_definition_id: UUID, include_pending: bool = False):
+        query = select(Dataset).where(col(Dataset.benchmark_definition_id) == benchmark_definition_id)
+        return query if include_pending else query.where(~col(Dataset.pending))
 
 
 DatasetRepositoryDependency = Annotated[DatasetRepository, Depends(DatasetRepository)]

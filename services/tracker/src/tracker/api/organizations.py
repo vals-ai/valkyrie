@@ -5,7 +5,7 @@ import itertools
 import re
 import secrets
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from sqlmodel import Session
 
 from tracker import config
+from tracker.api.admin import is_staff_email
 from tracker.api.usage_tokens import OptionalUsageTokenIssuerDependency, UsageTokenResponse
 from tracker.auth.identity import (
     LoginIdentity,
@@ -29,13 +30,16 @@ from tracker.auth.descope import (
 )
 from tracker.auth.oidc import INSTALL_ORG_SLUG
 from tracker.aws.tenant_storage import TenantBucketError, ensure_org_bucket
+from tracker.clients.payments import grant_signup_credit
 from tracker.config import DESCOPE_ORG_ADMIN_ROLE
-from tracker.database.models import DEFAULT_ORG_NAME, OrganizationInvite
+from tracker.database.models import DEFAULT_ORG_NAME, Org, OrganizationInvite
 from tracker.database.session import get_session
 from tracker.repositories.organization import OrganizationRepository, OrganizationRepositoryDependency
 from tracker.repositories.organization_invite import OrganizationInviteRepositoryDependency
+from tracker.repositories.run_hold import RunHoldRepository, RunHoldRepositoryDependency
 from tracker.logging import get_logger
-from tracker.secret_access import may_use_shared_secrets
+from tracker.secret_access import is_valsmith_org, may_use_shared_secrets
+from tracker.services.invitations.email import email_invitation
 from tracker.services.usage_tokens import UsageTokenIssuer
 
 logger = get_logger(__name__)
@@ -48,6 +52,35 @@ _MEMBERS_PAGE_SIZE = 100
 _MAX_ADMIN_ORGANIZATIONS = 10
 _FIRST_ORGANIZATION_ID_LENGTH = 52
 _FIRST_ORGANIZATION_ATTEMPTS = 15
+_INVITE_RATE_WINDOW = timedelta(hours=1)
+_INVITE_DAILY_WINDOW = timedelta(hours=24)
+_MAX_INVITES_PER_USER_PER_HOUR = 20
+_MAX_INVITES_PER_ORG_PER_HOUR = 30
+_MAX_INVITES_GLOBAL_PER_DAY = 500
+_MAX_PENDING_INVITES_PER_ORG = 50
+
+
+def _ensure_pending_capacity(invites: OrganizationInviteRepositoryDependency, organization: str, email: str) -> None:
+    if not invites.has_live(organization, email) and invites.count_live(organization) >= _MAX_PENDING_INVITES_PER_ORG:
+        raise HTTPException(
+            status_code=429,
+            detail=f"This organization already has {_MAX_PENDING_INVITES_PER_ORG} pending invitations.",
+        )
+
+
+def _reserve_invite_quota(
+    invites: OrganizationInviteRepositoryDependency, organization: str, user_id: str, email: str
+) -> None:
+    invites.acquire_invite_lock()
+    _ensure_pending_capacity(invites, organization, email)
+    now = datetime.now(UTC)
+    if invites.count_events_by_inviter(user_id, now - _INVITE_RATE_WINDOW) >= _MAX_INVITES_PER_USER_PER_HOUR:
+        raise HTTPException(status_code=429, detail="Invitation rate limit reached. Try again later.")
+    if invites.count_events_by_organization(organization, now - _INVITE_RATE_WINDOW) >= _MAX_INVITES_PER_ORG_PER_HOUR:
+        raise HTTPException(status_code=429, detail="Organization invitation rate limit reached. Try again later.")
+    if invites.count_events_since(now - _INVITE_DAILY_WINDOW) >= _MAX_INVITES_GLOBAL_PER_DAY:
+        raise HTTPException(status_code=429, detail="Invitation rate limit reached. Try again later.")
+    invites.record_event(organization, user_id)
 
 
 class OrganizationEntry(BaseModel):
@@ -90,6 +123,10 @@ class InviteRequest(BaseModel):
 class InviteResponse(BaseModel):
     organization: str
     email: str
+
+
+class UpdateMemberRoleRequest(BaseModel):
+    admin: bool
 
 
 class MemberEntry(BaseModel):
@@ -161,6 +198,7 @@ def _issue_current_usage_token(
     issuer: UsageTokenIssuer | None,
     user_id: str,
     current: str | None,
+    admin: bool = False,
 ) -> UsageTokenResponse | None:
     if issuer is None or current is None:
         return None
@@ -168,7 +206,7 @@ def _issue_current_usage_token(
     if org is None:
         return None
     try:
-        token = issuer.issue(subject=user_id, org_id=org.id, project_ids=None, now=datetime.now(UTC))
+        token = issuer.issue(subject=user_id, org_id=org.id, project_ids=None, now=datetime.now(UTC), admin=admin)
     except Exception:
         logger.warning(
             "Failed to issue usage token while listing organizations",
@@ -190,16 +228,24 @@ def _issue_current_usage_token(
 def list_organizations(
     invites: OrganizationInviteRepositoryDependency,
     organizations: OrganizationRepositoryDependency,
+    holds: RunHoldRepositoryDependency,
     issuer: OptionalUsageTokenIssuerDependency,
     include_usage_token: bool = False,
     login: LoginIdentity = Depends(get_current_login),
 ) -> OrganizationsResponse:
     memberships, current = login.organizations, login.organization
     if not memberships and config.SELF_SERVE_ORGS_ENABLED and login.email is not None:
-        memberships = _ensure_first_organization(organizations, login, login.email)
+        memberships = _ensure_first_organization(organizations, holds, login, login.email)
         current = next(iter(memberships)) if len(memberships) == 1 else None
     usage_token = (
-        _issue_current_usage_token(organizations, issuer, login.user_id, current)
+        _issue_current_usage_token(
+            organizations,
+            issuer,
+            login.user_id,
+            current,
+            admin=(config.ORG_CONSOLE_ENABLED or is_staff_email(login.email))
+            and DESCOPE_ORG_ADMIN_ROLE in memberships[current],
+        )
         if include_usage_token and current in memberships
         else None
     )
@@ -227,6 +273,7 @@ def list_organizations(
 def create_organization(
     request: CreateOrganizationRequest,
     organizations: OrganizationRepositoryDependency,
+    holds: RunHoldRepositoryDependency,
     login: LoginIdentity = Depends(get_current_login),
 ) -> OrganizationResponse:
     if not config.SELF_SERVE_ORGS_ENABLED:
@@ -254,9 +301,24 @@ def create_organization(
             raise HTTPException(status_code=409, detail=f"Organization {request.id!r} already exists")
         if management.tenant.search_all(names=[name]).get("tenants"):
             raise HTTPException(status_code=409, detail=f"An organization is already named {name!r}")
-        _create_with_admin(management, organizations, login, request.id, name, email)
+        org, started_at = _create_with_admin(management, organizations, login, request.id, name, email)
+    _grant_instant_signup_credit(org, email, started_at, holds)
     logger.info("Created organization", extra={"organization": request.id})
     return OrganizationResponse(id=request.id, name=name)
+
+
+def _grant_instant_signup_credit(org: Org, email: str, started_at: datetime, holds: RunHoldRepository) -> None:
+    if is_valsmith_org(org.name) or may_use_shared_secrets(org.name):
+        return
+    if not grant_signup_credit(org.id, email, started_at):
+        return
+    try:
+        holds.release(org.id)
+    except Exception as error:
+        logger.warning(
+            "Failed to release run hold after instant signup credit; payments sweep will retry",
+            extra={"org_id": str(org.id), "error": type(error).__name__},
+        )
 
 
 def _create_with_admin(
@@ -266,12 +328,13 @@ def _create_with_admin(
     organization: str,
     name: str,
     email: str,
-) -> None:
+) -> tuple[Org, datetime]:
+    started_at = datetime.now(UTC)
     management.tenant.create(name=name, id=organization)
     try:
         management.user.add_tenant(login.login_id, organization)
         management.user.add_tenant_roles(login.login_id, organization, [DESCOPE_ORG_ADMIN_ROLE])
-        organizations.start_billing(organization, email, datetime.now(UTC))
+        org = organizations.start_billing(organization, email, started_at)
     except Exception:
         try:
             management.tenant.delete(organization)
@@ -286,6 +349,7 @@ def _create_with_admin(
         raise
     finally:
         invalidate_user_cache(login.user_id)
+    return org, started_at
 
 
 def _first_organization_ids(email: str) -> Iterator[str]:
@@ -309,7 +373,10 @@ def _organization_id_free(management: Any, organizations: OrganizationRepository
 
 
 def _ensure_first_organization(
-    organizations: OrganizationRepository, login: LoginIdentity, email: str
+    organizations: OrganizationRepository,
+    holds: RunHoldRepository,
+    login: LoginIdentity,
+    email: str,
 ) -> dict[str, tuple[str, ...]]:
     organizations.lock_first_organization(login.user_id)
     management: Any = descope_management()
@@ -328,7 +395,8 @@ def _ensure_first_organization(
                 status_code=503,
                 detail="Could not pick an organization ID. Run `valkyrie org create ORGANIZATION` to choose one.",
             )
-        _create_with_admin(management, organizations, login, organization, organization, email)
+        org, started_at = _create_with_admin(management, organizations, login, organization, organization, email)
+    _grant_instant_signup_credit(org, email, started_at, holds)
     logger.info("Created a first organization", extra={"organization": organization})
     return {organization: (DESCOPE_ORG_ADMIN_ROLE,)}
 
@@ -369,10 +437,12 @@ def list_members(
 @router.post(
     "/orgs/members",
     response_model=InviteResponse,
+    responses={429: {"description": "Too many invitations sent recently or too many pending invitations."}},
     description=(
         "Invite someone to the organization this admin acts for. They join only after signing in and accepting.\n"
         "\n"
-        "An invitee without a login gets one, so they can sign in. Inviting again restarts the invitation's 14 days."
+        "An invitee without a login gets one, so they can sign in. Inviting again restarts the invitation's 14 days. "
+        "Each invite emails the invitee when the Tracker has an email sender configured."
     ),
 )
 def invite_member(
@@ -381,6 +451,7 @@ def invite_member(
     login: LoginIdentity = Depends(get_current_login),
 ) -> InviteResponse:
     organization = _require_admin(login)
+    _reserve_invite_quota(invites, organization, login.user_id, request.email)
     management: Any = descope_management()
     with descope_call("invite the member"):
         user = _find_user(management, request.email)
@@ -388,8 +459,47 @@ def invite_member(
             management.user.create(login_id=request.email, email=request.email)
     if user is not None and organization in user_tenant_roles(user):
         raise HTTPException(status_code=409, detail=f"{request.email} is already a member")
+    invites.acquire_invite_lock()
+    _ensure_pending_capacity(invites, organization, request.email)
     invites.save(OrganizationInvite(organization=organization, email=request.email, invited_by=login.user_id))
+    email_invitation(organization, request.email, login.email)
     return InviteResponse(organization=organization, email=request.email)
+
+
+@router.patch(
+    "/orgs/members/{email}",
+    response_model=MemberEntry,
+    description="Grant or revoke the organization admin role for an active member of the current organization.",
+)
+def update_member_role(
+    email: str,
+    request: UpdateMemberRoleRequest,
+    login: LoginIdentity = Depends(get_current_login),
+) -> MemberEntry:
+    organization = _require_admin(login)
+    email = email.strip().lower()
+    management: Any = descope_management()
+    with descope_call("update the member's role"):
+        user = _find_user(management, email)
+    roles = user_tenant_roles(user) if user is not None else {}
+    if user is None or organization not in roles:
+        raise HTTPException(status_code=404, detail=f"{email} is not a member of this organization")
+    if user["userId"] == login.user_id:
+        raise HTTPException(status_code=400, detail="You can't change your own role")
+    if (DESCOPE_ORG_ADMIN_ROLE in roles[organization]) != request.admin:
+        with descope_call("update the member's role"):
+            try:
+                if request.admin:
+                    management.user.add_tenant_roles(
+                        primary_login_id(user) or email, organization, [DESCOPE_ORG_ADMIN_ROLE]
+                    )
+                else:
+                    management.user.remove_tenant_roles(
+                        primary_login_id(user) or email, organization, [DESCOPE_ORG_ADMIN_ROLE]
+                    )
+            finally:
+                invalidate_user_cache(user["userId"])
+    return MemberEntry(email=user.get("email"), name=user.get("name"), admin=request.admin, status="active")
 
 
 @router.delete(

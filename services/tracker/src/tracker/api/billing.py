@@ -3,9 +3,10 @@ from uuid import UUID
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
-from tracker.auth.descope import has_tenant_role, is_platform_org_admin
+from tracker import config
+from tracker.api.admin import is_staff_email
+from tracker.auth.descope import is_org_admin
 from tracker.auth.identity import RequestIdentity, get_current_identity
-from tracker.config import DESCOPE_ORG_ADMIN_ROLE
 
 router = APIRouter(prefix="/billing")
 
@@ -13,17 +14,21 @@ router = APIRouter(prefix="/billing")
 class BillingOrg(BaseModel):
     org_id: UUID
     billing_admin: bool = Field(description="Whether the caller may change how the organization pays.")
+    org_console: bool = Field(description="Whether the organization usage console is open to the caller.")
 
 
 async def is_billing_admin(identity: RequestIdentity) -> bool:
-    org_name = identity.org.name
-    return await has_tenant_role(identity.user_id, org_name, DESCOPE_ORG_ADMIN_ROLE) or await is_platform_org_admin(
-        identity.user_id, org_name
-    )
+    return await is_org_admin(identity.user_id, identity.org.name)
+
+
+def org_console_open(identity: RequestIdentity) -> bool:
+    return config.ORG_CONSOLE_ENABLED or is_staff_email(identity.email)
 
 
 async def _billing_org(identity: RequestIdentity) -> BillingOrg:
-    return BillingOrg(org_id=identity.org.id, billing_admin=await is_billing_admin(identity))
+    return BillingOrg(
+        org_id=identity.org.id, billing_admin=await is_billing_admin(identity), org_console=org_console_open(identity)
+    )
 
 
 @router.get(

@@ -19,6 +19,7 @@ from tracker.runtime.artifacts import dataset_blob_key, dataset_upload_key
 from tracker.runtime.lifecycle import finish_cleanup
 from tracker.runtime.storage import STREAM_CHUNK_BYTES, ObjectStore
 from tracker.services.datasets.publish import (
+    STORAGE_CONCURRENCY,
     UploadTooLargeError,
     store_metric_script,
     store_task_blob,
@@ -109,10 +110,21 @@ async def _validate(engine: Engine, objects: ObjectStore, work: UploadWork, scra
             )
         )
         sizes: dict[str, int] = {}
-        for digest, path in prepared.archives.items():
-            key = dataset_blob_key(str(work.dataset_id), digest)
-            async with aclosing(_chunks(path)) as chunks:
-                sizes[digest], _ = await store_task_blob(objects, key, chunks)
+        limit = asyncio.Semaphore(STORAGE_CONCURRENCY)
+
+        async def store(digest: str, path: Path) -> None:
+            async with limit, aclosing(_chunks(path)) as chunks:
+                sizes[digest], _ = await store_task_blob(
+                    objects, dataset_blob_key(str(work.dataset_id), digest), chunks
+                )
+
+        transfers = [asyncio.create_task(store(digest, path)) for digest, path in prepared.archives.items()]
+        try:
+            await asyncio.gather(*transfers)
+        finally:
+            for transfer in transfers:
+                transfer.cancel()
+            await asyncio.gather(*transfers, return_exceptions=True)
         if prepared.metric is not None:
             assert prepared.request.metric_digest is not None
             await store_metric_script(

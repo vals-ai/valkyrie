@@ -1,22 +1,27 @@
-from collections.abc import Generator
+import asyncio
+from collections.abc import AsyncIterator, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
 from sqlmodel import Session
 
 from tracker import config
-from tracker.api.dataset_versions import DatasetIdDependency, require_custom_scoring
+from tracker.api.benchmark_definitions import BenchmarkDefinitionDependency
+from tracker.repositories.dataset import DatasetRepositoryDependency
+from tracker.api.dataset_versions import UploadDatasetIdDependency, get_dataset, require_custom_scoring
 from tracker.api.dependencies import AgentLibraryRuntimeDependency
 from tracker.api.storage_errors import storage_errors
 from tracker.auth.identity import RequestIdentity, get_current_identity, get_current_starter
+from tracker.clients.dataset_uploads import UploadNotifications
 from tracker.database.models import DatasetUpload
-from tracker.database.session import database_call, get_session
+from tracker.database.session import database_call, get_session, server_engine
 from tracker.domain import DatasetUploadStatus
-from tracker.exceptions import DatasetUploadConflictError, ResourceArchivedError
-from tracker.repositories.dataset_upload import DatasetUploadRepositoryDependency
+from tracker.exceptions import DatasetNameTakenError, DatasetUploadConflictError, ResourceArchivedError
+from tracker.repositories.dataset_upload import DatasetUploadRepository, DatasetUploadRepositoryDependency
 from tracker.runtime.artifacts import dataset_upload_key
 from tracker.types import (
     DatasetTaskResponse,
@@ -27,6 +32,7 @@ from tracker.types import (
     DatasetUploadResponse,
     DatasetUploadsResponse,
     ErrorMessage,
+    ResourceName,
     TaskId,
     VersionCreateRequest,
 )
@@ -52,6 +58,14 @@ UPLOAD_STORAGE_ERRORS: dict[int | str, dict[str, Any]] = {
     403: {"model": ErrorMessage, "description": "Tracker or storage denied access to this upload."},
     502: {"model": ErrorMessage, "description": "The upload storage operation failed."},
 }
+notifications = UploadNotifications(server_engine)
+_BUSY_STATUSES = {
+    DatasetUploadStatus.UPLOADING,
+    DatasetUploadStatus.QUEUED,
+    DatasetUploadStatus.VALIDATING,
+    DatasetUploadStatus.PUBLISH_QUEUED,
+    DatasetUploadStatus.PUBLISHING,
+}
 
 
 def _owner(response: Response, identity: RequestIdentity = Depends(get_current_identity)) -> str:
@@ -76,7 +90,7 @@ def _response(upload: DatasetUpload) -> DatasetUploadResponse:
 
 
 def get_upload(
-    dataset_id: DatasetIdDependency,
+    dataset_id: UploadDatasetIdDependency,
     upload_id: UUID,
     owner: OwnerDependency,
     repository: DatasetUploadRepositoryDependency,
@@ -103,37 +117,64 @@ UploadSnapshotDependency = Annotated[DatasetUploadResponse, Depends(upload_snaps
 def upload_errors() -> Generator[None]:
     try:
         yield
-    except (DatasetUploadConflictError, ResourceArchivedError) as error:
+    except (DatasetNameTakenError, DatasetUploadConflictError, ResourceArchivedError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @router.put(
     "/{upload_id}",
     response_model=DatasetUploadResponse,
-    description="Reserve an upload ID for one archive checksum and size. Repeating the same request returns the saved upload.",
+    description="Reserve an upload ID for one archive checksum and size, creating the dataset when `create_dataset` is set. A new dataset stays hidden until this upload publishes.",
     responses={
         **DATASET_NOT_FOUND,
         409: {
             "model": ErrorMessage,
-            "description": "The benchmark or dataset is archived, the upload ID is already reserved for another request, or the dataset has three active uploads.",
+            "description": "The benchmark or dataset is archived, the dataset name is taken, the upload ID is already reserved for another request, or the dataset has three active uploads.",
         },
         413: {"model": ErrorMessage, "description": "The archive exceeds the configured upload size limit."},
     },
 )
 def create_upload(
-    dataset_id: DatasetIdDependency,
+    benchmark: BenchmarkDefinitionDependency,
+    name: ResourceName,
     upload_id: UUID,
     request: DatasetUploadCreateRequest,
     owner: OwnerDependency,
     repository: DatasetUploadRepositoryDependency,
+    datasets: DatasetRepositoryDependency,
+    http_request: Request,
     identity: RequestIdentity = Depends(get_current_starter),
+    session: Session = Depends(get_session),
 ) -> DatasetUploadResponse:
     if request.archive_size > config.DATASET_ARCHIVE_UPLOAD_MAX_BYTES:
         raise HTTPException(status_code=413, detail="The archive exceeds DATASET_ARCHIVE_UPLOAD_MAX_BYTES")
+    if request.create_dataset and getattr(http_request.state, "install_acceptance", None) is not None:
+        raise HTTPException(status_code=403, detail="The acceptance client cannot create datasets")
+    benchmark_id = benchmark.id
+    dataset_id = None if request.create_dataset else get_dataset(benchmark, name, datasets, http_request).id
+    session.close()
     with upload_errors():
+        if dataset_id is None:
+            return _response(
+                repository.create_dataset_upload(
+                    benchmark_id,
+                    name,
+                    request.description,
+                    upload_id,
+                    owner,
+                    request.archive_sha256,
+                    request.archive_size,
+                    identity.email,
+                )
+            )
         return _response(
             repository.create_upload(
-                dataset_id, upload_id, owner, request.archive_sha256, request.archive_size, identity.email
+                dataset_id,
+                upload_id,
+                owner,
+                request.archive_sha256,
+                request.archive_size,
+                identity.email,
             )
         )
 
@@ -145,7 +186,7 @@ def create_upload(
     responses=DATASET_NOT_FOUND,
 )
 def list_uploads(
-    dataset_id: DatasetIdDependency,
+    dataset_id: UploadDatasetIdDependency,
     owner: OwnerDependency,
     repository: DatasetUploadRepositoryDependency,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
@@ -160,6 +201,58 @@ def list_uploads(
 )
 def read_upload(upload: UploadDependency) -> DatasetUploadResponse:
     return _response(upload)
+
+
+@router.get(
+    "/{upload_id}/events",
+    response_class=StreamingResponse,
+    description="Stream the caller's upload status until validation or publication finishes.",
+    responses={
+        200: {
+            "model": DatasetUploadResponse,
+            "description": "The stream sends the current upload and each committed status change.",
+            "content": {"text/event-stream": {"schema": {"$ref": "#/components/schemas/DatasetUploadResponse"}}},
+        },
+    },
+)
+async def upload_events(
+    dataset_id: UploadDatasetIdDependency,
+    upload: UploadSnapshotDependency,
+    owner: OwnerDependency,
+    session: Session = Depends(get_session),
+) -> StreamingResponse:
+    bind = session.get_bind()
+    session.close()
+
+    def current() -> DatasetUploadResponse:
+        with Session(bind) as reading:
+            row = DatasetUploadRepository(reading).get_upload(dataset_id, upload.id, owner)
+            if row is None:
+                raise HTTPException(status_code=404, detail="Upload not found")
+            return _response(row)
+
+    async def events() -> AsyncIterator[str]:
+        async with notifications.watch(str(upload.id)) as changed:
+            previous: str | None = None
+            while True:
+                changed.clear()
+                status = await database_call(current)
+                content = status.model_dump_json()
+                if content != previous:
+                    yield f"event: upload\ndata: {content}\n\n"
+                    previous = content
+                if status.status not in _BUSY_STATUSES:
+                    return
+                try:
+                    await asyncio.wait_for(changed.wait(), 15)
+                except TimeoutError:
+                    yield ": keep-alive\n\n"
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "private, no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post(
@@ -178,7 +271,7 @@ def read_upload(upload: UploadDependency) -> DatasetUploadResponse:
     },
 )
 async def upload_form(
-    dataset_id: DatasetIdDependency, upload: UploadSnapshotDependency, runtime: AgentLibraryRuntimeDependency
+    dataset_id: UploadDatasetIdDependency, upload: UploadSnapshotDependency, runtime: AgentLibraryRuntimeDependency
 ) -> DatasetUploadFormResponse:
     remaining = int((upload.expires_at - datetime.now(UTC)).total_seconds())
     if upload.status != DatasetUploadStatus.UPLOADING or remaining < 1:
@@ -213,7 +306,7 @@ async def upload_form(
     },
 )
 async def complete_upload(
-    dataset_id: DatasetIdDependency,
+    dataset_id: UploadDatasetIdDependency,
     upload: UploadSnapshotDependency,
     owner: OwnerDependency,
     repository: DatasetUploadRepositoryDependency,
@@ -278,7 +371,7 @@ def reviewed_tasks(
     },
 )
 def publish_upload(
-    dataset_id: DatasetIdDependency,
+    dataset_id: UploadDatasetIdDependency,
     upload: UploadDependency,
     request: DatasetUploadPublishRequest,
     owner: OwnerDependency,
@@ -297,7 +390,7 @@ def publish_upload(
     responses={409: {"model": ErrorMessage, "description": "Publication has already started."}},
 )
 def cancel_upload(
-    dataset_id: DatasetIdDependency,
+    dataset_id: UploadDatasetIdDependency,
     upload: UploadDependency,
     owner: OwnerDependency,
     repository: DatasetUploadRepositoryDependency,

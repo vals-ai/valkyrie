@@ -5,11 +5,12 @@ from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 from fastapi import Depends
-from sqlmodel import Session, col, func, select
+from sqlmodel import Session, col, func, select, update
 
 from tracker.database.session import get_session
 from tracker.database.models import BenchmarkDefinition, Dataset
-from tracker.exceptions import BenchmarkHasDatasetsError, BenchmarkNameTakenError, ResourceArchivedError
+from tracker.exceptions import BenchmarkNameTakenError, ResourceArchivedError
+from tracker.repositories.fuzzy import fuzzy_any_column_match, fuzzy_terms, session_dialect
 
 
 def _now() -> datetime:
@@ -40,17 +41,34 @@ class BenchmarkDefinitionRepository:
             query = query.with_for_update(read=lock == "share")
         return self._session.exec(query).first()
 
-    def list_all(self, org_id: UUID, include_archived: bool = False) -> list[BenchmarkDefinition]:
+    def list_all(
+        self,
+        org_id: UUID,
+        include_archived: bool = False,
+        archived: bool | None = None,
+        q: str | None = None,
+    ) -> list[BenchmarkDefinition]:
         query = self._owned(org_id).order_by(col(BenchmarkDefinition.name))
-        if not include_archived:
+        if archived is True:
+            query = query.where(col(BenchmarkDefinition.archived_at).is_not(None))
+        elif archived is False or not include_archived:
             query = query.where(col(BenchmarkDefinition.archived_at).is_(None))
+        if terms := fuzzy_terms(q):
+            dialect = session_dialect(self._session)
+            columns = (col(BenchmarkDefinition.name), col(BenchmarkDefinition.description))
+            for term in terms:
+                query = query.where(fuzzy_any_column_match(columns, term, dialect=dialect))
         return list(self._session.exec(query).all())
 
     def active_dataset_counts(self, benchmark_ids: Sequence[UUID]) -> dict[UUID, int]:
         return dict(
             self._session.exec(
                 select(Dataset.benchmark_definition_id, func.count())
-                .where(col(Dataset.benchmark_definition_id).in_(benchmark_ids), col(Dataset.archived_at).is_(None))
+                .where(
+                    col(Dataset.benchmark_definition_id).in_(benchmark_ids),
+                    col(Dataset.archived_at).is_(None),
+                    ~col(Dataset.pending),
+                )
                 .group_by(col(Dataset.benchmark_definition_id))
             ).all()
         )
@@ -70,14 +88,12 @@ class BenchmarkDefinitionRepository:
         benchmark = self.get(org_id, name, "update")
         if benchmark is None or benchmark.archived_at is not None:
             return benchmark
-        active_dataset = self._session.exec(
-            select(Dataset.id)
-            .where(col(Dataset.benchmark_definition_id) == benchmark.id, col(Dataset.archived_at).is_(None))
-            .limit(1)
-        ).first()
-        if active_dataset is not None:
-            raise BenchmarkHasDatasetsError(name)
         benchmark.archived_at = benchmark.updated_at = _now()
+        self._session.exec(
+            update(Dataset)
+            .where(col(Dataset.benchmark_definition_id) == benchmark.id, col(Dataset.archived_at).is_(None))
+            .values(archived_at=benchmark.archived_at, updated_at=benchmark.updated_at)
+        )
         self._session.commit()
         return benchmark
 

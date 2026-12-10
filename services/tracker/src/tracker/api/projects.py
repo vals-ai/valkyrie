@@ -25,6 +25,7 @@ from tracker.exceptions import (
     ProjectNameTakenError,
 )
 from tracker.repositories.cost import CostRepositoryDependency
+from tracker.repositories.fuzzy import fuzzy_matches
 from tracker.repositories.organization import OrganizationRepository, OrganizationRepositoryDependency
 from tracker.repositories.project import ProjectRepository, ProjectRepositoryDependency
 from tracker.api.secrets import secret_store
@@ -269,14 +270,32 @@ def unarchive_project(
 @router.get(
     "",
     response_model=ProjectsResponse,
-    description="List the organization's projects by handle, leaving out archived ones unless include_archived is set.",
+    description="List the organization's projects by handle, with optional archive, creator, and fuzzy search filters.",
 )
 def list_projects(
-    repository: ProjectRepositoryDependency, org: Org = Depends(get_current_org), include_archived: bool = False
+    repository: ProjectRepositoryDependency,
+    org: Org = Depends(get_current_org),
+    include_archived: bool = False,
+    archived: bool | None = None,
+    q: str | None = None,
+    created_by: list[str] | None = Query(default=None),
 ) -> ProjectsResponse:
-    return ProjectsResponse(
-        projects=[ProjectResponse.from_row(row) for row in repository.list_all(org.id, include_archived)]
-    )
+    rows = repository.list_all(org.id, include_archived=(include_archived or archived is True))
+    if archived is True:
+        rows = [row for row in rows if row.archived_at is not None]
+    elif archived is False:
+        rows = [row for row in rows if row.archived_at is None]
+    if q and q.strip():
+        rows = [
+            row
+            for row in rows
+            if fuzzy_matches(f"{row.handle} {row.name} {row.subcategory or ''} {row.customer or ''}", q)
+        ]
+    if created_by:
+        creators = {value.strip().lower() for value in created_by if value.strip()}
+        if creators:
+            rows = [row for row in rows if (row.created_by_email or "Unknown").strip().lower() in creators]
+    return ProjectsResponse(projects=[ProjectResponse.from_row(row) for row in rows])
 
 
 @limit_requests_router.get(

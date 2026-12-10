@@ -15,8 +15,23 @@ from tracker.clients import status_page
 _client = TestClient(app)
 
 RESOURCES = [
-    {"id": "11", "attributes": {"public_name": "Platform API"}},
-    {"id": "12", "attributes": {"public_name": "Valkyrie Tracker"}},
+    {"id": "11", "attributes": {"public_name": "Platform API", "resource_id": 5261663}},
+    {"id": "12", "attributes": {"public_name": "Valkyrie Tracker", "resource_id": 5261665}},
+]
+MONITORS = [
+    {
+        "id": "5261665",
+        "attributes": {"pronounceable_name": "Valkyrie Tracker", "url": "https://t.test/health", "status": "up"},
+    },
+    {
+        "id": "5396466",
+        "attributes": {
+            "pronounceable_name": "Valkyrie Tracker (dev)",
+            "url": "https://d.test/health",
+            "status": "down",
+        },
+    },
+    {"id": "5396467", "attributes": {"pronounceable_name": "Usage API", "status": "up", "paused": True}},
 ]
 
 
@@ -32,6 +47,10 @@ class FakeStatusPage:
         assert request.headers["Authorization"] == "Bearer status-token"
         if request.method == "GET" and self.reads_fail:
             return httpx.Response(502, json={"errors": "Bad gateway"})
+        if request.method == "GET" and request.url.path == "/api/v2/monitors":
+            page = int(request.url.params["page"])
+            more = {"next": "https://uptime.betterstack.com/api/v2/monitors?page=2"} if page == 1 else {"next": None}
+            return httpx.Response(200, json={"data": MONITORS[:2] if page == 1 else MONITORS[2:], "pagination": more})
         path = request.url.path.split("/status-pages/272329", 1)[1]
         if request.method == "GET" and path == "/resources":
             return httpx.Response(200, json={"data": RESOURCES})
@@ -92,7 +111,7 @@ def fake_status_page(monkeypatch: pytest.MonkeyPatch) -> FakeStatusPage:
 
 class TestAdminIncidents:
     @pytest.mark.description(
-        "Staff open an incident, post an update, and resolve it, and each step reaches status.vals.ai."
+        "Staff open, update and resolve an incident on status.vals.ai, and the list marks which monitors on every page the status page shows."
     )
     def test_incident_lifecycle(self, fake_status_page: FakeStatusPage) -> None:
         opened = _client.post(
@@ -136,6 +155,11 @@ class TestAdminIncidents:
         assert listed["configured"] is True
         assert [resource["name"] for resource in listed["resources"]] == ["Platform API", "Valkyrie Tracker"]
         assert [item["id"] for item in listed["incidents"]] == [incident["id"]]
+        assert [(item["name"], item["status"], item["public"]) for item in listed["monitors"]] == [
+            ("Valkyrie Tracker", "up", True),
+            ("Valkyrie Tracker (dev)", "down", False),
+            ("Usage API", "paused", False),
+        ]
 
     @pytest.mark.description(
         "A write that status.vals.ai accepted returns 201 even when the read after it fails, so staff never repost it."
@@ -171,7 +195,7 @@ class TestAdminIncidents:
             json={"title": "Down", "message": "Down.", "affected": [{"resource_id": "12", "status": "downtime"}]},
         )
 
-        assert listed.json() == {"configured": False, "resources": [], "incidents": []}
+        assert listed.json() == {"configured": False, "resources": [], "incidents": [], "monitors": []}
         assert posted.status_code == 503
         assert fake_status_page.posts == []
 

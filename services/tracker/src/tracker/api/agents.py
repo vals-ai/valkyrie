@@ -90,13 +90,14 @@ async def _file_chunks(stream: BinaryIO) -> AsyncIterator[bytes]:
 @router.get(
     "",
     response_model=AgentsResponse,
-    description="List the agents in the organization's agent library with each agent's secret names and uploader.",
+    description="List the agents in the organization's agent library with each agent's secret names and uploader, with optional fuzzy search.",
 )
 async def list_agents_endpoint(
     repository: AgentLibraryRepositoryDependency,
     org: Org = Depends(get_current_org),
+    q: str | None = None,
 ) -> AgentsResponse:
-    entries = await database_call(lambda: repository.list_all(org.id))
+    entries = await database_call(lambda: repository.list_all(org.id, q=q))
 
     return AgentsResponse(
         agents=[

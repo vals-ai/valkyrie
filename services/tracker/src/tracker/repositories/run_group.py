@@ -21,6 +21,7 @@ from tracker.database.models import (
     TaskBreakdown,
 )
 from tracker.database.session import get_session
+from tracker.repositories.fuzzy import fuzzy_column_match, fuzzy_terms, session_dialect
 from tracker.repositories.advisory_lock import advisory_lock_key
 from tracker.domain import BenchmarkStatus, FailureCategory, FailurePhase, TaskStatus
 from tracker.types import Order
@@ -59,6 +60,7 @@ class VariantRun(NamedTuple):
     id: UUID
     status: BenchmarkStatus
     final_score: float | None
+    started_by_email: str | None
 
 
 class VariantRollup(NamedTuple):
@@ -193,8 +195,10 @@ class RunGroupRepository:
         query = select(RunGroup).where(RunGroup.org_id == org_id)
         if filters.project_id is not None:
             query = query.where(RunGroup.project_id == filters.project_id)
-        if filters.name:
-            query = query.where(col(RunGroup.name).icontains(filters.name, autoescape=True))
+        if terms := fuzzy_terms(filters.name):
+            dialect = session_dialect(self._session)
+            for term in terms:
+                query = query.where(fuzzy_column_match(col(RunGroup.name), term, dialect=dialect))
         if filters.created_by:
             query = query.where(func.lower(RunGroup.created_by_email) == filters.created_by.strip().lower())
         if filters.created_after is not None:
@@ -284,14 +288,20 @@ class RunGroupRepository:
         ).all()
         runs: dict[UUID, list[VariantRun]] = {variant.id: [] for variant in variants}
         status_counts: dict[UUID, dict[BenchmarkStatus, int]] = {variant.id: {} for variant in variants}
-        for run_id, variant_id, status, final_score in self._session.exec(
-            select(Benchmark.id, Benchmark.variant_id, Benchmark.status, FinalEvaluation.final_score)
+        for run_id, variant_id, status, final_score, started_by_email in self._session.exec(
+            select(
+                Benchmark.id,
+                Benchmark.variant_id,
+                Benchmark.status,
+                FinalEvaluation.final_score,
+                Benchmark.started_by_email,
+            )
             .outerjoin(FinalEvaluation, col(FinalEvaluation.benchmark) == col(Benchmark.id))
             .where(Benchmark.group_id == group_id)
             .order_by(col(Benchmark.started_at), col(Benchmark.id))
         ).all():
             assert variant_id is not None
-            runs[variant_id].append(VariantRun(run_id, BenchmarkStatus(status), final_score))
+            runs[variant_id].append(VariantRun(run_id, BenchmarkStatus(status), final_score, started_by_email))
             counts = status_counts[variant_id]
             counts[BenchmarkStatus(status)] = counts.get(BenchmarkStatus(status), 0) + 1
         costs = dict(

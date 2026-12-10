@@ -206,6 +206,8 @@ def test_dataset_upload_migration_round_trip(migration_database_url: str) -> Non
     assert result.returncode == 0, result.stderr
     engine = create_engine(migration_database_url)
     try:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE dataset ADD COLUMN pending boolean NOT NULL DEFAULT false"))
         with Session(engine) as session:
             org = Org(name="upload-migration")
             session.add(org)
@@ -2521,4 +2523,70 @@ def test_billing_contact_backfill_migration(migration_database_url: str, monkeyp
     assert contacts[orgs["customer"]][0] == "first@a.test"
     assert contacts[orgs["customer"]][1] >= before
     assert contacts[orgs["billed"]] == ("billing@a.test", before - timedelta(days=30))
+    engine.dispose()
+
+
+@pytest.mark.description(
+    (
+        "The shared-secret contact backfill gives each internal org its first `@vals.ai` starter as contact, billed from now.\n"
+        "\n"
+        "Test cases:\n"
+        "- An internal org that already has a contact keeps it.\n"
+        "- An internal org started only by outside emails gets no contact.\n"
+        "- A customer org, a ValSmith org and an internal org with no runs get no contact."
+    )
+)
+def test_shared_secret_billing_contact_backfill_migration(
+    migration_database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tracker_config, "AWS_SHARED_SECRET_TENANTS", "vals.ai,vals-internal-*,vals-smith-*")
+    upgrade = _run_alembic(migration_database_url, "upgrade", "f4c8a2d6e1b9")
+    assert upgrade.returncode == 0, upgrade.stderr
+    engine = create_engine(migration_database_url)
+    names = (
+        "vals.ai",
+        "vals-internal-billed",
+        "vals-internal-idle",
+        "vals-internal-outside",
+        "vals-smith-prod-gh-7",
+        "customer",
+    )
+    orgs = {name: uuid4() for name in names}
+    before = datetime.now(UTC)
+    with engine.begin() as connection:
+        for name, org_id in orgs.items():
+            connection.execute(text("INSERT INTO org (id, name) VALUES (:id, :name)"), {"id": org_id, "name": name})
+        connection.execute(
+            text("INSERT INTO org_billing_contact (org_id, email, started_at) VALUES (:id, 'billing@vals.ai', :at)"),
+            {"id": orgs["vals-internal-billed"], "at": before - timedelta(days=30)},
+        )
+        runs = [
+            ("vals.ai", "late@vals.ai", 1),
+            ("vals.ai", "First@Vals.ai", 5),
+            ("vals.ai", "contractor@a.test", 7),
+            ("vals.ai", None, 9),
+            ("vals-internal-outside", "outside@a.test", 2),
+            ("vals-internal-billed", "starter@vals.ai", 2),
+            ("vals-smith-prod-gh-7", "smith@a.test", 2),
+            ("customer", "customer@a.test", 2),
+        ]
+        for name, email, age in runs:
+            connection.execute(
+                text(
+                    "INSERT INTO benchmark (id, org_id, name, started_at, status, started_by_email) "
+                    "VALUES (:id, :org_id, 'run', :started_at, 'IN_PROGRESS', :email)"
+                ),
+                {"id": uuid4(), "org_id": orgs[name], "started_at": before - timedelta(days=age), "email": email},
+            )
+
+    upgrade = _run_alembic(migration_database_url, "upgrade", "23a862624639")
+    assert upgrade.returncode == 0, upgrade.stderr
+
+    with engine.connect() as connection:
+        rows = connection.execute(text("SELECT org_id, email, started_at FROM org_billing_contact")).all()
+    contacts = {org_id: (email, started_at) for org_id, email, started_at in rows}
+    assert set(contacts) == {orgs["vals.ai"], orgs["vals-internal-billed"]}
+    assert contacts[orgs["vals.ai"]][0] == "First@Vals.ai"
+    assert contacts[orgs["vals.ai"]][1] >= before
+    assert contacts[orgs["vals-internal-billed"]] == ("billing@vals.ai", before - timedelta(days=30))
     engine.dispose()

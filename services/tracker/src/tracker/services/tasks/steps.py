@@ -2,7 +2,7 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from benchmark_service import SandboxProviderConfig, SandboxCreatedData
 from benchmark_service.schemas import EgressPolicy
@@ -17,6 +17,7 @@ from tracker.exceptions import AgentRunFailedError, OutputArtifactError
 from tracker.external_service_gateway import (
     ExternalServiceDeadlineController,
     GenerationAccountingSummary,
+    ScopedAccountingSnapshot,
     combine_accounting,
 )
 from tracker.logging import get_logger
@@ -62,7 +63,9 @@ class StepsResult:
     agent_failure: Exception | None = None
 
 
-async def run_steps(run: StepRun, controller: ExternalServiceDeadlineController) -> StepsResult:
+async def run_steps(
+    run: StepRun, controller: ExternalServiceDeadlineController, *, scope_gateway_credit: bool
+) -> StepsResult:
     result = StepsResult()
     accounting: list[GenerationAccountingSummary] = []
     counter = controller.snapshot
@@ -70,10 +73,7 @@ async def run_steps(run: StepRun, controller: ExternalServiceDeadlineController)
     task_credit_cap_seconds = controller.summary().cumulative_time_credit_cap_seconds
     log_output = run.task_logs.write
 
-    async def persist_accounting(summary: GenerationAccountingSummary) -> None:
-        await run.persist_accounting(
-            combine_accounting([*accounting, summary], task_credit_cap_seconds=task_credit_cap_seconds)
-        )
+    scoped = scope_gateway_credit and len(run.task.steps) > 1
 
     for index, step in enumerate(run.task.steps):
         if run.restrict_egress is not None:
@@ -97,13 +97,32 @@ async def run_steps(run: StepRun, controller: ExternalServiceDeadlineController)
             log_output(f"[WARNING] Step {step.name!r} could not start, so the task stops here: {problem}")
             result.outcomes.append(StepOutcome(step.name, None, problem=problem))
             break
+        snapshot = counter
+        if scoped and counter is not None:
+            snapshot = ScopedAccountingSnapshot(
+                accounting_id=f"{counter.accounting_id}.{uuid4().hex}",
+                cumulative_neutral_overhead_ms=0,
+                revision=0,
+                task_snapshot=counter,
+            )
         step_controller = replace(
             controller,
             base_allowance_seconds=step.agent_timeout,
             credit_cap_seconds=remaining_credit_seconds,
-            snapshot=counter,
-            baseline_overhead_ms=counter.cumulative_neutral_overhead_ms if counter is not None else 0,
+            snapshot=snapshot,
+            baseline_overhead_ms=snapshot.cumulative_neutral_overhead_ms if snapshot is not None else 0,
         )
+
+        async def persist_accounting(summary: GenerationAccountingSummary) -> None:
+            observed = step_controller.snapshot
+            await run.persist_accounting(
+                combine_accounting(
+                    [*accounting, summary],
+                    task_credit_cap_seconds=task_credit_cap_seconds,
+                    task_snapshot=observed.task_snapshot if isinstance(observed, ScopedAccountingSnapshot) else None,
+                )
+            )
+
         try:
             step_exit, step_run_time = await run.generate(step, step_controller, persist_accounting)
         except (AgentRunFailedError, OutputArtifactError) as error:
@@ -114,7 +133,8 @@ async def run_steps(run: StepRun, controller: ExternalServiceDeadlineController)
             result.agent_failure = error
             result.agent_time += step_controller.active_elapsed_seconds
             break
-        counter = step_controller.snapshot
+        observed = step_controller.snapshot
+        counter = observed.task_snapshot if isinstance(observed, ScopedAccountingSnapshot) else observed
         accounting.append(step_controller.summary())
         remaining_credit_seconds -= step_controller.applied_credit_seconds()
         result.agent_time += step_run_time

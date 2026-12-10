@@ -220,13 +220,18 @@ def test_remove_asks_first_and_archives_on_yes(tracker: MockTracker, kind: Kind)
     declined = _invoke(kind, "remove", *kind.parent, kind.name, input="n\n")
 
     assert "Cancelled." in declined.output
+    if kind.group == "benchmark":
+        assert "and all its datasets?" in declined.output
     assert tracker.requests == []
 
     confirmed = _invoke(kind, "remove", *kind.parent, kind.name, input="y\n")
     skipped_prompt = _invoke(kind, "remove", *kind.parent, kind.name, "--yes")
 
     assert confirmed.exit_code == skipped_prompt.exit_code == 0
-    assert f"{kind.label} '{kind.shown}' archived." in confirmed.output
+    assert (
+        f"{kind.label} '{kind.shown}'{' and all its datasets' if kind.group == 'benchmark' else ''} archived."
+        in confirmed.output
+    )
     assert [request.method for request in tracker.requests] == ["DELETE", "DELETE"]
 
 

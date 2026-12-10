@@ -5,6 +5,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
+from typing import Literal
 
 import httpx
 from benchmark_service import Sandbox
@@ -31,14 +32,24 @@ GATEWAY_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
 GATEWAY_TOKEN_FILE = "/run/valkyrie/gateway_token"
 GATEWAY_TOKEN_REFRESH_MARGIN_SECONDS = 2 * 60 * 60
 _ROTATION_RETRY_SECONDS = 60
+_MANAGED_GATEWAY_KEY_PREFIX = "mgwk_"
 
 
 def _requires_scoped_gateway(org_name: str) -> bool:
     return config.SAAS_MULTI_ORG or org_name in PASSKEY_ORGS
 
 
+def _has_managed_gateway_key(env_vars: dict[str, str]) -> bool:
+    return env_vars.get(MODEL_GATEWAY_API_KEY, "").startswith(_MANAGED_GATEWAY_KEY_PREFIX)
+
+
 async def validate_gateway_models(
-    env_vars: dict[str, str], *, attested_model: str | None, companion_models: str | None, org_name: str
+    env_vars: dict[str, str],
+    *,
+    attested_model: str | None,
+    companion_models: str | None,
+    model_defaults: dict[str, str] | None = None,
+    org_name: str,
 ) -> None:
     url = scoped_gateway_url(env_vars, attested_model=attested_model, org_name=org_name)
     if url is None or attested_model is None:
@@ -59,6 +70,13 @@ async def validate_gateway_models(
                 f"Companion model '{companion}' isn't served by the Model Gateway. "
                 "For this Valkyrie run, remove it from --kwarg companion_models or replace it with a Gateway model."
             )
+    for name, value in (model_defaults or {}).items():
+        default = registry.default_parameter(attested_model, name)
+        if default is not None and str(default) != value:
+            raise ModelGatewayConfigurationError(
+                f"Model '{attested_model}' runs at {name} '{default}' on the Model Gateway, so this Valkyrie run "
+                f"can't use {name} '{value}'. Set {name} to '{default}' and start the run again."
+            )
 
 
 def scoped_gateway_url(env_vars: dict[str, str], *, attested_model: str | None, org_name: str) -> str | None:
@@ -74,6 +92,12 @@ def validate_gateway_destination(value: str, *, org_name: str) -> str:
             url, org_name=org_name, auth_required=AUTH_REQUIRED, restrict_vals_hosts=False
         )
     return url
+
+
+def _lease_identity(identity: dict[str, str], role: Literal["target", "judge"] | None = None) -> dict[str, str]:
+    if role is None:
+        return {name: value for name, value in identity.items() if name != "model_role"}
+    return {**identity, "model_role": role}
 
 
 @asynccontextmanager
@@ -96,12 +120,13 @@ async def task_scoped_gateway_key(
     validate_gateway_model(
         requested_model=requested_model, attested_model=attested_model, org_name=org_name, is_oracle=is_oracle
     )
-    if is_oracle or (_requires_scoped_gateway(org_name) and not requested_model):
+    requires_scoped = _requires_scoped_gateway(org_name) or _has_managed_gateway_key(env_vars)
+    if is_oracle or (requires_scoped and not requested_model):
         yield {name: value for name, value in env_vars.items() if not name.startswith("MODEL_GATEWAY_")}
         return
     url = scoped_gateway_url(env_vars, attested_model=attested_model, org_name=org_name)
     if url is None or attested_model is None:
-        if _requires_scoped_gateway(org_name):
+        if requires_scoped:
             raise InvalidSandboxConfigurationError(
                 f"Runs in {org_name} need a Gateway ({MODEL_GATEWAY_URL} and {MODEL_GATEWAY_API_KEY}) "
                 "and a tracker-resolved model; the sandbox gets only a task-scoped token"
@@ -122,6 +147,7 @@ async def task_scoped_gateway_key(
             if key not in {MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL, "MODEL_GATEWAY_API_KEY_FILE"}
         }
         return
+    allowed_models = [attested_model, *(companion_models.split(",") if companion_models else [])]
     mint = partial(
         mint_gateway_lease,
         url,
@@ -129,8 +155,10 @@ async def task_scoped_gateway_key(
         run_id=run_id,
         task_id=task_id,
         attempt_id=attempt_id,
-        allowed_models=[attested_model, *(companion_models.split(",") if companion_models else [])],
-        identity=identity,
+        allowed_models=allowed_models,
+        identity=_lease_identity(
+            identity, "target" if len(allowed_models) == 1 and "*" not in attested_model else None
+        ),
         egress=egress,
         operations=None,
         ttl_seconds=GATEWAY_TOKEN_TTL_SECONDS,
@@ -181,7 +209,7 @@ async def grading_gateway_token(
         task_id=task_id,
         attempt_id=attempt_id,
         allowed_models=models,
-        identity=identity,
+        identity=_lease_identity(identity, "judge"),
         egress="*",
         operations=["query", "tokens_count"],
     ) as token:
@@ -216,7 +244,7 @@ async def child_gateway_token(
         task_id=task_id,
         attempt_id=attempt_id,
         allowed_models=models,
-        identity=identity,
+        identity=_lease_identity(identity),
         egress=egress,
         operations=None,
     ) as token:

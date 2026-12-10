@@ -4337,7 +4337,7 @@ async def test_evaluation_uses_saved_project_grading_root(
                     "attempt_id": task_execution.task_attempt_id(task.id, task.started_at),
                     "allowed_models": ["openai/gpt-5", "anthropic/claude-sonnet"],
                     "allowed_operations": ["query", "tokens_count"],
-                    "identity": {"benchmark_name": benchmark.name, "agent_name": "grader"},
+                    "identity": {"benchmark_name": benchmark.name, "agent_name": "grader", "model_role": "judge"},
                     "egress": "*",
                     "ttl_seconds": tokens.GATEWAY_TOKEN_TTL_SECONDS,
                 },

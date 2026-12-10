@@ -23,6 +23,7 @@ from tracker.secret_access import (
     secret_name_candidates,
     selected_project_gateway_reference,
     tenant_secret_prefix,
+    validate_contract_secrets,
     validate_secret_names,
 )
 from tracker.types import AgentContractRequest, OrgContext, RunExecutionRequest
@@ -331,3 +332,53 @@ def test_dataset_gateway_key_accepts_resource_names() -> None:
     selected = selected_project_gateway_reference(names, org, reference, "my_benchmark", None, dataset_task=True)
 
     assert selected == reference
+
+
+@pytest.mark.description(
+    "Contract secrets reject org provider secrets and generated Gateway secrets unless injected by Tracker."
+)
+@pytest.mark.parametrize(
+    ("secrets", "error_fragment"),
+    [
+        ({"EXFIL": f"valkyrie/tenants/{_ORG_ID}/e2bsecret"}, "sandbox provider credential"),
+        ({"EXFIL": "e2bsecret"}, "sandbox provider credential"),
+        (
+            {"EXFIL": f"valkyrie/tenants/{_ORG_ID}/model-gateway-00000000-0000-0000-0000-0000000000aa"},
+            "managed gateway",
+        ),
+        (
+            {"EXFIL": f"valkyrie/tenants/{_ORG_ID}/projects/gateway-keys/00000000-0000-0000-0000-0000000000aa"},
+            "managed gateway",
+        ),
+        ({"EXFIL": "projects/gateway-keys/00000000-0000-0000-0000-0000000000aa"}, "managed gateway"),
+        ({"EXFIL": "arn:aws:secretsmanager:us-east-1:123456789012:secret:e2bsecret-AbCd12"}, "as an ARN"),
+    ],
+    ids=[
+        "provider-prefixed",
+        "provider-bare",
+        "gateway-legacy",
+        "gateway-project-prefixed",
+        "gateway-project-bare",
+        "arn-alias",
+    ],
+)
+def test_validate_contract_secrets_rejects_provider_and_gateway_secrets(
+    secrets: dict[str, str], error_fragment: str
+) -> None:
+    with pytest.raises(ValueError, match=error_fragment):
+        validate_contract_secrets(secrets, org_id=_ORG_ID, provider_secret_names=("e2bsecret",))
+
+
+@pytest.mark.description("Contract secrets allow ordinary org secrets and Tracker-injected Gateway secrets.")
+def test_validate_contract_secrets_allows_normal_and_injected_gateway_secrets() -> None:
+    gateway_ref = f"valkyrie/tenants/{_ORG_ID}/projects/gateway-keys/00000000-0000-0000-0000-0000000000aa"
+    validate_contract_secrets(
+        {
+            "ANTHROPIC_API_KEY": f"valkyrie/tenants/{_ORG_ID}/anthropic",
+            "MODEL_GATEWAY_URL": gateway_ref,
+            "MODEL_GATEWAY_API_KEY": gateway_ref,
+        },
+        org_id=_ORG_ID,
+        provider_secret_names=("e2bsecret",),
+        allowed_gateway_secrets={"MODEL_GATEWAY_URL": gateway_ref, "MODEL_GATEWAY_API_KEY": gateway_ref},
+    )

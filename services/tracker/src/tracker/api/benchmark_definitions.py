@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from tracker.auth.identity import RequestIdentity, get_current_org, get_current_starter
 from tracker.database.models import BenchmarkDefinition, Org
-from tracker.exceptions import BenchmarkHasDatasetsError, BenchmarkNameTakenError, ResourceArchivedError
+from tracker.exceptions import BenchmarkNameTakenError, ResourceArchivedError
 from tracker.repositories.benchmark_definition import (
     BenchmarkDefinitionRepository,
     BenchmarkDefinitionRepositoryDependency,
@@ -80,14 +80,16 @@ def create_benchmark_definition(
 @router.get(
     "",
     response_model=BenchmarkDefinitionsResponse,
-    description="List the organization's benchmarks by name with their active dataset counts, leaving out archived ones unless include_archived is set.",
+    description="List the organization's benchmarks by name with their active dataset counts, with optional archive and fuzzy search filters.",
 )
 def list_benchmark_definitions(
     repository: BenchmarkDefinitionRepositoryDependency,
     org: Org = Depends(get_current_org),
     include_archived: bool = False,
+    archived: bool | None = None,
+    q: str | None = None,
 ) -> BenchmarkDefinitionsResponse:
-    rows = repository.list_all(org.id, include_archived)
+    rows = repository.list_all(org.id, include_archived, archived=archived, q=q)
     counts = repository.active_dataset_counts([row.id for row in rows])
     return BenchmarkDefinitionsResponse(
         benchmarks=[BenchmarkDefinitionResponse.from_row(row, counts.get(row.id, 0)) for row in rows]
@@ -130,21 +132,15 @@ def update_benchmark_definition(
 @router.delete(
     "/{benchmark}",
     response_model=BenchmarkDefinitionResponse,
-    description="Archive a benchmark and return it. It stays readable and keeps its name, and restore brings it back.",
-    responses={
-        **NOT_FOUND,
-        409: {"description": "The benchmark still has active datasets; archive them first"},
-    },
+    description="Archive a benchmark and all its datasets, and return the benchmark. Their names, versions, and past runs stay readable, and each resource can be restored.",
+    responses=NOT_FOUND,
 )
 def archive_benchmark_definition(
     benchmark: ResourceName,
     repository: BenchmarkDefinitionRepositoryDependency,
     org: Org = Depends(get_current_org),
 ) -> BenchmarkDefinitionResponse:
-    try:
-        row = repository.archive(org.id, benchmark)
-    except BenchmarkHasDatasetsError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+    row = repository.archive(org.id, benchmark)
     if row is None:
         raise _not_found(benchmark)
     return _response(repository, row)

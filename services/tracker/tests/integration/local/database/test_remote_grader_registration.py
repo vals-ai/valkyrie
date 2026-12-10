@@ -189,8 +189,11 @@ async def test_registered_remote_grading_attempt_survives_tracker_attempt_end_an
             worker_service=worker_service,
             gateway_secret_ref=reference,
         )
+
+    grant_identity = {"benchmark_name": benchmark_name, "agent_name": "grader", "email": "runner@vals.ai"}
     with Session(postgres_engine) as session:
         grant = session.exec(select(RemoteGraderGrant)).one()
+        assert grant.identity == grant_identity
         assert grant.token_ciphertext is not None
         assert authorization.encode() not in grant.token_ciphertext
         assert not hasattr(grant, "token")
@@ -308,11 +311,7 @@ async def test_registered_remote_grading_attempt_survives_tracker_attempt_end_an
                         "task_id": "tracker-task",
                         "attempt_id": tracker_attempt,
                         "allowed_models": ["openai/gpt-5"],
-                        "identity": {
-                            "benchmark_name": benchmark_name,
-                            "agent_name": "grader",
-                            "email": "runner@vals.ai",
-                        },
+                        "identity": {**grant_identity, "model_role": "judge"},
                         "egress": "*",
                         "ttl_seconds": 7200,
                         "allowed_operations": ["query", "tokens_count"],
@@ -327,6 +326,7 @@ async def test_registered_remote_grading_attempt_survives_tracker_attempt_end_an
                 apply_stop_benchmark(saved_run, session, force=False, org=saved_org, task_ids=["tracker-task"])
                 session.commit()
                 grant = session.exec(select(RemoteGraderGrant)).one()
+                assert grant.identity == grant_identity
                 assert grant.token_ciphertext is None
                 assert grant.closed_at is not None
                 saved_run.arguments = saved_run.arguments.model_copy(

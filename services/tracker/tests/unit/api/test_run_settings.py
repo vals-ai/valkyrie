@@ -133,6 +133,7 @@ def test_a_saved_service_names_a_secret_the_organization_has(
     client_as: Callable[[str], TestClient], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = MagicMock(get=AsyncMock(side_effect=[{}, {}, SecretNotFoundError("missing")]))
+    monkeypatch.setattr(run_settings_api, "is_org_admin", AsyncMock(return_value=True))
     monkeypatch.setattr(secrets_api, "secret_store", MagicMock(return_value=store))
     monkeypatch.setattr(secrets_api, "AUTH_REQUIRED", True)
     user, url = client_as("U"), "https://swe.example.com"
@@ -148,6 +149,49 @@ def test_a_saved_service_names_a_secret_the_organization_has(
     assert named.json()["benchmark_services"]["b"] == _service(url, "X-Descope-Api-Key", "key")
     assert missing.status_code == 404
     assert "c" not in user.get("/settings").json()["benchmark_services"]
+
+
+@pytest.mark.description("Only organization admins can bind a secret to a saved benchmark service.")
+def test_only_org_admins_can_bind_a_secret_to_a_saved_service(
+    client_as: Callable[[str], TestClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MagicMock(get=AsyncMock(return_value={}))
+    monkeypatch.setattr(run_settings_api, "is_org_admin", AsyncMock(return_value=False))
+    monkeypatch.setattr(secrets_api, "secret_store", MagicMock(return_value=store))
+    monkeypatch.setattr(secrets_api, "AUTH_REQUIRED", True)
+    user, url = client_as("U-member"), "https://swe.example.com"
+
+    refused = user.put("/settings/benchmark-services/a", json={"url": url, "auth_secret_name": "key"})
+    without_secret = user.put("/settings/benchmark-services/a", json={"url": url})
+
+    assert refused.status_code == 403
+    assert "Valkyrie Admins" in refused.json()["detail"]
+    store.get.assert_not_awaited()
+    assert without_secret.status_code == 200
+    assert without_secret.json()["benchmark_services"] == {"a": _service(url)}
+
+
+@pytest.mark.description("Self-hosted callers can bind a secret to a saved service without Descope admin checks.")
+def test_self_hosted_callers_can_bind_a_secret_without_descope_admin(monkeypatch: pytest.MonkeyPatch) -> None:
+    org = Org(id=TEST_ORG_ID, name="default", storage_key="test-bucket")
+    store = MagicMock(get=AsyncMock(return_value={}))
+    is_admin = AsyncMock(return_value=False)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_current_identity,
+        lambda: RequestIdentity(org=org, user_id="U-self-hosted", self_hosted=True),
+    )
+    monkeypatch.setattr(run_settings_api, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(run_settings_api, "is_org_admin", is_admin)
+    monkeypatch.setattr(secrets_api, "secret_store", MagicMock(return_value=store))
+    monkeypatch.setattr(secrets_api, "AUTH_REQUIRED", True)
+
+    response = TestClient(app).put(
+        "/settings/benchmark-services/a", json={"url": "https://swe.example.com", "auth_secret_name": "key"}
+    )
+
+    assert response.status_code == 200
+    is_admin.assert_not_awaited()
 
 
 @pytest.mark.description("Invalid settings return 422 and leave nothing saved.")
@@ -174,3 +218,23 @@ def test_invalid_providers_benchmarks_urls_and_auth_are_rejected(
 
     assert user.put(path, json=body).status_code == 422
     assert user.get("/settings").json() == _NOTHING_SAVED
+
+
+@pytest.mark.description(
+    "A configured platform default sandbox provider is returned when a signed-in user has no saved default."
+)
+def test_platform_default_provider_applies_without_user_default(
+    client_as: Callable[[str], TestClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run_settings_api.config, "DEFAULT_SANDBOX_PROVIDER", "daytona_v2")
+    monkeypatch.setattr(
+        run_settings_api.config, "DEFAULT_SANDBOX_PROVIDER_SECRET_NAME", "valkyrie/default-sandbox-provider"
+    )
+    user = client_as("U")
+
+    assert user.get("/settings").json() == {"default_provider": "daytona_v2", "benchmark_services": {}}
+    assert TestClient(app, headers={"x-test-key": "K"}).get("/settings").json() == _NOTHING_SAVED
+    assert user.put("/settings/default-provider", json={"provider": "modal"}).json() == {
+        "default_provider": "modal",
+        "benchmark_services": {},
+    }

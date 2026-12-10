@@ -12,10 +12,18 @@ from urllib.parse import quote
 import logfire
 from botocore.exceptions import BotoCoreError, ClientError
 
+from tracker.aws.dataset_upload_storage import ensure_upload_bucket_cors
 from tracker.aws.runtime import AWSResources, AWSRuntime
 from tracker.exceptions import S3Error
 from tracker.logging import get_logger
-from tracker.runtime.storage import STREAM_CHUNK_BYTES, ArtifactLocations, StoredObject, StoredObjectCopy, UploadForm
+from tracker.runtime.storage import (
+    STREAM_CHUNK_BYTES,
+    ArtifactLocations,
+    ObjectStart,
+    StoredObject,
+    StoredObjectCopy,
+    UploadForm,
+)
 from tracker.runtime.artifacts import agent_bundle_key, benchmark_agent_bundle_key
 
 logger = get_logger(__name__)
@@ -29,6 +37,8 @@ _MULTIPART_PART_BYTES = 8 * 1024 * 1024
 _MAX_COPY_OBJECT_BYTES = 5 * 1024**3
 _COPY_PART_BYTES = 512 * 1024**2
 _PART_COPIES = 8
+_OBJECT_START_READS = 16
+_NOT_MODIFIED_CODES = frozenset({"304", "NotModified"})
 
 
 @dataclass(frozen=True)
@@ -290,6 +300,7 @@ async def create_upload_form(runtime: AWSRuntime, key: str, *, size: int, sha256
         "x-amz-checksum-algorithm": "SHA256",
         "x-amz-checksum-sha256": base64.b64encode(bytes.fromhex(sha256)).decode("ascii"),
     }
+    await asyncio.to_thread(ensure_upload_bucket_cors, runtime.resources.s3_bucket)
     async with runtime.clients.s3_client(signature_version="s3v4") as client:
         await client.head_bucket(Bucket=runtime.resources.s3_bucket, **s3_owner_arguments(runtime))
         result = await client.generate_presigned_post(
@@ -362,6 +373,19 @@ class _S3ObjectReadSession:
             raise S3Error(f"Failed to list objects from S3: {error}") from error
 
 
+async def _read_bounded(body: Any, length: int) -> bytes:
+    async with body:
+        content = bytearray()
+        while len(content) <= length:
+            chunk = await body.read(length + 1 - len(content))
+            if not chunk:
+                break
+            content.extend(chunk)
+    if len(content) > length:
+        raise S3Error("Storage returned more bytes than the requested range")
+    return bytes(content)
+
+
 class S3ObjectStore:
     def __init__(self, runtime: AWSRuntime) -> None:
         self._runtime = runtime
@@ -407,20 +431,59 @@ class S3ObjectStore:
                     Range=f"bytes={start}-{start + length - 1}",
                     **s3_owner_arguments(self._runtime),
                 )
-                body = response["Body"]
-                async with body:
-                    content = bytearray()
-                    while len(content) <= length:
-                        chunk = await body.read(length + 1 - len(content))
-                        if not chunk:
-                            break
-                        content.extend(chunk)
+                return await _read_bounded(response["Body"], length)
         except (ClientError, BotoCoreError) as error:
             raise S3Error("Failed to read an object range from S3") from error
-        if len(content) > length:
-            raise S3Error("Storage returned more bytes than the requested range")
 
-        return bytes(content)
+    async def get_start(self, key: str, length: int, *, if_none_match: str | None = None) -> ObjectStart:
+        if length < 1:
+            raise ValueError("An object start must cover at least one byte")
+        async with self._runtime.clients.s3_client() as client:
+            return await self._get_start(client, key, length, if_none_match)
+
+    async def get_starts(self, keys: list[str], length: int) -> dict[str, ObjectStart]:
+        if length < 1:
+            raise ValueError("An object start must cover at least one byte")
+        if not keys:
+            return {}
+        reads = asyncio.Semaphore(_OBJECT_START_READS)
+        async with self._runtime.clients.s3_client() as client:
+
+            async def read(key: str) -> tuple[str, ObjectStart | None]:
+                async with reads:
+                    try:
+                        return key, await self._get_start(client, key, length, None)
+                    except S3Error as error:
+                        logger.warning("Failed to read the start of %s from S3: %s", key, error.__cause__)
+                        return key, None
+
+            results = await asyncio.gather(*(read(key) for key in keys))
+        return {key: start for key, start in results if start is not None}
+
+    async def _get_start(self, client: Any, key: str, length: int, if_none_match: str | None) -> ObjectStart:
+        arguments: dict[str, Any] = {
+            "Bucket": self._runtime.resources.s3_bucket,
+            "Key": key,
+            "Range": f"bytes=0-{length - 1}",
+            **s3_owner_arguments(self._runtime),
+        }
+        if if_none_match is not None:
+            arguments["IfNoneMatch"] = if_none_match
+        try:
+            response = await client.get_object(**arguments)
+            content = await _read_bounded(response["Body"], length)
+        except ClientError as error:
+            code = error.response.get("Error", {}).get("Code")
+            if code in _NOT_MODIFIED_CODES:
+                return ObjectStart(b"", 0, if_none_match, not_modified=True)
+            if code == "InvalidRange":
+                return ObjectStart(b"", 0)
+            raise S3Error("Failed to read the start of an object from S3") from error
+        except BotoCoreError as error:
+            raise S3Error("Failed to read the start of an object from S3") from error
+        content_range = response.get("ContentRange")
+        size = int(content_range.rpartition("/")[2]) if content_range else response["ContentLength"]
+        return ObjectStart(content, size, response.get("ETag"))
 
     async def get_stream(self, key: str) -> AsyncIterator[bytes]:
         try:
@@ -483,7 +546,7 @@ class S3ObjectStore:
         async with self._runtime.clients.s3_client() as client:
             response = await client.list_objects_v2(**arguments)
         return [
-            StoredObject(item["Key"], item.get("LastModified"), size=item["Size"])
+            StoredObject(item["Key"], item.get("LastModified"), size=item["Size"], etag=item.get("ETag"))
             for item in response.get("Contents", [])
         ], response.get("NextContinuationToken")
 

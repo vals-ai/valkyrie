@@ -158,18 +158,21 @@ async def test_scoped_credential_replaces_the_static_key_and_is_revoked(
         TASK_ID="someone-elses-task",
         SOME_OTHER_SECRET="untouched",
     )
-    async with _scoped(env) as scoped:
+    identity = IDENTITY.copy()
+
+    async with _scoped(env, identity=identity) as scoped:
         assert scoped == {**env, "MODEL_GATEWAY_API_KEY": TOKEN}
         assert gateway.paths == ["/service-auth"]
-    assert env["MODEL_GATEWAY_API_KEY"] == STATIC_KEY
+        assert identity == IDENTITY
 
+    assert env["MODEL_GATEWAY_API_KEY"] == STATIC_KEY
     assert gateway.paths == ["/service-auth", "/service-auth/revoke"]
     assert gateway.payload_for("/service-auth") == {
         "run_id": "run-1",
         "task_id": "task_0",
         "attempt_id": "attempt-1",
         "allowed_models": [MODEL],
-        "identity": IDENTITY,
+        "identity": {**IDENTITY, "model_role": "target"},
         "egress": "*",
         "ttl_seconds": 7 * 24 * 60 * 60,
     }
@@ -179,19 +182,26 @@ async def test_scoped_credential_replaces_the_static_key_and_is_revoked(
     assert gateway.urls == ["https://gateway.test/service-auth", "https://gateway.test/service-auth/revoke"]
 
 
-@pytest.mark.description("The mint request allows the contract's companion models along with the run's model.")
-async def test_companion_models_are_allowed_alongside_the_run_model(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.description("A task lease covering companions or a wildcard keeps its allowed models without a role.")
+@pytest.mark.parametrize("models", [[MODEL, "openai/gpt-5-2025-08-07", "anthropic/claude-sonnet-5"], ["openai/*"]])
+async def test_multi_model_task_leases_omit_the_role(monkeypatch: pytest.MonkeyPatch, models: list[str]) -> None:
     gateway = RecordingGateway()
     gateway.install(monkeypatch)
+    identity = {**IDENTITY, "model_role": "target"}
 
-    async with _scoped(_env(), companion_models="openai/gpt-5-2025-08-07,anthropic/claude-sonnet-5"):
+    async with _scoped(
+        _env(),
+        requested_model=models[0],
+        attested_model=models[0],
+        companion_models=",".join(models[1:]) or None,
+        identity=identity,
+    ):
         pass
 
-    assert gateway.payload_for("/service-auth")["allowed_models"] == [
-        MODEL,
-        "openai/gpt-5-2025-08-07",
-        "anthropic/claude-sonnet-5",
-    ]
+    mint = gateway.payload_for("/service-auth")
+    assert mint["allowed_models"] == models
+    assert mint["identity"] == IDENTITY
+    assert identity["model_role"] == "target"
 
 
 @pytest.mark.description("The mint request sets `allow_provider_tools` only when the contract allows provider tools.")
@@ -336,6 +346,31 @@ async def test_saas_buyer_never_receives_root_gateway_credentials(
     ) as scoped:
         assert scoped.get("MODEL_GATEWAY_API_KEY") == (TOKEN if requested_model else None)
         assert "MODEL_GATEWAY_API_KEY_FILE" not in scoped
+
+
+@pytest.mark.description("A managed project Gateway root key is never passed raw into a sandbox when unattested.")
+@pytest.mark.parametrize(
+    ("requested_model", "attested_model", "raises"),
+    [(None, None, False), ("", None, False), (MODEL, None, True)],
+)
+async def test_managed_gateway_root_key_never_reaches_sandbox_unscoped(
+    monkeypatch: pytest.MonkeyPatch, requested_model: str | None, attested_model: str | None, raises: bool
+) -> None:
+    gateway = RecordingGateway()
+    gateway.install(monkeypatch)
+    monkeypatch.setattr(config, "SAAS_MULTI_ORG", False)
+    env = {**_env(MODEL_GATEWAY_API_KEY="mgwk_project_root"), "OTHER": "keep"}
+
+    if raises:
+        with pytest.raises(InvalidSandboxConfigurationError):
+            async with _scoped(env, org_name="acme", requested_model=requested_model, attested_model=attested_model):
+                pytest.fail("A managed Gateway root key must not reach the sandbox unscoped")
+    else:
+        async with _scoped(
+            env, org_name="acme", requested_model=requested_model, attested_model=attested_model
+        ) as scoped:
+            assert scoped == {"OTHER": "keep"}
+    assert gateway.requests == []
 
 
 @pytest.mark.description("Transient Gateway mint responses remain HTTP errors and prevent sandbox creation.")
@@ -624,6 +659,30 @@ def test_scoped_gateway_url(env: dict[str, str], attested_model: str | None, exp
     assert scoped_gateway_url(env, attested_model=attested_model, org_name="vals.ai") == expected
 
 
+@pytest.mark.description("A grading lease labels the task model as `judge` without changing the caller's identity.")
+async def test_grading_lease_attests_the_judge(monkeypatch: pytest.MonkeyPatch) -> None:
+    gateway = RecordingGateway()
+    gateway.install(monkeypatch)
+    identity = {**IDENTITY, "agent_name": "grader", "model_role": "target"}
+
+    async with tokens.grading_gateway_token(
+        _env(),
+        models=[MODEL],
+        run_id="run-1",
+        task_id="task_0",
+        attempt_id="attempt-1",
+        identity=identity,
+        org_name="vals.ai",
+    ):
+        pass
+
+    mint = gateway.payload_for("/service-auth")
+    assert mint["identity"] == {**identity, "model_role": "judge"}
+    assert mint["allowed_models"] == [MODEL]
+    assert mint["allowed_operations"] == ["query", "tokens_count"]
+    assert identity["model_role"] == "target"
+
+
 def _child(env: dict[str, str], models: list[str]) -> Any:
     return tokens.child_gateway_token(
         env,
@@ -633,7 +692,7 @@ def _child(env: dict[str, str], models: list[str]) -> Any:
         run_id="run-1",
         task_id="task_0",
         attempt_id="attempt-1",
-        identity=IDENTITY,
+        identity={**IDENTITY, "model_role": "target"},
         org_name="vals.ai",
     )
 
@@ -650,23 +709,27 @@ async def test_child_profile_without_models_gets_no_token(monkeypatch: pytest.Mo
 
 
 @pytest.mark.description(
-    "A child profile token allows only the child's models and egress hosts and is revoked at the end."
+    "A child token allows only its profile's models and egress hosts without inheriting a role and is revoked at the end."
 )
-async def test_child_profile_token_is_scoped_to_its_models_and_revoked(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("models", [[MODEL], ["a/b", "c/*"]])
+async def test_child_profile_token_is_scoped_to_its_models_and_revoked(
+    monkeypatch: pytest.MonkeyPatch, models: list[str]
+) -> None:
     gateway = RecordingGateway()
     gateway.install(monkeypatch)
 
-    async with _child(_env(), ["a/b", "c/*"]) as scoped:
+    async with _child(_env(), models) as scoped:
         assert scoped is not None
         assert (scoped.url, scoped.token) == ("https://gateway.test", TOKEN)
 
     (mint_path, mint_body, _), (revoke_path, _, _) = gateway.requests
     assert (mint_path, mint_body["allowed_models"], mint_body["attempt_id"], mint_body["egress"]) == (
         "/service-auth",
-        ["a/b", "c/*"],
+        models,
         "attempt-1",
         ["pypi.org"],
     )
+    assert mint_body["identity"] == IDENTITY
     assert revoke_path == "/service-auth/revoke"
 
 
@@ -737,8 +800,10 @@ async def test_a_shortened_lease_is_rotated_through_the_token_file(monkeypatch: 
     ]
     assert "chmod 0600" in sandbox.commands[1]
     assert f"chown --reference={tokens.GATEWAY_TOKEN_FILE}" in sandbox.commands[2]
+
     mints = [payload for path, payload, _ in gateway.requests if path == "/service-auth"]
     assert all(mint["allowed_models"] == [MODEL] for mint in mints)
+    assert all(mint["identity"] == {**IDENTITY, "model_role": "target"} for mint in mints)
     assert gateway.revoked[:2] == ["lease-1", "lease-2"]
     assert sorted(gateway.revoked) == sorted(gateway.minted)
 

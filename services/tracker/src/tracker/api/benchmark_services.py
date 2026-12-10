@@ -4,13 +4,22 @@ import asyncio
 import logging
 import time
 
+from urllib.parse import urlsplit
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 import httpx
 
 from tracker.auth.identity import get_current_org
 from tracker.config import AUTH_REQUIRED, BENCHMARK_CATALOG_URL
 from tracker.database.models import Org
-from tracker.outbound_security import validate_custom_service_destination
+from tracker.outbound_security import (
+    DestinationNotAllowedError,
+    DestinationResolutionError,
+    create_public_http_transport,
+    resolve_public_host_ips,
+    should_restrict_custom_destination,
+    validate_custom_service_destination,
+)
 from tracker.types import (
     BenchmarkServiceCatalogResponse,
     BenchmarkServiceHealth,
@@ -20,6 +29,7 @@ from tracker.types import (
 
 CATALOG_REQUEST_TIMEOUT_SECONDS = 10.0
 HEALTH_CHECK_TIMEOUT_SECONDS = 1.0
+MAX_BENCHMARK_SERVICES_HEALTH_CHECK = 50
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/benchmark-services")
@@ -99,19 +109,57 @@ async def list_benchmark_services(
 ) -> BenchmarkServicesResponse:
     if not request.services:
         return BenchmarkServicesResponse(services=[])
+    if len(request.services) > MAX_BENCHMARK_SERVICES_HEALTH_CHECK:
+        raise HTTPException(
+            status_code=400,
+            detail=f"At most {MAX_BENCHMARK_SERVICES_HEALTH_CHECK} benchmark services can be checked at once",
+        )
 
-    try:
-        for service in request.services:
-            validate_custom_service_destination(
-                service.url,
-                org_name=org.name,
-                auth_required=AUTH_REQUIRED,
-                restrict_vals_hosts=False,
-            )
-    except ValueError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    restricted = should_restrict_custom_destination(org.name, auth_required=AUTH_REQUIRED)
+    if restricted:
+        try:
+            for service in request.services:
+                validate_custom_service_destination(
+                    service.url,
+                    org_name=org.name,
+                    auth_required=AUTH_REQUIRED,
+                    restrict_vals_hosts=False,
+                    resolve_dns=False,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-    async with httpx.AsyncClient(timeout=HEALTH_CHECK_TIMEOUT_SECONDS) as client:
+        async def _check_dns(service_url: str) -> None:
+            parsed = urlsplit(service_url)
+            assert parsed.hostname is not None
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(
+                        resolve_public_host_ips,
+                        parsed.hostname,
+                        parsed.port,
+                        restrict_vals_hosts=False,
+                    ),
+                    timeout=HEALTH_CHECK_TIMEOUT_SECONDS,
+                )
+            except (DestinationResolutionError, TimeoutError):
+                return
+
+        try:
+            await asyncio.gather(*[_check_dns(service.url) for service in request.services])
+        except DestinationNotAllowedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    client = (
+        httpx.AsyncClient(
+            timeout=HEALTH_CHECK_TIMEOUT_SECONDS,
+            transport=create_public_http_transport(restrict_vals_hosts=False),
+            trust_env=False,
+        )
+        if restricted
+        else httpx.AsyncClient(timeout=HEALTH_CHECK_TIMEOUT_SECONDS)
+    )
+    async with client:
         health_entries = await asyncio.gather(
             *[_ping_service(client, service.name, service.url) for service in request.services]
         )

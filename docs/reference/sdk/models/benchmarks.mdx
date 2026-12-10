@@ -365,7 +365,7 @@ Benchmarks model · 11 fields
 
 Paginated task summaries for one run.
 
-Benchmarks model · 2 fields
+Benchmarks model · 5 fields
 
 **Fields**
 
@@ -377,13 +377,28 @@ Benchmarks model · 2 fields
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"total_count"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · int</span></div>
 </div>
 
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"solved_count"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · int · default: <code>{"0"}</code></span></div>
+  <p className="mb-0 mt-1">{"Tasks in the run whose headline reward is 1 or more."}</p>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"unsolved_count"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · int · default: <code>{"0"}</code></span></div>
+  <p className="mb-0 mt-1">{"Tasks in the run whose headline reward is below 1."}</p>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"score_stderr"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · float | None · default: <code>{"None"}</code></span></div>
+  <p className="mb-0 mt-1">{"Standard error of a final score that is the mean headline reward, counting unscored tasks as 0."}</p>
+</div>
+
 ---
 
 ## `TaskSummary` {#task-summary}
 
 Summary information for one task in a paginated run.
 
-Benchmarks model · 8 fields
+Benchmarks model · 9 fields
 
 **Fields**
 
@@ -417,4 +432,9 @@ Benchmarks model · 8 fields
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"failure_category"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <a href="/reference/sdk/models/runs#failure-category"><code>FailureCategory</code></a> | None · default: <code>{"None"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"reward"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · float | None · default: <code>{"None"}</code></span></div>
+  <p className="mb-0 mt-1">{"Headline reward from a finished task's latest evaluation."}</p>
 </div>

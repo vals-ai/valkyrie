@@ -1,7 +1,9 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
+from threading import Lock
 from typing import TYPE_CHECKING, TypedDict
 
+import boto3
 from botocore.exceptions import ClientError
 
 from tracker.aws.tags import ORG_ID_TAG
@@ -15,6 +17,9 @@ if TYPE_CHECKING:
         LifecycleRuleTypeDef,
         LifecycleRuleUnionTypeDef,
     )
+
+_CORS_SYNC_LOCK = Lock()
+_CORS_SYNCED: set[tuple[str, tuple[str, ...]]] = set()
 
 
 def upload_lifecycle_rules() -> list["LifecycleRuleTypeDef"]:
@@ -44,6 +49,29 @@ def upload_cors_rule(origins: list[str]) -> "CORSRuleTypeDef":
         "AllowedHeaders": ["content-type"],
         "MaxAgeSeconds": 300,
     }
+
+
+def ensure_upload_bucket_cors(bucket: str) -> None:
+    from tracker import config
+
+    prefix = config.AWS_TENANT_BUCKET_PREFIX
+    origins = config.DATASET_UPLOAD_ORIGINS
+    region = config.AWS_DEPLOYMENT_REGION
+    account_id = config.AWS_DEPLOYMENT_ACCOUNT_ID
+    if not prefix or not origins or not region or not account_id or not bucket.startswith(f"{prefix}-"):
+        return
+    cache_key = (bucket, origins)
+    with _CORS_SYNC_LOCK:
+        if cache_key in _CORS_SYNCED:
+            return
+    s3 = boto3.client("s3", region_name=region)  # pyright: ignore[reportUnknownMemberType]
+    s3.put_bucket_cors(
+        Bucket=bucket,
+        ExpectedBucketOwner=account_id,
+        CORSConfiguration={"CORSRules": [upload_cors_rule(list(origins))]},
+    )
+    with _CORS_SYNC_LOCK:
+        _CORS_SYNCED.add(cache_key)
 
 
 @dataclass(frozen=True)

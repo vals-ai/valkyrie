@@ -523,6 +523,7 @@ class TestProcessTaskEnvironment:
                     "benchmark_name": "swebench",
                     "agent_name": contract.name,
                     "email": "starter@example.com",
+                    "model_role": "target",
                 },
                 "egress": "*",
                 "ttl_seconds": 7 * 24 * 60 * 60,

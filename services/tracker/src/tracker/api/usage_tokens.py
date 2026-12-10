@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Annotated, Any
@@ -6,6 +7,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
+from tracker.api.billing import is_billing_admin, org_console_open
 from tracker.auth.identity import RequestIdentity, get_current_identity, get_current_org
 from tracker.clients.kms_signing_key import KmsSigningKey
 from tracker.config import (
@@ -15,6 +17,7 @@ from tracker.config import (
     VALKYRIE_STAGE,
 )
 from tracker.database.models import Org
+from tracker.database.session import database_call
 from tracker.logging import get_logger
 from tracker.repositories.project import ProjectRepositoryDependency
 from tracker.services.usage_tokens import JWKS_PATH, UsageTokenIssuer
@@ -96,10 +99,10 @@ NOT_ISSUING_RESPONSE: dict[int | str, dict[str, Any]] = {
     },
     description=(
         "Issue a 15-minute `usage:read` token for the current organization's usage data. "
-        "Pass `project_ids` to limit it to those projects. Read-only access keys may call it."
+        "Org admins also get `usage:admin` when `project_ids` is omitted. Read-only access keys may call it."
     ),
 )
-def create_usage_token(
+async def create_usage_token(
     issuer: UsageTokenIssuerDependency,
     projects: ProjectRepositoryDependency,
     request: UsageTokenRequest | None = None,
@@ -111,10 +114,19 @@ def create_usage_token(
         raise HTTPException(status_code=403, detail=NO_CALLER)
     project_ids = request.project_ids if request else None
     if project_ids:
-        known = {project.id for project in projects.list_all(org.id, include_archived=True)}
+        known = {
+            project.id for project in await database_call(lambda: projects.list_all(org.id, include_archived=True))
+        }
         if unknown := [str(project_id) for project_id in project_ids if project_id not in known]:
             raise HTTPException(status_code=404, detail=f"Projects not in this organization: {', '.join(unknown)}")
-    token = issuer.issue(subject=subject, org_id=org.id, project_ids=project_ids, now=datetime.now(UTC))
+    token = await asyncio.to_thread(
+        issuer.issue,
+        subject=subject,
+        org_id=org.id,
+        project_ids=project_ids,
+        now=datetime.now(UTC),
+        admin=project_ids is None and org_console_open(identity) and await is_billing_admin(identity),
+    )
     logger.info(
         "Issued usage token for %s <%s>",
         subject,

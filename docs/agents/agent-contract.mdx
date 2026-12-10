@@ -83,8 +83,10 @@ Parameters are values a run passes to the agent:
 | `default` | no | The value when a run doesn't set it |
 | `description` | no | What it's for |
 | `choices` | no | The only values a run can pass, as strings |
+| `matches_model_default` | no | When `true`, the value must equal the Model Gateway model's default for the parameter of the same name |
 
 - A run that leaves out a required parameter fails to start, naming the parameter.
+- A run whose `matches_model_default` parameter differs from the model's Gateway default fails to start, naming the value to use.
 - `-k` with a name the contract doesn't declare is ignored.
 - A `dict` parameter can't be set with `-k`, so give it a `default`.
 

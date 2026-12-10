@@ -31,6 +31,15 @@ class StatusPageResource(BaseModel):
     name: str
 
 
+class Monitor(BaseModel):
+    id: str
+    name: str
+    url: str | None
+    status: str
+    last_checked_at: datetime | None
+    public: bool
+
+
 class IncidentUpdate(BaseModel):
     id: str
     message: str
@@ -53,6 +62,7 @@ class AdminIncidentsResponse(BaseModel):
     configured: bool
     resources: list[StatusPageResource]
     incidents: list[Incident]
+    monitors: list[Monitor]
 
 
 class IncidentPost(BaseModel):
@@ -100,6 +110,18 @@ def _incident(report: dict[str, Any], updates: list[dict[str, Any]]) -> Incident
     )
 
 
+def _monitor(item: dict[str, Any], shown: set[str]) -> Monitor:
+    attributes = item["attributes"]
+    return Monitor(
+        id=str(item["id"]),
+        name=attributes.get("pronounceable_name") or attributes.get("url") or "Monitor",
+        url=attributes.get("url"),
+        status="paused" if attributes.get("paused") else attributes.get("status") or "unknown",
+        last_checked_at=attributes.get("last_checked_at"),
+        public=str(item["id"]) in shown,
+    )
+
+
 def _payload(post: IncidentPost) -> list[dict[str, str]]:
     return [{"status_page_resource_id": item.resource_id, "status": item.status} for item in post.affected]
 
@@ -115,23 +137,26 @@ def _report(report_id: str) -> dict[str, Any]:
     "",
     response_model=AdminIncidentsResponse,
     responses={404: STAFF_ONLY, 503: UNAVAILABLE},
-    description="Return the status.vals.ai services and the most recent incidents with their updates.",
+    description="Return the status.vals.ai services, the most recent incidents with their updates, and every Better Stack monitor.",
 )
 def list_incidents(_login: StaffLogin) -> AdminIncidentsResponse:
     if config.STATUS_PAGE_API_TOKEN is None:
-        return AdminIncidentsResponse(configured=False, resources=[], incidents=[])
+        return AdminIncidentsResponse(configured=False, resources=[], incidents=[], monitors=[])
     try:
+        listed = status_page.list_resources()
         resources = [
             StatusPageResource(id=str(item["id"]), name=item["attributes"].get("public_name") or "Service")
-            for item in status_page.list_resources()
+            for item in listed
         ]
+        shown = {str(item["attributes"].get("resource_id")) for item in listed}
+        monitors = [_monitor(item, shown) for item in status_page.list_monitors()]
         reports = sorted(status_page.list_reports(), key=lambda item: item["attributes"]["starts_at"], reverse=True)
         incidents = [
             _incident(report, status_page.list_updates(str(report["id"]))) for report in reports[:SHOWN_INCIDENTS]
         ]
     except StatusPageUnavailableError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
-    return AdminIncidentsResponse(configured=True, resources=resources, incidents=incidents)
+    return AdminIncidentsResponse(configured=True, resources=resources, incidents=incidents, monitors=monitors)
 
 
 @router.post(

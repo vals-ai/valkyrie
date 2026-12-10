@@ -77,6 +77,22 @@ class Registry(BaseModel):
     models: dict[str, RegistryModel] = Field(min_length=1)
 
 
+class CatalogMetadata(BaseModel):
+    deprecated: bool = False
+    internal_only: bool = False
+    approved_identities_only: bool = False
+    realtime: bool = False
+    router: bool = False
+
+
+class CatalogModel(BaseModel):
+    metadata: CatalogMetadata = Field(default_factory=CatalogMetadata)
+
+
+class CatalogRegistry(BaseModel):
+    models: dict[str, CatalogModel]
+
+
 class RunTokenProject(BaseModel):
     org_id: UUID
     project_id: UUID
@@ -128,6 +144,22 @@ class GatewayClient:
         response = self._get("/registry?include_deprecated=true")
         registry = read_response(response, Registry)
         return tuple(sorted(key for key, model in registry.models.items() if model.metadata.ignored_for_cost))
+
+    def available_models(self, *, include_internal: bool = False) -> tuple[str, ...]:
+        registry = read_response(self._get("/registry"), CatalogRegistry)
+        return tuple(
+            sorted(
+                key
+                for key, model in registry.models.items()
+                if not model.metadata.deprecated
+                and not model.metadata.realtime
+                and not model.metadata.router
+                and (
+                    include_internal
+                    or (not model.metadata.internal_only and not model.metadata.approved_identities_only)
+                )
+            )
+        )
 
     def key_state(self, key_id: UUID) -> tuple[KeyStatus, int]:
         response = self._get(f"{MACHINE_PATH}/keys/{key_id}")

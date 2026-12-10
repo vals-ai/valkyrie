@@ -37,13 +37,21 @@ def _sign_in(monkeypatch: pytest.MonkeyPatch, email: str | None) -> None:
         (None, 404),
     ],
 )
-@pytest.mark.parametrize("path", ["/admin/access", "/admin/overview"])
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/admin/access"),
+        ("POST", "/admin/access"),
+        ("GET", "/admin/overview"),
+        ("GET", "/admin/live"),
+    ],
+)
 def test_admin_routes_admit_only_vals_staff(
-    monkeypatch: pytest.MonkeyPatch, email: str | None, status: int, path: str
+    monkeypatch: pytest.MonkeyPatch, email: str | None, status: int, method: str, path: str
 ) -> None:
     _sign_in(monkeypatch, email)
 
-    response = _client.get(path)
+    response = _client.request(method, path)
 
     assert response.status_code == status, response.text
 
@@ -130,6 +138,7 @@ def test_overview_summarizes_the_whole_fleet(monkeypatch: pytest.MonkeyPatch, da
 
     assert overview["live"]["runs_in_progress"] == 2
     assert overview["live"]["tasks_queued"] == 1
+    assert _client.get("/admin/live").json() == overview["live"]
     totals = overview["totals"]
     assert (totals["users"], totals["active_users"]) == (2, 2)
     assert (totals["organizations"], totals["active_organizations"]) == (2, 2)

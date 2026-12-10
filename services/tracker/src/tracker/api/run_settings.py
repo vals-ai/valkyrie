@@ -1,13 +1,19 @@
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException
 
+from tracker import config
 from tracker.api.secrets import require_own_secret
+from tracker.auth.descope import is_org_admin
 from tracker.auth.identity import RequestIdentity, get_current_identity
-from tracker.config import AUTH_REQUIRED
+from tracker.config import AUTH_REQUIRED, DESCOPE_ORG_ADMIN_ROLE
 from tracker.database.models import UserBenchmarkService, UserDefaultProvider
+from tracker.logging import get_logger
 from tracker.repositories.run_settings import RunSettingsRepository, RunSettingsRepositoryDependency
 from tracker.outbound_security import validate_custom_service_destination
 from tracker.types import BenchmarkName, BenchmarkServiceRequest, DefaultProviderRequest, RunSettingsResponse
 
+logger = get_logger(__name__)
 router = APIRouter(prefix="/settings")
 _LOGIN_ONLY = {"description": "Only a signed-in user can change run settings"}
 
@@ -29,6 +35,17 @@ def _require_user_id(identity: RequestIdentity) -> str:
     return user_id
 
 
+async def require_service_secret_admin(identity: RequestIdentity, *, auth_required: bool | None = None) -> None:
+    if not (AUTH_REQUIRED if auth_required is None else auth_required) or identity.self_hosted:
+        return
+    if not await is_org_admin(identity.user_id, identity.org.name):
+        logger.info("Refused benchmark service secret access from a non-admin", extra={"org": identity.org.name})
+        raise HTTPException(
+            status_code=403,
+            detail=f"Only {DESCOPE_ORG_ADMIN_ROLE}s of {identity.org.name} can bind organization secrets to a benchmark service.",
+        )
+
+
 def user_run_settings(repository: RunSettingsRepository, identity: RequestIdentity) -> RunSettingsResponse:
     user_id = _user_id(identity)
     if user_id is None:
@@ -43,6 +60,13 @@ def user_run_settings(repository: RunSettingsRepository, identity: RequestIdenti
     )
 
 
+def _settings_response(repository: RunSettingsRepository, identity: RequestIdentity) -> RunSettingsResponse:
+    settings = user_run_settings(repository, identity)
+    if _user_id(identity) is not None and settings.default_provider is None:
+        return settings.model_copy(update={"default_provider": config.default_sandbox_provider_name()})
+    return settings
+
+
 @router.get(
     "",
     response_model=RunSettingsResponse,
@@ -51,7 +75,7 @@ def user_run_settings(repository: RunSettingsRepository, identity: RequestIdenti
 def get_run_settings(
     repository: RunSettingsRepositoryDependency, identity: RequestIdentity = Depends(get_current_identity)
 ) -> RunSettingsResponse:
-    return user_run_settings(repository, identity)
+    return _settings_response(repository, identity)
 
 
 @router.put(
@@ -68,14 +92,16 @@ def set_default_provider(
     repository.save(
         UserDefaultProvider(org_id=identity.org.id, user_id=_require_user_id(identity), provider=body.provider)
     )
-    return user_run_settings(repository, identity)
+    return _settings_response(repository, identity)
 
 
 @router.put(
     "/benchmark-services/{benchmark}",
     response_model=RunSettingsResponse,
     responses={
-        403: {"description": "Not a signed-in user, or the URL is not an allowed destination"},
+        403: {
+            "description": "Not a signed-in user, not an organization admin for secret auth, or the URL is not an allowed destination"
+        },
         404: {"description": "Secret does not exist"},
     },
     description="Use this benchmark service URL for the benchmark's runs, sending the named secret's value as a header.",
@@ -88,15 +114,21 @@ async def set_benchmark_service(
 ) -> RunSettingsResponse:
     user_id = _require_user_id(identity)
     try:
-        validate_custom_service_destination(body.url, org_name=identity.org.name, auth_required=AUTH_REQUIRED)
+        await asyncio.to_thread(
+            validate_custom_service_destination,
+            body.url,
+            org_name=identity.org.name,
+            auth_required=AUTH_REQUIRED,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     if body.auth_secret_name is not None:
+        await require_service_secret_admin(identity)
         await require_own_secret(body.auth_secret_name, identity.org)
     repository.save(
         UserBenchmarkService(org_id=identity.org.id, user_id=user_id, benchmark=benchmark, **body.model_dump())
     )
-    return user_run_settings(repository, identity)
+    return _settings_response(repository, identity)
 
 
 @router.delete(
@@ -112,4 +144,4 @@ def remove_benchmark_service(
 ) -> RunSettingsResponse:
     if not repository.delete_benchmark_service(identity.org.id, _require_user_id(identity), benchmark):
         raise HTTPException(status_code=404, detail=f"Benchmark '{benchmark}' has no saved URL")
-    return user_run_settings(repository, identity)
+    return _settings_response(repository, identity)

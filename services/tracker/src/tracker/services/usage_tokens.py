@@ -13,6 +13,7 @@ from jwt.algorithms import RSAAlgorithm
 
 USAGE_AUDIENCE = "usage"
 USAGE_READ_SCOPE = "usage:read"
+USAGE_ADMIN_SCOPE = "usage:admin"
 USAGE_TOKEN_LIFETIME = timedelta(minutes=15)
 JWKS_PATH = "/.well-known/jwks.json"
 
@@ -67,7 +68,9 @@ class UsageTokenIssuer:
     def jwks(self) -> list[dict[str, str]]:
         return [self.jwk, *([_jwk(self.previous_key)] if self.previous_key else [])]
 
-    def issue(self, *, subject: str, org_id: UUID, project_ids: Sequence[UUID] | None, now: datetime) -> UsageToken:
+    def issue(
+        self, *, subject: str, org_id: UUID, project_ids: Sequence[UUID] | None, now: datetime, admin: bool = False
+    ) -> UsageToken:
         issued_at = int(now.timestamp())
         expires_at = issued_at + int(USAGE_TOKEN_LIFETIME.total_seconds())
         claims: dict[str, Any] = {
@@ -76,7 +79,7 @@ class UsageTokenIssuer:
             "sub": subject,
             "org_id": str(org_id),
             "env": self.env,
-            "scope": USAGE_READ_SCOPE,
+            "scope": f"{USAGE_READ_SCOPE} {USAGE_ADMIN_SCOPE}" if admin and project_ids is None else USAGE_READ_SCOPE,
             "iat": issued_at,
             "exp": expires_at,
             "jti": str(uuid4()),

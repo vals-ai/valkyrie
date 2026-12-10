@@ -1,5 +1,5 @@
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -102,6 +102,38 @@ def validate_secret_names(names: Iterable[str], *, org_id: UUID, org_name: str, 
     for name in names:
         if not name.startswith(prefix) and (not shared or is_generated_project_gateway_secret_name(name)):
             raise ValueError(f"Secret '{secret_display_name(name)}' does not exist")
+
+
+def validate_contract_secrets(
+    secrets: Mapping[str, str],
+    *,
+    org_id: UUID,
+    provider_secret_names: Iterable[str],
+    allowed_gateway_secrets: Mapping[str, str] | None = None,
+) -> None:
+    prefix = tenant_secret_prefix(org_id)
+    blocked_provider: set[str] = set()
+    for name in provider_secret_names:
+        display = secret_display_name(name)
+        blocked_provider.update({name, display, f"{prefix}{display}"})
+    allowed_gateway = allowed_gateway_secrets or {}
+    for env_name, name in secrets.items():
+        display = secret_display_name(name)
+        if name.startswith("arn:"):
+            raise ValueError(
+                f"Secret '{display}' cannot be passed as an ARN in contract.secrets. "
+                "Reference the secret by name instead."
+            )
+        if name in blocked_provider or display in blocked_provider:
+            raise ValueError(
+                f"Secret '{display}' is a sandbox provider credential and cannot be passed in contract.secrets. "
+                "Valkyrie supplies this credential automatically; remove it from contract.secrets."
+            )
+        if is_generated_project_gateway_secret_name(name) and allowed_gateway.get(env_name) != name:
+            raise ValueError(
+                f"Secret '{display}' is a managed gateway credential and cannot be passed in contract.secrets. "
+                "Valkyrie supplies this credential automatically; remove it from contract.secrets."
+            )
 
 
 def selected_project_gateway_reference(

@@ -12,7 +12,7 @@ from tracker import config
 from tracker.aws.secrets import ListedSecret, SecretBeingDeletedError, SecretsManagerStore
 from main import app
 from tests.utils import TEST_ORG_ID
-from tracker.auth.identity import LOGIN_REQUIRED, LoginIdentity, get_current_org
+from tracker.auth.identity import RequestIdentity, get_current_org, get_current_starter
 import tracker.auth.descope as auth_descope
 import tracker.auth.identity as auth_identity
 from tracker.database.models import Org
@@ -25,41 +25,44 @@ _PREFIX = f"valkyrie/tenants/{TEST_ORG_ID}/"
 
 
 @pytest.mark.description(
-    "Secret writes await a fresh admin login before resolving the organization and preserve member denials."
+    "Secret writes check org-admin authorization before resolving the organization and preserve member denials."
 )
 @pytest.mark.parametrize("admin", [False, True], ids=["member", "admin"])
-def test_secret_writes_use_real_login_dependency(
+def test_secret_writes_authorize_before_resolving_org(
     store: MagicMock, monkeypatch: pytest.MonkeyPatch, admin: bool
 ) -> None:
+    user_id = f"U-secret-{int(admin)}"
     client = MagicMock()
     client.mgmt.user.load_by_user_id.return_value = {
         "user": {
-            "userTenants": [{"tenantId": "vals.ai", "roleNames": [config.DESCOPE_ORG_ADMIN_ROLE] if admin else []}]
+            "userTenants": [{"tenantId": "acme.example", "roleNames": [config.DESCOPE_ORG_ADMIN_ROLE] if admin else []}]
         }
     }
+    client.mgmt.fga.check.return_value = [{"allowed": False}]
     monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
     monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "local-fake")
     monkeypatch.setattr(auth_descope, "client", client)
     monkeypatch.setattr(auth_descope, "user_client", client)
-    monkeypatch.setattr(auth_descope, "validate_bearer", lambda _token: {"sub": "U-secret", "tenants": {"vals.ai": {}}})
-    monkeypatch.setattr(secrets_api, "VALKYRIE_STAGE", "bench")
-    monkeypatch.setattr(secrets_api, "get_current_login", auth_identity.get_current_login)
+    monkeypatch.setattr(
+        auth_descope, "validate_bearer", lambda _token: {"sub": user_id, "tenants": {"acme.example": {}}}
+    )
     monkeypatch.delitem(app.dependency_overrides, auth_identity._get_credentials, raising=False)
     visits = 0
 
     def organization() -> Org:
         nonlocal visits
         visits += 1
-        assert client.mgmt.user.load_by_user_id.call_count == visits
-        return Org(id=TEST_ORG_ID, name="vals.ai", storage_key="test-bucket")
+        assert client.mgmt.user.load_by_user_id.call_count >= 1
+        return Org(id=TEST_ORG_ID, name="acme.example", storage_key="test-bucket")
 
     monkeypatch.setitem(app.dependency_overrides, get_current_org, organization)
     headers = {"Authorization": "Bearer local-fake"}
+
     saved = _client.put("/secrets/daytona", headers=headers, json={"value": "local-value"})
     removed = _client.delete("/secrets/daytona", headers=headers)
 
     assert saved.status_code == removed.status_code == (200 if admin else 403)
-    assert client.mgmt.user.load_by_user_id.call_count == 2
+    assert visits == (2 if admin else 0)
     assert store.put.await_count == store.delete.await_count == int(admin)
 
 
@@ -287,109 +290,76 @@ def test_hosted_set_and_list_report_the_name_runs_use(
     assert listed.json() == {"secrets": [{"name": "daytona", "reference": reference, **empty}]}
 
 
-@pytest.mark.description("On bench, a non-admin change to a vals-ai secret returns 403 and writes nothing.")
-@pytest.mark.parametrize(
-    ("roles", "detail"),
-    [
-        ({"vals.ai": ("Valkyrie Admin",)}, None),
-        ({"vals.ai": ()}, "Only Valkyrie Admins of vals.ai can change its secrets"),
-        ({"acme": ("Valkyrie Admin",), "vals.ai": ()}, "Only Valkyrie Admins of vals.ai can change its secrets"),
-        (None, LOGIN_REQUIRED),
-    ],
-    ids=["admin-login", "member-login", "admin-of-another-organization", "access-key"],
-)
-def test_on_bench_only_admins_change_vals_ai_secrets(
-    store: MagicMock, monkeypatch: pytest.MonkeyPatch, roles: dict[str, tuple[str, ...]] | None, detail: str | None
-) -> None:
-    monkeypatch.setattr(secrets_api, "VALKYRIE_STAGE", "bench")
-    vals = Org(id=TEST_ORG_ID, name="vals.ai", storage_key="test-bucket")
-    monkeypatch.setitem(app.dependency_overrides, get_current_org, lambda: vals)
-    monkeypatch.setitem(
-        app.dependency_overrides, auth_identity._get_credentials, lambda: auth_identity._Credentials(vals.name)
-    )
-    login = HTTPException(403, LOGIN_REQUIRED) if roles is None else LoginIdentity("U-1", "alice", None, roles, None)
-    monkeypatch.setattr(secrets_api, "get_current_login", AsyncMock(side_effect=[login]))
-
-    response = _client.put("/secrets/daytona", json={"value": "v"})
-
-    assert response.status_code == (200 if detail is None else 403), response.text
-    assert store.put.await_count == (detail is None)
-    assert detail is None or detail in response.json()["detail"]
-
-
 @pytest.mark.description(
-    "An org admin can replace or delete a generated gateway secret, and the write keeps the org ID tag."
+    "Authenticated secret writes require an org admin on every stage, while no-auth and self-hosted Trackers stay open.\n"
+    "\n"
+    "Test cases:\n"
+    "- A Descope tenant admin or platform org admin can write with a session or user-bound access key.\n"
+    "- Members, admins of another organization, non-admin keys, and unbound keys receive 403 without writing.\n"
+    "- No-auth and self-hosted Trackers allow secret writes."
 )
 @pytest.mark.parametrize(
-    ("stage", "org_name", "name", "admin", "status"),
+    ("credentials", "roles", "platform_admin", "allowed"),
     [
-        ("dev", "vals.ai", "model-gateway-12345678-1234-5678-90ab-cdef01234567", False, 403),
-        ("dev", "vals.ai", "model-gateway-12345678-1234-5678-90ab-cdef01234567", True, 200),
-        ("dev", "vals.ai", "model-gateway-api-key", False, 200),
-        ("bench", "vals.ai", "daytona", False, 403),
-        ("bench", "vals.ai", "daytona", True, 200),
-        ("bench", "acme", "model-gateway-12345678-1234-5678-90ab-cdef01234567", False, 200),
+        (auth_identity._Credentials("acme", user_id="U-1"), {"acme": ("Valkyrie Admin",)}, False, True),
+        (auth_identity._Credentials("acme", user_id="U-1"), {"acme": ()}, True, True),
+        (auth_identity._Credentials("acme", user_id="U-1"), {"acme": ()}, False, False),
+        (auth_identity._Credentials("acme", user_id="U-1"), {"other": ("Valkyrie Admin",), "acme": ()}, False, False),
+        (
+            auth_identity._Credentials("acme", access_key_id="K-1", user_id="U-1"),
+            {"acme": ("Valkyrie Admin",)},
+            False,
+            True,
+        ),
+        (auth_identity._Credentials("acme", access_key_id="K-1", user_id="U-1"), {"acme": ()}, True, True),
+        (auth_identity._Credentials("acme", access_key_id="K-1", user_id="U-1"), {"acme": ()}, False, False),
+        (
+            auth_identity._Credentials("acme", access_key_id="K-1", user_id=None),
+            {"acme": ("Valkyrie Admin",)},
+            True,
+            False,
+        ),
+        (None, {}, False, True),
+        (auth_identity._Credentials("acme", self_hosted=True), {}, False, True),
     ],
     ids=[
-        "generated-member-denied",
-        "generated-admin-can-repair",
-        "ordinary-gateway-name",
-        "bench-vals-member-denied",
-        "bench-vals-admin",
-        "other-organization",
+        "admin-role",
+        "platform-org-admin",
+        "member",
+        "other-org-admin",
+        "admin-access-key",
+        "platform-admin-access-key",
+        "member-access-key",
+        "unbound-access-key",
+        "no-auth",
+        "self-hosted",
     ],
 )
-def test_only_organization_admins_change_generated_gateway_secrets(
-    store: MagicMock, monkeypatch: pytest.MonkeyPatch, stage: str, org_name: str, name: str, admin: bool, status: int
+def test_only_org_admins_change_secrets(
+    store: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    credentials: auth_identity._Credentials | None,
+    roles: dict[str, tuple[str, ...]],
+    platform_admin: bool,
+    allowed: bool,
 ) -> None:
-    monkeypatch.setattr(secrets_api, "VALKYRIE_STAGE", stage)
-    monkeypatch.setattr(local_config, "resources", None)
-    org = Org(id=TEST_ORG_ID, name=org_name, storage_key="test-bucket")
+    org = Org(id=TEST_ORG_ID, name="acme", storage_key="test-bucket")
     monkeypatch.setitem(app.dependency_overrides, get_current_org, lambda: org)
-    monkeypatch.setitem(
-        app.dependency_overrides, auth_identity._get_credentials, lambda: auth_identity._Credentials(org.name)
-    )
-    roles = {org_name: (config.DESCOPE_ORG_ADMIN_ROLE,) if admin else ()}
-    monkeypatch.setattr(
-        secrets_api, "get_current_login", AsyncMock(return_value=LoginIdentity("U-1", "alice", None, roles, None))
-    )
+    monkeypatch.setitem(app.dependency_overrides, auth_identity._get_credentials, lambda: credentials)
+    monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "local-fake")
+    monkeypatch.setattr(auth_descope, "client", MagicMock())
+    monkeypatch.setattr(auth_descope, "_cached_membership_roles", AsyncMock(return_value=roles))
+    monkeypatch.setattr(auth_descope, "_check_platform_org_admin", lambda _m, _u, _o: platform_admin)
 
-    saved = _client.put(f"/secrets/{name}", json={"value": "replacement"})
-    removed = _client.delete(f"/secrets/{name}")
+    saved = _client.put("/secrets/daytona", json={"value": "v"})
+    removed = _client.delete("/secrets/daytona")
 
-    assert saved.status_code == removed.status_code == status
-    if status == 403:
-        assert "Only Valkyrie Admins" in saved.json()["detail"]
-        assert "Only Valkyrie Admins" in removed.json()["detail"]
-        store.put.assert_not_awaited()
-        store.delete.assert_not_awaited()
-    else:
-        assert (
-            saved.json()
-            == removed.json()
-            == {
-                "name": name,
-                "reference": f"{_PREFIX}{name}",
-                "created_at": None,
-                "updated_at": None,
-                "created_by": None,
-            }
-        )
-        store.put.assert_awaited_once_with(
-            f"{_PREFIX}{name}", "replacement", tags={"valkyrie:org-id": str(TEST_ORG_ID)}, created_by=None
-        )
-        store.delete.assert_awaited_once_with(f"{_PREFIX}{name}")
-
-
-@pytest.mark.usefixtures("store")
-@pytest.mark.parametrize(("stage", "org"), [("bench", "default"), ("dev", "vals.ai"), ("", "vals.ai")])
-def test_other_organizations_and_stages_need_no_admin(monkeypatch: pytest.MonkeyPatch, stage: str, org: str) -> None:
-    monkeypatch.setattr(secrets_api, "VALKYRIE_STAGE", stage)
-    acting = Org(id=TEST_ORG_ID, name=org, storage_key="test-bucket")
-    monkeypatch.setitem(app.dependency_overrides, get_current_org, lambda: acting)
-
-    assert _client.put("/secrets/daytona", json={"value": "v"}).status_code == 200
-    assert _client.delete("/secrets/daytona").status_code == 200
+    expected = 200 if allowed else 403
+    assert (saved.status_code, removed.status_code) == (expected, expected)
+    assert store.put.await_count == store.delete.await_count == int(allowed)
+    if not allowed:
+        assert "Only Valkyrie Admins of acme can change its secrets" in saved.json()["detail"]
+        assert "Only Valkyrie Admins of acme can change its secrets" in removed.json()["detail"]
 
 
 @pytest.mark.description("A save passes the saver's email as the creator, and a save without an email passes none.")
@@ -399,8 +369,8 @@ def test_set_passes_the_creator_email_when_known(
 ) -> None:
     monkeypatch.setitem(
         app.dependency_overrides,
-        auth_identity._get_credentials,
-        lambda: auth_identity._Credentials(tenant_name="default", email=email),
+        get_current_starter,
+        lambda: RequestIdentity(org=Org(id=TEST_ORG_ID, name="default", storage_key="test-bucket"), email=email),
     )
 
     response = _client.put("/secrets/daytona", json={"value": "v"})
@@ -408,4 +378,32 @@ def test_set_passes_the_creator_email_when_known(
     assert response.status_code == 200, response.text
     store.put.assert_awaited_once_with(
         f"{_PREFIX}daytona", "v", tags={"valkyrie:org-id": str(TEST_ORG_ID)}, created_by=email
+    )
+
+
+@pytest.mark.description(
+    "A save from a session without an email claim resolves the creator email from the user profile."
+)
+def test_set_resolves_creator_email_from_profile_when_session_lacks_email(
+    store: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = MagicMock()
+    client.mgmt.user.load_by_user_id.return_value = {"user": {"email": "Ada@Example.com"}}
+    monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(auth_descope, "client", client)
+    monkeypatch.setattr(auth_descope, "validate_bearer", lambda _token: {"sub": "U-ada", "tenants": {"default": {}}})
+    monkeypatch.setattr(secrets_api, "is_org_admin", AsyncMock(return_value=True))
+    monkeypatch.delitem(app.dependency_overrides, get_current_starter, raising=False)
+    monkeypatch.setattr(
+        auth_identity,
+        "_require_org",
+        lambda _name, _session: Org(id=TEST_ORG_ID, name="default", storage_key="test-bucket"),
+    )
+
+    response = _client.put("/secrets/daytona", headers={"Authorization": "Bearer session-token"}, json={"value": "v"})
+
+    assert response.status_code == 200, response.text
+    client.mgmt.user.load_by_user_id.assert_called_once_with("U-ada")
+    store.put.assert_awaited_once_with(
+        f"{_PREFIX}daytona", "v", tags={"valkyrie:org-id": str(TEST_ORG_ID)}, created_by="ada@example.com"
     )

@@ -153,8 +153,8 @@ Names use lowercase letters and digits joined by single `.`, `_`, or `-`.
 - To retire a dataset, call `client.datasets.remove("contract-review", "v1")`.
 - It stays readable with `include_archived=True` and keeps its name, so bring it back with
   `client.datasets.restore` rather than creating it again.
-- A benchmark can be archived with `client.benchmark_definitions.remove` only after all its
-  datasets are archived.
+- Archive a benchmark and all its datasets with `client.benchmark_definitions.remove`. Versions and past runs stay readable.
+- Restore the benchmark with `client.benchmark_definitions.restore`, then restore any datasets you need with `client.datasets.restore`.
 
 ## Store secrets and choose providers
 

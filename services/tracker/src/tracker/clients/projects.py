@@ -158,6 +158,22 @@ class ProjectServiceClient:
     def catalog(self) -> list[dict[str, Any]]:
         return self._client.get("/projects").raise_for_status().json()["projects"]
 
+    def models(self, *, include_internal: bool = False) -> list[str]:
+        try:
+            response = self._client.get("/models", params={"include_internal": include_internal})
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError(f"Project service is unreachable: {error!r}") from error
+        if response.status_code >= 500:
+            raise ProjectServiceUnavailableError(f"Project service rejected GET /models with {response.status_code}")
+        _ = response.raise_for_status()
+        try:
+            models = response.json()["models"]
+            if not isinstance(models, list) or not all(isinstance(item, str) for item in models):
+                raise ValueError("Expected a list of model IDs")
+            return list(models)
+        except (KeyError, TypeError, ValueError) as error:
+            raise ProjectServiceUnavailableError("Project service returned an invalid model catalog") from error
+
     def get(self, org_id: UUID, project_id: UUID) -> Project | None:
         response = self._client.get(f"/orgs/{org_id}/projects/{project_id}")
         if response.status_code == 404:

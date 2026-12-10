@@ -1,11 +1,14 @@
 import re
 from typing import Annotated
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
 from fastapi import Depends
+from psycopg2 import connect
+from psycopg2.extensions import connection as PGConnection
 from sqlmodel import Session, col, func, select
 
 from tracker.database.session import get_session
@@ -16,7 +19,7 @@ from tracker.repositories.dataset_version import DatasetVersionRepository
 from tracker.services.datasets.digest import version_digest
 from tracker.services.datasets.manifest import check_manifest
 from tracker.types import OrgContext, VersionCreateRequest
-from tracker.exceptions import DatasetUploadConflictError, ResourceArchivedError
+from tracker.exceptions import DatasetNameTakenError, DatasetUploadConflictError, ResourceArchivedError
 
 
 _UPLOAD_TTL = timedelta(hours=24)
@@ -32,6 +35,15 @@ _UPLOAD_TERMINAL = (
 )
 _UPLOAD_PROCESSING = (DatasetUploadStatus.VALIDATING, DatasetUploadStatus.PUBLISHING)
 _UPLOAD_QUEUED = (DatasetUploadStatus.QUEUED, DatasetUploadStatus.PUBLISH_QUEUED)
+
+
+@contextmanager
+def listen_uploads(dsn: str) -> Generator[PGConnection]:
+    with closing(connect(dsn, connect_timeout=5)) as client:
+        client.autocommit = True
+        with client.cursor() as cursor:
+            cursor.execute("LISTEN valkyrie_dataset_uploads")
+        yield client
 
 
 def _utc(value: datetime) -> datetime:
@@ -53,9 +65,22 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def _check_intent(owner: str, archive_sha256: str, archive_size: int) -> None:
+    if not owner or re.fullmatch(r"[0-9a-f]{64}", archive_sha256) is None:
+        raise ValueError("An upload requires an owner and a SHA-256 checksum")
+    if not 1 <= archive_size <= config.DATASET_ARCHIVE_UPLOAD_MAX_BYTES:
+        raise ValueError("The archive exceeds the upload size limits")
+
+
 class DatasetUploadRepository:
     def __init__(self, session: Session = Depends(get_session)) -> None:
         self._session = session
+
+    def _commit(self, uploads: Sequence[DatasetUpload]) -> None:
+        if self._session.get_bind().dialect.name == "postgresql":
+            for upload in uploads:
+                self._session.exec(select(func.pg_notify("valkyrie_dataset_uploads", str(upload.id))))
+        self._session.commit()
 
     def create_upload(
         self,
@@ -66,11 +91,109 @@ class DatasetUploadRepository:
         archive_size: int,
         created_by_email: str | None,
     ) -> DatasetUpload:
-        if not owner or re.fullmatch(r"[0-9a-f]{64}", archive_sha256) is None:
-            raise ValueError("An upload requires an owner and a SHA-256 checksum")
-        if not 1 <= archive_size <= config.DATASET_ARCHIVE_UPLOAD_MAX_BYTES:
-            raise ValueError("The archive exceeds the upload size limits")
+        _check_intent(owner, archive_sha256, archive_size)
         self._active_dataset(dataset_id)
+        return self._reserve(dataset_id, upload_id, owner, archive_sha256, archive_size, created_by_email)
+
+    def create_dataset_upload(
+        self,
+        benchmark_definition_id: UUID,
+        name: str,
+        description: str,
+        upload_id: UUID,
+        owner: str,
+        archive_sha256: str,
+        archive_size: int,
+        created_by_email: str | None,
+    ) -> DatasetUpload:
+        _check_intent(owner, archive_sha256, archive_size)
+        existing = self._session.get(DatasetUpload, upload_id)
+        if existing is not None:
+            dataset = self._session.get(Dataset, existing.dataset_id)
+            if dataset is None or (dataset.benchmark_definition_id, dataset.name) != (benchmark_definition_id, name):
+                raise DatasetUploadConflictError("This upload ID already identifies another archive")
+            return self.create_upload(dataset.id, upload_id, owner, archive_sha256, archive_size, created_by_email)
+        dataset, replaced = self._claim_pending_dataset(
+            benchmark_definition_id, name, description, owner, created_by_email
+        )
+        try:
+            return self._reserve(dataset.id, upload_id, owner, archive_sha256, archive_size, created_by_email, replaced)
+        except IntegrityError as error:
+            raise DatasetNameTakenError(name) from error
+
+    def lock_active_uploads(self, dataset_id: UUID) -> list[DatasetUpload] | None:
+        query = select(DatasetUpload).where(
+            col(DatasetUpload.dataset_id) == dataset_id,
+            col(DatasetUpload.status).not_in(_UPLOAD_TERMINAL),
+            col(DatasetUpload.expires_at) > _now(),
+        )
+        active = self._session.exec(query.with_only_columns(func.count())).one()
+        locked = list(self._session.exec(query.with_for_update(skip_locked=True)).all())
+        return locked if len(locked) == active else None
+
+    def _claim_pending_dataset(
+        self,
+        benchmark_definition_id: UUID,
+        name: str,
+        description: str,
+        owner: str,
+        created_by_email: str | None,
+    ) -> tuple[Dataset, list[DatasetUpload]]:
+        benchmark = self._session.exec(
+            select(BenchmarkDefinition)
+            .where(col(BenchmarkDefinition.id) == benchmark_definition_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).one()
+        if benchmark.archived_at is not None:
+            raise ResourceArchivedError("Benchmark", benchmark.name)
+        now = _now()
+        dataset = self._session.exec(
+            select(Dataset)
+            .where(col(Dataset.benchmark_definition_id) == benchmark_definition_id, col(Dataset.name) == name)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).first()
+        if dataset is None:
+            dataset = Dataset(
+                benchmark_definition_id=benchmark_definition_id,
+                name=name,
+                description=description,
+                created_by_email=created_by_email,
+                pending=True,
+                created_at=now,
+                updated_at=now,
+            )
+            self._session.add(dataset)
+            return dataset, []
+        if not dataset.pending:
+            raise DatasetNameTakenError(name)
+        replaced = self.lock_active_uploads(dataset.id)
+        if replaced is None or any(
+            upload.owner != owner
+            or upload.status in (DatasetUploadStatus.PUBLISH_QUEUED, DatasetUploadStatus.PUBLISHING)
+            for upload in replaced
+        ):
+            raise DatasetNameTakenError(name)
+        for upload in replaced:
+            upload.error = "Upload replaced"
+            _release(upload, DatasetUploadStatus.CANCELLED, now)
+        dataset.description = description
+        dataset.created_by_email = created_by_email
+        dataset.archived_at = None
+        dataset.created_at = dataset.updated_at = now
+        return dataset, replaced
+
+    def _reserve(
+        self,
+        dataset_id: UUID,
+        upload_id: UUID,
+        owner: str,
+        archive_sha256: str,
+        archive_size: int,
+        created_by_email: str | None,
+        replaced: Sequence[DatasetUpload] = (),
+    ) -> DatasetUpload:
         existing = self._session.get(DatasetUpload, upload_id)
         if existing is not None:
             if (existing.dataset_id, existing.owner, existing.archive_sha256, existing.archive_size) != (
@@ -108,7 +231,7 @@ class DatasetUploadRepository:
         )
         self._session.add(upload)
         try:
-            self._session.commit()
+            self._commit(replaced)
         except IntegrityError as error:
             self._session.rollback()
             if self._session.get(DatasetUpload, upload_id) is not None:
@@ -146,7 +269,7 @@ class DatasetUploadRepository:
         if upload.status == DatasetUploadStatus.UPLOADING:
             upload.status = DatasetUploadStatus.QUEUED
             upload.updated_at = now
-        self._session.commit()
+        self._commit([upload])
         return upload
 
     def cancel_upload(self, dataset_id: UUID, upload_id: UUID, owner: str) -> DatasetUpload:
@@ -156,7 +279,7 @@ class DatasetUploadRepository:
         if upload.status not in _UPLOAD_TERMINAL:
             upload.error = "Upload cancelled"
             _release(upload, DatasetUploadStatus.CANCELLED, _now())
-        self._session.commit()
+        self._commit([upload])
         return upload
 
     def request_publication(self, dataset_id: UUID, upload_id: UUID, owner: str, digest: str) -> DatasetUpload:
@@ -179,7 +302,7 @@ class DatasetUploadRepository:
         upload.attempts = 0
         upload.processing_deadline = None
         upload.error = None
-        self._session.commit()
+        self._commit([upload])
         return upload
 
     def claim_upload(self) -> DatasetUpload | None:
@@ -212,7 +335,7 @@ class DatasetUploadRepository:
         if upload.processing_deadline is None:
             upload.processing_deadline = now + _UPLOAD_DEADLINE
         upload.lease_expires_at = min(now + _UPLOAD_LEASE, _utc(upload.processing_deadline), _utc(upload.expires_at))
-        self._session.commit()
+        self._commit([upload])
         return upload
 
     def renew_upload(self, upload_id: UUID, lease_id: UUID) -> bool:
@@ -293,7 +416,7 @@ class DatasetUploadRepository:
         upload.error = None
         upload.processing_deadline = None
         _release(upload, DatasetUploadStatus.READY, _now())
-        self._session.commit()
+        self._commit([upload])
         return upload
 
     def fail_upload(self, upload_id: UUID, lease_id: UUID, error: str, *, retryable: bool = False) -> None:
@@ -311,7 +434,7 @@ class DatasetUploadRepository:
             status = DatasetUploadStatus.FAILED
         upload.error = error[:2000]
         _release(upload, status, _now())
-        self._session.commit()
+        self._commit([upload])
 
     def publication_request(self, upload_id: UUID, lease_id: UUID) -> VersionCreateRequest:
         _, request = self._publishing_upload(upload_id, lease_id)
@@ -323,7 +446,7 @@ class DatasetUploadRepository:
         upload, reviewed = self._publishing_upload(upload_id, lease_id)
         if reviewed != request or _review_digest(request) != upload.review_digest:
             raise DatasetUploadConflictError("The reviewed publication request changed")
-        self._active_dataset(upload.dataset_id)
+        dataset = self._active_dataset(upload.dataset_id)
         version, _ = DatasetVersionRepository(self._session).publish(
             upload.dataset_id,
             {task_id: (digest, sizes[digest]) for task_id, digest in request.tasks.items()},
@@ -341,7 +464,10 @@ class DatasetUploadRepository:
         upload.published_version_id = version.id
         upload.error = None
         _release(upload, DatasetUploadStatus.SUCCEEDED, now)
-        self._session.commit()
+        if dataset.pending:
+            dataset.pending = False
+            dataset.updated_at = now
+        self._commit([upload])
         return version
 
     def expire_uploads(self) -> int:
@@ -366,7 +492,7 @@ class DatasetUploadRepository:
             expired = _utc(upload.expires_at) <= now
             upload.error = "The upload expired" if expired else "Archive processing exceeded its retry or time limit"
             _release(upload, DatasetUploadStatus.EXPIRED if expired else DatasetUploadStatus.FAILED, now)
-        self._session.commit()
+        self._commit(uploads)
         return len(uploads)
 
     def _owned_upload(self, dataset_id: UUID, upload_id: UUID, owner: str) -> DatasetUpload:

@@ -109,7 +109,12 @@ class BenchmarkArgumentsType(TypeDecorator[BenchmarkArguments]):
     def process_bind_param(self, value: BenchmarkArguments | None, dialect: Dialect) -> dict[str, Any] | None:
         if value is None:
             return None
-        excluded_fields = {"priority", "queue_pool_id", "selected_project_gateway_secret_ref"}
+        excluded_fields = {
+            "priority",
+            "queue_pool_id",
+            "selected_project_gateway_secret_ref",
+            "uses_default_sandbox_provider",
+        }
         if value.dataset_version is None:
             excluded_fields.add("dataset_version")
         serialized = value.model_dump(mode="json", exclude=excluded_fields)
@@ -121,6 +126,8 @@ class BenchmarkArgumentsType(TypeDecorator[BenchmarkArguments]):
             serialized["queue_pool_id"] = value.queue_pool_id
         if value.selected_project_gateway_secret_ref is not None:
             serialized["selected_project_gateway_secret_ref"] = value.selected_project_gateway_secret_ref
+        if value.uses_default_sandbox_provider:
+            serialized["uses_default_sandbox_provider"] = True
         if value.regraded_from_run_id is not None:
             serialized["regraded_from_run_id"] = str(value.regraded_from_run_id)
             serialized["regrade_skipped_task_ids"] = value.regrade_skipped_task_ids
@@ -193,6 +200,18 @@ class OrganizationInvite(SQLModel, table=True):
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(ZoneInfo("UTC")),
         sa_column=Column(DateTime(timezone=True), nullable=False),
+    )
+
+
+class OrganizationInviteEvent(SQLModel, table=True):
+    __tablename__ = "organization_invite_event"
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    organization: str = Field(index=True)
+    invited_by: str = Field(index=True)
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(ZoneInfo("UTC")),
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True),
     )
 
 
@@ -665,7 +684,12 @@ class Benchmark(SQLModel, table=True):
 
         return fetch_evaluation_results(self.id, session, self.org_id)
 
-    def local_start_benchmark_request(self, service_headers: dict[str, str]) -> "RunExecutionRequest":
+    def local_start_benchmark_request(
+        self,
+        service_headers: dict[str, str],
+        *,
+        restrict_custom_destination: bool = True,
+    ) -> "RunExecutionRequest":
         from tracker.types import RunExecutionRequest
 
         return RunExecutionRequest(
@@ -676,9 +700,15 @@ class Benchmark(SQLModel, table=True):
             label=self.label,
             custom_benchmark_service=self.custom_benchmark_service,
             service_headers=service_headers,
+            restrict_custom_destination=restrict_custom_destination,
         )
 
-    def managed_start_benchmark_request(self, service_headers: dict[str, str] | None = None) -> "RunExecutionRequest":
+    def managed_start_benchmark_request(
+        self,
+        service_headers: dict[str, str] | None = None,
+        *,
+        restrict_custom_destination: bool = True,
+    ) -> "RunExecutionRequest":
         from tracker.types import RunExecutionRequest
 
         if self.arguments.environment == "aws" and not self.arguments.sandbox_provider_secret_name:
@@ -701,6 +731,7 @@ class Benchmark(SQLModel, table=True):
             sandbox_provider_secret_name=self.arguments.sandbox_provider_secret_name,
             custom_benchmark_service=self.custom_benchmark_service,
             service_headers=service_headers or {},
+            restrict_custom_destination=restrict_custom_destination,
         )
 
     def benchmark_service(
@@ -708,20 +739,26 @@ class Benchmark(SQLModel, table=True):
         service_headers: dict[str, str] | None = None,
         *,
         benchmark_url: str | None = None,
+        restrict_custom_destination: bool = True,
     ) -> "BenchmarkServiceClient":
-        from tracker.config import create_benchmark_service_url
+        from tracker.config import (
+            AUTH_REQUIRED,
+            BenchmarkServiceDestination,
+            classify_benchmark_service_destination,
+            create_benchmark_service_url,
+        )
         from tracker.clients.benchmark_service import create_benchmark_service_client
 
-        url = (
-            benchmark_url
-            if benchmark_url is not None
-            else self.custom_benchmark_service or create_benchmark_service_url(self.name)
-        )
+        custom_url = benchmark_url if benchmark_url is not None else self.custom_benchmark_service
+        url = custom_url or create_benchmark_service_url(self.name)
         return create_benchmark_service_client(
             url=url,
             service_headers=service_headers,
             dataset_version=self.arguments.dataset_version,
             sandbox_provider=self.arguments.sandbox_provider,
+            pin_public_ips=restrict_custom_destination
+            and AUTH_REQUIRED
+            and classify_benchmark_service_destination(self.name, custom_url) is BenchmarkServiceDestination.CUSTOM,
         )
 
     @property
@@ -812,6 +849,7 @@ class Dataset(SQLModel, table=True):
         sa_column=Column(DateTime(timezone=True), nullable=False),
     )
     archived_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    pending: bool = Field(default=False, sa_column=Column(Boolean, nullable=False, server_default=text("false")))
 
 
 class DatasetVersion(SQLModel, table=True):
@@ -919,7 +957,7 @@ class ActiveNativeOutputType(TypeDecorator[ActiveNativeOutput]):
 
 
 class Task(SQLModel, table=True):
-    __table_args__: tuple[CheckConstraint, UniqueConstraint, Index] = (
+    __table_args__: tuple[CheckConstraint, UniqueConstraint, Index, Index, Index, Index] = (
         CheckConstraint(
             "(status != 'FINISHED' AND status != 'ERROR') OR (finished_at IS NOT NULL)",
             name="task_finished_requires_timestamp",
@@ -930,6 +968,14 @@ class Task(SQLModel, table=True):
             "benchmark",
             "org_id",
             text("started_at DESC"),
+        ),
+        Index("ix_task_finished_at", "finished_at", postgresql_include=["status", "started_at", "org_id"]),
+        Index("ix_task_started_at", "started_at"),
+        Index(
+            "ix_task_unsettled_status",
+            "status",
+            "started_at",
+            postgresql_where=text("status IN ('PENDING', 'BUILDING', 'IN_PROGRESS', 'EVALUATING')"),
         ),
     )
 

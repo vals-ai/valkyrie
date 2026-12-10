@@ -10,7 +10,7 @@ class AccessKeyResponse(ResponseModel):
 
     key_id: str
     key: Annotated[str, Field(repr=False)]
-    expires_at: datetime
+    expires_at: datetime | None
 
 
 class IdentityResponse(ResponseModel):
@@ -18,6 +18,7 @@ class IdentityResponse(ResponseModel):
 
     organization: str
     requires_project: bool = False
+    project_gateway_enabled: bool = False
     email: str | None
     name: str | None
     credential: Literal["login", "access_key", "none"]

@@ -2,6 +2,7 @@ import asyncio
 import hmac
 import logging
 import os
+import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -34,6 +35,7 @@ from projects.gateway import (
     gateway,
     new_secret,
     push_budgets,
+    registry_gateway,
     secret_name,
     set_project_archived,
     tracker_copy_name,
@@ -51,6 +53,7 @@ from projects.schemas import (
     LimitRecord,
     LimitRequestInput,
     LimitRequestRecord,
+    ModelsResponse,
     OrgLimit,
     OrgLimits,
     ProjectCatalog,
@@ -61,11 +64,20 @@ from projects.schemas import (
     ProjectsResponse,
     QueuedLimitRequest,
 )
+from projects.spend_upstreams import SpendUnavailable
 from projects.usage_spend import SETTINGS as USAGE_SETTINGS
 
 logger = logging.getLogger(__name__)
 PUSH_INTERVAL_SECONDS = 30
 BUDGET_SWEEP_INTERVAL_SECONDS = 300
+MODEL_CATALOG_TTL_SECONDS = 300.0
+_model_catalog_cache: dict[bool, tuple[float, tuple[str, ...]]] = {}
+
+
+def clear_model_catalog_cache() -> None:
+    _model_catalog_cache.clear()
+
+
 SWEEP_SETTINGS = (
     "MODEL_GATEWAY_URL",
     "MODEL_GATEWAY_PROJECT_AUTH_KEY",
@@ -190,6 +202,25 @@ def list_projects(
 ) -> ProjectsResponse:
     with Session(bound) as session:
         return _list(session, org_id, include_archived, include_deleted)
+
+
+@app.get(
+    "/models",
+    dependencies=[Depends(machine_caller)],
+    description="List available Model Gateway model IDs for the current stage. Internal models are included only when `include_internal` is true in `dev`.",
+)
+def list_models(include_internal: bool = False) -> ModelsResponse:
+    allow_internal = include_internal and os.environ.get("VALKYRIE_STAGE", "").strip().lower() == "dev"
+    now = time.monotonic()
+    cached = _model_catalog_cache.get(allow_internal)
+    if cached is not None and cached[0] > now:
+        return ModelsResponse(models=list(cached[1]))
+    try:
+        models = registry_gateway().available_models(include_internal=allow_internal)
+    except (KeyError, SpendUnavailable):
+        raise HTTPException(status_code=503, detail="Model catalog is unavailable") from None
+    _model_catalog_cache[allow_internal] = (now + MODEL_CATALOG_TTL_SECONDS, models)
+    return ModelsResponse(models=list(models))
 
 
 @app.get(

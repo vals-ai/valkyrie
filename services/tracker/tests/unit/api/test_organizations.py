@@ -9,21 +9,23 @@ from unittest.mock import MagicMock
 
 import pytest
 import jwt
+from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from descope.exceptions import AuthException
 from fastapi.testclient import TestClient
-from httpx import Response
+from httpx import ConnectError, Request, Response
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, select
 
 from main import app
 import tracker.auth.descope as auth_descope
+import tracker.clients.payments as payments_client
 from tracker.api import organizations
 from tracker.api.usage_tokens import optional_usage_token_issuer
 from tracker.auth.identity import NO_ORGANIZATION, NOT_A_MEMBER, SEVERAL_ORGANIZATIONS, LoginIdentity, get_current_login
-from tracker.database.models import Org, OrganizationInvite, OrgBillingContact
+from tracker.database.models import Org, OrganizationInvite, OrgBillingContact, OrgRunHold
 from tracker.repositories.organization_invite import OrganizationInviteRepository
 from tracker.services.usage_tokens import UsageTokenIssuer
 
@@ -107,6 +109,11 @@ class _Users:
         for tenant in self._tenants(login_id):
             if tenant["tenantId"] == tenant_id:
                 tenant["roleNames"] = [*tenant["roleNames"], *role_names]
+
+    def remove_tenant_roles(self, login_id: str, tenant_id: str, role_names: list[str]) -> None:
+        for tenant in self._tenants(login_id):
+            if tenant["tenantId"] == tenant_id:
+                tenant["roleNames"] = [role for role in tenant["roleNames"] if role not in role_names]
 
     def remove_tenant(self, login_id: str, tenant_id: str) -> None:
         if self.fail_remove_tenant:
@@ -454,6 +461,105 @@ def test_invites_need_the_invitees_acceptance(
     assert remaining == ["bob@gmail.com"]
 
 
+@pytest.mark.description(
+    "An invite emails the invitee a link to the web app when the Tracker has a sender.\n"
+    "\n"
+    "Test cases:\n"
+    "- No email is sent without a sender.\n"
+    "- The email names the inviter and organization and sets no reply address.\n"
+    "- The HTML body links to the web app and shows the inline Valkyrie image.\n"
+    "- A send that fails still saves the invitation."
+)
+def test_invites_are_emailed_when_a_sender_is_configured(
+    monkeypatch: pytest.MonkeyPatch, descope: SimpleNamespace, database_session: Session
+) -> None:
+    ses = MagicMock()
+    monkeypatch.setattr("tracker.clients.email._ses_client", lambda: ses)
+    descope.tenant.create(name="Acme", id="acme")
+    _as(monkeypatch, {"acme": (ADMIN,)}, "acme")
+
+    assert _client.post("/orgs/members", json={"email": BOB}).status_code == 200
+    ses.send_email.assert_not_called()
+
+    monkeypatch.setattr("tracker.config.INVITE_EMAIL_SENDER", "noreply@example.com")
+    monkeypatch.setattr("tracker.config.PLATFORM_URL", "https://app.example.com")
+    assert _client.post("/orgs/members", json={"email": BOB}).status_code == 200
+
+    sent = ses.send_email.call_args.kwargs
+    assert sent["FromEmailAddress"] == "Valkyrie <noreply@example.com>"
+    assert sent["Destination"] == {"ToAddresses": [BOB]}
+    assert "ReplyToAddresses" not in sent
+
+    content = sent["Content"]["Simple"]
+    assert content["Subject"]["Data"] == "alice@acme.com invited you to join acme on Valkyrie"
+    assert "https://app.example.com/?invitation=acme\n" in content["Body"]["Text"]["Data"]
+    assert "valkyrie org accept acme" in content["Body"]["Text"]["Data"]
+    assert 'href="https://app.example.com/?invitation=acme"' in content["Body"]["Html"]["Data"]
+    assert 'src="cid:valkyrie-hero"' in content["Body"]["Html"]["Data"]
+    (hero,) = content["Attachments"]
+    assert (hero["ContentId"], hero["ContentDisposition"], hero["ContentTransferEncoding"]) == (
+        "valkyrie-hero",
+        "INLINE",
+        "BASE64",
+    )
+    assert hero["RawContent"].startswith(b"\xff\xd8")
+
+    ses.send_email.side_effect = ClientError({"Error": {"Code": "MessageRejected", "Message": "rejected"}}, "SendEmail")
+
+    assert _client.post("/orgs/members", json={"email": "carol@other.com"}).status_code == 200
+    assert set(database_session.exec(select(OrganizationInvite.email))) == {BOB, "carol@other.com"}
+
+
+@pytest.mark.description(
+    "Invitation rate limits reject bursts with 429 before creating Descope users or sending email.\n"
+    "\n"
+    "Test cases:\n"
+    "- Per-user hourly cap blocks further invites even after earlier invites are cancelled.\n"
+    "- Per-org hourly cap blocks invites across multiple admins.\n"
+    "- Stage-wide daily cap blocks invites across separate organizations.\n"
+    "- Pending-invite cap blocks new invitees while allowing resends to existing invitees."
+)
+def test_invite_member_enforces_rate_and_pending_limits(
+    monkeypatch: pytest.MonkeyPatch, descope: SimpleNamespace, database_session: Session
+) -> None:
+    monkeypatch.setattr(organizations, "_MAX_INVITES_PER_USER_PER_HOUR", 2)
+    monkeypatch.setattr(organizations, "_MAX_INVITES_PER_ORG_PER_HOUR", 3)
+    monkeypatch.setattr(organizations, "_MAX_INVITES_GLOBAL_PER_DAY", 4)
+    monkeypatch.setattr(organizations, "_MAX_PENDING_INVITES_PER_ORG", 2)
+    descope.tenant.create(name="Acme", id="acme")
+    descope.tenant.create(name="Beta", id="beta")
+    _as(monkeypatch, {"acme": (ADMIN,)}, "acme", user_id="U-alice")
+
+    assert _client.post("/orgs/members", json={"email": "a@example.com"}).status_code == 200
+    assert _client.delete("/orgs/members/a@example.com").status_code == 204
+    assert _client.post("/orgs/members", json={"email": "b@example.com"}).status_code == 200
+    blocked_user = _client.post("/orgs/members", json={"email": "c@example.com"})
+    assert blocked_user.status_code == 429
+    assert "c@example.com" not in descope.user.users
+
+    _as(monkeypatch, {"acme": (ADMIN,)}, "acme", email="admin2@acme.com", user_id="U-admin2", login_id="admin2")
+    assert _client.post("/orgs/members", json={"email": "c@example.com"}).status_code == 200
+    blocked_org = _client.post("/orgs/members", json={"email": "d@example.com"})
+    assert blocked_org.status_code == 429
+    assert "d@example.com" not in descope.user.users
+
+    _as(monkeypatch, {"beta": (ADMIN,)}, "beta", email="admin3@beta.com", user_id="U-admin3", login_id="admin3")
+    assert _client.post("/orgs/members", json={"email": "d@example.com"}).status_code == 200
+    blocked_global = _client.post("/orgs/members", json={"email": "e@example.com"})
+    assert blocked_global.status_code == 429
+    assert "e@example.com" not in descope.user.users
+
+    monkeypatch.setattr(organizations, "_MAX_INVITES_PER_USER_PER_HOUR", 10)
+    monkeypatch.setattr(organizations, "_MAX_INVITES_PER_ORG_PER_HOUR", 10)
+    monkeypatch.setattr(organizations, "_MAX_INVITES_GLOBAL_PER_DAY", 10)
+    _as(monkeypatch, {"acme": (ADMIN,)}, "acme", email="admin4@acme.com", user_id="U-admin4", login_id="admin4")
+    blocked_pending = _client.post("/orgs/members", json={"email": "f@example.com"})
+    assert blocked_pending.status_code == 429
+    assert "f@example.com" not in descope.user.users
+    resend_existing = _client.post("/orgs/members", json={"email": "b@example.com"})
+    assert resend_existing.status_code == 200
+
+
 @pytest.mark.usefixtures("bob")
 def test_operator_created_interview_organization_can_be_joined_and_selected(
     monkeypatch: pytest.MonkeyPatch, descope: SimpleNamespace, database_session: Session
@@ -522,7 +628,11 @@ def test_only_admins_of_the_chosen_organization_manage_members(
 ) -> None:
     _as(monkeypatch, memberships, current)
 
-    responses = [_client.post("/orgs/members", json={"email": BOB}), _client.delete(f"/orgs/members/{BOB}")]
+    responses = [
+        _client.post("/orgs/members", json={"email": BOB}),
+        _client.patch(f"/orgs/members/{BOB}", json={"admin": True}),
+        _client.delete(f"/orgs/members/{BOB}"),
+    ]
 
     assert {(response.status_code, response.json()["detail"]) for response in responses} == {(status, detail)}
     assert _client.get("/orgs").status_code == 200
@@ -569,6 +679,40 @@ def test_members_and_invitations_are_listed_and_removed(
     assert set(descope.access_key.keys) == {"K-carol-beta", "K-alice-acme"}
     assert descope.user.logged_out == ["U-carol"]
     assert database_session.exec(select(OrganizationInvite)).all() == []
+
+
+@pytest.mark.description(
+    "An org admin can grant and revoke admin for another active member, and self or non-member updates are refused."
+)
+def test_org_admins_can_assign_and_remove_admin_role(
+    monkeypatch: pytest.MonkeyPatch, descope: SimpleNamespace, database_session: Session
+) -> None:
+    descope.user.add_tenant("google-alice", "acme")
+    descope.user.add_tenant_roles("google-alice", "acme", [ADMIN])
+    descope.user.add("U-carol", "carol-sso", "carol@other.com")
+    descope.user.add_tenant("carol-sso", "acme")
+    _invite(database_session, BOB)
+    invalidated: list[str] = []
+    monkeypatch.setattr(organizations, "invalidate_user_cache", invalidated.append)
+    _as(monkeypatch, {"acme": (ADMIN,)}, "acme")
+
+    promoted = _client.patch("/orgs/members/carol@other.com", json={"admin": True})
+    promoted_again = _client.patch("/orgs/members/carol@other.com", json={"admin": True})
+    demoted = _client.patch("/orgs/members/carol@other.com", json={"admin": False})
+    demoted_again = _client.patch("/orgs/members/carol@other.com", json={"admin": False})
+    yourself = _client.patch("/orgs/members/alice@acme.com", json={"admin": False})
+    invited = _client.patch(f"/orgs/members/{BOB}", json={"admin": True})
+    stranger = _client.patch("/orgs/members/nobody@acme.com", json={"admin": True})
+
+    assert promoted.status_code == 200
+    assert promoted.json() == {"email": "carol@other.com", "name": None, "admin": True, "status": "active"}
+    assert promoted_again.status_code == 200
+    assert demoted.status_code == 200
+    assert demoted.json() == {"email": "carol@other.com", "name": None, "admin": False, "status": "active"}
+    assert demoted_again.status_code == 200
+    assert [r.status_code for r in (yourself, invited, stranger)] == [400, 404, 404]
+    assert descope.user.users["carol-sso"]["userTenants"] == [{"tenantId": "acme", "roleNames": []}]
+    assert invalidated == ["U-carol", "U-carol"]
 
 
 def _carol_in_acme_with_a_key_and_an_invite(
@@ -717,9 +861,18 @@ def test_list_organizations_includes_usage_token_only_when_requested(
         "U-alice",
         str(org.id),
         "dev",
-        "usage:read",
+        "usage:read usage:admin",
     )
     assert datetime.fromisoformat(usage_token["expires_at"]).timestamp() == claims["exp"]
+    _as(monkeypatch, {"acme": (), "beta": ()}, "acme")
+    member_claims = jwt.decode(
+        _client.get("/orgs", params={"include_usage_token": "true"}).json()["usage_token"]["token"],
+        key.public_key(),
+        algorithms=["RS256"],
+        audience="usage",
+        issuer="https://tracker.test",
+    )
+    assert member_claims["scope"] == "usage:read"
 
 
 @pytest.mark.description(
@@ -763,3 +916,57 @@ def test_platform_paths_are_refused_as_organization_ids(
         "Choose another ID."
     )
     assert descope.tenant.tenants == {}
+
+
+@pytest.mark.description(
+    "Org creation calls payments for an instant signup credit, releases the initial hold when granted, and keeps it otherwise."
+)
+@pytest.mark.parametrize(
+    ("method", "payments_result", "expect_hold"),
+    [
+        ("post", {"granted": True, "amount_usd": "25.00"}, False),
+        ("get", {"granted": True, "amount_usd": "25.00"}, False),
+        ("post", {"granted": False, "amount_usd": "0.00"}, True),
+        ("post", "error", True),
+    ],
+)
+@pytest.mark.usefixtures("self_serve", "descope")
+def test_instant_signup_credit_releases_or_keeps_initial_hold(
+    monkeypatch: pytest.MonkeyPatch,
+    database_session: Session,
+    method: str,
+    payments_result: dict[str, Any] | str,
+    expect_hold: bool,
+) -> None:
+    monkeypatch.setattr(organizations.config, "USAGE_EXPORT_TOKEN", "export-secret")
+    monkeypatch.setattr(organizations.config, "PAYMENT_SERVICE_URL", "http://payments.local:8000")
+    calls: list[dict[str, Any]] = []
+
+    def fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: Any) -> Response:
+        calls.append({"url": url, "headers": headers, "json": json})
+        if payments_result == "error":
+            raise ConnectError("unreachable", request=Request("POST", url))
+        return Response(200, json=payments_result, request=Request("POST", url))
+
+    monkeypatch.setattr(payments_client.httpx, "post", fake_post)
+    _as(monkeypatch, {}, None, email="founder@fresh.io")
+
+    if method == "post":
+        response = _client.post("/orgs", json={"id": "fresh-org"})
+        assert response.status_code == 201
+        org_name = "fresh-org"
+    else:
+        response = _client.get("/orgs")
+        assert response.status_code == 200
+        org_name = response.json()["organizations"][0]["id"]
+
+    org = database_session.exec(select(Org).where(Org.name == org_name)).one()
+    assert len(calls) == 1
+    assert calls[0]["url"] == "http://payments.local:8000/internal/signup-credits"
+    assert calls[0]["headers"] == {"Authorization": "Bearer export-secret"}
+    assert (calls[0]["json"]["org_id"], calls[0]["json"]["email"], calls[0]["json"]["internal"]) == (
+        str(org.id),
+        "founder@fresh.io",
+        False,
+    )
+    assert (database_session.get(OrgRunHold, org.id) is not None) is expect_hold

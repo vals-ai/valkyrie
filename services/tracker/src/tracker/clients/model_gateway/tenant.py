@@ -26,10 +26,15 @@ class _RegistryEntry(BaseModel):
     full_key: str
     properties: dict[str, object] | None
     metadata: _RegistryMetadata
+    default_parameters: dict[str, object] = {}
 
 
 class GatewayRegistry(BaseModel):
     models: dict[str, _RegistryEntry]
+
+    def default_parameter(self, model: str, name: str) -> object | None:
+        entry = self.models.get(model)
+        return None if entry is None else entry.default_parameters.get(name)
 
     def serves(self, model: str) -> bool:
         if model in self.models:

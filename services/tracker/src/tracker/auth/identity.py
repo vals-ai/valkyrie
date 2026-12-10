@@ -45,6 +45,7 @@ class RequestIdentity:
     name: str | None = None
     user_id: str | None = None
     passkey: bool = False
+    self_hosted: bool = False
     acceptance_dataset_id: UUID | None = None
 
     @property
@@ -309,6 +310,7 @@ async def _identity_from_credentials(credentials: _Credentials | None, session: 
         name=credentials.name,
         user_id=credentials.user_id,
         passkey=credentials.passkey,
+        self_hosted=credentials.self_hosted,
         acceptance_dataset_id=credentials.acceptance_dataset_id,
     )
 

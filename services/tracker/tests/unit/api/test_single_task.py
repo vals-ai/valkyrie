@@ -368,7 +368,9 @@ def test_run_artifacts_are_scoped_and_storage_errors_are_mapped(
     )
     assert response.status_code == 200, response.text
     assert response.json() == {
-        "artifacts": [{"path": f"{task_id}/result.json", "size": 2, "last_modified": None}],
+        "artifacts": [
+            {"path": f"{task_id}/result.json", "size": 2, "last_modified": None, "etag": None, "content": None}
+        ],
         "next_cursor": "next",
     }
     client.list_objects_v2.assert_awaited_once_with(
@@ -568,7 +570,9 @@ def test_task_trajectory_returns_newest_saved_trajectory(
         "- A small text file returns all of its content.\n"
         "- A file over 64 KiB returns its first 64 KiB and is marked truncated.\n"
         "- A binary file returns its size and no content.\n"
-        "- Traversal paths fail and missing files return 404."
+        "- A repeat request with the returned ETag gets 304.\n"
+        "- An inline list returns only small text files with their content.\n"
+        "- Traversal paths fail, and missing files and directories return 404."
     )
 )
 def test_artifact_preview_returns_text_start(
@@ -608,5 +612,101 @@ def test_artifact_preview_returns_text_start(
     binary = _client.get(endpoint, params={"path": f"{task.task_id}/output.bin"}).json()
     assert (binary["size"], binary["content"], binary["truncated"]) == (3, None, False)
 
+    etag = small.headers["etag"]
+    assert small.headers["cache-control"] == "private, no-cache"
+    assert small.headers["server-timing"].startswith("storage;dur=")
+    repeat = _client.get(endpoint, params={"path": f"{task.task_id}/result.json"}, headers={"If-None-Match": etag})
+    assert (repeat.status_code, repeat.content, repeat.headers["etag"]) == (304, b"", etag)
+
+    listing = _client.get(f"/benchmarks/{benchmark.id}/artifacts", params={"prefix": task.task_id, "inline": True})
+    assert {entry["path"]: entry["content"] for entry in listing.json()["artifacts"]} == {
+        f"{task.task_id}/long.log": None,
+        f"{task.task_id}/output.bin": None,
+        f"{task.task_id}/result.json": '{"reward": 1}',
+    }
+    assert listing.headers["server-timing"].startswith("list;dur=")
+
     assert _client.get(endpoint, params={"path": "../outside"}).status_code == 400
     assert _client.get(endpoint, params={"path": f"{task.task_id}/missing.txt"}).status_code == 404
+    assert _client.get(endpoint, params={"path": task.task_id}).status_code == 404
+    assert _client.get(endpoint, params={"path": f"{task.task_id}/result.json/child"}).status_code == 404
+
+
+class _RangeBody:
+    def __init__(self, content: bytes) -> None:
+        self._content = content
+
+    async def __aenter__(self) -> _RangeBody:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        pass
+
+    async def read(self, amount: int = -1) -> bytes:
+        content, self._content = self._content, b""
+        return content
+
+
+@pytest.mark.description(
+    (
+        "A managed artifact preview makes one ranged read and caches it by ETag.\n"
+        "\n"
+        "Test cases:\n"
+        "- The size and truncation come from `Content-Range` with no metadata request.\n"
+        "- A matching `If-None-Match` returns 304 and a missing artifact returns 404.\n"
+        "- An inline list reads only small text files."
+    )
+)
+def test_managed_artifact_preview_reads_one_range(
+    database_session: Session, example_benchmark_object: Benchmark, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from botocore.exceptions import ClientError
+    from tracker.aws.clients import AWSClientProvider
+
+    benchmark = example_benchmark_object
+    database_session.add(benchmark)
+    database_session.commit()
+    root = f"benchmarks/{benchmark.id}/"
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    client.get_object.side_effect = lambda **_: {
+        "Body": _RangeBody(b"ab"),
+        "ContentRange": "bytes 0-65535/70000",
+        "ETag": '"v1"',
+    }
+    monkeypatch.setattr(AWSClientProvider, "s3_client", lambda _: client)
+    endpoint = f"/benchmarks/{benchmark.id}/artifacts/preview"
+
+    preview = _client.get(endpoint, params={"path": "task/log.txt"})
+    assert preview.status_code == 200, preview.text
+    assert preview.json() == {"path": "task/log.txt", "size": 70000, "content": "ab", "truncated": True}
+    assert (preview.headers["etag"], preview.headers["cache-control"]) == ('"v1"', "private, no-cache")
+    client.head_object.assert_not_awaited()
+    client.get_object.assert_awaited_once_with(
+        Bucket="test-bucket", Key=root + "task/log.txt", Range="bytes=0-65535", ExpectedBucketOwner="123456789012"
+    )
+
+    client.get_object.side_effect = ClientError({"Error": {"Code": "304"}}, "GetObject")
+    cached = _client.get(endpoint, params={"path": "task/log.txt"}, headers={"If-None-Match": 'W/"v1"'})
+    assert (cached.status_code, cached.headers["etag"]) == (304, '"v1"')
+    assert client.get_object.await_args.kwargs["IfNoneMatch"] == '"v1"'
+
+    client.get_object.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+    assert _client.get(endpoint, params={"path": "task/missing.txt"}).status_code == 404
+
+    client.list_objects_v2.return_value = {
+        "Contents": [
+            {"Key": root + "task/image.png", "Size": 3, "ETag": '"image"'},
+            {"Key": root + "task/result.json", "Size": 2, "ETag": '"small"'},
+            {"Key": root + "task/trace.json", "Size": 20000, "ETag": '"large"'},
+        ]
+    }
+    client.get_object.reset_mock()
+    client.get_object.side_effect = lambda **_: {"Body": _RangeBody(b"{}"), "ContentLength": 2, "ETag": '"small"'}
+    listing = _client.get(f"/benchmarks/{benchmark.id}/artifacts", params={"prefix": "task", "inline": True})
+    assert [(entry["etag"], entry["content"]) for entry in listing.json()["artifacts"]] == [
+        ('"image"', None),
+        ('"small"', "{}"),
+        ('"large"', None),
+    ]
+    assert [call.kwargs["Key"] for call in client.get_object.await_args_list] == [root + "task/result.json"]

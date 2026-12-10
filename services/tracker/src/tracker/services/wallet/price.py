@@ -134,8 +134,10 @@ def uses_gateway(arguments: Mapping[str, Any]) -> bool:
 
 
 def runs_on_own_sandbox_account(arguments: Mapping[str, Any], org: Org) -> bool:
+    if arguments.get("uses_default_sandbox_provider") is True:
+        return False
     secret_name = arguments.get("sandbox_provider_secret_name")
-    if not isinstance(secret_name, str):
+    if not isinstance(secret_name, str) or config.is_default_sandbox_provider_secret(secret_name):
         return False
     resolved = resolve_secret_name(secret_name, org_id=org.id, org_name=org.name, auth_required=config.AUTH_REQUIRED)
     return resolved.startswith(tenant_secret_prefix(org.id))

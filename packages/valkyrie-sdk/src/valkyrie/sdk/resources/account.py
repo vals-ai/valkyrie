@@ -30,9 +30,9 @@ class AccountResource:
         return await self._sdk.request_model("GET", "/auth/me", IdentityResponse)
 
     async def create_access_key(
-        self, name: str, *, expires_in_days: int = 30, read_only: bool = False
+        self, name: str, *, expires_in_days: int | None = 30, read_only: bool = False
     ) -> AccessKeyResponse:
-        """Create an access key for the current organization that expires after 1 to 90 days.
+        """Create an access key for the current organization that expires after 1 to 90 days, or pass `None` for no expiry.
 
         A `read_only` key is refused for anything but GET and HEAD requests.
         The returned `key` is shown only once. Needs a login, not an access key.

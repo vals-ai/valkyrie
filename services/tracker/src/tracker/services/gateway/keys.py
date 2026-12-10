@@ -6,8 +6,6 @@ from fastapi import HTTPException
 from sqlalchemy.engine import Connection, Engine
 from sqlmodel import Session
 
-from tracker import config
-from tracker.auth.descope import valsmith_tenant
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
 from tracker.clients.model_gateway.machine import (
@@ -21,6 +19,7 @@ from tracker.database.models import Org, Project
 from tracker.types import GatewayKeyHandOverResponse
 from tracker.exceptions import SecretAccessDeniedError, SecretNotFoundError
 from tracker.repositories.project import ProjectRepository
+from tracker.repositories.run_hold import RunHoldRepository
 from tracker.local import config as local_config
 from tracker.local.resources import reads_secrets_file
 from tracker.secret_access import (
@@ -30,12 +29,8 @@ from tracker.secret_access import (
 )
 
 
-def gateway_key_org(org: Org) -> bool:
-    return org.name in config.GATEWAY_KEY_ORGS or valsmith_tenant(org.name)
-
-
-def automatic_project_gateway(org: Org) -> bool:
-    return not reads_secrets_file(local_config.resources) and gateway_key_org(org)
+def automatic_project_gateway(_org: Org | None = None) -> bool:
+    return not reads_secrets_file(local_config.resources)
 
 
 def requests_project_gateway_key(org: Org) -> bool:
@@ -103,6 +98,9 @@ def prepare_project_gateway_key(
         reference = _gateway_secret_reference(org, _gateway_key(project, org, secret_store))
         return {MODEL_GATEWAY_URL: reference, MODEL_GATEWAY_API_KEY: reference}
     with Session(bind, expire_on_commit=False) as session:
+        hold = RunHoldRepository(session).get(org.id)
+        if hold is not None:
+            raise HTTPException(status_code=402, detail=hold.reason)
         repository = ProjectRepository(session)
         repository.lock_gateway_key(project.id)
         locked = repository.get_by_id(org.id, project.id)

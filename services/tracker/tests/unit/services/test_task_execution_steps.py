@@ -38,6 +38,7 @@ from tracker.external_service_gateway import (
     AccountingSnapshot,
     ExternalServiceDeadlineController,
     ExternalServiceGatewayClient,
+    ScopedAccountingSnapshot,
 )
 from tracker.runtime.services import RuntimeServices
 from tracker.executor.control_tasks import TaskControl
@@ -785,11 +786,19 @@ class TestSteps:
         runtime_services: RuntimeServices,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        overheads = iter([2000, 5000])
+        task_accounting_id = "0" * 64
+        overheads = iter([(2000, 2000, 1), (3000, 5000, 2)])
 
-        def counter(_request: httpx.Request) -> httpx.Response:
-            snapshot = AccountingSnapshot(
-                accounting_id="digest", cumulative_neutral_overhead_ms=next(overheads), revision=1
+        def counter(request: httpx.Request) -> httpx.Response:
+            accounting_id = request.url.path.rsplit("/", 1)[1]
+            step_overhead, task_overhead, revision = next(overheads)
+            snapshot = ScopedAccountingSnapshot(
+                accounting_id=accounting_id,
+                cumulative_neutral_overhead_ms=step_overhead,
+                revision=1,
+                task_snapshot=AccountingSnapshot(
+                    accounting_id=task_accounting_id, cumulative_neutral_overhead_ms=task_overhead, revision=revision
+                ),
             )
             return httpx.Response(200, json=snapshot.model_dump())
 
@@ -802,11 +811,15 @@ class TestSteps:
                 base_allowance_seconds=5.0,
                 credit_cap_seconds=60.0,
                 client=client,
-                snapshot=AccountingSnapshot(accounting_id="digest", cumulative_neutral_overhead_ms=0, revision=0),
+                snapshot=AccountingSnapshot(
+                    accounting_id=task_accounting_id, cumulative_neutral_overhead_ms=0, revision=0
+                ),
             )
 
         monkeypatch.setattr("tracker.services.tasks.execute._create_generation_deadline_controller", gateway_controller)
         monkeypatch.setattr("tracker.services.tasks.execute.EXTERNAL_SERVICE_GATEWAY_URL", "http://gateway.test")
+        monkeypatch.setattr("tracker.services.tasks.execute.GENERATION_PROXY_BASE_URL", "http://gateway.test")
+        monkeypatch.setattr("tracker.services.tasks.execute.UPSTREAM_MODEL_GATEWAY_URL", "http://upstream.test")
         run = stepped(_response("one", "two"), [_grade(1.0), _grade(1.0)])
         request, task_row, benchmark_id, control = create_task_environment(contract, database_session, bound_controls)
 
@@ -814,7 +827,10 @@ class TestSteps:
 
         database_session.refresh(task_row)
         breakdown = database_session.get(TaskBreakdown, task_row.task_breakdown)
-        assert run.gateway_urls == ["http://gateway.test", "http://gateway.test"]
+        assert run.gateway_urls == [
+            f"http://gateway.test/_generation_steps/{controller.accounting_id.rpartition('.')[2]}"
+            for controller in run.controllers
+        ]
         assert [controller.applied_credit_seconds() for controller in run.controllers] == [2.0, 3.0]
         assert breakdown is not None
         assert breakdown.base_generation_allowance_seconds == 30.0

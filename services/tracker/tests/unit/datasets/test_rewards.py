@@ -89,6 +89,21 @@ class TestFinalScore:
         assert metadata["score_key"] == "mean"
         assert metadata["reward_stats"] == {"reward": {1.0: ["a", "c"], 0.0: ["b"]}}
 
+    @pytest.mark.description("The standard error is taken over the per-task rewards in percent.")
+    def test_the_standard_error_is_over_per_task_rewards(self) -> None:
+        _, metadata = final_score({"a": result(reward=1.0), "b": result(reward=0.0), "c": result(reward=1.0)})
+
+        assert math.isclose(metadata["score_stderr"], 100 / 3)
+
+    @pytest.mark.description("Mixed reward names give the standard error of `reward`, with a missing one as zero.")
+    def test_mixed_reward_names_keep_the_standard_error_of_reward(self) -> None:
+        score, metadata = final_score(
+            {"a": result(reward=1.0), "b": result(accuracy=0.25), "c": None, "d": result(reward=0.0)}
+        )
+
+        assert math.isclose(score, 25.0)
+        assert math.isclose(metadata["score_stderr"], 25.0)
+
     @pytest.mark.description("Several keys without a reward finish with every mean and no headline score.")
     def test_several_keys_without_a_reward_finish_with_every_mean_and_no_headline_score(self) -> None:
         score, metadata = final_score({"a": result(accuracy=1.0, speed=0.5), "b": result(accuracy=0.0, speed=1.5)})
@@ -96,6 +111,7 @@ class TestFinalScore:
         assert score is None
         assert metadata["metrics"] == [{"accuracy": 0.5, "speed": 1.0}]
         assert metadata["score_key"] is None and metadata["mean_reward"] is None
+        assert metadata["score_stderr"] is None
         assert (metadata["total"], metadata["n_trials"], metadata["n_errors"]) == (2, 2, 0)
 
     @pytest.mark.description("Errored tasks count as zero and are counted.")
@@ -104,6 +120,13 @@ class TestFinalScore:
 
         assert math.isclose(score, 100 / 3)
         assert (metadata["n_trials"], metadata["n_errors"]) == (1, 2)
+
+    @pytest.mark.description("A run with no numeric rewards has no standard error.")
+    def test_no_rewards_have_no_standard_error(self) -> None:
+        score, metadata = final_score({"a": None, "b": {"error": "boom"}, "c": result()})
+
+        assert score == 0
+        assert metadata["score_stderr"] is None
 
     @pytest.mark.description("Every task errored scores zero.")
     def test_every_task_errored_scores_zero(self) -> None:

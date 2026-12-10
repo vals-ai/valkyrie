@@ -201,7 +201,7 @@ def _pickup(
                 task_id=task.task_id,
                 attempt_id=grant.attempt_id,
                 allowed_models=registration.allowed_models,
-                identity=grant.identity,
+                identity={**grant.identity, "model_role": "judge"},
                 egress="*",
                 operations=["query", "tokens_count"],
                 ttl_seconds=body.ttl_seconds,

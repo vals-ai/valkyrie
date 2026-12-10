@@ -25,6 +25,27 @@ def extract_rewards(result: object) -> RewardMap | None:
     return normalize_rewards(rewards) if is_table(rewards) else None
 
 
+def headline_reward(rewards: object) -> float | None:
+    try:
+        normalized = normalize_rewards(rewards) if is_table(rewards) else None
+    except (TypeError, ValueError):
+        return None
+    if not normalized:
+        return None
+    if SCORE_KEY in normalized:
+        return normalized[SCORE_KEY]
+    return next(iter(normalized.values())) if len(normalized) == 1 else None
+
+
+def reward_stderr(rewards: Sequence[float]) -> float | None:
+    count = len(rewards)
+    if count < 2:
+        return None
+    mean = sum(rewards) / count
+    variance = sum((reward - mean) ** 2 for reward in rewards) / (count - 1)
+    return math.sqrt(variance / count)
+
+
 def mean_rewards(rewards: Sequence[RewardMap | None]) -> RewardMap:
     keys = sorted({key for reward in rewards if reward is not None for key in reward})
     if len(keys) <= 1:
@@ -53,12 +74,19 @@ def reward_stats(rewards_by_task: Mapping[str, RewardMap | None]) -> dict[str, d
     return stats
 
 
+def headline_values(rewards: Sequence[RewardMap | None], score_key: str) -> list[float]:
+    if score_key == "mean":
+        return [0.0 if reward is None else next(iter(reward.values()), 0.0) for reward in rewards]
+    return [0.0 if reward is None else reward.get(score_key, 0.0) for reward in rewards]
+
+
 def final_score(evaluation_results: Mapping[str, object]) -> tuple[float | None, dict[str, Any]]:
     rewards_by_task = {task_id: extract_rewards(result) for task_id, result in evaluation_results.items()}
     rewards = list(rewards_by_task.values())
     means = mean_rewards(rewards)
     headline = primary_score(means)
     mean_reward, score_key = (None, None) if headline is None else headline
+    stderr = None if score_key is None or not any(rewards) else reward_stderr(headline_values(rewards, score_key))
     return None if mean_reward is None else mean_reward * 100, {
         "total": len(rewards),
         "n_trials": sum(reward is not None for reward in rewards),
@@ -67,4 +95,5 @@ def final_score(evaluation_results: Mapping[str, object]) -> tuple[float | None,
         "reward_stats": reward_stats(rewards_by_task),
         "score_key": score_key,
         "mean_reward": mean_reward,
+        "score_stderr": None if stderr is None else stderr * 100,
     }

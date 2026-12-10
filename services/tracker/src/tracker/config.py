@@ -1,6 +1,7 @@
 import math
 from enum import Enum
 import os
+import re
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
@@ -19,12 +20,34 @@ _CLOUDMAP_PORT = 8001
 _BENCHMARK_SERVICE_BASE_URL: str | None = os.environ.get("BENCHMARK_SERVICE_BASE_URL")
 BENCHMARK_CATALOG_URL = os.environ.get("BENCHMARK_CATALOG_URL", "").rstrip("/")
 PASSKEY_ORGS = frozenset(name.strip() for name in os.environ.get("TRACKER_PASSKEY_ORGS", "").split(",") if name.strip())
-GATEWAY_KEY_ORGS = frozenset({"vals.ai", *PASSKEY_ORGS})
 ORG_RUN_LIMITS_PARAMETER = os.environ.get("ORG_RUN_LIMITS_PARAMETER") or None
 PROVIDER_SPLIT_BENCHMARKS = frozenset(
     name.strip() for name in os.environ.get("PROVIDER_SPLIT_BENCHMARKS", "").split(",") if name.strip()
 )
 PROVIDER_SPLIT_PROVIDERS = ("daytona", "daytona_v2", "modal")
+DEFAULT_SANDBOX_PROVIDER = os.environ.get("DEFAULT_SANDBOX_PROVIDER", "").strip()
+DEFAULT_SANDBOX_PROVIDER_SECRET_NAME = os.environ.get("DEFAULT_SANDBOX_PROVIDER_SECRET_NAME", "").strip()
+PLATFORM_DEFAULT_PROVIDER_SECRET_LABEL = "Valkyrie default"
+if bool(DEFAULT_SANDBOX_PROVIDER) != bool(DEFAULT_SANDBOX_PROVIDER_SECRET_NAME):
+    raise ValueError("DEFAULT_SANDBOX_PROVIDER and DEFAULT_SANDBOX_PROVIDER_SECRET_NAME must be set together")
+if DEFAULT_SANDBOX_PROVIDER and not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", DEFAULT_SANDBOX_PROVIDER):
+    raise ValueError("DEFAULT_SANDBOX_PROVIDER must be a valid provider name")
+
+
+def default_sandbox_provider() -> tuple[str, str] | None:
+    if DEFAULT_SANDBOX_PROVIDER and DEFAULT_SANDBOX_PROVIDER_SECRET_NAME:
+        return DEFAULT_SANDBOX_PROVIDER, DEFAULT_SANDBOX_PROVIDER_SECRET_NAME
+    return None
+
+
+def default_sandbox_provider_name() -> str | None:
+    configured = default_sandbox_provider()
+    return configured[0] if configured is not None else None
+
+
+def is_default_sandbox_provider_secret(secret_name: str | None) -> bool:
+    configured = default_sandbox_provider()
+    return configured is not None and secret_name == configured[1]
 
 
 class BenchmarkServiceDestination(Enum):
@@ -145,6 +168,7 @@ AUTH_REQUIRED = os.environ.get("AUTH_REQUIRED", "false").lower() == "true"
 SELF_HOSTED_AUTH_FILE = os.environ.get("SELF_HOSTED_AUTH_FILE", "")
 SELF_SERVE_ORGS_ENABLED = os.environ.get("SELF_SERVE_ORGS_ENABLED", "false").lower() == "true"
 VALKYRIE_STAGE = os.environ.get("VALKYRIE_STAGE", "")
+ORG_CONSOLE_ENABLED = os.environ.get("ORG_CONSOLE_ENABLED", str(VALKYRIE_STAGE != "prod")).lower() == "true"
 TRACKER_PUBLIC_URL = os.environ.get("TRACKER_PUBLIC_URL", "").rstrip("/")
 USAGE_TOKEN_KMS_KEY_ID = os.environ.get("USAGE_TOKEN_KMS_KEY_ID", "")
 USAGE_TOKEN_PREVIOUS_KMS_KEY_ID = os.environ.get("USAGE_TOKEN_PREVIOUS_KMS_KEY_ID", "")
@@ -158,6 +182,8 @@ PLATFORM_ORIGINS = frozenset(
 )
 if "*" in PLATFORM_ORIGINS:
     raise ValueError("PLATFORM_CORS_ORIGINS must list explicit origins")
+PLATFORM_URL = os.environ.get("PLATFORM_URL", "").rstrip("/")
+INVITE_EMAIL_SENDER = os.environ.get("INVITE_EMAIL_SENDER", "")
 if SELF_HOSTED_AUTH_FILE and (not AUTH_REQUIRED or DESCOPE_PROJECT_ID or DESCOPE_MANAGEMENT_KEY):
     raise ValueError("SELF_HOSTED_AUTH_FILE requires AUTH_REQUIRED=true and no Descope configuration")
 if SELF_HOSTED_AUTH_FILE:
@@ -207,4 +233,5 @@ DESCOPE_CLI_CLIENT_ID = os.environ.get("DESCOPE_CLI_CLIENT_ID", "")
 DESCOPE_ORG_ADMIN_ROLE = os.environ.get("DESCOPE_ORG_ADMIN_ROLE", "Valkyrie Admin")
 PLATFORM_ADMIN_PERMISSION = "platform-admin"
 USAGE_EXPORT_TOKEN = os.environ.get("USAGE_EXPORT_TOKEN", "")
+PAYMENT_SERVICE_URL = os.environ.get("PAYMENT_SERVICE_URL", "").rstrip("/")
 BILLING_MARKUP_PERCENT = os.environ.get("BILLING_MARKUP_PERCENT", "{}")

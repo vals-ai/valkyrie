@@ -10,21 +10,26 @@ from enum import StrEnum
 import json
 import math
 import random
-from threading import Condition, Lock
+from threading import Condition
 import time
 from typing import Any, TypeVar, cast
 from weakref import WeakKeyDictionary, ref, ReferenceType
 
-from cachetools import TLRUCache, TTLCache, cached
+from cachetools import TLRUCache, cached
 from descope import DescopeClient
 from descope.exceptions import AuthException, RateLimitException
 from descope.management.access_key import AccessKey
 from descope.mgmt import MGMT
 from fastapi import HTTPException
 from jwt import PyJWTError
-from pydantic import BaseModel, Field
 
-from tracker.config import AUTH_REQUIRED, DESCOPE_CLI_CLIENT_ID, DESCOPE_MANAGEMENT_KEY, DESCOPE_PROJECT_ID
+from tracker.config import (
+    AUTH_REQUIRED,
+    DESCOPE_CLI_CLIENT_ID,
+    DESCOPE_MANAGEMENT_KEY,
+    DESCOPE_ORG_ADMIN_ROLE,
+    DESCOPE_PROJECT_ID,
+)
 from tracker.database.session import server_engine
 from tracker.exceptions import MembershipUnavailableError
 from tracker.services.memberships import MembershipCache
@@ -316,40 +321,6 @@ def descope_call(action: str) -> Generator[None]:
         raise HTTPException(status_code=503, detail=f"Could not {action}; try again") from exc
 
 
-class _DescopeTenant(BaseModel):
-    custom_attributes: dict[str, object] | None = Field(default=None, alias="customAttributes")
-
-
-_VALSMITH_TENANT_CACHE_TTL_SECONDS = 60.0
-_valsmith_tenant_cache: TTLCache[str, bool] = TTLCache(
-    maxsize=_USER_LOOKUP_CACHE_MAX_SIZE, ttl=_VALSMITH_TENANT_CACHE_TTL_SECONDS, timer=time.monotonic
-)
-_VALSMITH_TENANT_ATTRIBUTE = "valsmith"
-
-
-@cached(cache=_valsmith_tenant_cache, key=str, lock=Lock())
-def _load_valsmith_tenant(tenant_id: str) -> bool:
-    assert user_client is not None
-    with descope_call("load the organization"):
-        try:
-            response = cast(Callable[[str], dict[str, Any]], user_client.mgmt.tenant.load)(tenant_id)
-        except AuthException as error:
-            if error.status_code in (400, 404):
-                return False
-
-            raise
-
-    attributes = _DescopeTenant.model_validate(response).custom_attributes or {}
-    return attributes.get(_VALSMITH_TENANT_ATTRIBUTE) is True
-
-
-def valsmith_tenant(tenant_id: str) -> bool:
-    if user_client is None or not DESCOPE_MANAGEMENT_KEY:
-        return False
-
-    return _load_valsmith_tenant(tenant_id)
-
-
 def user_tenant_roles(user: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
     return {t["tenantId"]: tuple(t.get("roleNames") or ()) for t in user.get("userTenants") or ()}
 
@@ -412,6 +383,12 @@ async def is_platform_org_admin(user_id: str | None, org_name: str) -> bool:
         return False
     with descope_call("check platform organization permissions"):
         return await run_in_executor(_check_platform_org_admin, management, user_id, org_name)
+
+
+async def is_org_admin(user_id: str | None, org_name: str) -> bool:
+    return await has_tenant_role(user_id, org_name, DESCOPE_ORG_ADMIN_ROLE) or await is_platform_org_admin(
+        user_id, org_name
+    )
 
 
 def primary_login_id(user: Mapping[str, Any]) -> str | None:

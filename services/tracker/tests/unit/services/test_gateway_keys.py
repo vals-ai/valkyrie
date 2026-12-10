@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
@@ -10,6 +11,7 @@ from tracker.aws.secrets import SecretsManagerStore
 from tracker.clients.projects import GatewayKeyConflictError
 from tracker.database.models import Org, Project, SpendType
 from tracker.exceptions import SecretAccessDeniedError, SecretDecryptionError, SecretNotFoundError, SecretsError
+from tracker.local.resources import LocalResources
 from tracker.secret_access import (
     GATEWAY_SECRET_NAME_PREFIX,
     PROJECT_SERVICE_GATEWAY_SECRET_PREFIX,
@@ -55,47 +57,42 @@ async def test_gateway_secret_probe_errors(monkeypatch: pytest.MonkeyPatch, erro
     store.get.assert_awaited_once_with(f"{tenant_secret_prefix(org.id)}{GATEWAY_SECRET_NAME_PREFIX}{key_id}")
 
 
-@pytest.mark.description("Listed orgs and ValSmith tenants get project Gateway keys, and other orgs do not.")
+@pytest.mark.description(
+    "Every org gets project Gateway keys by mode when using managed secrets, and never with a local secrets file."
+)
+@pytest.mark.parametrize("org_name", ["vals.ai", "new-signup-org"])
 @pytest.mark.parametrize(
-    ("org_name", "expected", "asks_descope"),
+    ("mode", "uses_secrets_file", "requests", "selects"),
     [
-        ("vals.ai", True, False),
-        ("vals-smith-prod-gh-1", True, True),
-        ("customer.example", False, True),
+        ("manual", False, False, False),
+        ("provision", False, True, False),
+        ("automatic", False, True, True),
+        ("provision", True, False, False),
+        ("automatic", True, False, False),
     ],
-    ids=["vals-ai", "valsmith-tenant", "other"],
+    ids=["manual", "provision", "automatic", "provision-local-file", "automatic-local-file"],
 )
-def test_gateway_key_org(monkeypatch: pytest.MonkeyPatch, org_name: str, expected: bool, asks_descope: bool) -> None:
-    def valsmith_tenant(tenant_id: str) -> bool:
-        return tenant_id == "vals-smith-prod-gh-1"
-
-    lookup = MagicMock(side_effect=valsmith_tenant)
-    monkeypatch.setattr(keys, "valsmith_tenant", lookup)
-    monkeypatch.setattr(keys.local_config, "resources", None)
-
-    assert keys.automatic_project_gateway(Org(name=org_name)) is expected
-
-    assert lookup.called is asks_descope
-
-
-@pytest.mark.description("Only `provision` and `automatic` modes look up Gateway key approval in Descope.")
-@pytest.mark.parametrize(
-    ("mode", "requests", "selects"),
-    [("manual", False, False), ("provision", True, False), ("automatic", True, True)],
-)
-def test_mode_is_checked_before_approval(
-    monkeypatch: pytest.MonkeyPatch, mode: str, requests: bool, selects: bool
+def test_project_gateway_eligibility(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    org_name: str,
+    mode: str,
+    uses_secrets_file: bool,
+    requests: bool,
+    selects: bool,
 ) -> None:
-    lookup = MagicMock(return_value=True)
-    monkeypatch.setattr(keys, "valsmith_tenant", lookup)
-    monkeypatch.setattr(keys.local_config, "resources", None)
+    resources = (
+        LocalResources(data_root=tmp_path / "data", secrets_file=tmp_path / "secrets.env")
+        if uses_secrets_file
+        else None
+    )
+    monkeypatch.setattr(keys.local_config, "resources", resources)
     monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", mode)
-    org = Org(name="customer.example")
+    org = Org(name=org_name)
 
+    assert keys.automatic_project_gateway(org) is (not uses_secrets_file)
     assert keys.requests_project_gateway_key(org) is requests
     assert keys.selects_project_gateway_key(org) is selects
-
-    assert lookup.called is (mode != "manual")
 
 
 @pytest.mark.description(

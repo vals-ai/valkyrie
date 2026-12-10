@@ -8,12 +8,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from tracker.api.admin import REPORTING_ZONE, STAFF_ONLY, StaffLogin
+from tracker.domain import BenchmarkStatus
 from tracker.repositories.fleet import (
     DURATION_BINS,
     Dimension,
     FleetFilters,
     FleetRepository,
     FleetRepositoryDependency,
+    FleetRunRow,
     FleetSpan,
     Step,
 )
@@ -25,6 +27,9 @@ DEFAULT_SPAN = timedelta(days=7)
 MAX_SPAN = timedelta(days=400)
 MIN_SPAN = timedelta(minutes=5)
 TOP_BREAKDOWN = 25
+MAX_BREAKDOWN = 200
+RUN_PAGE = 50
+MAX_RUN_PAGE = 200
 SPEND_CATEGORIES = ("generation", "search", "daytona", "modal", "compute")
 STEP_SIZES: dict[Step, timedelta] = {
     "5m": timedelta(minutes=5),
@@ -80,6 +85,7 @@ class AdminExploreResponse(BaseModel):
     previous_totals: ExploreTotals
     errors_by_category: dict[str, list[int]]
     heatmap: ExploreHeatmap
+    model_spend_pending: int = 0
 
 
 class ExploreBreakdownRow(BaseModel):
@@ -103,6 +109,31 @@ class AdminBreakdownResponse(BaseModel):
     step: Step
     buckets: list[datetime]
     rows: list[ExploreBreakdownRow]
+
+
+class ExploreRun(BaseModel):
+    id: str
+    name: str
+    organization_id: str
+    organization: str
+    user: str | None
+    agent: str | None
+    model: str | None
+    dataset: str | None
+    status: BenchmarkStatus
+    started_at: datetime
+    finished_at: datetime | None
+    tasks_finished: int
+    tasks_errored: int
+    tasks_total: int
+    spend_usd: float
+
+
+class AdminRunsResponse(BaseModel):
+    generated_at: datetime
+    total: int
+    rows: list[ExploreRun]
+    model_spend_pending: int = 0
 
 
 class ExploreOption(BaseModel):
@@ -292,7 +323,11 @@ def _labels(repository: FleetRepository, dimension: Dimension, keys: list[str]) 
 
 
 def build_breakdown(
-    repository: FleetRepository, query: ExploreQuery, dimension: Dimension, now: datetime
+    repository: FleetRepository,
+    query: ExploreQuery,
+    dimension: Dimension,
+    now: datetime,
+    limit: int | None = TOP_BREAKDOWN,
 ) -> AdminBreakdownResponse:
     step = step_for(query.end - query.start)
     span = FleetSpan(query.start, query.end, None, query.filters, dimension)
@@ -311,7 +346,7 @@ def build_breakdown(
     keys = sorted(
         set(runs) | set(tasks) | set(spend),
         key=lambda key: (-spend[key], -(runs[key].runs if key in runs else 0), key),
-    )[:TOP_BREAKDOWN]
+    )[:limit]
     axis = bucket_axis(query.start, query.end, step)
     slots = _slots(axis)
     sparks: defaultdict[str, list[int]] = defaultdict(lambda: [0] * len(axis))
@@ -343,6 +378,43 @@ def build_breakdown(
             )
         )
     return AdminBreakdownResponse(generated_at=now, dimension=dimension, step=step, buckets=axis, rows=rows)
+
+
+def _utc(moment: datetime | None) -> datetime | None:
+    return moment.replace(tzinfo=UTC) if moment and moment.tzinfo is None else moment
+
+
+def _run(row: FleetRunRow, names: dict[str, str]) -> ExploreRun:
+    return ExploreRun(
+        id=str(row.id),
+        name=row.name,
+        organization_id=str(row.org_id),
+        organization=names.get(str(row.org_id), str(row.org_id)),
+        user=row.email,
+        agent=row.agent,
+        model=row.model,
+        dataset=row.dataset,
+        status=row.status,
+        started_at=_utc(row.started_at) or row.started_at,
+        finished_at=_utc(row.finished_at),
+        tasks_finished=row.tasks_finished,
+        tasks_errored=row.tasks_errored,
+        tasks_total=row.tasks_total,
+        spend_usd=row.spend_usd,
+    )
+
+
+def build_runs(
+    repository: FleetRepository,
+    query: ExploreQuery,
+    status: BenchmarkStatus | None,
+    limit: int,
+    offset: int,
+    now: datetime,
+) -> AdminRunsResponse:
+    rows, total = repository.run_list(FleetSpan(query.start, query.end, None, query.filters), status, limit, offset)
+    names = {str(org_id): name for org_id, name in repository.organization_names().items()}
+    return AdminRunsResponse(generated_at=now, total=total, rows=[_run(row, names) for row in rows])
 
 
 def build_options(repository: FleetRepository, query: ExploreQuery) -> AdminExploreOptionsResponse:
@@ -392,11 +464,33 @@ def admin_breakdown(
     repository: FleetRepositoryDependency,
     query: ExploreQueryDependency,
     dimension: Annotated[Dimension, Query(description="What to group runs by.")] = "organization",
+    limit: Annotated[int, Query(ge=1, le=MAX_BREAKDOWN, description="How many rows to return.")] = TOP_BREAKDOWN,
 ) -> AdminBreakdownResponse:
-    key = ("breakdown", dimension, *query.key)
+    key = ("breakdown", dimension, limit, *query.key)
     cached = explore_cache.get(key)
     if not isinstance(cached, AdminBreakdownResponse):
-        cached = explore_cache[key] = build_breakdown(repository, query, dimension, datetime.now(UTC))
+        cached = explore_cache[key] = build_breakdown(repository, query, dimension, datetime.now(UTC), limit)
+    return cached
+
+
+@router.get(
+    "/runs",
+    response_model=AdminRunsResponse,
+    responses={404: STAFF_ONLY},
+    description="List runs started in a window across every organization, newest first, with task counts and spend.",
+)
+def admin_runs(
+    _login: StaffLogin,
+    repository: FleetRepositoryDependency,
+    query: ExploreQueryDependency,
+    status: Annotated[BenchmarkStatus | None, Query(description="Only list runs in this status.")] = None,
+    limit: Annotated[int, Query(ge=1, le=MAX_RUN_PAGE, description="How many runs to return.")] = RUN_PAGE,
+    offset: Annotated[int, Query(ge=0, description="How many runs to skip.")] = 0,
+) -> AdminRunsResponse:
+    key = ("runs", status, limit, offset, *query.key)
+    cached = explore_cache.get(key)
+    if not isinstance(cached, AdminRunsResponse):
+        cached = explore_cache[key] = build_runs(repository, query, status, limit, offset, datetime.now(UTC))
     return cached
 
 

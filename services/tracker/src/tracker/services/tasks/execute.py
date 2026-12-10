@@ -126,6 +126,7 @@ from tracker.external_service_gateway import (
     GenerationAccountingSummary,
     ExternalServiceDeadlineController,
     ExternalServiceGatewayClient,
+    ScopedAccountingSnapshot,
 )
 
 from tracker.generation_plan import GenerationPlan
@@ -1984,6 +1985,12 @@ async def _process_task_attempt(
                     generation_gateway_url = (
                         EXTERNAL_SERVICE_GATEWAY_URL if run_controller.snapshot is not None else None
                     )
+                    if generation_gateway_url is not None and isinstance(
+                        run_controller.snapshot, ScopedAccountingSnapshot
+                    ):
+                        generation_gateway_url = (
+                            f"{generation_gateway_url}/_generation_steps/{run_controller.snapshot.step}"
+                        )
                     if folder is not None and not oracle:
                         run_env = dict(agent_env)
                         if generation_gateway_url is not None:
@@ -1992,7 +1999,9 @@ async def _process_task_attempt(
                     run_access = RunStageAccess()
                     if not unrestricted_docker:
                         if not run_through_proxy:
-                            run_egress = _generation_egress_policy(run_egress, generation_gateway_url)
+                            run_egress = _generation_egress_policy(
+                                run_egress, EXTERNAL_SERVICE_GATEWAY_URL if generation_gateway_url is not None else None
+                            )
                         run_access = await egress_stack.enter_async_context(
                             stage_egress.run_stage(
                                 agent_sandbox,
@@ -2165,6 +2174,10 @@ async def _process_task_attempt(
                             grading_gateway=lambda: grading_credentials(resolved_secrets),
                         ),
                         deadline_controller,  # noqa: F821
+                        scope_gateway_credit=(
+                            EXTERNAL_SERVICE_GATEWAY_URL is not None
+                            and _configured_generation_proxy(EXTERNAL_SERVICE_GATEWAY_URL) is not None
+                        ),
                     )
                     evaluation_phase = await move_to_evaluating(stepped.agent_time)
                     if evaluation_phase is None:

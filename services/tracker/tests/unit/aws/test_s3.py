@@ -10,6 +10,7 @@ from aiohttp import StreamReader, test_utils, web
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from starlette.requests import Request
+from starlette.responses import Response
 
 from tracker.aws import s3 as s3_module
 from tracker.aws.clients import AWSClientProvider
@@ -26,6 +27,7 @@ from tracker.aws.s3 import (
 )
 from tracker.api.run_artifacts import RunArtifactDownloadResponse, get_run_artifact_url, list_run_artifacts
 from tracker.exceptions import S3Error
+from tracker.runtime.storage import ObjectStart
 
 
 class MockS3Client:
@@ -135,6 +137,48 @@ async def test_object_range_is_bounded(monkeypatch: pytest.MonkeyPatch, aws_runt
         assert requests == [("/test-bucket/task.zip", "bytes=2-4", "123456789012")]
         with pytest.raises(S3Error, match="more bytes"):
             await store.get_range("oversized.zip", 2, 3)
+
+
+@pytest.mark.description(
+    (
+        "An object start reads one range and takes the size and ETag from the response.\n"
+        "\n"
+        "Test cases:\n"
+        "- The total size comes from `Content-Range` without a separate metadata request.\n"
+        "- An empty object returns no bytes and size zero.\n"
+        "- A matching `If-None-Match` reports the object as not modified.\n"
+        "- A batch read skips a missing object and keeps the others."
+    )
+)
+async def test_object_start_reads_size_from_range(monkeypatch: pytest.MonkeyPatch, aws_runtime: AWSRuntime) -> None:
+    requests: list[tuple[str, str, str | None]] = []
+
+    async def get_object(request: web.Request) -> web.Response:
+        key = request.match_info["key"]
+        requests.append((request.method, key, request.headers.get("If-None-Match")))
+        if key == "empty.txt":
+            body = "<Error><Code>InvalidRange</Code><Message>Invalid</Message></Error>"
+            return web.Response(status=416, body=body, content_type="application/xml")
+        if key == "missing.txt":
+            body = "<Error><Code>NoSuchKey</Code><Message>Missing</Message></Error>"
+            return web.Response(status=404, body=body, content_type="application/xml")
+        if request.headers.get("If-None-Match") == '"v1"':
+            return web.Response(status=304, headers={"ETag": '"v1"'})
+        return web.Response(status=206, body=b"abc", headers={"Content-Range": "bytes 0-2/10", "ETag": '"v1"'})
+
+    app = web.Application()
+    app.router.add_route("*", "/test-bucket/{key}", get_object)
+    store = S3ObjectStore(aws_runtime)
+    async with test_utils.TestServer(app) as server:
+        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", str(server.make_url("/")))
+
+        assert await store.get_start("notes.txt", 3) == ObjectStart(b"abc", 10, '"v1"')
+        assert await store.get_start("empty.txt", 3) == ObjectStart(b"", 0)
+        assert (await store.get_start("notes.txt", 3, if_none_match='"v1"')).not_modified
+        assert await store.get_starts(["notes.txt", "missing.txt"], 3) == {"notes.txt": ObjectStart(b"abc", 10, '"v1"')}
+        with pytest.raises(S3Error):
+            await store.get_start("missing.txt", 3)
+    assert {method for method, _key, _match in requests} == {"GET"}
 
 
 @pytest.mark.description("A stored object streams in chunks without being read whole.")
@@ -408,7 +452,7 @@ async def test_managed_run_artifact_calls_guard_aws_without_changing_presigned_u
     benchmark_id = uuid4()
     root = f"benchmarks/{benchmark_id}/"
 
-    await list_run_artifacts(benchmark_id, cast(Any, run_context), prefix="", cursor=None, limit=100)
+    await list_run_artifacts(benchmark_id, cast(Any, run_context), Response(), prefix="", cursor=None, limit=100)
     response = await get_run_artifact_url(
         benchmark_id, cast(Any, run_context), Request({"type": "http"}), path="result.json"
     )

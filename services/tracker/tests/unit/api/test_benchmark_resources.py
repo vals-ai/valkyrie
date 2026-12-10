@@ -20,7 +20,7 @@ def collection(request: pytest.FixtureRequest) -> tuple[str, str]:
     return _DATASETS, "datasets"
 
 
-def _rows(base: str, key: str, **params: bool) -> list[dict[str, str]]:
+def _rows(base: str, key: str, **params: bool | str) -> list[dict[str, str]]:
     return _client.get(base, params=params).json()[key]
 
 
@@ -120,23 +120,55 @@ class TestResourcesApi:
         assert _rows(base, key) == [restored.json()]
         assert _client.patch(f"{base}/old", json={"description": "after"}).status_code == 200
 
+    @pytest.mark.description("Listing filters by archived status and fuzzy search across name and description.")
+    def test_list_filters_by_archived_and_fuzzy_query(self, collection: tuple[str, str]) -> None:
+        base, key = collection
+        _client.post(base, json={"name": "quartz-orbit", "description": "Fast eval"})
+        _client.post(base, json={"name": "solar-wave", "description": "Slow eval"})
+        _client.post(base, json={"name": "retired-harbor", "description": "Old archive"})
+        _client.delete(f"{base}/retired-harbor")
+
+        active_match = _rows(base, key, archived=False, q="qzob")
+        multi_word = _rows(base, key, archived=False, q="quartz fast")
+        cross_field = _rows(base, key, archived=False, q="qfe")
+        archived_only = _rows(base, key, archived=True)
+        archived_match = _rows(base, key, archived=True, q="rthb")
+
+        assert [row["name"] for row in active_match] == ["quartz-orbit"]
+        assert [row["name"] for row in multi_word] == ["quartz-orbit"]
+        assert [row["name"] for row in cross_field] == ["quartz-orbit"]
+        assert [row["name"] for row in archived_only] == ["retired-harbor"]
+        assert [row["name"] for row in archived_match] == ["retired-harbor"]
+
 
 @pytest.mark.description("What only benchmarks do.")
 class TestBenchmarksApi:
-    @pytest.mark.description("A benchmark can be archived only after its datasets are.")
-    def test_archiving_waits_until_the_benchmarks_datasets_are_archived(self) -> None:
-        _client.post(_BENCHMARKS, json={"name": "parent"})
-        _client.post(f"{_BENCHMARKS}/parent/datasets", json={"name": "child"})
+    @pytest.mark.description(
+        "Archiving a benchmark archives all its active datasets and preserves previously archived datasets."
+    )
+    def test_archive_includes_all_datasets(self) -> None:
+        base = f"{_BENCHMARKS}/parent/datasets"
+        for name in ("parent", "other"):
+            _client.post(_BENCHMARKS, json={"name": name})
+        for name in ("one", "two", "gone"):
+            _client.post(base, json={"name": name})
+        _client.post(f"{_BENCHMARKS}/other/datasets", json={"name": "one"})
+        previously_archived = _client.delete(f"{base}/gone").json()
 
-        blocked = _client.delete(f"{_BENCHMARKS}/parent")
+        archived = _client.delete(f"{_BENCHMARKS}/parent")
 
-        assert blocked.status_code == 409
-        assert "still has active datasets" in blocked.json()["detail"]
-        assert [row["name"] for row in _rows(_BENCHMARKS, "benchmarks")] == ["parent"]
+        assert archived.status_code == 200
+        assert archived.json()["archived_at"] is not None
+        assert archived.json()["dataset_count"] == 0
+        assert _rows(base, "datasets") == []
+        assert [row["name"] for row in _rows(_BENCHMARKS, "benchmarks")] == ["other"]
+        assert [row["name"] for row in _rows(f"{_BENCHMARKS}/other/datasets", "datasets")] == ["one"]
 
-        _client.delete(f"{_BENCHMARKS}/parent/datasets/child")
+        datasets = {row["name"]: row for row in _rows(base, "datasets", include_archived=True)}
 
-        assert _client.delete(f"{_BENCHMARKS}/parent").status_code == 200
+        assert datasets["one"]["archived_at"] == datasets["two"]["archived_at"] == archived.json()["archived_at"]
+        assert datasets["gone"] == previously_archived
+        assert _client.delete(f"{_BENCHMARKS}/parent").json() == archived.json()
 
     @pytest.mark.description(
         "An archived benchmark keeps its datasets readable and takes no new ones until it is restored."
@@ -145,7 +177,6 @@ class TestBenchmarksApi:
         base = f"{_BENCHMARKS}/parent/datasets"
         _client.post(_BENCHMARKS, json={"name": "parent"})
         _client.post(base, json={"name": "child"})
-        _client.delete(f"{base}/child")
         _client.delete(f"{_BENCHMARKS}/parent")
 
         assert _client.get(f"{base}/child").json()["archived_at"] is not None
@@ -155,6 +186,7 @@ class TestBenchmarksApi:
 
         _client.post(f"{_BENCHMARKS}/parent/restore")
 
+        assert _rows(base, "datasets") == []
         assert _client.post(f"{base}/child/restore").status_code == 200
         assert _client.post(base, json={"name": "other"}).status_code == 201
 

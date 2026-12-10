@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import Engine
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlmodel import Session
 
 from tracker.database.models import Org
@@ -63,22 +63,23 @@ def test_dataset_names_are_unique_per_benchmark_and_archived_ones_keep_theirs(po
     assert [dataset.name for dataset in repository.list_all(second.id)] == ["shared"]
 
 
-@pytest.mark.description("Archiving a benchmark locks it before checking for datasets.")
-def test_archiving_locks_the_benchmark_before_it_checks_for_datasets(
+@pytest.mark.description("Archiving a benchmark blocks concurrent dataset changes until all its datasets are archived.")
+def test_archive_locks_benchmark_and_datasets(
     postgres_engine: Engine, postgres_session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     org = Org(name="locks-org")
     postgres_session.add(org)
     postgres_session.commit()
-    BenchmarkDefinitionRepository(postgres_session).create(org.id, "bench", "", None)
+    benchmark = BenchmarkDefinitionRepository(postgres_session).create(org.id, "bench", "", None)
+    DatasetRepository(postgres_session).create(benchmark.id, "child", "", None)
     checked, release = threading.Event(), threading.Event()
 
-    def pause_between_the_check_and_the_update() -> datetime:
+    def pause_before_archiving_datasets() -> datetime:
         checked.set()
         release.wait(10)
         return datetime.now(UTC)
 
-    monkeypatch.setattr(benchmark_definition, "_now", pause_between_the_check_and_the_update)
+    monkeypatch.setattr(benchmark_definition, "_now", pause_before_archiving_datasets)
 
     def archive() -> None:
         with Session(postgres_engine) as archiver:
@@ -97,3 +98,29 @@ def test_archiving_locks_the_benchmark_before_it_checks_for_datasets(
     finally:
         release.set()
         archiver_thread.join()
+
+    assert DatasetRepository(postgres_session).list_all(benchmark.id) == []
+    assert BenchmarkDefinitionRepository(postgres_session).list_all(org.id) == []
+
+
+@pytest.mark.description("A failed dataset archive leaves its benchmark and all datasets active.")
+def test_archive_rolls_back_benchmark_and_datasets(postgres_session: Session) -> None:
+    org = Org(name="rollback-org")
+    postgres_session.add(org)
+    postgres_session.commit()
+    benchmarks = BenchmarkDefinitionRepository(postgres_session)
+    benchmark = benchmarks.create(org.id, "bench", "", None)
+    datasets = DatasetRepository(postgres_session)
+    for name in ("first", "second"):
+        datasets.create(benchmark.id, name, "", None)
+    postgres_session.connection().exec_driver_sql(
+        "ALTER TABLE dataset ADD CONSTRAINT reject_archive CHECK (name != 'second' OR archived_at IS NULL)"
+    )
+    postgres_session.commit()
+
+    with pytest.raises(IntegrityError, match="reject_archive"):
+        benchmarks.archive(org.id, "bench")
+    postgres_session.rollback()
+
+    assert [row.name for row in benchmarks.list_all(org.id)] == ["bench"]
+    assert [row.name for row in datasets.list_all(benchmark.id)] == ["first", "second"]

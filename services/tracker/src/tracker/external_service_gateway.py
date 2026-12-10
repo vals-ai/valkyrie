@@ -12,6 +12,14 @@ class AccountingSnapshot(BaseModel):
     revision: int
 
 
+class ScopedAccountingSnapshot(AccountingSnapshot):
+    task_snapshot: AccountingSnapshot
+
+    @property
+    def step(self) -> str:
+        return self.accounting_id.rpartition(".")[2]
+
+
 class ExternalServiceGatewayClient:
     def __init__(
         self,
@@ -36,7 +44,9 @@ class ExternalServiceGatewayClient:
             async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
                 response = await client.get(url, headers=headers)
         response.raise_for_status()
-        return AccountingSnapshot.model_validate(response.json())
+        return (ScopedAccountingSnapshot if "." in accounting_id else AccountingSnapshot).model_validate(
+            response.json()
+        )
 
 
 @dataclass(frozen=True)
@@ -144,23 +154,36 @@ def _total(values: Iterable[float | None]) -> float | None:
 
 
 def combine_accounting(
-    summaries: Sequence[GenerationAccountingSummary], *, task_credit_cap_seconds: float | None
+    summaries: Sequence[GenerationAccountingSummary],
+    *,
+    task_credit_cap_seconds: float | None,
+    task_snapshot: AccountingSnapshot | None,
 ) -> GenerationAccountingSummary:
     revisions = [summary.external_service_credit_revision for summary in summaries]
     return GenerationAccountingSummary(
-        accounting_id=next((summary.accounting_id for summary in reversed(summaries) if summary.accounting_id), None),
+        accounting_id=(
+            task_snapshot.accounting_id
+            if task_snapshot is not None
+            else next((summary.accounting_id for summary in reversed(summaries) if summary.accounting_id), None)
+        ),
         base_generation_allowance_seconds=(
             None
             if any(summary.base_generation_allowance_seconds is None for summary in summaries)
             else _total(summary.base_generation_allowance_seconds for summary in summaries)
         ),
         cumulative_time_credit_cap_seconds=task_credit_cap_seconds,
-        external_service_overhead_seconds=_total(summary.external_service_overhead_seconds for summary in summaries),
+        external_service_overhead_seconds=(
+            task_snapshot.cumulative_neutral_overhead_ms / 1000
+            if task_snapshot is not None
+            else _total(summary.external_service_overhead_seconds for summary in summaries)
+        ),
         external_service_credit_applied_seconds=_total(
             summary.external_service_credit_applied_seconds for summary in summaries
         ),
-        external_service_credit_revision=max(
-            (revision for revision in revisions if revision is not None), default=None
+        external_service_credit_revision=(
+            task_snapshot.revision
+            if task_snapshot is not None
+            else max((revision for revision in revisions if revision is not None), default=None)
         ),
         generation_elapsed_seconds=sum(summary.generation_elapsed_seconds for summary in summaries),
     )

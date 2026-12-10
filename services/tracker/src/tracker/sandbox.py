@@ -2366,13 +2366,8 @@ async def run_agent(
 
     if exit_reason == AgentCausedExitReason.TIMEOUT:
         await kill_agent_group()
-        suffix = (
-            "The orchestrator has exited and evaluation will proceed."
-            if plan.episode is not None
-            else "The process has been terminated and evaluation will proceed."
-        )
         log_line(
-            f"[WARNING]:`{contract.name}` has reached the designated generation allowance for this task: `{deadline_controller.effective_allowance_seconds()}`. {suffix}"
+            f"[WARNING]:`{contract.name}` has reached the designated generation allowance for this task: `{deadline_controller.effective_allowance_seconds()}`."
         )
     elif exit_reason == AgentCausedExitReason.OS_KILLED:
         log_line(

@@ -1,4 +1,5 @@
 import json
+import math
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
@@ -15,6 +16,7 @@ from sqlmodel import Session, SQLModel, asc, col, desc, func, or_, select, updat
 from sqlmodel.sql.expression import Select, SelectOfScalar
 
 from tracker.database.session import get_session
+from tracker.repositories.fuzzy import fuzzy_column_match, fuzzy_terms, session_dialect
 from tracker.repositories.cost import later_of
 from tracker.repositories.advisory_lock import advisory_lock_key
 from tracker.database.models import (
@@ -235,6 +237,7 @@ class BenchmarkRepository:
         )
 
     def _search_match(self, org_id: UUID, term: str, project_ids: Collection[UUID]) -> Any:
+        dialect = session_dialect(self._session)
         texts = (
             Benchmark.name,
             Benchmark.agent_name,
@@ -243,12 +246,12 @@ class BenchmarkRepository:
             Benchmark.label,
         )
         groups = select(RunGroup.id).where(
-            RunGroup.org_id == org_id, col(RunGroup.name).icontains(term, autoescape=True)
+            RunGroup.org_id == org_id, fuzzy_column_match(col(RunGroup.name), term, dialect=dialect)
         )
         matches = [
             sa_cast(col(Benchmark.id), String).istartswith(term, autoescape=True),
-            *(col(field).icontains(term, autoescape=True) for field in texts),
-            sa_cast(_SHOWN_DATASET, String).icontains(term, autoescape=True),
+            *(fuzzy_column_match(col(field), term, dialect=dialect) for field in texts),
+            fuzzy_column_match(sa_cast(_SHOWN_DATASET, String), term, dialect=dialect),
             col(Benchmark.group_id).in_(groups),
         ]
         if project_ids:
@@ -513,6 +516,16 @@ class BenchmarkRepository:
             .where(col(FinalEvaluation.org_id) == benchmark.org_id)
         ).first()
 
+    def final_score_stderr(self, benchmark: Benchmark) -> float | None:
+        stderr = self._session.exec(
+            select(col(FinalEvaluation.properties)["score_stderr"])
+            .where(col(FinalEvaluation.benchmark) == benchmark.id)
+            .where(col(FinalEvaluation.org_id) == benchmark.org_id)
+        ).first()
+        if isinstance(stderr, bool) or not isinstance(stderr, int | float) or not math.isfinite(stderr):
+            return None
+        return float(stderr)
+
     def task_failures(self, benchmark: Benchmark) -> dict[str, tuple[str, FailureCategory | None]]:
         error_rows = self._session.exec(
             select(Task.task_id, col(ErrorResult.error_message), col(ErrorResult.category))
@@ -663,16 +676,23 @@ class BenchmarkRepository:
         sort_dir: Literal["asc", "desc"],
         limit: int,
         offset: int,
+        task_ids: Collection[str] | None = None,
+        excluded_task_ids: Collection[str] = (),
     ) -> tuple[Sequence[tuple[Task, str | None, FailureCategory | None]], int]:
         base_filters = [
             col(Task.benchmark) == benchmark_id,
             col(Task.org_id) == org_id,
         ]
+        if task_ids is not None:
+            base_filters.append(col(Task.task_id).in_(task_ids))
+        if excluded_task_ids:
+            base_filters.append(col(Task.task_id).not_in(excluded_task_ids))
         if statuses:
             base_filters.append(col(Task.status).in_(statuses))
 
-        if task_id_search:
-            base_filters.append(col(Task.task_id).icontains(task_id_search, autoescape=True))
+        if terms := fuzzy_terms(task_id_search):
+            dialect = session_dialect(self._session)
+            base_filters.extend(fuzzy_column_match(col(Task.task_id), term, dialect=dialect) for term in terms)
 
         latest_error = aliased(ErrorResult)
         latest_error_id = (
@@ -1037,16 +1057,31 @@ class BenchmarkRepository:
             .where(col(Task.benchmark) == benchmark_id, col(Task.org_id) == org_id)
             .order_by(col(Task.id))
         ).all()
-        latest_results = {
-            task_row_id: result
-            for task_row_id, _result_id, result in self.latest_evaluation_results(org_id, benchmark_id)
-        }
+        latest_results: dict[UUID, dict[str, Any]] = {}
+        for task_row_id, _result_id, result in self.latest_evaluation_results(org_id, benchmark_id):
+            latest_results.setdefault(task_row_id, result)
         return {
             task_id: latest_results[task_row_id]
             if status == TaskStatus.FINISHED and task_row_id in latest_results
             else None
             for task_row_id, task_id, status in task_rows
         }
+
+    def task_rewards(self, org_id: UUID, benchmark_id: UUID) -> dict[str, object]:
+        rows = self._session.exec(
+            select(Task.task_id, col(EvaluationResult.result)["rewards"])
+            .select_from(EvaluationResult)
+            .join(Task, col(EvaluationResult.task) == col(Task.id))
+            .where(col(Task.benchmark) == benchmark_id)
+            .where(col(Task.org_id) == org_id)
+            .where(col(Task.status) == TaskStatus.FINISHED)
+            .where(col(EvaluationResult.org_id) == org_id)
+            .order_by(col(EvaluationResult.task), desc(EvaluationResult.created_at), desc(EvaluationResult.id))
+        ).all()
+        rewards: dict[str, object] = {}
+        for task_id, task_rewards in rows:
+            rewards.setdefault(task_id, task_rewards)
+        return rewards
 
     def list_in_progress_with_pending_tasks(self) -> Sequence[Benchmark]:
         return self._session.exec(

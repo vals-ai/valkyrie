@@ -278,7 +278,7 @@ ROUTES = (
     (
         "/benchmarks/{benchmark_id}/tasks",
         "get",
-        "benchmark_id status task_id_search sort sort_dir limit offset",
+        "benchmark_id status task_id_search sort sort_dir limit offset outcome",
     ),
     ("/benchmarks/{benchmark_id}/tasks/{task_id}", "get", "benchmark_id task_id"),
     ("/benchmarks/{benchmark_id}/tasks/{task_id}/artifacts", "get", "benchmark_id task_id"),
@@ -500,21 +500,31 @@ MODEL_PAIRS = (
 )
 INTERNAL_ROUTES = {
     ("/access-keys", "get"),
+    ("/models", "get"),
     ("/admin/access", "get"),
+    ("/admin/access", "post"),
     ("/admin/overview", "get"),
+    ("/admin/live", "get"),
     ("/admin/explore", "get"),
     ("/admin/explore/breakdown", "get"),
     ("/admin/explore/options", "get"),
+    ("/admin/explore/runs", "get"),
     ("/admin/incidents", "get"),
     ("/admin/incidents", "post"),
     ("/admin/incidents/{incident_id}/updates", "post"),
+    ("/admin/members", "get"),
     ("/agents/{name}/contract", "get"),
+    ("/org/explore", "get"),
+    ("/org/explore/breakdown", "get"),
+    ("/org/explore/options", "get"),
+    ("/org/explore/runs", "get"),
     ("/secrets/usage", "get"),
     ("/benchmarks/{benchmark_id}/archive", "post"),
     ("/benchmarks/{benchmark_id}/restore", "post"),
     ("/v1/benchmarks/{benchmark}/datasets/{name}/uploads", "get"),
     ("/v1/benchmarks/{benchmark}/datasets/{name}/uploads/{upload_id}", "put"),
     ("/v1/benchmarks/{benchmark}/datasets/{name}/uploads/{upload_id}", "get"),
+    ("/v1/benchmarks/{benchmark}/datasets/{name}/uploads/{upload_id}/events", "get"),
     ("/v1/benchmarks/{benchmark}/datasets/{name}/uploads/{upload_id}/form", "post"),
     ("/v1/benchmarks/{benchmark}/datasets/{name}/uploads/{upload_id}/complete", "post"),
     ("/v1/benchmarks/{benchmark}/datasets/{name}/uploads/{upload_id}/tasks", "get"),
@@ -542,12 +552,14 @@ INTERNAL_ROUTES = {
     ("/costs/month-to-date", "get"),
     ("/billing/org", "get"),
     ("/billing/org", "post"),
+    ("/orgs/members/{email}", "patch"),
     ("/projects/{handle}/archive", "post"),
     ("/projects/{handle}/unarchive", "post"),
     ("/project-limits", "get"),
     ("/auth/cli", "get"),
     ("/aws-runtime", "get"),
     ("/health", "get"),
+    ("/health/ready", "get"),
     ("/.well-known/openid-configuration", "get"),
     ("/.well-known/jwks.json", "get"),
     ("/secrets", "get"),
@@ -805,9 +817,23 @@ def test_tracker_routes_match_the_sdk_http_contract() -> None:
         if path == "/benchmarks/{benchmark_id}/logs":
             assert ("tail", "query") in actual_parameters
             actual_parameters.remove(("tail", "query"))
+        if path == "/benchmarks/{benchmark_id}/artifacts":
+            assert ("inline", "query") in actual_parameters
+            actual_parameters.remove(("inline", "query"))
         if path == "/orgs" and method == "get":
             assert ("include_usage_token", "query") in actual_parameters
             actual_parameters.remove(("include_usage_token", "query"))
+        if path in ("/v1/benchmarks", "/v1/benchmarks/{benchmark}/datasets") and method == "get":
+            for extra in ("archived", "q"):
+                assert (extra, "query") in actual_parameters
+                actual_parameters.remove((extra, "query"))
+        if path == "/projects" and method == "get":
+            for extra in ("archived", "q", "created_by"):
+                assert (extra, "query") in actual_parameters
+                actual_parameters.remove((extra, "query"))
+        if path == "/agents" and method == "get":
+            assert ("q", "query") in actual_parameters
+            actual_parameters.remove(("q", "query"))
         expected_parameters = {(name, "path" if f"{{{name}}}" in path else "query") for name in names.split()}
         assert actual_parameters == expected_parameters
 

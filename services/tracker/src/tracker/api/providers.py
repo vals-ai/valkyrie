@@ -1,16 +1,26 @@
+from uuid import UUID
+
 from fastapi import APIRouter, Depends, HTTPException
 
+from tracker import config
 from tracker.api.secrets import ADMINS_ONLY, require_own_secret, require_secret_writer
 from tracker.auth.identity import get_current_org
 from tracker.database.models import Org
 from tracker.logging import get_logger
-from tracker.repositories.provider_secret import ProviderSecretRepositoryDependency
+from tracker.repositories.provider_secret import ProviderSecretRepository, ProviderSecretRepositoryDependency
 from tracker.sandbox_cost import DAYTONA_PROVIDER, DaytonaUsageAccessError, check_daytona_usage_access
 from tracker.types import ProviderName, ProviderSecretRequest, ProvidersResponse
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/sandbox-providers")
+
+
+def _listed_providers(repository: ProviderSecretRepository, org_id: UUID) -> dict[str, str]:
+    providers = repository.list_all(org_id)
+    if (default_provider := config.default_sandbox_provider_name()) and default_provider not in providers:
+        return {default_provider: config.PLATFORM_DEFAULT_PROVIDER_SECRET_LABEL, **providers}
+    return providers
 
 
 async def _require_daytona_usage_access(org: Org, secret_name: str) -> None:
@@ -33,7 +43,7 @@ async def _require_daytona_usage_access(org: Org, secret_name: str) -> None:
 def list_providers(
     repository: ProviderSecretRepositoryDependency, org: Org = Depends(get_current_org)
 ) -> ProvidersResponse:
-    return ProvidersResponse(providers=repository.list_all(org.id))
+    return ProvidersResponse(providers=_listed_providers(repository, org.id))
 
 
 @router.put(
@@ -56,7 +66,7 @@ async def set_provider(
     if provider == DAYTONA_PROVIDER:
         await _require_daytona_usage_access(org, body.secret_name)
     repository.set(org.id, provider, body.secret_name)
-    return ProvidersResponse(providers=repository.list_all(org.id))
+    return ProvidersResponse(providers=_listed_providers(repository, org.id))
 
 
 @router.delete(
@@ -70,4 +80,4 @@ def remove_provider(
 ) -> ProvidersResponse:
     if not repository.delete(org.id, provider):
         raise HTTPException(status_code=404, detail=f"Provider '{provider}' has no secret")
-    return ProvidersResponse(providers=repository.list_all(org.id))
+    return ProvidersResponse(providers=_listed_providers(repository, org.id))

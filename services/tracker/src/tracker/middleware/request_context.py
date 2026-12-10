@@ -34,7 +34,7 @@ SLOW_REQUEST_MS = 1000.0
 
 
 def request_sample_rate(method: str, route: str, status: int, duration_ms: float) -> int:
-    if route == "/health":
+    if route in ("/health", "/health/ready"):
         return 0
     if status >= 400 or duration_ms >= SLOW_REQUEST_MS or f"{method} {route}" not in SAMPLED_ROUTES:
         return 1

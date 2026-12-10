@@ -174,3 +174,40 @@ def test_usage_token_logs_the_caller_email(monkeypatch: pytest.MonkeyPatch, capl
     assert (line.actor, line.actor_email) == ("U123", "ada@vals.ai")
     assert line.getMessage() == "Issued usage token for U123 <ada@vals.ai>"
     assert "ada@vals.ai" not in str(_verify(response.json()["token"]))
+
+
+@pytest.mark.parametrize(
+    ("is_admin", "console_open", "scoped_to_project", "expected_scope"),
+    [
+        (True, True, False, "usage:read usage:admin"),
+        (False, True, False, "usage:read"),
+        (True, False, False, "usage:read"),
+        (True, True, True, "usage:read"),
+    ],
+)
+@pytest.mark.description(
+    "Org admins receive `usage:admin` only on org-wide tokens when the organization console is open."
+)
+def test_usage_token_admin_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    project_service: MockProjectRoutes,
+    is_admin: bool,
+    console_open: bool,
+    scoped_to_project: bool,
+    expected_scope: str,
+) -> None:
+    async def _admin(_: RequestIdentity) -> bool:
+        return is_admin
+
+    monkeypatch.setattr("tracker.api.usage_tokens.is_billing_admin", _admin)
+    monkeypatch.setattr("tracker.api.usage_tokens.org_console_open", lambda _: console_open)
+    body: dict[str, Any] = {}
+    if scoped_to_project:
+        own = _project()
+        project_service.seed(own)
+        body = {"project_ids": [str(own.id)]}
+
+    response = client.post("/usage-tokens", json=body)
+
+    assert response.status_code == 200
+    assert _verify(response.json()["token"])["scope"] == expected_scope

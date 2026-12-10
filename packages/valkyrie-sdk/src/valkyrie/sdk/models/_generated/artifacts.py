@@ -1,6 +1,8 @@
 from __future__ import annotations
 from valkyrie.sdk.models._base import ResponseModel
 from datetime import datetime
+from typing import Annotated
+from pydantic import Field
 
 
 class RunArtifactDownloadResponse(ResponseModel):
@@ -18,6 +20,11 @@ class RunArtifactEntry(ResponseModel):
     path: str
     size: int
     last_modified: datetime | None = None
+    etag: Annotated[str | None, Field(description="The storage version tag of the object.")] = None
+    content: Annotated[
+        str | None,
+        Field(description="The whole file as UTF-8 text when `inline` was requested and the file is small text."),
+    ] = None
 
 
 class RunArtifactsResponse(ResponseModel):

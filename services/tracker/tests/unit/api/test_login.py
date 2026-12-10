@@ -68,15 +68,27 @@ def test_login_settings_need_a_cli_client(monkeypatch: pytest.MonkeyPatch) -> No
     }
 
 
-@pytest.mark.description("`whoami` reports the credential and the organization's project requirement.")
+@pytest.mark.description(
+    "`whoami` reports the credential, project requirement, and whether automatic project Gateway is enabled."
+)
 @pytest.mark.parametrize("requires_project", [False, True])
+@pytest.mark.parametrize(
+    ("mode", "project_gateway_enabled"),
+    [("manual", False), ("provision", False), ("automatic", True)],
+)
 @pytest.mark.parametrize(
     ("identity", "credential"),
     [({}, "login"), ({"access_key_id": "K1"}, "access_key")],
 )
 def test_whoami_reports_the_credential(
-    monkeypatch: pytest.MonkeyPatch, identity: dict[str, Any], credential: str, requires_project: bool
+    monkeypatch: pytest.MonkeyPatch,
+    identity: dict[str, Any],
+    credential: str,
+    requires_project: bool,
+    mode: str,
+    project_gateway_enabled: bool,
 ) -> None:
+    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", mode)
     starter = RequestIdentity(
         org=_ORG.model_copy(update={"requires_project": requires_project}),
         email="alice@example.com",
@@ -92,6 +104,7 @@ def test_whoami_reports_the_credential(
     assert response.json() == {
         "organization": "acme",
         "requires_project": requires_project,
+        "project_gateway_enabled": project_gateway_enabled,
         "email": "alice@example.com",
         "name": "Alice",
         "credential": credential,
@@ -109,6 +122,25 @@ def test_logged_in_users_create_org_scoped_expiring_keys(access_keys: _LoadableA
     assert "user_id" not in created
     assert created["custom_claims"] == {"user_id": "U-alice", "valkyrie_user_key": True, "email": "alice@example.com"}
     assert created["expire_time"] == pytest.approx(time.time() + 7 * 86400, abs=60)
+
+
+@pytest.mark.description("Passing `expires_in_days` as null creates a non-expiring access key.")
+def test_null_expiry_creates_never_expiring_key(access_keys: _LoadableAccessKeys) -> None:
+    response = _client.post("/access-keys", json={"name": "long-lived", "expires_in_days": None})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["expires_at"] is None
+    [created] = access_keys.created
+    assert created["expire_time"] == 0
+
+
+@pytest.mark.description("Out-of-range `expires_in_days` values are rejected with 422.")
+@pytest.mark.parametrize("expires_in_days", [0, -1, 91])
+def test_out_of_range_expiry_is_rejected(access_keys: _LoadableAccessKeys, expires_in_days: int) -> None:
+    response = _client.post("/access-keys", json={"name": "bad-expiry", "expires_in_days": expires_in_days})
+
+    assert response.status_code == 422
+    assert access_keys.created == []
 
 
 @pytest.mark.description("A key created read-only carries the read-only claim.")

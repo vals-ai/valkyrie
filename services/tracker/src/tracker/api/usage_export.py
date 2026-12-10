@@ -17,7 +17,7 @@ from tracker.logging import get_logger
 from tracker.repositories.organization import OrganizationRepository, OrganizationRepositoryDependency
 from tracker.repositories.run_hold import RunHoldRepositoryDependency
 from tracker.repositories.wallet import WalletRepository
-from tracker.secret_access import is_valsmith_org
+from tracker.secret_access import is_valsmith_org, may_use_shared_secrets
 from tracker.services.costs import as_utc
 from tracker.services.run_holds import held_now
 from tracker.services.wallet.charges import charge_runs
@@ -68,6 +68,7 @@ class OrgUsage(BaseModel):
     org_id: UUID
     name: str
     email: str | None
+    internal: bool
     since: datetime
     total_usd: Decimal
     runs: list[RunUsage]
@@ -122,6 +123,7 @@ async def _org_usage(bind: Engine, query: UsageQuery, now: datetime) -> OrgUsage
         org_id=org.id,
         name=org.name,
         email=contact.email if contact is not None else None,
+        internal=may_use_shared_secrets(org.name),
         since=query.since,
         total_usd=total_usd,
         runs=[

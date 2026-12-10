@@ -33,6 +33,7 @@ def build_openapi() -> dict[str, Any]:
 
     schema["security"] = BEARER_OR_API_KEY
     schema["paths"]["/health"]["get"]["security"] = []
+    schema["paths"]["/health/ready"]["get"]["security"] = []
     schema["paths"]["/auth/cli"]["get"]["security"] = []
     schema["paths"]["/.well-known/openid-configuration"]["get"]["security"] = []
     schema["paths"]["/.well-known/jwks.json"]["get"]["security"] = []

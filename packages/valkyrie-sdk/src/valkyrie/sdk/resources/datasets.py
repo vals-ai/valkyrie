@@ -122,7 +122,10 @@ class BenchmarkDefinitionsResource:
         )
 
     async def remove(self, name: str) -> BenchmarkDefinitionResponse:
-        """Archive a benchmark once all its datasets are archived; restore brings it back."""
+        """Archive a benchmark and all its datasets while keeping versions and past runs readable.
+
+        Restore the benchmark first, then restore any datasets you need.
+        """
         return await self._sdk.request_model("DELETE", _benchmark_path(name), BenchmarkDefinitionResponse)
 
     async def restore(self, name: str) -> BenchmarkDefinitionResponse:

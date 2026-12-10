@@ -20,7 +20,7 @@ def _install_http_transport(monkeypatch: pytest.MonkeyPatch, handler: _ResponseH
     transport = httpx.MockTransport(handler)
     original_client = httpx.AsyncClient
 
-    def build_client(*, timeout: float) -> httpx.AsyncClient:
+    def build_client(*, timeout: float, **_: object) -> httpx.AsyncClient:
         return original_client(transport=transport, timeout=timeout)
 
     monkeypatch.setattr(httpx, "AsyncClient", build_client)
@@ -340,3 +340,55 @@ class TestBenchmarkServicesHealth:
 
         assert response.status_code == 200
         assert response.json() == {"services": []}
+
+    @pytest.mark.description("Reject a health-check hostname that resolves to a metadata or private address.")
+    def test_benchmark_services_endpoint_rejects_private_dns_resolution(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(benchmark_services_api, "AUTH_REQUIRED", True)
+        monkeypatch.setattr("tracker.outbound_security._resolve_host_ips", lambda _host, _port: ("169.254.169.254",))
+
+        response = _client.post(
+            "/benchmark-services",
+            json={"services": [{"name": "evil", "url": "http://169.254.169.254.nip.io"}]},
+        )
+
+        assert response.status_code == 403
+        assert response.json() == {"detail": "Custom benchmark destination is not allowed"}
+
+    @pytest.mark.description("Keep healthy services visible when another hostname fails DNS lookup.")
+    def test_benchmark_services_endpoint_preserves_batch_when_one_hostname_is_missing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        def _resolve(host: str, _port: int) -> tuple[str, ...]:
+            if host == "gone.example.com":
+                raise OSError("Name or service not known")
+            return ("93.184.216.34",)
+
+        async def handle_request(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "gone.example.com":
+                raise httpx.ConnectError("DNS lookup failed", request=request)
+            return httpx.Response(200, request=request)
+
+        monkeypatch.setattr(benchmark_services_api, "AUTH_REQUIRED", True)
+        monkeypatch.setattr("tracker.outbound_security._resolve_host_ips", _resolve)
+        _install_http_transport(monkeypatch, handle_request)
+
+        response = _client.post(
+            "/benchmark-services",
+            json={
+                "services": [
+                    {"name": "healthy", "url": "https://ok.example.com"},
+                    {"name": "missing", "url": "https://gone.example.com"},
+                ]
+            },
+        )
+
+        assert response.status_code == 200
+        services = response.json()["services"]
+        assert services[0]["name"] == "healthy"
+        assert services[0]["healthy"] is True
+        assert services[1]["name"] == "missing"
+        assert services[1]["healthy"] is False

@@ -50,6 +50,7 @@ class Parameter(BaseModel):
     default: float | bool | dict[str, Any] | int | str | None = None
     choices: list[str] | None = None
     description: str | None = None
+    matches_model_default: bool = False
 
 
 class AgentContractSummary(BaseModel):

@@ -10,7 +10,7 @@ from pytest import MonkeyPatch
 from sqlmodel import Session
 
 from main import app
-from tests.factories import make_error_result, make_task
+from tests.factories import make_error_result, make_evaluation_result, make_task
 from tests.utils import TEST_ORG_ID
 from tracker.aws.runtime import AWSResources
 from tracker.database.models import (
@@ -279,3 +279,99 @@ def test_benchmark_tasks_rejects_unknown_status_filter(
     assert misspelled_response.status_code == 422
     assert "faild" in misspelled_response.json()["detail"]
     assert mixed_response.status_code == 422
+
+
+@pytest.mark.description(
+    (
+        "Task listing reports each finished task's headline reward and the run's solved and unsolved counts.\n"
+        "\n"
+        "Test cases:\n"
+        "- Only the latest evaluation of a task sets its reward.\n"
+        "- `outcome=solved` and `outcome=unsolved` keep only matching tasks while the counts stay run-wide.\n"
+        "- The standard error is the one the mean scorer saved, and a custom score equal to the mean has none."
+    )
+)
+def test_benchmark_tasks_report_rewards_and_outcomes(
+    database_session: Session,
+    example_benchmark_object: Benchmark,
+) -> None:
+    now = datetime.now(ZoneInfo("UTC"))
+    benchmark = example_benchmark_object
+    database_session.add(benchmark)
+    database_session.flush()
+    solved = make_task(benchmark, "solved", status=TaskStatus.FINISHED, started_at=now, finished_at=now)
+    unsolved = make_task(benchmark, "unsolved", status=TaskStatus.FINISHED, started_at=now, finished_at=now)
+    errored = make_task(benchmark, "errored", status=TaskStatus.ERROR, started_at=now, finished_at=now)
+    pending = make_task(benchmark, "pending")
+    database_session.add_all([solved, unsolved, errored, pending])
+    database_session.flush()
+    database_session.add_all(
+        [
+            make_evaluation_result(solved, "solved-old", {"rewards": {"reward": 0.0}}, now - timedelta(minutes=1)),
+            make_evaluation_result(solved, "solved-new", {"rewards": {"reward": 1.0}}, now),
+            make_evaluation_result(unsolved, "unsolved", {"rewards": {"accuracy": 0.25}}, now),
+        ]
+    )
+    final = FinalEvaluation(
+        org_id=benchmark.org_id,
+        benchmark=benchmark.id,
+        final_score=25.0,
+        properties={"score_stderr": 25.0},
+    )
+    database_session.add(final)
+    database_session.commit()
+
+    everything = _client.get(f"/benchmarks/{benchmark.id}/tasks")
+    solved_only = _client.get(f"/benchmarks/{benchmark.id}/tasks", params={"outcome": "solved"})
+    unsolved_only = _client.get(f"/benchmarks/{benchmark.id}/tasks", params={"outcome": "unsolved"})
+    unscored_finished = _client.get(
+        f"/benchmarks/{benchmark.id}/tasks", params={"outcome": "unscored", "status": "ERROR"}
+    )
+    final.properties = {"score_key": "custom"}
+    database_session.commit()
+    custom = _client.get(f"/benchmarks/{benchmark.id}/tasks")
+
+    body = everything.json()
+    assert everything.status_code == 200
+    assert {task["task_id"]: task["reward"] for task in body["tasks"]} == {
+        "solved": 1.0,
+        "unsolved": 0.25,
+        "errored": None,
+        "pending": None,
+    }
+    assert (body["solved_count"], body["unsolved_count"]) == (1, 1)
+    assert body["score_stderr"] == 25.0
+    assert [task["task_id"] for task in solved_only.json()["tasks"]] == ["solved"]
+    assert solved_only.json()["total_count"] == 1
+    assert solved_only.json()["unsolved_count"] == 1
+    assert [task["task_id"] for task in unsolved_only.json()["tasks"]] == ["unsolved"]
+    assert [task["task_id"] for task in unscored_finished.json()["tasks"]] == ["errored"]
+    assert custom.json()["score_stderr"] is None
+
+
+@pytest.mark.description("A zero score from unscored tasks reports no standard error.")
+def test_benchmark_tasks_omit_stderr_without_rewards(
+    database_session: Session,
+    example_benchmark_object: Benchmark,
+) -> None:
+    now = datetime.now(ZoneInfo("UTC"))
+    benchmark = example_benchmark_object
+    database_session.add(benchmark)
+    database_session.flush()
+    first = make_task(benchmark, "first", status=TaskStatus.FINISHED, started_at=now, finished_at=now)
+    second = make_task(benchmark, "second", status=TaskStatus.FINISHED, started_at=now, finished_at=now)
+    database_session.add_all([first, second])
+    database_session.flush()
+    database_session.add_all(
+        [
+            make_evaluation_result(first, "first", {"verdict": "pass"}, now),
+            make_evaluation_result(second, "second", {"verdict": "fail"}, now),
+            FinalEvaluation(org_id=benchmark.org_id, benchmark=benchmark.id, final_score=0.0),
+        ]
+    )
+    database_session.commit()
+
+    body = _client.get(f"/benchmarks/{benchmark.id}/tasks").json()
+
+    assert (body["solved_count"], body["unsolved_count"]) == (0, 0)
+    assert body["score_stderr"] is None

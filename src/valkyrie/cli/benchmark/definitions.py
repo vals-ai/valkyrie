@@ -60,19 +60,19 @@ def update_benchmark(name: str, description: str, output_format: str) -> None:
 
 @click.command(
     name="remove",
-    help="Archive a benchmark once it has no active datasets. It stays readable, keeps its name, and can be restored.",
+    help="Archive a benchmark and all its datasets. Their versions and past runs stay readable, and each resource can be restored.",
 )
 @click.argument("name", metavar="NAME", type=RESOURCE_NAME)
 @click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
 @json_option()
 def remove_benchmark(name: str, yes: bool, output_format: str) -> None:
-    if not confirm(f"Archive benchmark '{name}'?", yes=yes):
+    if not confirm(f"Archive benchmark '{name}' and all its datasets?", yes=yes):
         click.echo("Cancelled.", err=True)
         return
     call(lambda client: client.benchmark_definitions.remove(name))
     if emit({"archived": name}, output_format):
         return
-    done(f"Benchmark '{name}' archived.")
+    done(f"Benchmark '{name}' and all its datasets archived.")
 
 
 @click.command(name="restore", help="Restore an archived benchmark so it can change again.")

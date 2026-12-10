@@ -1,6 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from dataclasses import replace
 import hashlib
@@ -11,10 +11,11 @@ from uuid import UUID, uuid4
 from zipfile import ZIP_STORED
 
 import pytest
+from botocore.exceptions import ClientError
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Engine, event, text
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import Session
+from sqlmodel import Session, col, select
 
 from main import app
 from tracker.auth.identity import RequestIdentity, get_current_identity, get_current_org, get_current_starter
@@ -30,9 +31,12 @@ from tracker.types import DatasetUploadResponse, VersionCreateRequest
 from tracker.local.storage import FilesystemObjectStore
 from tracker.local import config as local_config
 from tracker.local.resources import LocalResources
+from tracker.clients.dataset_uploads import UploadNotifications
 from tracker.runtime.artifacts import dataset_blob_key, dataset_file_key, dataset_upload_key
 import tracker.dataset_worker as dataset_worker
-from tracker.dataset_worker import clean_uploads, run_claimed_upload, run_worker
+from tracker.dataset_worker import clean_uploads, execute_upload, run_claimed_upload, run_worker
+import tracker.api.dataset_uploads as upload_routes
+import tracker.services.datasets.worker as upload_processing
 from tests.unit.datasets.support import TASK, archive_digest_of, zip_bytes
 
 _OWNER = "user:author"
@@ -80,6 +84,7 @@ async def upload_client(
     monkeypatch.setitem(app.dependency_overrides, get_current_org, lambda: upload_identity.org)
     monkeypatch.setitem(app.dependency_overrides, get_current_starter, lambda: upload_identity)
     monkeypatch.setattr(local_config, "resources", LocalResources(data_root=tmp_path))
+    monkeypatch.setattr(upload_routes, "notifications", UploadNotifications(postgres_engine))
     root = tmp_path / "orgs" / str(upload_identity.org.id)
     objects = FilesystemObjectStore(root / "objects", root / "staging")
     client = AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost")
@@ -99,7 +104,7 @@ async def upload_worker(
     configuration = tmp_path / "worker.json"
     configuration.write_text(json.dumps({"data_root": str(tmp_path)}))
     monkeypatch.setenv("DATABASE_URL", postgres_engine.url.render_as_string(hide_password=False))
-    monkeypatch.setattr(dataset_worker, "_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(dataset_worker, "_RECOVERY_SECONDS", 120)
     worker = asyncio.create_task(run_worker(postgres_engine, configuration))
     try:
         yield
@@ -113,14 +118,15 @@ async def upload_worker(
 
 async def _wait_status(client: AsyncClient, path: str, status: DatasetUploadStatus) -> None:
     async with asyncio.timeout(60):
-        while True:
-            response = await client.get(path)
-            assert response.status_code == 200, response.text
-            upload = DatasetUploadResponse.model_validate(response.json())
-            if upload.status == status:
-                return
-            assert upload.status not in (DatasetUploadStatus.FAILED, DatasetUploadStatus.EXPIRED), upload.error
-            await asyncio.sleep(0.05)
+        response = await client.get(f"{path}/events")
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "private, no-store"
+    updates = [
+        DatasetUploadResponse.model_validate_json(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert updates and updates[-1].status == status, response.text
 
 
 @pytest.fixture
@@ -150,6 +156,148 @@ def _ready(
 
 @pytest.mark.description("Upload jobs retain their identity and reviewed version across sessions and worker restarts.")
 class TestDatasetUploads:
+    @pytest.mark.description(
+        "Upload notifications isolate subscribers and resume after their database connection closes."
+    )
+    async def test_upload_notifications(
+        self, postgres_engine: Engine, postgres_session: Session, dataset_id: UUID
+    ) -> None:
+        repository = DatasetUploadRepository(postgres_session)
+        upload = _create(repository, dataset_id)
+        notifications = UploadNotifications(postgres_engine)
+        async with notifications.watch(str(upload.id)) as matching, notifications.watch(str(uuid4())) as other:
+            async with notifications.watch() as queued:
+                async with asyncio.timeout(10):
+                    await asyncio.gather(matching.wait(), other.wait(), queued.wait())
+                matching.clear()
+                other.clear()
+                queued.clear()
+
+                repository.queue_upload(dataset_id, upload.id, _OWNER)
+
+                async with asyncio.timeout(10):
+                    await asyncio.gather(matching.wait(), queued.wait())
+                assert not other.is_set()
+
+                matching.clear()
+                with postgres_engine.connect() as observer:
+                    observer.execute(
+                        text("SELECT pg_terminate_backend(:pid)"),
+                        {
+                            "pid": observer.execute(
+                                text(
+                                    "SELECT pid FROM pg_stat_activity WHERE datname = current_database() "
+                                    "AND query = 'LISTEN valkyrie_dataset_uploads'"
+                                )
+                            ).scalar_one()
+                        },
+                    )
+                    observer.commit()
+                async with asyncio.timeout(15):
+                    await matching.wait()
+                    matching.clear()
+                    await matching.wait()
+                matching.clear()
+                other.clear()
+                queued.clear()
+
+                repository.cancel_upload(dataset_id, upload.id, _OWNER)
+
+                async with asyncio.timeout(10):
+                    await asyncio.gather(matching.wait(), queued.wait())
+                assert not other.is_set()
+
+    @pytest.mark.description(
+        "Validation stores task archives concurrently within its limit and cancels pending transfers on storage denial."
+    )
+    @pytest.mark.parametrize("denied", [False, True])
+    async def test_concurrent_archive_storage(
+        self,
+        postgres_engine: Engine,
+        postgres_session: Session,
+        dataset_id: UUID,
+        upload_client: tuple[AsyncClient, FilesystemObjectStore],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        denied: bool,
+    ) -> None:
+        _, objects = upload_client
+        content = zip_bytes(
+            {
+                f"task-{index}/{name}": f"Task {index}".encode() if name == "instruction.md" else value
+                for index in range(4)
+                for name, value in TASK.items()
+            }
+        )
+        repository = DatasetUploadRepository(postgres_session)
+        upload_id = repository.create_upload(
+            dataset_id, uuid4(), _OWNER, hashlib.sha256(content).hexdigest(), len(content), None
+        ).id
+        await objects.put_bytes(dataset_upload_key(str(dataset_id), str(upload_id)), content)
+        repository.queue_upload(dataset_id, upload_id, _OWNER)
+        claimed = repository.claim_upload()
+        assert claimed is not None and claimed.lease_id is not None
+        original = FilesystemObjectStore.put_stream
+        started = asyncio.Event()
+        release = asyncio.Event()
+        active = 0
+        peak = 0
+        first: str | None = None
+        monkeypatch.setattr(upload_processing, "STORAGE_CONCURRENCY", 2)
+
+        async def store(
+            storage: FilesystemObjectStore,
+            key: str,
+            chunks: AsyncIterable[bytes],
+            *,
+            should_continue: Callable[[], bool] | None = None,
+            overwrite: bool = True,
+        ) -> int:
+            nonlocal active, peak, first
+            active += 1
+            peak = max(peak, active)
+            if first is None:
+                first = key
+            if active == 2:
+                started.set()
+            try:
+                await release.wait()
+                if denied:
+                    if key == first:
+                        raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "PutObject")
+                    await asyncio.Event().wait()
+
+                return await original(storage, key, chunks, should_continue=should_continue, overwrite=overwrite)
+            finally:
+                active -= 1
+
+        monkeypatch.setattr(FilesystemObjectStore, "put_stream", store)
+        processing = asyncio.create_task(execute_upload(postgres_engine, upload_id, claimed.lease_id, tmp_path))
+        try:
+            async with asyncio.timeout(30):
+                await started.wait()
+                assert active == 2
+                release.set()
+                await processing
+        finally:
+            processing.cancel()
+            await asyncio.gather(processing, return_exceptions=True)
+
+        assert peak == 2 and active == 0
+        assert not list(tmp_path.glob("dataset-upload-*"))
+        postgres_session.expire_all()
+        finished = repository.get_upload(dataset_id, upload_id, _OWNER)
+        assert finished is not None
+        if denied:
+            assert finished.status == DatasetUploadStatus.FAILED
+            assert finished.error == "Storage access was denied"
+        else:
+            assert finished.status == DatasetUploadStatus.READY and finished.task_count == 4
+            assert finished.review is not None
+            request = VersionCreateRequest.model_validate(finished.review["request"])
+            for digest in request.tasks.values():
+                assert archive_digest_of(await objects.get_bytes(dataset_blob_key(str(dataset_id), digest))) == digest
+
     @pytest.mark.description(
         "Confirmation publishes reviewed tasks with their current stored sizes. Missing content can be restored before retrying."
     )
@@ -308,6 +456,7 @@ class TestDatasetUploads:
         monkeypatch.setitem(app.dependency_overrides, get_current_starter, lambda: other)
 
         assert (await client.get(path)).status_code == 404
+        assert (await client.get(f"{path}/events")).status_code == 404
         assert (await client.get(f"{path}/tasks")).status_code == 404
         for action in ("form", "complete", "cancel"):
             assert (await client.post(f"{path}/{action}")).status_code == 404
@@ -363,6 +512,69 @@ class TestDatasetUploads:
         postgres_session.expire_all()
         assert failed.archive_cleanup_at is None
         assert repository.claim_upload() is None
+
+    @pytest.mark.description(
+        "A dataset created with its first upload stays hidden until that upload publishes, and an abandoned one frees its name."
+    )
+    async def test_dataset_created_with_upload(
+        self,
+        postgres_engine: Engine,
+        postgres_session: Session,
+        dataset_id: UUID,
+        upload_client: tuple[AsyncClient, FilesystemObjectStore],
+        upload_identity: RequestIdentity,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, _ = upload_client
+        base = "/v1/benchmarks/bench/datasets"
+        intent = {"archive_sha256": _SHA256, "archive_size": 100, "create_dataset": True, "description": "Core tasks"}
+        replaced_id, upload_id, abandoned_id = uuid4(), uuid4(), uuid4()
+        dataset = postgres_session.get(Dataset, dataset_id)
+        assert dataset is not None
+        benchmark_id = dataset.benchmark_definition_id
+
+        assert (await client.put(f"{base}/core/uploads/{replaced_id}", json=intent)).status_code == 200
+        assert (await client.put(f"{base}/core/uploads/{upload_id}", json=intent)).status_code == 200
+        assert (await client.put(f"{base}/draft/uploads/{abandoned_id}", json=intent)).status_code == 200
+        assert (await client.put(f"{base}/validation/uploads/{uuid4()}", json=intent)).status_code == 409
+        assert (
+            await client.put(f"{base}/core/uploads/{uuid4()}", json={"archive_sha256": _SHA256, "archive_size": 100})
+        ).status_code == 404
+
+        assert (await client.get(f"{base}/core")).status_code == 404
+        assert [row["name"] for row in (await client.get(base)).json()["datasets"]] == ["validation"]
+        assert (await client.get(f"{base}/core/uploads/{replaced_id}")).json()["status"] == "CANCELLED"
+        with Session(postgres_engine) as worker:
+            worker.exec(select(DatasetUpload).where(col(DatasetUpload.id) == upload_id).with_for_update()).one()
+            assert (await client.put(f"{base}/core/uploads/{uuid4()}", json=intent)).status_code == 409
+        assert (await client.post(f"{base}/draft/uploads/{abandoned_id}/cancel")).status_code == 200
+
+        other = replace(upload_identity, user_id="other")
+        monkeypatch.setitem(app.dependency_overrides, get_current_identity, lambda: other)
+        monkeypatch.setitem(app.dependency_overrides, get_current_starter, lambda: other)
+        assert (await client.put(f"{base}/core/uploads/{uuid4()}", json=intent)).status_code == 409
+        created = await client.post(base, json={"name": "draft", "description": "Retried"})
+        assert created.status_code == 201, created.text
+        assert created.json()["description"] == "Retried"
+
+        postgres_session.expire_all()
+        pending = DatasetRepository(postgres_session).get(benchmark_id, "core", include_pending=True)
+        assert pending is not None and pending.pending
+        repository = DatasetUploadRepository(postgres_session)
+        repository.queue_upload(pending.id, upload_id, _OWNER)
+        claimed = repository.claim_upload()
+        assert claimed is not None and claimed.lease_id is not None
+        ready = repository.complete_upload(claimed.id, claimed.lease_id, _REQUEST, _STORED_SIZES)
+        assert ready.review_digest is not None
+        repository.request_publication(pending.id, upload_id, _OWNER, ready.review_digest)
+        claimed = repository.claim_upload()
+        assert claimed is not None and claimed.lease_id is not None
+        repository.publish_upload(upload_id, claimed.lease_id, _REQUEST, _STORED_SIZES)
+
+        published = await client.get(f"{base}/core")
+        assert published.status_code == 200, published.text
+        assert published.json()["description"] == "Core tasks"
+        assert [row["name"] for row in (await client.get(base)).json()["datasets"]] == ["core", "draft", "validation"]
 
     @pytest.mark.description("A child that fails during startup retries its upload at most three times.")
     async def test_worker_startup_failure_is_bounded(

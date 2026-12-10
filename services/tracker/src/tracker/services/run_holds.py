@@ -53,7 +53,11 @@ def _held_runs(bind: Engine) -> list[tuple[Benchmark, Org]]:
                 held.extend(
                     (run, org)
                     for run in runs.list_in_progress(org_id)
-                    if not runs_on_own_keys(run.arguments.model_dump(mode="json"), org)
+                    if not runs_on_own_keys(
+                        run.arguments.model_dump(mode="json")
+                        | {"uses_default_sandbox_provider": run.arguments.uses_default_sandbox_provider},
+                        org,
+                    )
                 )
     return held
 

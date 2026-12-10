@@ -11,16 +11,8 @@ from pydantic import BaseModel
 from tracker.auth.identity import get_current_org
 from tracker.database.models import Org
 from tracker.database.session import database_call
-from tracker.exceptions import GatewayUnavailableError
 from tracker.repositories.cost import CostRepositoryDependency
-from tracker.services.wallet.bill import (
-    Bills,
-    BillingRows,
-    bill_attempt,
-    bill_runs,
-    read_billing_rows,
-    read_model_spend,
-)
+from tracker.services.wallet.bill import BillingRows, bill_attempt, bill_rows, read_billing_rows
 from tracker.services.wallet.price import ModelCalls, Part, PartCost, RunBill, agent_model
 
 
@@ -113,14 +105,6 @@ def _org_run_rows(
     return rows
 
 
-async def _bills(rows: BillingRows, org: Org) -> Bills:
-    try:
-        spend = await read_model_spend(rows)
-    except GatewayUnavailableError:
-        spend = None
-    return bill_runs(rows, org, spend)
-
-
 @router.get(
     "/runs/{run_id}",
     response_model=RunCostsResponse,
@@ -136,7 +120,7 @@ async def get_run_costs(
     org: Org = Depends(get_current_org),
 ) -> RunCostsResponse:
     rows = await database_call(lambda: _org_run_rows(repository, org, run_id))
-    bills = await _bills(rows, org)
+    bills = await bill_rows(rows, org)
     for error in bills.failed.values():
         raise error
     return _run_response(bills.priced[0])
@@ -180,7 +164,7 @@ async def get_month_to_date_costs(
 ) -> MonthToDateCostsResponse:
     start = month_start(datetime.now(UTC))
     rows = await database_call(lambda: _month_rows(repository, org, start))
-    priced = await _bills(rows, org)
+    priced = await bill_rows(rows, org)
     bills = priced.priced
     return MonthToDateCostsResponse(
         start=start,

@@ -339,13 +339,21 @@ class TestAgentRoutes:
         assert response.json() == {
             "name": "demo",
             "parameters": {
-                "max_turns": {"type": "int", "required": False, "default": 30, "choices": None, "description": None},
+                "max_turns": {
+                    "type": "int",
+                    "required": False,
+                    "default": 30,
+                    "choices": None,
+                    "description": None,
+                    "matches_model_default": False,
+                },
                 "temperature": {
                     "type": "float",
                     "required": True,
                     "default": None,
                     "choices": None,
                     "description": None,
+                    "matches_model_default": False,
                 },
                 "reasoning_effort": {
                     "type": "str",
@@ -353,6 +361,7 @@ class TestAgentRoutes:
                     "default": None,
                     "choices": ["low", "high"],
                     "description": None,
+                    "matches_model_default": False,
                 },
             },
             "secrets": {"OPENAI_API_KEY": "openai-key"},

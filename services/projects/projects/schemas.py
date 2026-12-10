@@ -153,3 +153,7 @@ class GatewayKeySecret(BaseModel):
 
 class QueuedLimitRequest(LimitRequestRecord):
     org_id: UUID
+
+
+class ModelsResponse(BaseModel):
+    models: list[str]

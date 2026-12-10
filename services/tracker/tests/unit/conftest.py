@@ -362,3 +362,8 @@ async def runtime_services(aws_runtime: AWSRuntime) -> AsyncGenerator[RuntimeSer
 def without_descope_management(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("tracker.run_access_keys.AUTH_REQUIRED", True)
     monkeypatch.setattr("tracker.run_access_keys.descope_access_keys", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def stub_outbound_dns_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tracker.outbound_security._resolve_host_ips", lambda _host, _port: ("93.184.216.34",))

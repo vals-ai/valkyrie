@@ -186,15 +186,21 @@ def test_combined_summaries_add_up_and_keep_the_latest_counter() -> None:
     ungated = GenerationAccountingSummary(None, 5.0, None, None, None, None, 1.0)
     unlimited = GenerationAccountingSummary(None, None, None, None, None, None, 1.0)
 
-    assert combine_accounting([first, second], task_credit_cap_seconds=60.0) == GenerationAccountingSummary(
-        "digest", 30.0, 60.0, 5.0, 5.0, 2, 10.0
+    assert combine_accounting([first, second], task_credit_cap_seconds=60.0, task_snapshot=None) == (
+        GenerationAccountingSummary("digest", 30.0, 60.0, 5.0, 5.0, 2, 10.0)
     )
-    assert combine_accounting([ungated, ungated], task_credit_cap_seconds=None) == GenerationAccountingSummary(
-        None, 10.0, None, None, None, None, 2.0
-    )
-    assert (
-        combine_accounting([unlimited, first], task_credit_cap_seconds=60.0).base_generation_allowance_seconds is None
+    assert combine_accounting([ungated, ungated], task_credit_cap_seconds=None, task_snapshot=None) == (
+        GenerationAccountingSummary(None, 10.0, None, None, None, None, 2.0)
     )
     assert (
-        combine_accounting([first, unlimited], task_credit_cap_seconds=60.0).base_generation_allowance_seconds is None
+        combine_accounting(
+            [unlimited, first], task_credit_cap_seconds=60.0, task_snapshot=None
+        ).base_generation_allowance_seconds
+        is None
+    )
+    assert (
+        combine_accounting(
+            [first, unlimited], task_credit_cap_seconds=60.0, task_snapshot=None
+        ).base_generation_allowance_seconds
+        is None
     )

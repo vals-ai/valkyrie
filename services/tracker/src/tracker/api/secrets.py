@@ -1,25 +1,29 @@
-import asyncio
 import json
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request
+from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel
 
-from tracker.auth.identity import _Credentials, _get_credentials, LoginIdentity, get_current_login, get_current_org
+from tracker.auth.descope import is_org_admin
+from tracker.auth.identity import (
+    _Credentials,
+    _get_credentials,
+    RequestIdentity,
+    get_current_org,
+    get_current_starter,
+)
 from tracker.aws.clients import AWSClientProvider
 from tracker.aws.resolver import resolve_org_aws_runtime
 from tracker.aws.secrets import ListedSecret, SecretBeingDeletedError, SecretsManagerStore
 from tracker.aws.tags import ORG_ID_TAG
-from tracker.database.models import DEFAULT_ORG_NAME, Org
-from tracker.config import AUTH_REQUIRED, DESCOPE_ORG_ADMIN_ROLE, VALKYRIE_STAGE
+from tracker.database.models import Org
+from tracker.config import AUTH_REQUIRED, DESCOPE_ORG_ADMIN_ROLE
 from tracker.exceptions import SecretAccessDeniedError, SecretNotFoundError
 from tracker.local import config as local_config
 from tracker.outbound_security import validate_custom_service_destination, validate_service_url_syntax
-from tracker.services.gateway.keys import automatic_project_gateway
 from tracker.repositories.benchmark import BenchmarkRepositoryDependency
 from tracker.secret_access import (
-    is_generated_project_gateway_secret_name,
     may_use_shared_secrets,
     resolve_secret_name,
     tenant_secret_prefix,
@@ -31,7 +35,7 @@ router = APIRouter(prefix="/secrets")
 SecretName = Annotated[str, Path(pattern=r"^[A-Za-z0-9_+=.@-]{1,128}$")]
 _MAX_VALUE_BYTES = 65536
 _PROVIDER_URL_FIELDS = ("DAYTONA_API_URL",)
-ADMINS_ONLY = {"description": "This organization lets only signed-in admins change its secrets"}
+ADMINS_ONLY = {"description": "Only organization admins can change secrets"}
 
 
 class SecretUse(BaseModel):
@@ -43,41 +47,21 @@ class SecretUsesResponse(BaseModel):
     secrets: dict[str, list[SecretUse]]
 
 
-async def secret_writer_login(
-    request: Request, credentials: _Credentials | None = Depends(_get_credentials)
-) -> LoginIdentity | None:
-    org = Org(name=credentials.tenant_name if credentials is not None else DEFAULT_ORG_NAME)
-    name = str(request.path_params.get("name", ""))
-    if (VALKYRIE_STAGE, org.name) == ("bench", "vals.ai") or (
-        is_generated_project_gateway_secret_name(name) and await asyncio.to_thread(automatic_project_gateway, org)
-    ):
-        return await get_current_login(request)
-    return None
-
-
-def _require_org_secret_admin(login: LoginIdentity | None, org: Org) -> None:
-    if login is None or DESCOPE_ORG_ADMIN_ROLE not in login.organizations.get(org.name, ()):
-        logger.info("Refused a secret change from a non-admin", extra={"org_id": str(org.id)})
+async def _authorize_secret_writer(credentials: _Credentials | None = Depends(_get_credentials)) -> None:
+    if credentials is None or credentials.self_hosted:
+        return
+    if not await is_org_admin(credentials.user_id, credentials.tenant_name):
+        logger.info("Refused a secret change from a non-admin", extra={"org": credentials.tenant_name})
         raise HTTPException(
-            status_code=403, detail=f"Only {DESCOPE_ORG_ADMIN_ROLE}s of {org.name} can change its secrets."
+            status_code=403,
+            detail=f"Only {DESCOPE_ORG_ADMIN_ROLE}s of {credentials.tenant_name} can change its secrets.",
         )
 
 
-def require_secret_writer(
-    login: LoginIdentity | None = Depends(secret_writer_login), org: Org = Depends(get_current_org)
+async def require_secret_writer(
+    _authorized: None = Depends(_authorize_secret_writer),
+    org: Org = Depends(get_current_org),
 ) -> Org:
-    if (VALKYRIE_STAGE, org.name) == ("bench", "vals.ai"):
-        _require_org_secret_admin(login, org)
-    return org
-
-
-def require_named_secret_writer(
-    name: SecretName,
-    login: LoginIdentity | None = Depends(secret_writer_login),
-    org: Org = Depends(require_secret_writer),
-) -> Org:
-    if is_generated_project_gateway_secret_name(name) and automatic_project_gateway(org):
-        _require_org_secret_admin(login, org)
     return org
 
 
@@ -191,8 +175,8 @@ def list_secret_uses(
 async def set_secret_endpoint(
     name: SecretName,
     body: SecretValueRequest,
-    org: Org = Depends(require_named_secret_writer),
-    credentials: _Credentials | None = Depends(_get_credentials),
+    org: Org = Depends(require_secret_writer),
+    identity: RequestIdentity = Depends(get_current_starter),
 ) -> SecretEntry:
     try:
         size = len(body.value.encode())
@@ -207,7 +191,7 @@ async def set_secret_endpoint(
             reference,
             body.value,
             tags={ORG_ID_TAG: str(org.id)},
-            created_by=credentials.email if credentials is not None else None,
+            created_by=identity.email,
         )
     except SecretBeingDeletedError as error:
         raise HTTPException(status_code=409, detail=f"Secret '{name}' is still being deleted; retry shortly") from error
@@ -225,7 +209,7 @@ async def set_secret_endpoint(
         "Without a tenant access role, AWS can't tell a missing name apart, so deleting one also succeeds."
     ),
 )
-async def remove_secret_endpoint(name: SecretName, org: Org = Depends(require_named_secret_writer)) -> SecretEntry:
+async def remove_secret_endpoint(name: SecretName, org: Org = Depends(require_secret_writer)) -> SecretEntry:
     reference = f"{tenant_secret_prefix(org.id)}{name}"
     if not await secret_store(org).delete(reference):
         raise HTTPException(status_code=404, detail=f"Secret '{name}' does not exist")

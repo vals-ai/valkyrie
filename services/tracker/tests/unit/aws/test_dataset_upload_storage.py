@@ -10,9 +10,12 @@ import pytest
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
+from tracker import config
+from tracker.aws import dataset_upload_storage
 from tracker.aws.dataset_upload_storage import (
     BucketConfiguration,
     apply_upload_storage,
+    ensure_upload_bucket_cors,
     plan_upload_storage,
     upload_cors_rule,
     upload_lifecycle_rules,
@@ -295,3 +298,47 @@ class TestUploadStorage:
                 plan_upload_storage(storage_client, _BUCKET, _ACCOUNT, _ORG, _ORIGINS)
 
             stubber.assert_no_pending_responses()
+
+    @pytest.mark.description(
+        "Existing managed tenant buckets receive the configured upload CORS origins once per origin list."
+    )
+    def test_upload_cors_syncs_managed_tenant_bucket_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        synced: set[tuple[str, tuple[str, ...]]] = set()
+        s3 = MagicMock()
+        monkeypatch.setattr(dataset_upload_storage, "_CORS_SYNCED", synced)
+        monkeypatch.setattr(dataset_upload_storage.boto3, "client", MagicMock(return_value=s3))
+        monkeypatch.setattr(config, "AWS_TENANT_BUCKET_PREFIX", "agentic-harness-dev-tenant")
+        monkeypatch.setattr(config, "AWS_DEPLOYMENT_REGION", "us-east-1")
+        monkeypatch.setattr(config, "AWS_DEPLOYMENT_ACCOUNT_ID", _ACCOUNT)
+        monkeypatch.setattr(
+            config, "DATASET_UPLOAD_ORIGINS", ("https://dashboards.vals.ai", "https://dev.valkyrie.vals.ai")
+        )
+        bucket = "agentic-harness-dev-tenant-0123456789abcdef"
+
+        ensure_upload_bucket_cors(bucket)
+        ensure_upload_bucket_cors(bucket)
+
+        s3.put_bucket_cors.assert_called_once_with(
+            Bucket=bucket,
+            ExpectedBucketOwner=_ACCOUNT,
+            CORSConfiguration={
+                "CORSRules": [
+                    upload_cors_rule(["https://dashboards.vals.ai", "https://dev.valkyrie.vals.ai"]),
+                ]
+            },
+        )
+
+    @pytest.mark.description("Non-tenant buckets are left untouched when syncing upload CORS.")
+    def test_upload_cors_skips_non_tenant_bucket(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        synced: set[tuple[str, tuple[str, ...]]] = set()
+        s3 = MagicMock()
+        monkeypatch.setattr(dataset_upload_storage, "_CORS_SYNCED", synced)
+        monkeypatch.setattr(dataset_upload_storage.boto3, "client", MagicMock(return_value=s3))
+        monkeypatch.setattr(config, "AWS_TENANT_BUCKET_PREFIX", "agentic-harness-dev-tenant")
+        monkeypatch.setattr(config, "AWS_DEPLOYMENT_REGION", "us-east-1")
+        monkeypatch.setattr(config, "AWS_DEPLOYMENT_ACCOUNT_ID", _ACCOUNT)
+        monkeypatch.setattr(config, "DATASET_UPLOAD_ORIGINS", ("https://dev.valkyrie.vals.ai",))
+
+        ensure_upload_bucket_cors("agentic-harness-dev")
+
+        s3.put_bucket_cors.assert_not_called()

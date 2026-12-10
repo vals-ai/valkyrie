@@ -73,8 +73,7 @@ def create_dataset(
 @router.get(
     "",
     response_model=DatasetsResponse,
-    description="List the benchmark's datasets by name with each one's newest version, leaving out archived ones unless "
-    "include_archived is set.",
+    description="List the benchmark's datasets by name with each one's newest version, with optional archive and fuzzy search filters.",
     responses={404: NOT_FOUND[404]},
 )
 def list_datasets(
@@ -82,9 +81,13 @@ def list_datasets(
     repository: DatasetRepositoryDependency,
     versions: DatasetVersionRepositoryDependency,
     include_archived: bool = False,
+    archived: bool | None = None,
+    q: str | None = None,
 ) -> DatasetsResponse:
     return DatasetsResponse(
-        datasets=_with_newest_versions(benchmark.name, repository.list_all(benchmark.id, include_archived), versions)
+        datasets=_with_newest_versions(
+            benchmark.name, repository.list_all(benchmark.id, include_archived, archived=archived, q=q), versions
+        )
     )
 
 

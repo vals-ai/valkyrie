@@ -166,18 +166,25 @@ class TestUsageExport:
             ("acme", "admin@acme.com", "2026-12-03T12:00:00Z"),
             ("default", "admin@acme.example", "2026-12-01T00:00:00Z"),
         ]
-        assert response.json()["held_org_ids"] == [str(held_id)]
+        orgs_by_name = {org["name"]: org["org_id"] for org in response.json()["orgs"]}
+        assert set(response.json()["held_org_ids"]) == {str(held_id), orgs_by_name["acme"]}
 
     @pytest.mark.description(
         "A running run is priced on each export, and new cost replaces its earlier total.\n"
         "\n"
         "Test cases:\n"
         "- An org with no contact is still priced from the given start.\n"
+        "- Only an org that `AWS_SHARED_SECRET_TENANTS` matches is marked `internal`.\n"
         "- An unknown org is listed in `unknown_org_ids`."
     )
     def test_running_run_is_priced_as_costs_arrive(
-        self, client: TestClient, contact_org: Engine, gateway: dict[UUID, RunModelSpend]
+        self,
+        client: TestClient,
+        contact_org: Engine,
+        gateway: dict[UUID, RunModelSpend],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setattr(config_module, "AWS_SHARED_SECRET_TENANTS", "linked")
         run = _run(contact_org, gateway=True)
         _cost(contact_org, run, 3.0)
         gateway[run] = RunModelSpend(total_usd=Decimal("1.5"), grading_usd=Decimal("0.5"))
@@ -196,6 +203,7 @@ class TestUsageExport:
         assert orgs["default"].total_usd == Decimal("6.5")
         assert [(item.run_id, item.usd) for item in orgs["default"].runs] == [(run, Decimal("6.5"))]
         assert (orgs["linked"].email, orgs["linked"].total_usd) == (None, Decimal(0))
+        assert (orgs["default"].internal, orgs["linked"].internal) == (False, True)
         assert second.unknown_org_ids == [ghost]
 
     @pytest.mark.description(

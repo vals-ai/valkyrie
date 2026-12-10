@@ -8,6 +8,7 @@ from uuid import UUID
 
 from tracker.clients.model_gateway.machine import run_sums
 from tracker.database.models import Org, RunCost
+from tracker.exceptions import GatewayUnavailableError
 from tracker.repositories.cost import CostRepository, FinishedRun, InfrastructureFailure
 from tracker.services.wallet.price import (
     ModelCalls,
@@ -101,6 +102,14 @@ def bill_runs(rows: BillingRows, org: Org, spend: ModelSpend | None) -> Bills:
         except Exception as error:
             bills.failed[finished.id] = error
     return bills
+
+
+async def bill_rows(rows: BillingRows, org: Org) -> Bills:
+    try:
+        spend = await read_model_spend(rows)
+    except GatewayUnavailableError:
+        spend = None
+    return bill_runs(rows, org, spend)
 
 
 def bill_attempt(rows: BillingRows, org: Org, attempt_id: str) -> RunBill:

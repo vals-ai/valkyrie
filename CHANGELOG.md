@@ -1,5 +1,53 @@
 # Changelog
 
+## v2026.12.10
+
+### CLI
+
+- Handle non-expiring access keys in token creation output.
+- Confirm that archiving a benchmark also archives its datasets.
+
+### SDK 0.52.4
+
+- Accept None for expires_in_days in create_access_key and return nullable expires_at.
+- Add `matches_model_default` to contract `Parameter`.
+- Add `etag` and optional `content` to run artifact list entries.
+- Task list results include `reward`, `solved_count`, `unsolved_count` and `score_stderr`.
+- Clarify benchmark archive and dataset restoration behavior.
+- Add project_gateway_enabled to IdentityResponse on GET /auth/me.
+
+### Tracker
+
+- Allow creating non-expiring API keys by passing null for expires_in_days.
+- Refuse a run whose agent setting conflicts with the model's required setting, naming the fix.
+- Add server-side fuzzy search and archived status filters to list and search endpoints.
+- Open small text files on the run Files tab without waiting for a preview request.
+- Return who started each run in a run group's details.
+- Send organization invitations by email with a link to accept in the web app.
+- Run task lists return per-task rewards, solved/unsolved counts and an `outcome` filter.
+- Sync upload CORS origins onto existing tenant buckets before issuing upload forms.
+- Archive benchmarks and their datasets together while retaining versions and past runs.
+- Start queued dataset uploads promptly and stream validation and publication status.
+- Allow organization admins to assign or remove the admin role for active members.
+- Record the creator's email on new secrets saved from browser and login sessions.
+- Fix Create Dataset leaving an empty dataset behind when its first upload fails.
+- Add a landing page with a guided demo of a benchmark run.
+- Redesign sign-in as a split screen that slides in from the landing page.
+- Keep generation credit on its originating task step.
+- Report generation timeout without promising evaluation before it begins.
+- Fix timeouts on long model calls that send no response for several minutes.
+- Enable automatic project Gateway keys for all organizations in hosted mode.
+- Hold new self-serve organizations until funded and block Gateway key minting while held.
+- Grant org admins the usage:admin scope on org-wide usage tokens.
+- Support a platform-default sandbox provider when an organization has none set.
+- Send a Valkyrie-branded email for email sign-in links.
+- Block custom destinations that resolve to private or metadata IP addresses.
+- Reject sandbox provider and managed gateway secrets in contract.secrets.
+- Require an org admin or admin user access key to change secrets and sandbox providers.
+- Rate-limit organization member invitations to prevent abuse.
+- Require organization admin role to bind or send secrets on custom benchmark services.
+- Grant signup credits to eligible new organizations on creation.
+
 ## v2026.12.8.5
 
 ### Tracker

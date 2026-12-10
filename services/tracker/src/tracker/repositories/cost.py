@@ -1062,6 +1062,9 @@ class CostRepository:
         runs = self._finished_runs(col(Benchmark.org_id) == org_id, col(Benchmark.id) == run_id)
         return runs[0] if runs else None
 
+    def org_runs(self, org_id: UUID, run_ids: Sequence[UUID]) -> list[FinishedRun]:
+        return self._finished_runs(col(Benchmark.org_id) == org_id, col(Benchmark.id).in_(run_ids)) if run_ids else []
+
     def runs_active_since(self, org_id: UUID, since: datetime) -> list[FinishedRun]:
         return self._finished_runs(col(Benchmark.org_id) == org_id, _run_last_active_at() >= since)
 

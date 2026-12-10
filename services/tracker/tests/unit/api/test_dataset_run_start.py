@@ -189,10 +189,11 @@ class TestHostedDatasetStart:
         assert f"swe-bench/{dataset}" in response.json()["detail"]
 
     @pytest.mark.description("An archived dataset cannot start a run.")
+    @pytest.mark.parametrize("archive_path", [f"{_DATASETS}/verified", "/v1/benchmarks/swe-bench"])
     def test_an_archived_dataset_cannot_start_a_run(
-        self, contract: AgentContractRequest, hosted_tasks: list[str]
+        self, contract: AgentContractRequest, hosted_tasks: list[str], archive_path: str
     ) -> None:
-        assert _client.delete(f"{_DATASETS}/verified").status_code == 200
+        assert _client.delete(archive_path).status_code == 200
 
         response = _client.post("/start-benchmark", json=_start(contract, _HOSTED))
 
@@ -352,10 +353,8 @@ class TestRegradeSecrets:
             assert response.status_code == 200, response.text
         capture.assert_not_called()
 
-    @pytest.mark.description(
-        "A verifier using models requires an eligible selected project key before regrade admission."
-    )
-    @pytest.mark.parametrize("binding", ["missing", "untrusted", "valid", "regraded"])
+    @pytest.mark.description("A verifier using models requires a selected project key before regrade admission.")
+    @pytest.mark.parametrize("binding", ["missing", "valid", "regraded"])
     @pytest.mark.parametrize("target_benchmark", ["swe-bench", "my_benchmark"])
     def test_grading_requires_a_selected_project_key(
         self,
@@ -367,7 +366,6 @@ class TestRegradeSecrets:
         binding: str,
         target_benchmark: str,
     ) -> None:
-        monkeypatch.setattr("tracker.config.GATEWAY_KEY_ORGS", {"default"})
         credentials = tmp_path / "credentials.env"
         credentials.write_text("MODEL_GATEWAY_URL=https://gateway.example\nMODEL_GATEWAY_API_KEY=grading-token\n")
         monkeypatch.setattr(
@@ -397,8 +395,6 @@ class TestRegradeSecrets:
             database_session.add(task)
         database_session.add(source)
         database_session.commit()
-        if binding == "untrusted":
-            monkeypatch.setattr("tracker.config.GATEWAY_KEY_ORGS", set())
         if target_benchmark != "swe-bench":
             _store_tasks(target_benchmark, "verified", ["task-a"])
         target_dataset = f"{target_benchmark}/verified"

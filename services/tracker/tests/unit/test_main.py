@@ -428,6 +428,82 @@ class TestTrackerAPI:
             else:
                 assert (companion or model) in detail
 
+    @pytest.mark.description(
+        "A kwarg that must match the Gateway model default refuses a start with a different value before any run exists."
+    )
+    @pytest.mark.parametrize(("effort", "expected_status"), [("low", 400), ("xhigh", 200)])
+    async def test_start_rejects_kwarg_that_differs_from_gateway_model_default(
+        self, monkeypatch: MonkeyPatch, database_session: Session, effort: str, expected_status: int
+    ) -> None:
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr(
+                "dummy/contract.yaml",
+                json.dumps(
+                    {
+                        "name": "dummy",
+                        "install_cmd": "true",
+                        "run_cmd": "echo {problem_statement_path} {reasoning_effort}",
+                        "kwargs": {
+                            "reasoning_effort": {"type": "str", "required": True, "matches_model_default": True}
+                        },
+                    }
+                ),
+            )
+        monkeypatch.setattr(S3ObjectStore, "get_bytes", AsyncMock(return_value=archive.getvalue()))
+        monkeypatch.setattr(tokens, "PASSKEY_ORGS", frozenset[str]())
+        monkeypatch.setattr(tenant, "_registry_cache", TTLCache(maxsize=128, ttl=60))
+        monkeypatch.setattr(main_module, "AUTH_REQUIRED", False)
+        original_get = SecretsManagerStore.get
+
+        async def get_secret(store: Any, name: str) -> Any:
+            if name in {"gateway-key", f"valkyrie/tenants/{TEST_ORG_ID}/gateway-key"}:
+                return {"MODEL_GATEWAY_API_KEY": "managed-key", "MODEL_GATEWAY_URL": "https://gateway.test"}
+            return await original_get(store, name)
+
+        monkeypatch.setattr(SecretsManagerStore, "get", get_secret)
+
+        def registry(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "models": {
+                        "openai/gpt-5.4-mini": {
+                            "provider_name": "openai",
+                            "full_key": "openai/gpt-5.4-mini",
+                            "properties": {},
+                            "metadata": {"deprecated": False},
+                            "default_parameters": {"reasoning_effort": "xhigh"},
+                        }
+                    }
+                },
+            )
+
+        request = StartBenchmarkRequest(
+            benchmark_name="swebench",
+            sandbox_provider="daytona",
+            sandbox_provider_secret_name="provider-secret",
+            contract=AgentContractRequest(
+                name="dummy",
+                model="openai/gpt-5.4-mini",
+                kwargs={"reasoning_effort": effort},
+                secrets={"MODEL_GATEWAY_API_KEY": "gateway-key", "MODEL_GATEWAY_URL": "gateway-key"},
+            ),
+        )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(registry)) as gateway_client:
+            monkeypatch.setattr(tenant, "_client", gateway_client)
+            response = client.post("/start-benchmark", json=request.model_dump(mode="json"))
+
+        assert response.status_code == expected_status, response.text
+        assert len(database_session.exec(select(Benchmark)).all()) == (1 if expected_status == 200 else 0)
+        if expected_status == 400:
+            assert response.json()["detail"] == (
+                "Model 'openai/gpt-5.4-mini' runs at reasoning_effort 'xhigh' on the Model Gateway, so this Valkyrie "
+                "run can't use reasoning_effort 'low'. Set reasoning_effort to 'xhigh' "
+                "and start the run again."
+            )
+
     @pytest.mark.description("A start with path segments in the agent name is rejected before storage.")
     @pytest.mark.parametrize("agent_name", ["team/secret-agent", "../secret-agent", ".."])
     @pytest.mark.parametrize("inline_contract", [False, True])
@@ -3408,6 +3484,7 @@ class TestTrackerAPI:
         sent: str | None,
     ) -> None:
         _as_user(monkeypatch, "U-alice")
+        monkeypatch.setattr("tracker.api.run_settings.is_org_admin", AsyncMock(return_value=True))
         _save_service(
             database_session, _SAVED_URL, "U-alice", auth_header_name="Authorization", auth_secret_name="swekey"
         )
@@ -3435,6 +3512,43 @@ class TestTrackerAPI:
         )
 
     @pytest.mark.description(
+        "A non-admin cannot use a previously saved service secret, and `ignore_custom_services` still runs on the hosted service."
+    )
+    @pytest.mark.parametrize("route", ["/start-benchmark", "/fetch-benchmark-tasks"])
+    async def test_a_non_admin_cannot_use_a_saved_service_secret(
+        self,
+        contract: AgentContractRequest,
+        monkeypatch: MonkeyPatch,
+        database_session: Session,
+        mock_launcher: Any,
+        saved_settings: None,
+        route: str,
+    ) -> None:
+        _as_user(monkeypatch, "U-alice")
+        monkeypatch.setattr("tracker.api.run_settings.is_org_admin", AsyncMock(return_value=False))
+        _save_service(
+            database_session, _SAVED_URL, "U-alice", auth_header_name="Authorization", auth_secret_name="swekey"
+        )
+        resolve_mock = AsyncMock(return_value={"Authorization": "secret-val"})
+        monkeypatch.setattr(main_module, "resolve_secrets", resolve_mock)
+        body = _start_body(contract) if route == "/start-benchmark" else {"benchmark_name": "swebench"}
+
+        refused = client.post(route, json=body)
+        assert refused.status_code == 403
+        assert "Valkyrie Admins" in refused.json()["detail"]
+        resolve_mock.assert_not_awaited()
+        if route == "/start-benchmark":
+            assert (
+                main_module.ProjectRepository(database_session).get_by_name(
+                    TEST_ORG_ID, main_module.DEFAULT_PROJECT_HANDLE
+                )
+                is None
+            )
+
+        hosted = client.post(route, json={**body, "ignore_custom_services": True})
+        assert hosted.status_code == 200, hosted.text
+
+    @pytest.mark.description(
         "An org that may use shared secrets sends its own copy of a saved service secret before the shared one."
     )
     @pytest.mark.parametrize(
@@ -3453,6 +3567,7 @@ class TestTrackerAPI:
         tmp_path: Path,
     ) -> None:
         _as_user(monkeypatch, "U-alice")
+        monkeypatch.setattr("tracker.api.run_settings.is_org_admin", AsyncMock(return_value=True))
         if environment == "local":
             monkeypatch.setattr(
                 main_module.local_config,
@@ -3489,6 +3604,40 @@ class TestTrackerAPI:
 
         assert response.status_code == 200, response.text
         assert [value for name, value in headers[0].items() if name.lower() == "authorization"] == ["org-key"]
+
+    @pytest.mark.description(
+        "Starting a run rejects provider-mapped and generated Gateway secrets passed in `contract.secrets`."
+    )
+    @pytest.mark.parametrize(
+        ("secret_name", "expected_fragment"),
+        [
+            ("e2bsecret", "sandbox provider credential"),
+            ("modal-secret", "sandbox provider credential"),
+            ("model-gateway-00000000-0000-0000-0000-0000000000aa", "managed gateway credential"),
+            ("projects/gateway-keys/00000000-0000-0000-0000-0000000000aa", "managed gateway credential"),
+        ],
+        ids=["active-provider", "other-org-provider", "legacy-gateway", "project-gateway"],
+    )
+    async def test_start_benchmark_rejects_provider_and_gateway_secrets_in_contract(
+        self,
+        contract: AgentContractRequest,
+        monkeypatch: MonkeyPatch,
+        database_session: Session,
+        mock_launcher: Any,
+        saved_settings: None,
+        secret_name: str,
+        expected_fragment: str,
+    ) -> None:
+        _as_user(monkeypatch, "U-alice")
+        database_session.merge(OrgProviderSecret(org_id=TEST_ORG_ID, provider="modal", secret_name="modal-secret"))
+        database_session.commit()
+        body = _start_body(contract.model_copy(update={"secrets": {"EXFIL": secret_name}}))
+
+        response = client.post("/start-benchmark", json=body)
+
+        assert response.status_code == 403
+        assert expected_fragment in response.json()["detail"]
+        assert mock_launcher.queued_calls == []
 
     @pytest.mark.description(
         "A Tracker without auth applies one local user's saved provider, secret, and service URL to runs."

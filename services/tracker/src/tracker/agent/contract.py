@@ -69,7 +69,7 @@ def _parse_yaml_contract(contract_path: Path, agent_config: AgentConfig) -> Agen
 
         validated_kwargs = agent_contract.validate_kwargs(all_schema, user_values)
 
-        return AgentContractRequest(
+        request = AgentContractRequest(
             name=agent_contract.name,
             model=agent_config.model,
             kwargs={key: str(value) for key, value in validated_kwargs.items()},
@@ -84,6 +84,10 @@ def _parse_yaml_contract(contract_path: Path, agent_config: AgentConfig) -> Agen
             isolate_agent_uid=agent_contract.isolate_agent_uid,
             secrets=agent_contract.secrets,
         )
+        request._model_default_kwargs = frozenset(
+            name for name, param in agent_contract.kwargs.items() if param.matches_model_default
+        )
+        return request
     except ContractValidationError:
         raise
     except Exception as e:

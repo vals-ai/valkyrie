@@ -6,7 +6,7 @@ from tracker.database.session import SERVER_THREADS
 if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-UNLIMITED_PATHS = frozenset({"/health"})
+UNLIMITED_PATHS = frozenset({"/health", "/health/ready"})
 
 
 class RequestConcurrencyLimitMiddleware:

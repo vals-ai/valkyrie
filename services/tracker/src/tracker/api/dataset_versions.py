@@ -16,7 +16,7 @@ from tracker.api.dependencies import AgentLibraryRuntimeDependency
 from tracker.api.download import local_file_response, resolve_download_url
 from tracker.api.storage_errors import storage_errors
 from tracker.auth.identity import RequestIdentity, get_current_starter
-from tracker.database.models import Dataset, DatasetVersion
+from tracker.database.models import BenchmarkDefinition, Dataset, DatasetVersion
 from tracker.database.session import get_session
 from tracker.services.datasets.digest import DIGEST_PATTERN
 from tracker.clients.archive import ArchiveReadLimitError, ArchiveReadTimeoutError
@@ -33,7 +33,9 @@ from tracker.services.datasets.publish import (
     store_task_archive,
     stored_sizes,
 )
+from tracker.repositories.dataset import DatasetRepository
 from tracker.repositories.dataset_version import DatasetVersionRepository, DatasetVersionRepositoryDependency
+from tracker.repositories.fuzzy import fuzzy_matches
 from tracker.runtime.artifacts import TASK_ARCHIVE_SUFFIX, dataset_blob_key
 from tracker.types import (
     BlobDigestsRequest,
@@ -97,13 +99,10 @@ INSPECTION_ERRORS: dict[int | str, dict[str, Any]] = {
 PathDigest = Annotated[str, Path(pattern=f"^{DIGEST_PATTERN}$")]
 
 
-def get_dataset(
-    benchmark: BenchmarkDefinitionDependency,
-    name: ResourceName,
-    datasets: DatasetRepositoryDependency,
-    request: Request,
+def _find_dataset(
+    benchmark: BenchmarkDefinition, name: str, datasets: DatasetRepository, request: Request, include_pending: bool
 ) -> Dataset:
-    dataset = datasets.get(benchmark.id, name)
+    dataset = datasets.get(benchmark.id, name, include_pending=include_pending)
     if (acceptance := getattr(request.state, "install_acceptance", None)) is not None and (
         dataset is None or dataset.id != acceptance.acceptance_dataset_id
     ):
@@ -113,10 +112,29 @@ def get_dataset(
     return dataset
 
 
+def get_dataset(
+    benchmark: BenchmarkDefinitionDependency,
+    name: ResourceName,
+    datasets: DatasetRepositoryDependency,
+    request: Request,
+) -> Dataset:
+    return _find_dataset(benchmark, name, datasets, request, include_pending=False)
+
+
 def get_dataset_id(dataset: Annotated[Dataset, Depends(get_dataset)], session: Session = Depends(get_session)) -> UUID:
     dataset_id = dataset.id
     session.close()
     return dataset_id
+
+
+def get_upload_dataset_id(
+    benchmark: BenchmarkDefinitionDependency,
+    name: ResourceName,
+    datasets: DatasetRepositoryDependency,
+    request: Request,
+    session: Session = Depends(get_session),
+) -> UUID:
+    return get_dataset_id(_find_dataset(benchmark, name, datasets, request, include_pending=True), session)
 
 
 def get_active_dataset_id(
@@ -129,6 +147,7 @@ def get_active_dataset_id(
 
 DatasetDependency = Annotated[Dataset, Depends(get_dataset)]
 DatasetIdDependency = Annotated[UUID, Depends(get_dataset_id)]
+UploadDatasetIdDependency = Annotated[UUID, Depends(get_upload_dataset_id)]
 ActiveDatasetIdDependency = Annotated[UUID, Depends(get_active_dataset_id)]
 
 
@@ -370,11 +389,10 @@ def search_version_tasks(
 ) -> DatasetTasksPage:
     rows = versions.tasks_page(_resolve(versions, dataset, ref).id, cursor, limit + 1)
     page = rows[:limit]
-    query = query.casefold()
     tasks = [
         DatasetTaskResponse(task_id=row.task_id, digest=row.digest, size=row.size_bytes, source_name=row.source_name)
         for row in page
-        if query in row.task_id.casefold() or query in (row.source_name or "").casefold()
+        if fuzzy_matches(f"{row.task_id} {row.source_name or ''}", query)
     ]
     return DatasetTasksPage(tasks=tasks, next_cursor=page[-1].task_id if len(rows) > limit else None)
 

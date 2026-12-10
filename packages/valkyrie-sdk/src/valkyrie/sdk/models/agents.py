@@ -60,6 +60,10 @@ class Parameter(BaseModel):
         default=None, description="When set, the value must be one of these strings, and type isn't applied."
     )
     description: str | None = None
+    matches_model_default: bool = Field(
+        default=False,
+        description="When true, a run must pass the Model Gateway model's default for the parameter of the same name.",
+    )
 
 
 class AgentContract(BaseModel):

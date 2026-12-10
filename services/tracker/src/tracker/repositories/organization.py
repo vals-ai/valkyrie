@@ -7,9 +7,13 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
-from tracker.database.models import Org, OrgBillingContact
+import tracker.config as config
+from tracker.database.models import Org, OrgBillingContact, OrgRunHold
 from tracker.database.session import get_session
 from tracker.repositories.advisory_lock import advisory_lock_key
+from tracker.secret_access import is_valsmith_org, may_use_shared_secrets
+
+_INITIAL_HOLD_REASON = "Your Valkyrie balance is $0.00. Add funds in the console's Credits tab to start runs."
 
 
 class OrganizationRepository:
@@ -33,7 +37,7 @@ class OrganizationRepository:
                 {"key": advisory_lock_key(f"first-organization:{user_id}")},
             )
 
-    def start_billing(self, name: str, email: str, started_at: datetime) -> None:
+    def start_billing(self, name: str, email: str, started_at: datetime) -> Org:
         if self.get_by_name(name) is None:
             self._session.add(Org(name=name))
             try:
@@ -42,7 +46,15 @@ class OrganizationRepository:
                 self._session.rollback()
         org = self._session.exec(select(Org).where(Org.name == name)).one()
         self._session.merge(OrgBillingContact(org_id=org.id, email=email, started_at=started_at))
+        if (
+            config.USAGE_EXPORT_TOKEN
+            and not is_valsmith_org(org.name)
+            and not may_use_shared_secrets(org.name)
+            and self._session.get(OrgRunHold, org.id) is None
+        ):
+            self._session.add(OrgRunHold(org_id=org.id, reason=_INITIAL_HOLD_REASON, held_at=started_at))
         self._session.commit()
+        return org
 
     def billing_contacts(self) -> list[tuple[Org, OrgBillingContact]]:
         statement = select(Org, OrgBillingContact).join(OrgBillingContact, col(Org.id) == col(OrgBillingContact.org_id))

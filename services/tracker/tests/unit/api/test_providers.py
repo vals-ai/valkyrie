@@ -2,20 +2,25 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 
+import main as tracker_main
 import tracker.api.providers as providers_api
 import tracker.api.secrets as secrets_api
+import tracker.auth.descope as auth_descope
 import tracker.auth.identity as auth_identity
 from main import app
 from tests.utils import TEST_ORG_ID
 from tracker import config
-from tracker.auth.identity import LoginIdentity, get_current_org
+from tracker.auth.identity import get_current_org
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.database.models import Org, OrgProviderSecret
 from tracker.exceptions import SecretNotFoundError
 from tracker.sandbox_cost import DaytonaUsageAccessError
+from tracker.services.wallet.price import runs_on_own_sandbox_account
+from tracker.types import AgentContractRequest, RunSettingsResponse, StartBenchmarkRequest
 
 _client = TestClient(app)
 _PREFIX = f"valkyrie/tenants/{TEST_ORG_ID}/"
@@ -139,29 +144,33 @@ def test_invalid_providers_and_secret_names_are_rejected(provider: str, body: di
     assert _client.get("/sandbox-providers").json() == {"providers": {}}
 
 
-@pytest.mark.description("On bench, only admins change the vals-ai provider mappings.")
+@pytest.mark.description("Only org admins can map or remove sandbox providers on authenticated Trackers.")
 @pytest.mark.parametrize(
-    ("roles", "status"),
+    ("credentials", "roles", "platform_admin", "status"),
     [
-        ((), 403),
-        (("Valkyrie Admin",), 200),
+        (auth_identity._Credentials("acme", user_id="U-1"), (), False, 403),
+        (auth_identity._Credentials("acme", user_id="U-1"), ("Valkyrie Admin",), False, 200),
+        (auth_identity._Credentials("acme", user_id="U-1"), (), True, 200),
+        (auth_identity._Credentials("acme", access_key_id="K-1", user_id="U-1"), ("Valkyrie Admin",), False, 200),
+        (auth_identity._Credentials("acme", access_key_id="K-1", user_id=None), ("Valkyrie Admin",), True, 403),
     ],
-    ids=["member", "admin"],
+    ids=["member", "admin-role", "platform-org-admin", "admin-access-key", "unbound-access-key"],
 )
-def test_only_admins_change_vals_ai_providers_on_bench(
-    monkeypatch: pytest.MonkeyPatch, roles: tuple[str, ...], status: int
+def test_only_org_admins_change_providers(
+    monkeypatch: pytest.MonkeyPatch,
+    credentials: auth_identity._Credentials,
+    roles: tuple[str, ...],
+    platform_admin: bool,
+    status: int,
 ) -> None:
-    monkeypatch.setattr(secrets_api, "VALKYRIE_STAGE", "bench")
     monkeypatch.setattr(providers_api, "check_daytona_usage_access", AsyncMock())
-    acting = Org(id=TEST_ORG_ID, name="vals.ai", storage_key="test-bucket")
+    monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "local-fake")
+    monkeypatch.setattr(auth_descope, "client", MagicMock())
+    monkeypatch.setattr(auth_descope, "_cached_membership_roles", AsyncMock(return_value={"acme": roles}))
+    monkeypatch.setattr(auth_descope, "_check_platform_org_admin", lambda _m, _u, _o: platform_admin)
+    acting = Org(id=TEST_ORG_ID, name="acme", storage_key="test-bucket")
     monkeypatch.setitem(app.dependency_overrides, get_current_org, lambda: acting)
-    monkeypatch.setitem(
-        app.dependency_overrides, auth_identity._get_credentials, lambda: auth_identity._Credentials(acting.name)
-    )
-    login = LoginIdentity(
-        user_id="U", login_id="U", email=None, organizations={"vals.ai": roles}, organization="vals.ai"
-    )
-    monkeypatch.setattr(secrets_api, "get_current_login", AsyncMock(return_value=login))
+    monkeypatch.setitem(app.dependency_overrides, auth_identity._get_credentials, lambda: credentials)
 
     put = _client.put("/sandbox-providers/daytona", json={"secret_name": "mine"})
     deleted = _client.delete("/sandbox-providers/daytona")
@@ -194,3 +203,86 @@ def test_daytona_secrets_must_read_sandbox_costs(
     assert check.await_args.args[1] == "daytona-credentials"
     if status == 400:
         assert response.json()["detail"] == "Add DAYTONA_ORGANIZATION_ID to the secret."
+
+
+@pytest.mark.description(
+    "A configured platform default provider is listed until overridden by an organization secret and restored on delete."
+)
+def test_platform_default_provider_listing_override_and_restore(
+    store: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(config, "DEFAULT_SANDBOX_PROVIDER", "daytona_v2")
+    monkeypatch.setattr(config, "DEFAULT_SANDBOX_PROVIDER_SECRET_NAME", "valkyrie/default-sandbox-provider")
+    _stored(store, "org-v2")
+
+    assert _client.get("/sandbox-providers").json() == {
+        "providers": {"daytona_v2": config.PLATFORM_DEFAULT_PROVIDER_SECRET_LABEL}
+    }
+    assert _client.delete("/sandbox-providers/daytona_v2").status_code == 404
+
+    overridden = _client.put("/sandbox-providers/daytona_v2", json={"secret_name": "org-v2"})
+    restored = _client.delete("/sandbox-providers/daytona_v2")
+
+    assert overridden.json() == {"providers": {"daytona_v2": "org-v2"}}
+    assert restored.json() == {"providers": {"daytona_v2": config.PLATFORM_DEFAULT_PROVIDER_SECRET_LABEL}}
+
+
+@pytest.mark.description(
+    "Platform default provider credentials are authorized only as the sandbox provider secret and billed to Valkyrie."
+)
+def test_platform_default_provider_authorization_and_billing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "DEFAULT_SANDBOX_PROVIDER", "daytona_v2")
+    monkeypatch.setattr(config, "DEFAULT_SANDBOX_PROVIDER_SECRET_NAME", "valkyrie/default-sandbox-provider")
+    monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(tracker_main, "AUTH_REQUIRED", True)
+    org = Org(id=TEST_ORG_ID, name="acme", storage_key="acme-bucket")
+
+    request = StartBenchmarkRequest(
+        benchmark_name="swebench",
+        contract=AgentContractRequest(name="agent", run="echo hi"),
+    )
+    request.use_settings(
+        RunSettingsResponse(default_provider=None, benchmark_services={}),
+        {"daytona_v2": "valkyrie/default-sandbox-provider"},
+    )
+    assert request.sandbox_provider == "daytona_v2"
+    assert request.sandbox_provider_secret_name == "valkyrie/default-sandbox-provider"
+
+    authorized = tracker_main._authorize_secret_names(request, org)
+    assert authorized.sandbox_provider_secret_name == "valkyrie/default-sandbox-provider"
+    assert not runs_on_own_sandbox_account({"sandbox_provider_secret_name": "valkyrie/default-sandbox-provider"}, org)
+    assert not runs_on_own_sandbox_account(
+        {"sandbox_provider_secret_name": "valkyrie/previous-default-provider", "uses_default_sandbox_provider": True},
+        org,
+    )
+    assert runs_on_own_sandbox_account({"sandbox_provider_secret_name": "org-v2"}, org)
+
+    stolen = StartBenchmarkRequest(
+        benchmark_name="swebench",
+        contract=AgentContractRequest(
+            name="agent",
+            run="echo hi",
+            secrets={"DAYTONA_V2_API_KEY": "valkyrie/default-sandbox-provider"},
+        ),
+        sandbox_provider="daytona_v2",
+        sandbox_provider_secret_name="valkyrie/default-sandbox-provider",
+    )
+    assert (
+        tracker_main._authorize_secret_names(stolen, org).contract.secrets["DAYTONA_V2_API_KEY"]
+        == f"{_PREFIX}valkyrie/default-sandbox-provider"
+    )
+
+    monkeypatch.setattr(config, "AWS_SHARED_SECRET_TENANTS", "acme")
+    with pytest.raises(HTTPException) as shared_exc_info:
+        tracker_main._authorize_secret_names(stolen, org)
+    assert shared_exc_info.value.status_code == 404
+
+    monkeypatch.setattr(config, "AWS_SHARED_SECRET_TENANTS", "")
+    with pytest.raises(HTTPException) as custom_exc_info:
+        tracker_main._reject_default_provider_with_custom_service(
+            authorized, tracker_main.BenchmarkServiceDestination.CUSTOM, org
+        )
+    assert custom_exc_info.value.status_code == 400
+    tracker_main._reject_default_provider_with_custom_service(
+        authorized, tracker_main.BenchmarkServiceDestination.HOSTED, org
+    )

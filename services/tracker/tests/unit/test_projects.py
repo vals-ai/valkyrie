@@ -582,7 +582,7 @@ def test_project_creation_without_gateway_requests_saves_the_budget_as_its_limit
     gateway_api: GatewayAPI,
     project_service: MockProjectRoutes,
 ) -> None:
-    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "automatic")
+    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "manual")
 
     response = client.post("/projects", json={**_BLOG, "budget": "125", "budget_reason": "one eval pass"})
 
@@ -608,7 +608,7 @@ def test_project_creation_removes_the_project_when_its_limit_fails(
     gateway_api: GatewayAPI,
     project_service: MockProjectRoutes,
 ) -> None:
-    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "automatic")
+    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "manual")
     project_service.limit_status = 502
     payload = {**_BLOG, "budget": "125", "budget_reason": "one eval pass"}
 
@@ -628,7 +628,7 @@ def test_project_creation_without_a_budget_saves_no_limit(
     gateway_api: GatewayAPI,
     project_service: MockProjectRoutes,
 ) -> None:
-    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "automatic")
+    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "manual")
 
     response = client.post("/projects", json=_BLOG)
 
@@ -1500,30 +1500,62 @@ def test_project_service_drop_is_503_and_the_next_start_mints(
     assert len(mock_launcher.queued_calls) == 1
 
 
+@pytest.mark.description(
+    "A non-Vals org gets an automatic project Gateway key in `automatic` mode and keeps supplied references in `manual` mode."
+)
 @pytest.mark.usefixtures("active_executor_release")
-def test_other_org_project_creation_and_run_keep_supplied_gateway_references(
+@pytest.mark.parametrize("mode", ["automatic", "manual"])
+def test_other_org_project_creation_and_run_follow_gateway_mode(
     monkeypatch: MonkeyPatch,
     database_session: Session,
     contract: AgentContractRequest,
     mock_launcher: Any,
     gateway_api: GatewayAPI,
     project_service: MockProjectRoutes,
+    project_service_api: Any,
+    mode: str,
 ) -> None:
     from tracker.aws.secrets import SecretsManagerStore
 
-    async def no_gateway_storage(_self: SecretsManagerStore, _name: str, _value: str, *, tags: dict[str, str]) -> None:
-        raise AssertionError("another organization's project must not store a Gateway key")
-
-    monkeypatch.delenv("MODEL_GATEWAY_URL")
-    monkeypatch.delenv("MODEL_GATEWAY_MACHINE_API_KEY")
-    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "automatic")
-    monkeypatch.setattr(SecretsManagerStore, "put", no_gateway_storage)
+    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", mode)
     monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_single_task_id)
-    created = client.post("/projects", json=_BLOG)
+    supplied = {"MODEL_GATEWAY_URL": "caller-url", "MODEL_GATEWAY_API_KEY": "caller-key"}
+
+    if mode == "manual":
+
+        async def no_gateway_storage(
+            _self: SecretsManagerStore, _name: str, _value: str, *, tags: dict[str, str]
+        ) -> None:
+            raise AssertionError("manual mode must not store a Gateway key")
+
+        monkeypatch.delenv("MODEL_GATEWAY_URL")
+        monkeypatch.delenv("MODEL_GATEWAY_MACHINE_API_KEY")
+        monkeypatch.setattr(SecretsManagerStore, "put", no_gateway_storage)
+        created = client.post("/projects", json=_BLOG)
+        assert created.status_code == 200, created.text
+        (project,) = project_service.projects()
+        assert (project.gateway_request_id, project.gateway_key_id) == (None, None)
+
+        response = client.post(
+            "/start-benchmark",
+            json=_start_request(contract.model_copy(update={"secrets": supplied}), "blog"),
+        )
+
+        assert response.status_code == 200, response.text
+        assert gateway_api.paths == []
+        assert len(mock_launcher.queued_calls) == 1
+        assert (
+            mock_launcher.queued_calls[0]["execution_context_json"]["start_benchmark_request"]["contract"]["secrets"]
+            == supplied
+        )
+        stored = project_service.project(project.id)
+        assert stored is not None and (stored.gateway_request_id, stored.gateway_key_id) == (None, None)
+        return
+
+    created = client.post("/projects", json={**_BLOG, **_BUDGET})
     assert created.status_code == 200, created.text
     (project,) = project_service.projects()
-    assert (project.gateway_request_id, project.gateway_key_id) == (None, None)
-    supplied = {"MODEL_GATEWAY_URL": "caller-url", "MODEL_GATEWAY_API_KEY": "caller-key"}
+    assert project.gateway_request_id == gateway_api.request_id
 
     response = client.post(
         "/start-benchmark",
@@ -1531,14 +1563,10 @@ def test_other_org_project_creation_and_run_keep_supplied_gateway_references(
     )
 
     assert response.status_code == 200, response.text
-    assert gateway_api.paths == []
-    assert len(mock_launcher.queued_calls) == 1
-    assert (
-        mock_launcher.queued_calls[0]["execution_context_json"]["start_benchmark_request"]["contract"]["secrets"]
-        == supplied
-    )
+    assert len(project_service_api.mints) == 1
     stored = project_service.project(project.id)
-    assert stored is not None and (stored.gateway_request_id, stored.gateway_key_id) == (None, None)
+    assert stored is not None and stored.gateway_key_id == gateway_api.key_id
+    assert len(mock_launcher.queued_calls) == 1
 
 
 @pytest.mark.usefixtures("active_executor_release")
@@ -1706,6 +1734,68 @@ async def test_runs_started_without_a_project_share_the_organizations_default_pr
     run_id = UUID(first.json()["benchmark_id"])
     assert [link.project_id for link in _link_rows(database_session, run_id)] == [defaults[0].id]
     assert client.get(f"/fetch-benchmark-metadata/{run_id}").json()["project"]["handle"] == "default"
+
+
+@pytest.mark.description(
+    "Explicitly selecting an implicitly created `default` project in `automatic` mode keeps caller-supplied Gateway secrets."
+)
+@pytest.mark.usefixtures("active_executor_release")
+async def test_selecting_implicit_default_project_keeps_supplied_gateway_secrets_in_automatic_mode(
+    monkeypatch: MonkeyPatch,
+    contract: AgentContractRequest,
+    mock_launcher: Any,
+    project_service: MockProjectRoutes,
+) -> None:
+    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "automatic")
+    monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_single_task_id)
+    supplied = {"MODEL_GATEWAY_URL": "caller-url", "MODEL_GATEWAY_API_KEY": "caller-key"}
+
+    implicit = client.post(
+        "/start-benchmark",
+        json=_start_request(contract.model_copy(update={"secrets": supplied}), None),
+    )
+    explicit = client.post(
+        "/start-benchmark",
+        json=_start_request(contract.model_copy(update={"secrets": supplied}), "default"),
+    )
+
+    assert implicit.status_code == 200, implicit.text
+    assert explicit.status_code == 200, explicit.text
+    assert explicit.json()["project"]["handle"] == "default"
+    assert (
+        mock_launcher.queued_calls[-1]["execution_context_json"]["start_benchmark_request"]["contract"]["secrets"]
+        == supplied
+    )
+    assert [p.gateway_request_id for p in project_service.projects() if p.handle == "default"] == [None]
+
+
+@pytest.mark.description("A held org gets HTTP 402 and does not mint a project Gateway key when starting a run.")
+@pytest.mark.usefixtures("active_executor_release")
+def test_held_org_does_not_mint_project_gateway_key(
+    monkeypatch: MonkeyPatch,
+    database_session: Session,
+    contract: AgentContractRequest,
+    mock_launcher: Any,
+    gateway_api: GatewayAPI,
+    project_service: MockProjectRoutes,
+    project_service_api: Any,
+) -> None:
+    from tracker.repositories.run_hold import RunHoldRepository
+
+    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "automatic")
+    monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_single_task_id)
+    created = client.post("/projects", json={**_BLOG, **_BUDGET})
+    assert created.status_code == 200, created.text
+    (project,) = project_service.projects()
+    RunHoldRepository(database_session).hold(TEST_ORG_ID, "Add funds.", datetime.now(UTC))
+
+    response = client.post("/start-benchmark", json=_start_request(contract, "blog"))
+
+    assert response.status_code == 402, response.text
+    assert response.json()["detail"] == "Add funds."
+    stored = project_service.project(project.id)
+    assert stored is not None and stored.gateway_key_id is None
+    assert mock_launcher.queued_calls == []
 
 
 _PROJECT_REQUIRED_DETAIL = (

@@ -1,3 +1,6 @@
+import asyncio
+import httpcore
+import httpx
 import pytest
 from pydantic import ValidationError
 
@@ -7,7 +10,11 @@ from tracker.config import (
     create_benchmark_service_url,
 )
 from tracker.types import AgentContractRequest
-from tracker.outbound_security import validate_custom_service_destination
+from tracker.outbound_security import (
+    PublicIPNetworkBackend,
+    resolve_public_host_ips,
+    validate_custom_service_destination,
+)
 from tracker.types import (
     BenchmarkServiceEntry,
     FetchBenchmarkTasksRequest,
@@ -282,3 +289,186 @@ class TestRunSandboxProviderHeader:
 
         for client in (request.benchmark_service, execution_request.benchmark_service):
             assert getattr(client, "_headers")["X-Vals-Sandbox-Provider"] == "daytona"
+
+
+@pytest.mark.description("DNS resolution and IP pinning reject private, metadata, and rebinding targets.")
+class TestDnsResolutionAndPinning:
+    @pytest.mark.description("Reject hostnames that resolve to private, loopback, metadata, or mapped addresses.")
+    @pytest.mark.parametrize(
+        "resolved_ips",
+        [
+            ("127.0.0.1",),
+            ("10.0.0.5",),
+            ("169.254.169.254",),
+            ("::1",),
+            ("::ffff:169.254.169.254",),
+            ("93.184.216.34", "10.0.0.1"),
+            (),
+        ],
+        ids=[
+            "loopback-v4",
+            "private-v4",
+            "metadata-v4",
+            "loopback-v6",
+            "ipv4-mapped-metadata-v6",
+            "mixed-public-and-private",
+            "empty-resolution",
+        ],
+    )
+    def test_validate_custom_service_destination_rejects_non_public_dns(
+        self,
+        resolved_ips: tuple[str, ...],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("tracker.outbound_security._resolve_host_ips", lambda _host, _port: resolved_ips)
+
+        with pytest.raises(ValueError, match="Custom benchmark destination is not allowed"):
+            validate_custom_service_destination(
+                "https://rebind.example.com:8443",
+                org_name="external-tenant",
+                auth_required=True,
+            )
+
+    @pytest.mark.description("Fail closed when DNS resolution raises an OS error.")
+    def test_resolve_public_host_ips_fails_closed_on_dns_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def _raise_gaierror(_host: str, _port: int) -> tuple[str, ...]:
+            raise OSError("Name or service not known")
+
+        monkeypatch.setattr("tracker.outbound_security._resolve_host_ips", _raise_gaierror)
+
+        with pytest.raises(ValueError, match="Custom benchmark destination is not allowed"):
+            resolve_public_host_ips("missing.example.com", 443)
+
+    @pytest.mark.description("Connect directly to the validated public IP and reject rebinding to a private IP.")
+    def test_public_ip_network_backend_pins_resolved_ip_and_blocks_rebinding(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        connected_hosts: list[tuple[str, int]] = []
+
+        async def _fake_connect_tcp(
+            _self: httpcore.AnyIOBackend,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options: object = None,
+        ) -> object:
+            _ = (timeout, local_address, socket_options)
+            connected_hosts.append((host, port))
+            return object()
+
+        monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", _fake_connect_tcp)
+        responses = iter([("93.184.216.34",), ("169.254.169.254",)])
+        monkeypatch.setattr("tracker.outbound_security._resolve_host_ips", lambda _host, _port: next(responses))
+
+        backend = PublicIPNetworkBackend(restrict_vals_hosts=True)
+        asyncio.run(backend.connect_tcp("service.example.com", 443))
+        assert connected_hosts == [("93.184.216.34", 443)]
+
+        with pytest.raises(httpcore.ConnectError, match="Custom benchmark destination is not allowed"):
+            asyncio.run(backend.connect_tcp("service.example.com", 443))
+
+    @pytest.mark.description("Pinned benchmark service clients use PublicIPNetworkBackend for HTTP connections.")
+    def test_create_benchmark_service_client_pins_http_transport_when_requested(self) -> None:
+        client = create_benchmark_service_client("https://service.example.com", pin_public_ips=True)
+        http_client = getattr(client, "_http_client")
+        assert isinstance(http_client, httpx.AsyncClient)
+        pool = getattr(getattr(http_client, "_transport"), "_pool")
+        assert isinstance(pool, httpcore.AsyncConnectionPool)
+        assert isinstance(getattr(pool, "_network_backend"), PublicIPNetworkBackend)
+
+    @pytest.mark.description("Fall back to the next validated public IP when the first address is unreachable.")
+    def test_public_ip_network_backend_falls_back_across_public_ips(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        attempted: list[str] = []
+
+        async def _fake_connect_tcp(
+            _self: httpcore.AnyIOBackend,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options: object = None,
+        ) -> object:
+            _ = (port, timeout, local_address, socket_options)
+            attempted.append(host)
+            if host == "93.184.216.34":
+                raise httpcore.ConnectError("unreachable")
+            return object()
+
+        monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", _fake_connect_tcp)
+        monkeypatch.setattr(
+            "tracker.outbound_security._resolve_host_ips",
+            lambda _host, _port: ("93.184.216.34", "93.184.216.35"),
+        )
+
+        backend = PublicIPNetworkBackend(restrict_vals_hosts=True)
+        asyncio.run(backend.connect_tcp("service.example.com", 443))
+        assert attempted == ["93.184.216.34", "93.184.216.35"]
+
+    @pytest.mark.description("Pinned benchmark service clients pin WebSocket connections with proxy disabled.")
+    def test_pinned_client_pins_websocket_connection_and_disables_proxy(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        async def _fake_ws_connect(uri: str, **kwargs: object) -> object:
+            calls.append((uri, kwargs))
+            return object()
+
+        monkeypatch.setattr("tracker.clients.benchmark_service._NoRedirectConnect", _fake_ws_connect)
+        monkeypatch.setattr("tracker.outbound_security._resolve_host_ips", lambda _host, _port: ("93.184.216.34",))
+
+        client = create_benchmark_service_client("https://service.example.com", pin_public_ips=True)
+        asyncio.run(getattr(client, "_connect_websocket")("evaluate", {"X-Test": "1"}))
+        assert len(calls) == 1
+        uri, kwargs = calls[0]
+        assert uri == "wss://service.example.com/ws/evaluate"
+        assert kwargs["host"] == "93.184.216.34"
+        assert kwargs["server_hostname"] == "service.example.com"
+        assert kwargs["proxy"] is None
+
+    @pytest.mark.description("Hosted Cloud Map URLs on dev and prod are not pinned while custom URLs are pinned.")
+    def test_start_benchmark_request_does_not_pin_hosted_cloudmap_namespace_but_pins_custom_url(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from tracker.types import RunExecutionRequest, StartBenchmarkRequest
+
+        monkeypatch.setattr("tracker.config.AUTH_REQUIRED", True)
+        monkeypatch.setattr("tracker.config._BENCHMARK_SERVICE_BASE_URL", None)
+        monkeypatch.setattr("tracker.config._BENCHMARK_SERVICE_CLOUDMAP_NAMESPACE", "local-prod")
+
+        hosted = StartBenchmarkRequest.model_validate(
+            {"benchmark_name": "swebench", "agent_name": "a", "contract": {"name": "a", "run_cmd": "echo ok"}}
+        ).benchmark_service
+        hosted_pool = getattr(getattr(getattr(hosted, "_http_client"), "_transport"), "_pool")
+        assert not isinstance(getattr(hosted_pool, "_network_backend"), PublicIPNetworkBackend)
+
+        custom = RunExecutionRequest.model_validate(
+            {
+                "benchmark_name": "swebench",
+                "agent_name": "a",
+                "contract": {"name": "a", "run_cmd": "echo ok"},
+                "custom_benchmark_service": "https://custom.example.com",
+            }
+        ).benchmark_service
+        custom_pool = getattr(getattr(getattr(custom, "_http_client"), "_transport"), "_pool")
+        assert isinstance(custom_pool, httpcore.AsyncConnectionPool)
+        assert isinstance(getattr(custom_pool, "_network_backend"), PublicIPNetworkBackend)
+
+        trusted_custom = RunExecutionRequest.model_validate(
+            {
+                "benchmark_name": "swebench",
+                "agent_name": "a",
+                "contract": {"name": "a", "run_cmd": "echo ok"},
+                "custom_benchmark_service": "http://service.internal:8001",
+                "restrict_custom_destination": False,
+            }
+        ).benchmark_service
+        trusted_pool = getattr(getattr(getattr(trusted_custom, "_http_client"), "_transport"), "_pool")
+        assert not isinstance(getattr(trusted_pool, "_network_backend"), PublicIPNetworkBackend)

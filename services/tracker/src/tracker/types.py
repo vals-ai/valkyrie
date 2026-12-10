@@ -21,6 +21,7 @@ from pydantic import (
     Field,
     FiniteFloat,
     PlainSerializer,
+    PrivateAttr,
     SerializerFunctionWrapHandler,
     StringConstraints,
     TypeAdapter,
@@ -130,6 +131,10 @@ class AgentContractRequest(BaseModel):
     kwargs: dict[str, str] = {}
     inference_settings_attested: bool = False
     agent_release: AgentReleaseSelection | None = None
+    _model_default_kwargs: frozenset[str] = PrivateAttr(default_factory=frozenset[str])
+
+    def model_defaults(self) -> dict[str, str]:
+        return {name: self.kwargs[name] for name in self._model_default_kwargs if name in self.kwargs}
 
     @model_validator(mode="before")
     @classmethod
@@ -213,6 +218,7 @@ class _BenchmarkArguments(BaseModel):
     dataset_ref: DatasetRef | None = Field(default=None, exclude=True)
     sandbox_provider: str = "daytona"
     sandbox_provider_secret_name: str | None = None
+    uses_default_sandbox_provider: bool = Field(default=False, exclude=True)
     monitoring: RunMonitoring | None = None
     monitoring_rules: RunMonitoringRules | None = None
     regraded_from_run_id: UUID | None = Field(default=None, exclude=True)
@@ -700,6 +706,11 @@ class DatasetTasksPage(BaseModel):
 class DatasetUploadCreateRequest(BaseModel):
     archive_sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
     archive_size: int = Field(gt=0)
+    create_dataset: bool = Field(
+        default=False,
+        description="Create the dataset with this upload. It stays hidden, with its name reserved, until this upload publishes.",
+    )
+    description: ResourceDescription = Field(default="", description="The new dataset's description.")
 
 
 class DatasetUploadPublishRequest(BaseModel):
@@ -831,18 +842,25 @@ class StartBenchmarkRequest(FetchBenchmarkTasksRequest):
         return self
 
     def use_settings(self, settings: RunSettingsResponse, provider_secrets: dict[str, str]) -> None:
+        from tracker import config
+
         if "sandbox_provider" not in self.model_fields_set:
             self.sandbox_provider = (
                 settings.default_provider
                 or (self.priority is None and split_provider(self.benchmark_name, provider_secrets))
+                or config.default_sandbox_provider_name()
                 or self.sandbox_provider
             )
         self.sandbox_provider_secret_name = provider_secrets.get(self.sandbox_provider)
         self.service_auth_header_name, self.service_auth_secret_name = self.use_saved_service(settings) or (None, None)
 
-    @property
-    def benchmark_service(self) -> BenchmarkServiceClient:
-        from tracker.config import create_benchmark_service_url
+    def benchmark_service_client(self, *, restrict_custom_destination: bool = True) -> BenchmarkServiceClient:
+        from tracker.config import (
+            AUTH_REQUIRED,
+            BenchmarkServiceDestination,
+            classify_benchmark_service_destination,
+            create_benchmark_service_url,
+        )
         from tracker.clients.benchmark_service import create_benchmark_service_client
 
         benchmark_service_url = self.custom_benchmark_service or create_benchmark_service_url(self.benchmark_name)
@@ -850,16 +868,30 @@ class StartBenchmarkRequest(FetchBenchmarkTasksRequest):
             url=benchmark_service_url,
             service_headers=self.service_headers,
             sandbox_provider=self.sandbox_provider,
+            pin_public_ips=restrict_custom_destination
+            and AUTH_REQUIRED
+            and classify_benchmark_service_destination(self.benchmark_name, self.custom_benchmark_service)
+            is BenchmarkServiceDestination.CUSTOM,
         )
+
+    @property
+    def benchmark_service(self) -> BenchmarkServiceClient:
+        return self.benchmark_service_client()
 
 
 class RunExecutionRequest(StartBenchmarkRequest):
     resolved_dataset_version: DatasetVersion | None = None
     monitoring_rules: RunMonitoringRules | None = None
+    restrict_custom_destination: bool = True
 
     @property
     def benchmark_service(self) -> BenchmarkServiceClient:
-        from tracker.config import create_benchmark_service_url
+        from tracker.config import (
+            AUTH_REQUIRED,
+            BenchmarkServiceDestination,
+            classify_benchmark_service_destination,
+            create_benchmark_service_url,
+        )
         from tracker.clients.benchmark_service import create_benchmark_service_client
 
         benchmark_service_url = self.custom_benchmark_service or create_benchmark_service_url(self.benchmark_name)
@@ -868,6 +900,10 @@ class RunExecutionRequest(StartBenchmarkRequest):
             service_headers=self.service_headers,
             dataset_version=self.resolved_dataset_version,
             sandbox_provider=self.sandbox_provider,
+            pin_public_ips=self.restrict_custom_destination
+            and AUTH_REQUIRED
+            and classify_benchmark_service_destination(self.benchmark_name, self.custom_benchmark_service)
+            is BenchmarkServiceDestination.CUSTOM,
         )
 
 
@@ -1312,6 +1348,7 @@ class TaskSummary(BaseModel):
     last_log_at: datetime | None = None
     error_message: str | None = None
     failure_category: FailureCategory | None = None
+    reward: float | None = Field(default=None, description="Headline reward from a finished task's latest evaluation.")
 
     @field_serializer("started_at")
     def _serialize_started_at(self, value: datetime) -> str:
@@ -1327,6 +1364,12 @@ class TaskSummary(BaseModel):
 class TasksResponse(BaseModel):
     tasks: list[TaskSummary]
     total_count: int
+    solved_count: int = Field(default=0, description="Tasks in the run whose headline reward is 1 or more.")
+    unsolved_count: int = Field(default=0, description="Tasks in the run whose headline reward is below 1.")
+    score_stderr: float | None = Field(
+        default=None,
+        description="Standard error of a final score that is the mean headline reward, counting unscored tasks as 0.",
+    )
 
 
 class TaskErrorEvent(BaseModel):
@@ -1682,6 +1725,7 @@ class RunVariantRun(BaseModel):
     id: UUID
     status: BenchmarkStatus
     final_score: float | None
+    started_by_email: str | None = Field(default=None, description="Email of the user who started the run.")
 
 
 class RunVariantResponse(BaseModel):

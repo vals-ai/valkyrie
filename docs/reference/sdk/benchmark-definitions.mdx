@@ -99,7 +99,9 @@ For examples, see the [Python SDK guide](/sdk/resources).
 
 ## `client.benchmark_definitions.remove` {#remove}
 
-Archive a benchmark once all its datasets are archived; restore brings it back.
+Archive a benchmark and all its datasets while keeping versions and past runs readable.
+
+Restore the benchmark first, then restore any datasets you need.
 
 ```python Signature
 async def remove(name: str) -> BenchmarkDefinitionResponse

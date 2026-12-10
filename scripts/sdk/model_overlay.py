@@ -457,7 +457,11 @@ MODELS: dict[str, ModelOverlay] = {
         "doc": "A run group and the outcome of each run a launch asked for.",
     },
     "RunGroupsResponse": {"module": "groups", "doc": "A page of run groups and the total that match the filters."},
-    "RunVariantRun": {"module": "groups", "doc": "One trial in a run group variant, with its status and final score."},
+    "RunVariantRun": {
+        "module": "groups",
+        "doc": "One trial in a run group variant, with its status and final score.",
+        "drop": ("started_by_email",),
+    },
     "RunVariantResponse": {
         "module": "groups",
         "doc": "One configuration in a run group, with its trials, score mean and standard error, and cost.",

@@ -45,6 +45,20 @@ async def _wait_until_sandbox_listed(
     pytest.fail(f"Sandbox {sandbox_id} was not listed before delete")
 
 
+async def _wait_until_sandbox_unlisted(
+    sandbox_provider: SandboxProvider,
+    query: SandboxQuery,
+    sandbox_id: str,
+) -> None:
+    for _ in range(30):
+        listed_ids = [sandbox.id async for sandbox in sandbox_provider.list_sandboxes(query)]
+        if sandbox_id not in listed_ids:
+            return
+        await asyncio.sleep(2)
+
+    pytest.fail(f"Sandbox {sandbox_id} was still listed after delete")
+
+
 async def _consume_command(sandbox: Sandbox) -> None:
     async for _ in sandbox.command("echo after-delete"):
         pass
@@ -173,9 +187,7 @@ class TestProvider:
             await _wait_until_sandbox_listed(sandbox_provider, query, sandbox.id)
 
         await _wait_until_sandbox_not_found(sandbox_provider, sandbox.id)
-
-        listed_after_delete = [listed.id async for listed in sandbox_provider.list_sandboxes(query)]
-        assert sandbox.id not in listed_after_delete
+        await _wait_until_sandbox_unlisted(sandbox_provider, query, sandbox.id)
 
     @pytest.mark.description(
         (

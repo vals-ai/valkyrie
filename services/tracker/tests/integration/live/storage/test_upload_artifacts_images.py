@@ -70,7 +70,6 @@ class TestUploadArtifactsAcrossImages:
             sandbox_name = random_task_id()
 
             async with (
-                asyncio.timeout(_PER_IMAGE_TIMEOUT_SECONDS),
                 create_sandbox(
                     sandbox_provider,
                     sandbox_name,
@@ -80,6 +79,7 @@ class TestUploadArtifactsAcrossImages:
                     creation_state=SandboxCreationState(cleanup_pending=False),
                     record_sandbox=unexpected_sandbox_record,
                 ) as sandbox,
+                asyncio.timeout(_PER_IMAGE_TIMEOUT_SECONDS),
             ):
                 await upload_agent_artifacts(sandbox, contract, benchmark_id, object_store)
 

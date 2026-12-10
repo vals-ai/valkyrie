@@ -62,6 +62,6 @@ def test_billing_org(
     change = _client.post("/billing/org")
 
     assert read.status_code == 200
-    assert read.json() == change.json() == {"org_id": str(TEST_ORG_ID), "billing_admin": admin}
+    assert read.json() == change.json() == {"org_id": str(TEST_ORG_ID), "billing_admin": admin, "org_console": True}
     if platform_admin:
         assert fga.checks[0]["resource"] == ORG.name

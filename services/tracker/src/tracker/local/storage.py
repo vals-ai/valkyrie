@@ -9,7 +9,7 @@ from typing import BinaryIO, ParamSpec, TypeVar
 
 from tracker.exceptions import ExecutionAuthorityRevoked
 from tracker.runtime.lifecycle import finish_cleanup
-from tracker.runtime.storage import STREAM_CHUNK_BYTES, StoredObject, StoredObjectCopy
+from tracker.runtime.storage import STREAM_CHUNK_BYTES, ObjectStart, StoredObject, StoredObjectCopy
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -28,6 +28,10 @@ def local_path(root: Path, key: str, *, prefix: bool = False) -> Path:
 
 async def _io(operation: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     return await finish_cleanup(asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs)))
+
+
+def _etag(stat: os.stat_result) -> str:
+    return f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
 
 
 class FilesystemObjectStore:
@@ -110,6 +114,33 @@ class FilesystemObjectStore:
 
         return await asyncio.to_thread(read)
 
+    def _start(self, key: str, length: int, if_none_match: str | None) -> ObjectStart:
+        if length < 1:
+            raise ValueError("An object start must cover at least one byte")
+        try:
+            stream = local_path(self.root, key).open("rb")
+        except (IsADirectoryError, NotADirectoryError) as error:
+            raise FileNotFoundError(key) from error
+        with stream:
+            stat = os.fstat(stream.fileno())
+            etag = _etag(stat)
+            if if_none_match == etag:
+                return ObjectStart(b"", stat.st_size, etag, not_modified=True)
+            return ObjectStart(stream.read(length), stat.st_size, etag)
+
+    async def get_start(self, key: str, length: int, *, if_none_match: str | None = None) -> ObjectStart:
+        return await asyncio.to_thread(self._start, key, length, if_none_match)
+
+    async def get_starts(self, keys: list[str], length: int) -> dict[str, ObjectStart]:
+        def read() -> dict[str, ObjectStart]:
+            starts: dict[str, ObjectStart] = {}
+            for key in keys:
+                with suppress(FileNotFoundError):
+                    starts[key] = self._start(key, length, None)
+            return starts
+
+        return await asyncio.to_thread(read)
+
     async def get_stream(self, key: str) -> AsyncIterator[bytes]:
         stream = await asyncio.to_thread(local_path(self.root, key).open, "rb")
         try:
@@ -141,7 +172,7 @@ class FilesystemObjectStore:
         if not path.is_file():
             raise FileNotFoundError(key)
         stat = path.stat()
-        return StoredObject(key, datetime.fromtimestamp(stat.st_mtime, UTC), size=stat.st_size)
+        return StoredObject(key, datetime.fromtimestamp(stat.st_mtime, UTC), size=stat.st_size, etag=_etag(stat))
 
     async def list_objects(self, prefix: str) -> AsyncIterator[StoredObject]:
         def list_files() -> list[StoredObject]:

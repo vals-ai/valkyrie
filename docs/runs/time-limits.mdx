@@ -14,24 +14,21 @@ The benchmark service sets each task's generation limit, usually through `agent_
 [`retrieve_task`](/benchmarks/convert-a-benchmark#describe-the-sandbox). A task with no
 limit can generate for as long as the wall limit allows.
 
-Generation time ends when the sandbox provider confirms the agent's processes have exited,
-not when its output arrives or cleanup ends.
+When Valkyrie runs the agent directly, generation time ends when it sees the sandbox command finish, which can be later than the actual process exit.
 
-- The confirmation can come after the actual exit, and some providers can't confirm it
-  until their full wait finishes.
 - Creating the sandbox, installing the agent, setting the task up, and grading it don't
   count.
 - In a benchmark that [runs the agent several times](/agents/agent-contract#turns), the
   benchmark reports when the agent is working.
 - Slots running side by side share one limit.
 
-If the agent exits before the limit while its result and output are still being collected,
-Valkyrie waits up to 20 seconds past the limit for them and keeps the agent's own exit
-status. If collection isn't done by then, the task fails without grading.
+If that command finishes before the limit while its result and logs are still being collected, Valkyrie waits up to 20 seconds past the limit and keeps the command's exit status. If collection misses that deadline, the task fails without grading.
 
-- Otherwise, including an exit confirmed exactly at the limit, Valkyrie stops the agent and
-  grades whatever it left. The task finishes with exit reason `TIMEOUT` and can still pass.
-- If Valkyrie can't confirm the agent stopped, the task fails without grading.
+- Reaching the limit, including finishing exactly at it, counts as a generation timeout.
+- Valkyrie requests that the agent's process group stop. It does not require proof that all descendants have exited before grading.
+- In a multi-turn episode, the benchmark can finish its own shutdown first.
+- If the sandbox command cannot be shut down or a required nested container check fails, the task fails without grading.
+- If command cleanup and output collection succeed, grading can proceed after a timeout. The task can still pass with exit reason `TIMEOUT`.
 
 ## Wall limit
 

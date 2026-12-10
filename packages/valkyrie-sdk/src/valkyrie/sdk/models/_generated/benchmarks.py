@@ -105,6 +105,10 @@ class TaskSummary(ResponseModel):
     last_log_at: UTCDateTime | None = None
     error_message: str | None = None
     failure_category: runs.FailureCategory | None = None
+    reward: Annotated[
+        float | None,
+        Field(description="Headline reward from a finished task's latest evaluation."),
+    ] = None
 
 
 class TasksResponse(ResponseModel):
@@ -112,6 +116,14 @@ class TasksResponse(ResponseModel):
 
     tasks: list[TaskSummary]
     total_count: int
+    solved_count: Annotated[int, Field(description="Tasks in the run whose headline reward is 1 or more.")] = 0
+    unsolved_count: Annotated[int, Field(description="Tasks in the run whose headline reward is below 1.")] = 0
+    score_stderr: Annotated[
+        float | None,
+        Field(
+            description="Standard error of a final score that is the mean headline reward, counting unscored tasks as 0."
+        ),
+    ] = None
 
 
 class TaskErrorEvent(ResponseModel):

@@ -359,16 +359,13 @@ def _month_start(moment: datetime) -> datetime:
     return datetime.combine(local.date().replace(day=1), time(), REPORTING_ZONE)
 
 
-def _month(now: datetime, costs: list[FleetCost]) -> AdminMonth:
+def _month(now: datetime, repository: FleetRepository) -> AdminMonth:
     start = _month_start(now)
     previous_start = _month_start(start - timedelta(days=1))
     next_start = _month_start(start + timedelta(days=32))
     elapsed = now - start
     previous_cutoff = min(previous_start + elapsed, start)
-
-    def spent(begin: datetime, end: datetime) -> float:
-        return sum(cost.amount_usd for cost in costs if begin <= _utc(cost.incurred_at) < end)
-
+    spent = repository.spend_total
     month_to_date = spent(start, now + timedelta(microseconds=1))
     month_seconds = (next_start - start).total_seconds()
     elapsed_seconds = max(elapsed.total_seconds(), 1.0)
@@ -490,6 +487,16 @@ def staff_access(login: StaffLogin) -> StaffAccessResponse:
     return StaffAccessResponse(staff=True, email=login.email if login else None)
 
 
+@router.post(
+    "/access",
+    response_model=StaffAccessResponse,
+    responses={404: STAFF_ONLY},
+    description="Return whether the signed-in login may make staff admin changes. Write checks such as the request origin apply.",
+)
+def change_staff_access(login: StaffLogin) -> StaffAccessResponse:
+    return StaffAccessResponse(staff=True, email=login.email if login else None)
+
+
 @router.get(
     "/overview",
     response_model=AdminOverviewResponse,
@@ -510,17 +517,36 @@ def admin_overview(
     return cached
 
 
+@router.get(
+    "/live",
+    response_model=AdminLive,
+    responses={404: STAFF_ONLY},
+    description="Return the runs in progress and the tasks running and queued across every organization right now.",
+)
+def admin_live(_login: StaffLogin, repository: FleetRepositoryDependency) -> AdminLive:
+    return _live(repository)
+
+
+def _live(repository: FleetRepository) -> AdminLive:
+    live = repository.live()
+    return AdminLive(
+        runs_in_progress=live.runs_in_progress,
+        tasks_queued=live.tasks_queued,
+        tasks_running=live.tasks_running,
+        oldest_queued_at=_utc(live.oldest_queued_at) if live.oldest_queued_at else None,
+    )
+
+
 def build_overview(repository: FleetRepository, days: int, now: datetime) -> AdminOverviewResponse:
     since = now - timedelta(days=days)
     previous_since = since - timedelta(days=days)
-    horizon = min(previous_since, _month_start(_month_start(now) - timedelta(days=1)).astimezone(UTC))
     granularity: Granularity = "hour" if days == 1 else "day"
     names = repository.organization_names()
     first_users = repository.first_run_by_user()
     first_organizations = repository.first_run_by_organization()
-    horizon_runs = repository.runs_since(horizon)
-    horizon_tasks = repository.tasks_since(horizon)
-    horizon_costs = repository.costs_since(horizon)
+    horizon_runs = repository.runs_since(previous_since)
+    horizon_tasks = repository.tasks_since(previous_since)
+    horizon_costs = repository.costs_since(previous_since)
 
     def settled_between(start: datetime, end: datetime) -> list[FleetTask]:
         return [
@@ -540,7 +566,6 @@ def build_overview(repository: FleetRepository, days: int, now: datetime) -> Adm
     previous_settled = settled_between(previous_since, since)
     costs = [cost for cost in horizon_costs if _utc(cost.incurred_at) >= since]
     previous_costs = [cost for cost in horizon_costs if previous_since <= _utc(cost.incurred_at) < since]
-    live = repository.live()
     spend_by_type: defaultdict[str, float] = defaultdict(float)
     for cost in costs:
         spend_by_type[cost.cost_type] += cost.amount_usd
@@ -549,12 +574,7 @@ def build_overview(repository: FleetRepository, days: int, now: datetime) -> Adm
     return AdminOverviewResponse(
         generated_at=now,
         days=days,
-        live=AdminLive(
-            runs_in_progress=live.runs_in_progress,
-            tasks_queued=live.tasks_queued,
-            tasks_running=live.tasks_running,
-            oldest_queued_at=_utc(live.oldest_queued_at) if live.oldest_queued_at else None,
-        ),
+        live=_live(repository),
         totals=AdminTotals(
             users=repository.user_count(),
             active_users=len({run.started_by_email.lower() for run in runs if run.started_by_email}),
@@ -574,7 +594,7 @@ def build_overview(repository: FleetRepository, days: int, now: datetime) -> Adm
         previous=_window(
             previous_since, since, previous_runs, previous_settled, previous_costs, first_users, first_organizations
         ),
-        month=_month(now, horizon_costs),
+        month=_month(now, repository),
         task_latency=latency_summary(
             _seconds(task.started_at, task.finished_at) for task in settled if task.status == TaskStatus.FINISHED
         ),
