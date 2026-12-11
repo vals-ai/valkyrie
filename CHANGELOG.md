@@ -1,5 +1,13 @@
 # Changelog
 
+## v2026.12.11.6
+
+### Tracker
+
+- Restrict caller-supplied Lambda functions to authorized internal allowlisted names.
+- Require HTTPS and public-IP validation for configured Model Gateway URLs.
+- Revoke session JWT access after a member is removed from an organization.
+
 ## v2026.12.11.5
 
 ### Tracker

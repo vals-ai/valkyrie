@@ -33,7 +33,7 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
-from tracker._lambda import dry_run_lambda, invoke_lambda
+from tracker._lambda import dry_run_lambda, invoke_lambda, is_allowed_lambda_function
 from tracker.api.admin import router as admin_router
 from tracker.api.admin_explore import router as admin_explore_router
 from tracker.api.admin_incidents import router as admin_incidents_router
@@ -899,6 +899,13 @@ async def _resolve_contract_from_s3(request: StartBenchmarkRequest, object_store
     return resolved
 
 
+def _authorize_lambda_function(function_name: str | None, org: Org) -> None:
+    if not function_name or not AUTH_REQUIRED:
+        return
+    if not may_use_shared_secrets(org.name) or not is_allowed_lambda_function(function_name):
+        raise HTTPException(status_code=403, detail=f"Lambda function '{function_name}' is not allowed")
+
+
 def _authorize_custom_benchmark_destination(url: str, org: Org) -> None:
     try:
         validate_custom_service_destination(
@@ -1360,6 +1367,7 @@ async def _start_run(
     )
     if request.custom_benchmark_service is not None:
         await _authorize_custom_benchmark_destination_async(request.custom_benchmark_service, run_starter.org)
+    _authorize_lambda_function(request.lambda_function, run_starter.org)
     if request.service_auth_header_name and request.service_auth_secret_name:
         session.close()
         await require_service_secret_admin(run_starter, auth_required=AUTH_REQUIRED)
@@ -1936,6 +1944,7 @@ async def analyze_benchmark(
                 "calling this endpoint directly, supply `lambda_function` in the request body."
             ),
         )
+    _authorize_lambda_function(body.lambda_function, org)
 
     payload: dict[str, Any] = {
         "benchmark_id": str(benchmark_id),
@@ -2032,10 +2041,11 @@ async def _recompute_final_evaluation(
     )
 
 
-async def _invoke_preview_lambda(benchmark_row: Benchmark, aws_runtime: AWSRuntime) -> None:
+async def _invoke_preview_lambda(benchmark_row: Benchmark, aws_runtime: AWSRuntime, org: Org) -> None:
     lambda_function = benchmark_row.arguments.lambda_function
     if lambda_function is None:
         return
+    _authorize_lambda_function(lambda_function, org)
 
     lambda_payload = benchmark_row.arguments.model_dump()
     lambda_payload.update(
@@ -2085,6 +2095,8 @@ async def _retrieve_results(
 ) -> RetrieveResultsResponse:
     repository = BenchmarkRepository(session)
     benchmark_row = assert_org(repository.get(org.id, benchmark_id), org)
+    if preview and s3:
+        _authorize_lambda_function(benchmark_row.arguments.lambda_function, org)
 
     final_view = create_final_view(benchmark_row, session, org)
     task_ids_set = set(task_ids) if task_ids else None
@@ -2127,7 +2139,7 @@ async def _retrieve_results(
             await _archive_final_view(benchmark_row, aws_runtime)
         s3_key = await upload_final_view(final_view, object_store)
     if preview:
-        await _invoke_preview_lambda(benchmark_row, aws_runtime)
+        await _invoke_preview_lambda(benchmark_row, aws_runtime, org)
     return await _s3_results_response(s3_key, aws_runtime)
 
 
@@ -2829,6 +2841,7 @@ async def retry_or_resume_benchmark(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     run = assert_org(BenchmarkRepository(session).get(org.id, benchmark_id), org)
+    _authorize_lambda_function(lambda_function or run.arguments.lambda_function, org)
     if run.archived_at is not None:
         raise HTTPException(status_code=409, detail="Restore the archived run before retrying or resuming it")
     project = await asyncio.to_thread(ProjectRepository(session).get_for_run, run.id, strict=True)

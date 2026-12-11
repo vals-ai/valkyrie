@@ -8,13 +8,25 @@ import httpx
 from cachetools import TTLCache
 from pydantic import BaseModel
 
+from tracker import config
 from tracker.egress import EgressPolicy
 from tracker.exceptions import ModelGatewayConfigurationError
 from tracker.logging import get_logger
+from tracker.outbound_security import create_public_http_transport
 
 
 logger = get_logger(__name__)
-_client = httpx.AsyncClient()
+_client = httpx.AsyncClient(
+    transport=create_public_http_transport(restrict_vals_hosts=False),
+    trust_env=False,
+)
+_unrestricted_client = httpx.AsyncClient()
+
+
+def _http_client(url: str) -> httpx.AsyncClient:
+    if not config.AUTH_REQUIRED or config.is_self_hosted_model_gateway(url):
+        return _unrestricted_client
+    return _client
 
 
 class _RegistryMetadata(BaseModel):
@@ -61,7 +73,7 @@ async def gateway_registry(url: str, api_key: str) -> GatewayRegistry | None:
     if cache_key in _registry_cache:
         return _registry_cache[cache_key]
     try:
-        response = await _client.get(
+        response = await _http_client(url).get(
             f"{url}/registry",
             headers={"Authorization": f"Bearer {api_key}"},
             params={"include_excluded_fields": "true", "include_transcription": "true", "include_alt_keys": "true"},
@@ -98,7 +110,7 @@ async def mint_gateway_lease(
     ttl_seconds: int,
     allow_provider_tools: bool = False,
 ) -> GatewayLease:
-    response = await _client.post(
+    response = await _http_client(url).post(
         f"{url}/service-auth",
         headers={"Authorization": f"Bearer {api_key}"},
         json={
@@ -142,7 +154,7 @@ async def mint_gateway_lease(
 
 async def revoke_gateway_lease(url: str, api_key: str, lease_id: str) -> None:
     (
-        await _client.post(
+        await _http_client(url).post(
             f"{url}/service-auth/revoke",
             headers={"Authorization": f"Bearer {api_key}"},
             json={"lease_id": lease_id},

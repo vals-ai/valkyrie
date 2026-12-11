@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from typing import Literal
+from urllib.parse import urlsplit
 
 import httpx
 from benchmark_service import Sandbox
@@ -22,7 +23,12 @@ from tracker.config import AUTH_REQUIRED, PASSKEY_ORGS, is_self_hosted_model_gat
 from tracker.egress import EgressPolicy
 from tracker.exceptions import InvalidSandboxConfigurationError, ModelGatewayConfigurationError
 from tracker.logging import get_logger
-from tracker.outbound_security import validate_custom_service_destination, validate_service_url_syntax
+from tracker.outbound_security import (
+    DestinationNotAllowedError,
+    should_restrict_custom_destination,
+    validate_custom_service_destination,
+    validate_service_url_syntax,
+)
 from tracker.runtime.run_egress import ScopedGateway
 
 
@@ -87,7 +93,11 @@ def scoped_gateway_url(env_vars: dict[str, str], *, attested_model: str | None, 
 
 def validate_gateway_destination(value: str, *, org_name: str) -> str:
     url = validate_service_url_syntax(value)
-    if not is_self_hosted_model_gateway(url):
+    if not is_self_hosted_model_gateway(url) and should_restrict_custom_destination(
+        org_name, auth_required=AUTH_REQUIRED
+    ):
+        if urlsplit(url).scheme != "https":
+            raise DestinationNotAllowedError("Model Gateway URL must use https")
         validate_custom_service_destination(
             url, org_name=org_name, auth_required=AUTH_REQUIRED, restrict_vals_hosts=False
         )

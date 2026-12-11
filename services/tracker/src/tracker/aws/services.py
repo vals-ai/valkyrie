@@ -14,11 +14,11 @@ from tracker.aws.resolver import deployment_aws_runtime
 from tracker.aws.runtime import AWSResources, AWSRuntime
 from tracker.aws.s3 import S3ArtifactLocations, S3ObjectStore
 from tracker.aws.secrets import SecretsManagerStore
-from tracker.exceptions import TrackerServiceError
+from tracker.exceptions import LambdaError, TrackerServiceError
 from tracker.logging import get_logger
 from tracker.runtime.services import RuntimeServices
 from tracker.runtime.secrets import resolve_secrets
-from tracker.secret_access import OrgSecretStore
+from tracker.secret_access import OrgSecretStore, may_use_shared_secrets
 from tracker.types import FinalViewResponse, OrgContext, StartBenchmarkRequest
 
 
@@ -31,6 +31,7 @@ logger = get_logger(__name__)
 @dataclass(kw_only=True)
 class CloudRuntimeServices(RuntimeServices):
     aws_runtime: AWSRuntime
+    org_name: str | None = None
 
     async def prepare_execution(self, request: StartBenchmarkRequest, benchmark_id: UUID) -> None:
         await self.logs.create_benchmark(
@@ -44,6 +45,8 @@ class CloudRuntimeServices(RuntimeServices):
         arguments = final_view.benchmark_arguments
         if not arguments.lambda_function:
             return
+        if config.AUTH_REQUIRED and self.org_name is not None and not may_use_shared_secrets(self.org_name):
+            raise LambdaError(f"Lambda function '{arguments.lambda_function}' is not allowed")
 
         payload = arguments.model_dump()
         payload["benchmark_id"] = str(final_view.benchmark_id)
@@ -86,6 +89,7 @@ class CloudRuntimeFactory:
         *,
         sandbox_provider: str = "daytona",
         sandbox_provider_secret_name: str | None = None,
+        org_name: str | None = None,
     ) -> RuntimeServices:
         clients = runtime.clients
         resources = runtime.resources
@@ -93,6 +97,7 @@ class CloudRuntimeFactory:
 
         return CloudRuntimeServices(
             aws_runtime=runtime,
+            org_name=org_name,
             objects=S3ObjectStore(runtime),
             secrets=secrets,
             logs=CloudWatchBenchmarkLogSink(clients, resources.log_group),
@@ -122,6 +127,7 @@ class CloudRuntimeFactory:
             aws_runtime,
             sandbox_provider=request.sandbox_provider,
             sandbox_provider_secret_name=request.sandbox_provider_secret_name,
+            org_name=org.name,
         )
         if config.AUTH_REQUIRED:
             runtime.secrets = OrgSecretStore(

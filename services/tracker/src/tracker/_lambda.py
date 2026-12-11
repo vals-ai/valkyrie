@@ -1,11 +1,27 @@
 import json
+import re
 from typing import Any
 
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
+from tracker import config as tracker_config
 from tracker.aws.clients import AWSClientProvider
 from tracker.exceptions import LambdaError
+
+_ALLOWED_LAMBDA_FUNCTIONS = frozenset(
+    {
+        "vals-format-lambda",
+        "programbench-final-view-lambda",
+        "swebench-final-view-lambda",
+        "terminalbench-final-view-lambda",
+    }
+)
+_ANALYZER_LAMBDA_PATTERN = re.compile(r"analysis-[A-Za-z0-9_-]+")
+
+
+def is_allowed_lambda_function(function_name: str) -> bool:
+    return function_name in _ALLOWED_LAMBDA_FUNCTIONS or _ANALYZER_LAMBDA_PATTERN.fullmatch(function_name) is not None
 
 
 def _response_status(payload: object) -> int | None:
@@ -22,6 +38,8 @@ async def invoke_lambda(
     payload: dict[str, Any],
     config: Config,
 ) -> Any:
+    if tracker_config.AUTH_REQUIRED and not is_allowed_lambda_function(function_name):
+        raise LambdaError(f"Lambda function '{function_name}' is not allowed")
     try:
         async with client_provider.lambda_client(config) as client:
             response: dict[str, Any] = await client.invoke(
@@ -59,6 +77,8 @@ async def send_lambda_event(
 
 
 async def dry_run_lambda(client_provider: AWSClientProvider, function_name: str) -> None:
+    if tracker_config.AUTH_REQUIRED and not is_allowed_lambda_function(function_name):
+        raise LambdaError(f"Lambda function '{function_name}' is not allowed")
     try:
         async with client_provider.lambda_client() as client:
             await client.invoke(FunctionName=function_name, InvocationType="DryRun")

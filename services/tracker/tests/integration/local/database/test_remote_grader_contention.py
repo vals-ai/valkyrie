@@ -140,7 +140,7 @@ async def test_remote_grader_identity_and_pickup_stop_contention(
     event.listen(postgres_engine, "before_cursor_execute", observe_lock)
     try:
         async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as gateway_client:
-            monkeypatch.setattr(tenant, "_client", gateway_client)
+            monkeypatch.setattr(tenant, "_http_client", lambda _url: gateway_client)
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://tracker"
             ) as client:
@@ -427,7 +427,7 @@ async def test_native_terminal_registration_cutoff(
                 )
             )
         ) as gateway_client:
-            monkeypatch.setattr(tenant, "_client", gateway_client)
+            monkeypatch.setattr(tenant, "_http_client", lambda _url: gateway_client)
             pickup = await client.post(
                 f"/remote-grader/registrations/{old_registration.json()['registration_id']}/lease",
                 headers=worker,

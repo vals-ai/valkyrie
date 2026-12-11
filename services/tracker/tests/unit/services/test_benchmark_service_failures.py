@@ -1468,7 +1468,7 @@ class TestBenchmarkServiceFailures:
                 return httpx.Response(200)
 
             gateway_client = httpx.AsyncClient(transport=httpx.MockTransport(gateway_response))
-            monkeypatch.setattr(tenant, "_client", gateway_client)
+            monkeypatch.setattr(tenant, "_http_client", lambda _url: gateway_client)
         if secret_source in {"provider", "provider_and_contract"}:
             task_data = make_retrieve_task_response().model_copy(
                 update={"sandbox_secrets": {"PROVIDER_TOKEN": "provider-key-reference"}}

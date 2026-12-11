@@ -87,7 +87,7 @@ class RecordingGateway:
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = httpx.AsyncClient(transport=httpx.MockTransport(self))
-        monkeypatch.setattr(tenant, "_client", client)
+        monkeypatch.setattr(tenant, "_http_client", lambda _url: client)
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/registry":
@@ -486,7 +486,7 @@ class TestDirectProviderGatewayCredentials:
             return gateway(request)
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-            monkeypatch.setattr(tenant, "_client", client)
+            monkeypatch.setattr(tenant, "_http_client", lambda _url: client)
 
             async with _scoped(_env(), attested_model="eleven_v4") as scoped:
                 assert scoped["MODEL_GATEWAY_API_KEY"] == TOKEN
@@ -520,7 +520,7 @@ class TestDirectProviderGatewayCredentials:
             return gateway(request)
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-            monkeypatch.setattr(tenant, "_client", client)
+            monkeypatch.setattr(tenant, "_http_client", lambda _url: client)
 
             with pytest.raises(httpx.ConnectError):
                 async with _scoped(_env()):
@@ -840,3 +840,44 @@ async def test_a_rotation_cancelled_mid_write_revokes_the_fresh_lease(monkeypatc
 def test_gateway_refresh_delay_is_bounded_by_the_lease_lifetime(lifetime: float) -> None:
     expected = lifetime - min(lifetime / 2, tokens.GATEWAY_TOKEN_REFRESH_MARGIN_SECONDS)
     assert tokens._refresh_delay(lifetime) == expected  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.description("Model Gateway URLs require HTTPS and use the pinned public transport unless self-hosted.")
+@pytest.mark.parametrize(
+    ("auth_required", "self_hosted_url", "url", "allowed"),
+    [
+        (True, "", "https://gateway.example.com", True),
+        (True, "", "http://gateway.example.com", False),
+        (True, "http://gateway.internal:8080", "http://gateway.internal:8080", True),
+        (False, "", "http://gateway.example.com", True),
+    ],
+)
+def test_gateway_destination_requires_https_and_public_transport(
+    monkeypatch: pytest.MonkeyPatch, auth_required: bool, self_hosted_url: str, url: str, allowed: bool
+) -> None:
+    from tracker.outbound_security import DestinationNotAllowedError, PublicIPNetworkBackend
+
+    monkeypatch.setattr(tokens, "AUTH_REQUIRED", auth_required)
+    monkeypatch.setattr(config, "AUTH_REQUIRED", auth_required)
+    monkeypatch.setattr(config, "SELF_HOSTED_MODEL_GATEWAY_URL", self_hosted_url)
+    monkeypatch.setattr(
+        "tracker.outbound_security.socket.getaddrinfo",
+        lambda host, port, type=0: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+
+    if allowed:
+        assert tokens.validate_gateway_destination(url, org_name="acme") == url
+    else:
+        with pytest.raises(DestinationNotAllowedError, match="https"):
+            tokens.validate_gateway_destination(url, org_name="acme")
+
+    pool = tenant._client._transport._pool  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    assert isinstance(pool._network_backend, PublicIPNetworkBackend)  # pyright: ignore[reportPrivateUsage]
+    assert pool._network_backend._restrict_vals_hosts is False  # pyright: ignore[reportPrivateUsage]
+    assert tenant._client._trust_env is False  # pyright: ignore[reportPrivateUsage]
+    expected_client = (
+        tenant._unrestricted_client  # pyright: ignore[reportPrivateUsage]
+        if (not auth_required or url == self_hosted_url)
+        else tenant._client  # pyright: ignore[reportPrivateUsage]
+    )
+    assert tenant._http_client(url) is expected_client  # pyright: ignore[reportPrivateUsage]

@@ -220,7 +220,7 @@ async def test_registered_remote_grading_attempt_survives_tracker_attempt_end_an
     deadline = (datetime.now(UTC) + timedelta(hours=1)).timestamp()
     registration_scope = {"allowed_models": ["openai/gpt-5"], "first_pickup_deadline": deadline}
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as gateway_client:
-        monkeypatch.setattr(tenant, "_client", gateway_client)
+        monkeypatch.setattr(tenant, "_http_client", lambda _url: gateway_client)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://tracker"
         ) as client:

@@ -114,7 +114,8 @@ def _install_gateway(
         return httpx.Response(200, json={"revoked": 1})
 
     monkeypatch.setattr(tenant, "_registry_cache", TTLCache(maxsize=128, ttl=60))
-    monkeypatch.setattr(tenant, "_client", httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+    gateway_client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(tenant, "_http_client", lambda _url: gateway_client)
 
 
 @asynccontextmanager

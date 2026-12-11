@@ -61,7 +61,7 @@ async def test_rate_limited_starts_leave_resources_free(
     owner_requests = 0
     owners_waiting = asyncio.Event()
     membership = credential_kind == "bound-key"
-    cached_owner = auth_descope._cached_membership_roles if membership else auth_descope.cached_run_owner_user
+    cached_owner = auth_descope._cached_membership_roles
     key_token = f"local-key-{uuid4()}"
     client.exchange_access_key.return_value = {
         "tenants": {"probe": {}},
@@ -84,7 +84,7 @@ async def test_rate_limited_starts_leave_resources_free(
     monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "local-fake")
     monkeypatch.setattr(auth_descope, "client", client)
     monkeypatch.setattr(auth_descope, "user_client", client)
-    monkeypatch.setattr(auth_descope, "_cached_membership_roles" if membership else "cached_run_owner_user", owner)
+    monkeypatch.setattr(auth_descope, "_cached_membership_roles", owner)
     monkeypatch.setattr(auth_descope, "validate_bearer", lambda token: {"sub": token, "tenants": {"probe": {}}})
     monkeypatch.setattr(auth_descope.random, "uniform", lambda _low, _high: 0.5)
     monkeypatch.setattr(main, "check_database_connection", healthy)
@@ -232,7 +232,7 @@ async def test_runner_and_identity_share_credentials(
             yield session
 
     client = MagicMock()
-    client.mgmt.user.load_by_user_id.return_value = {"user": {}}
+    client.mgmt.user.load_by_user_id.return_value = {"user": {"userTenants": [{"tenantId": "default"}]}}
     validate = MagicMock(return_value={"sub": "U-alice", "tenants": {"default": {}}})
     monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
     monkeypatch.setattr(auth_identity, "PASSKEY_ORGS", frozenset())
@@ -248,4 +248,4 @@ async def test_runner_and_identity_share_credentials(
     assert response.status_code == 200, response.text
     assert response.json() == {"same_org": True}
     validate.assert_called_once_with("local-fake")
-    client.mgmt.user.load_by_user_id.assert_called_once_with("U-alice")
+    assert client.mgmt.user.load_by_user_id.call_args_list == [(("U-alice",),), (("U-alice",),)]

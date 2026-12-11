@@ -404,7 +404,7 @@ class TestTrackerAPI:
         )
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(registry)) as gateway_client:
-            monkeypatch.setattr(tenant, "_client", gateway_client)
+            monkeypatch.setattr(tenant, "_http_client", lambda _url: gateway_client)
             response = cast(httpx.Client, local_client if local else client).post(
                 "/start-benchmark", json=request.model_dump(mode="json")
             )
@@ -492,7 +492,7 @@ class TestTrackerAPI:
         )
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(registry)) as gateway_client:
-            monkeypatch.setattr(tenant, "_client", gateway_client)
+            monkeypatch.setattr(tenant, "_http_client", lambda _url: gateway_client)
             response = client.post("/start-benchmark", json=request.model_dump(mode="json"))
 
         assert response.status_code == expected_status, response.text
@@ -4930,3 +4930,33 @@ def test_local_tracker_accepts_only_loopback_hosts(
     response = TestClient(app, base_url=base_url).get("/health")
 
     assert response.status_code == expected_status
+
+
+@pytest.mark.description("Caller-supplied Lambda functions require an internal org and an allowlisted function name.")
+@pytest.mark.parametrize(
+    ("auth_required", "org_name", "function_name", "allowed"),
+    [
+        (True, "external-org", "vals-format-lambda", False),
+        (True, "vals", "prod-billing-lambda", False),
+        (True, "vals", "arn:aws:lambda:us-east-1:123456789012:function:vals-format-lambda", False),
+        (True, "vals", "vals-format-lambda", True),
+        (True, "vals", "analysis-conductor", True),
+        (True, "vals", "analysis-docent", True),
+        (True, "vals", "swebench-final-view-lambda", True),
+        (True, "external-org", None, True),
+        (False, "external-org", "custom-local-lambda", True),
+    ],
+)
+def test_authorize_lambda_function(
+    monkeypatch: MonkeyPatch, auth_required: bool, org_name: str, function_name: str | None, allowed: bool
+) -> None:
+    monkeypatch.setattr(main_module, "AUTH_REQUIRED", auth_required)
+    monkeypatch.setattr(main_module, "may_use_shared_secrets", lambda name: name == "vals")
+    org = Org(id=uuid4(), name=org_name, storage_key="bucket")
+
+    if allowed:
+        main_module._authorize_lambda_function(function_name, org)
+    else:
+        with pytest.raises(main_module.HTTPException) as exc_info:
+            main_module._authorize_lambda_function(function_name, org)
+        assert exc_info.value.status_code == 403

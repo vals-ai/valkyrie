@@ -1703,20 +1703,17 @@ async def test_resumed_evaluation_persists_callback_before_result(
             models=["openai/gpt-5"], remote_grader_service="vcb" if grading_path == "remote-project" else None
         )
         service.grading_requirements.return_value = ["openai/gpt-5"]
-        monkeypatch.setattr(
-            tenant,
-            "_client",
-            httpx.AsyncClient(
-                transport=httpx.MockTransport(
-                    lambda request: httpx.Response(
-                        200,
-                        json={"token": "grader-child", "lease_id": "grader-lease", "expires_at": 1_800_000_000}
-                        if request.url.path == "/service-auth"
-                        else {"revoked": True},
-                    )
+        gateway_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200,
+                    json={"token": "grader-child", "lease_id": "grader-lease", "expires_at": 1_800_000_000}
+                    if request.url.path == "/service-auth"
+                    else {"revoked": True},
                 )
-            ),
+            )
         )
+        monkeypatch.setattr(tenant, "_http_client", lambda _url: gateway_client)
 
     async def resume_evaluation(*_args: object, on_eval_resume_state: Any, **kwargs: Any) -> dict[str, float]:
         if grading_path == "remote-project":
@@ -4207,7 +4204,8 @@ async def test_evaluation_uses_saved_project_grading_root(
             )
         return httpx.Response(200)
 
-    monkeypatch.setattr(tenant, "_client", httpx.AsyncClient(transport=httpx.MockTransport(gateway)))
+    gateway_client = httpx.AsyncClient(transport=httpx.MockTransport(gateway))
+    monkeypatch.setattr(tenant, "_http_client", lambda _url: gateway_client)
     monkeypatch.setattr(task_execution, "resolve_secrets", resolve)
     if remote:
         monkeypatch.setattr(remote_grader, "Session", Mock(side_effect=AssertionError("executor DB unavailable")))

@@ -249,7 +249,10 @@ async def _authenticate(request: Request, credential: Credential) -> _Credential
         bound_user_id = descope.string_claim(claims, "user_id")
         is_access_key = bound_user_id is not None
         user_id = bound_user_id if is_access_key else descope.string_claim(claims, "sub")
-        if descope.has_claim(claims, descope.KeyClaim.USER) and not await descope.is_member(user_id, tenant):
+        requires_membership = descope.has_claim(claims, descope.KeyClaim.USER) or (
+            not is_access_key and user_id is not None and not user_id.startswith("K")
+        )
+        if requires_membership and not await descope.is_member(user_id, tenant):
             raise HTTPException(status_code=401, detail="Invalid session")
 
         require_read_method(request, descope.has_claim(claims, descope.KeyClaim.READ_ONLY))

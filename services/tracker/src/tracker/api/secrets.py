@@ -29,13 +29,14 @@ from tracker.secret_access import (
     resolve_secret_name,
     tenant_secret_prefix,
 )
+from tracker.services.gateway.tokens import validate_gateway_destination
 from tracker.types import OrgContext, SecretEntry, SecretsResponse, SecretValueRequest
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/secrets")
 SecretName = Annotated[str, Path(pattern=r"^[A-Za-z0-9_+=.@-]{1,128}$")]
 _MAX_VALUE_BYTES = 65536
-_PROVIDER_URL_FIELDS = ("DAYTONA_API_URL",)
+_PROVIDER_URL_FIELDS = ("DAYTONA_API_URL", "MODEL_GATEWAY_URL")
 ADMINS_ONLY = {"description": "Only organization admins can change secrets"}
 
 
@@ -78,12 +79,15 @@ def _check_provider_urls(value: str, org: Org) -> None:
         if url is None:
             continue
         try:
-            validate_custom_service_destination(
-                validate_service_url_syntax(str(url)),  # pyright: ignore[reportUnknownArgumentType]
-                org_name=org.name,
-                auth_required=AUTH_REQUIRED,
-                restrict_vals_hosts=False,
-            )
+            if field == "MODEL_GATEWAY_URL":
+                validate_gateway_destination(str(url), org_name=org.name)  # pyright: ignore[reportUnknownArgumentType]
+            else:
+                validate_custom_service_destination(
+                    validate_service_url_syntax(str(url)),  # pyright: ignore[reportUnknownArgumentType]
+                    org_name=org.name,
+                    auth_required=AUTH_REQUIRED,
+                    restrict_vals_hosts=False,
+                )
         except ValueError as error:
             raise HTTPException(status_code=400, detail=f"{field} is not an allowed destination") from error
 

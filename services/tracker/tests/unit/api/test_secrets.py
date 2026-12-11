@@ -422,6 +422,7 @@ def test_set_resolves_creator_email_from_profile_when_session_lacks_email(
     monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
     monkeypatch.setattr(auth_descope, "client", client)
     monkeypatch.setattr(auth_descope, "validate_bearer", lambda _token: {"sub": "U-ada", "tenants": {"default": {}}})
+    monkeypatch.setattr(auth_descope, "is_member", AsyncMock(return_value=True))
     monkeypatch.setattr(secrets_api, "is_org_admin", AsyncMock(return_value=True))
     monkeypatch.delitem(app.dependency_overrides, get_current_starter, raising=False)
     monkeypatch.setattr(
@@ -437,3 +438,36 @@ def test_set_resolves_creator_email_from_profile_when_session_lacks_email(
     store.put.assert_awaited_once_with(
         f"{_PREFIX}daytona", "v", tags={"valkyrie:org-id": str(TEST_ORG_ID)}, created_by="ada@example.com"
     )
+
+
+@pytest.mark.description("Saving a secret validates `MODEL_GATEWAY_URL` against HTTPS and public-IP destination rules.")
+@pytest.mark.parametrize(
+    ("self_hosted_url", "url", "expected_status"),
+    [
+        ("", "https://gateway.example.com", 200),
+        ("", "http://gateway.example.com", 400),
+        ("", "https://169.254.169.254", 400),
+        ("http://gateway.internal:8080", "http://gateway.internal:8080", 200),
+    ],
+)
+def test_set_validates_model_gateway_url(
+    store: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    self_hosted_url: str,
+    url: str,
+    expected_status: int,
+) -> None:
+    monkeypatch.setattr("tracker.services.gateway.tokens.AUTH_REQUIRED", True)
+    monkeypatch.setattr("tracker.config.SELF_HOSTED_MODEL_GATEWAY_URL", self_hosted_url)
+    monkeypatch.setattr(
+        "tracker.outbound_security.socket.getaddrinfo",
+        lambda host, port, type=0: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+
+    response = _client.put("/secrets/model-gateway", json={"value": json.dumps({"MODEL_GATEWAY_URL": url})})
+
+    assert response.status_code == expected_status, response.text
+    if expected_status == 200:
+        store.put.assert_awaited_once()
+    else:
+        store.put.assert_not_awaited()

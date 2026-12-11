@@ -270,6 +270,7 @@ class TestDescopeIdentityResolution:
         monkeypatch.setattr(auth_identity.config, "PLATFORM_ORIGINS", frozenset({"https://dev.valkyrie.vals.ai"}))
         validate = MagicMock(return_value={"sub": "user", "tenants": {"test-tenant": {}, "second": {}}})
         monkeypatch.setattr(auth_descope, "validate_bearer", validate)
+        monkeypatch.setattr(auth_descope, "is_member", AsyncMock(return_value=True))
         headers = [(b"cookie", b"DS=browser-session")]
         if header:
             headers.append((b"x-valkyrie-tenant", header.encode()))
@@ -304,6 +305,7 @@ class TestDescopeIdentityResolution:
         monkeypatch.setattr(auth_identity.config, "SESSION_COOKIE", "DS_dev")
         validate = MagicMock(return_value={"sub": "user", "tenants": {"test-tenant": {}}})
         monkeypatch.setattr(auth_descope, "validate_bearer", validate)
+        monkeypatch.setattr(auth_descope, "is_member", AsyncMock(return_value=True))
         headers = [(b"cookie", cookies), (b"x-valkyrie-tenant", b"test-tenant")]
         request = Request({"type": "http", "method": "GET", "headers": headers, "query_string": b""})
 
@@ -544,6 +546,7 @@ class TestCurrentStarterResolution:
         headers: dict[str, str],
     ) -> None:
         monkeypatch.setattr("tracker.auth.identity.AUTH_REQUIRED", True)
+        monkeypatch.setattr(auth_descope, "is_member", AsyncMock(return_value=True))
         mock_descope.exchange_access_key.return_value = descope_access_key_response(user_id="U-alice", **token_profile)
         mock_descope.validate_session.return_value = {"sub": "U-alice", "tenants": {test_org.name: {}}, **token_profile}
         mock_descope.mgmt.user.load_by_user_id.return_value = {"user": {"email": "alice@vals.ai", "name": "Alice"}}
@@ -1041,7 +1044,7 @@ class TestCurrentRunnerResolution:
             )
         else:
             assert (await get_current_runner(identity)).user_id == "U-alice"
-        mock_descope.mgmt.user.load_by_user_id.assert_called_once_with("U-alice")
+        assert mock_descope.mgmt.user.load_by_user_id.call_args_list == [(("U-alice",),), (("U-alice",),)]
 
     @pytest.mark.asyncio
     @pytest.mark.description("Cached user data still undergoes role checks on every request.")
@@ -1226,11 +1229,10 @@ class TestCurrentRunnerResolution:
         test_org: Org,
     ) -> None:
         monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "")
-        identity = await get_current_identity(
-            (await auth_identity._get_credentials(MagicMock(headers={"authorization": "Bearer login-token"}))),
-            empty_database_session,
-        )
-        assert identity.org.id == test_org.id
+        with pytest.raises(HTTPException) as exc_info:
+            await auth_identity._get_credentials(MagicMock(headers={"authorization": "Bearer login-token"}))
+        assert exc_info.value.status_code == 401
+        identity = RequestIdentity(org=test_org, user_id="U-alice")
         with pytest.raises(HTTPException) as exc_info:
             (await get_current_runner(identity))
         assert exc_info.value.status_code == 503
@@ -1477,12 +1479,14 @@ class TestLoginSessions:
     async def test_tenant_selection(
         self,
         mock_descope: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
         empty_database_session: Session,
         claims: dict[str, Any],
         headers: dict[str, str],
         expected: str | tuple[int, str],
     ) -> None:
         mock_descope.validate_session.return_value = {"sub": "U-alice", **claims}
+        monkeypatch.setattr(auth_descope, "is_member", AsyncMock(return_value=True))
 
         if isinstance(expected, str):
             assert (
@@ -1510,6 +1514,7 @@ class TestCliLoginTokens:
     ) -> None:
         monkeypatch.setattr("tracker.auth.identity.AUTH_REQUIRED", True)
         monkeypatch.setattr("tracker.auth.descope.DESCOPE_CLI_CLIENT_ID", "cli-client")
+        monkeypatch.setattr(auth_descope, "is_member", AsyncMock(return_value=True))
         claims = {"sub": "U-alice", "tenants": {test_org.name: {}}}
 
         def validate(token: str, audience: str | None = None) -> dict[str, Any]:
@@ -1669,7 +1674,9 @@ async def test_passkey_org_runs_need_a_passkey_session(
     empty_database_session.commit()
     mock_descope.validate_session.return_value = {"tenants": {org.name: {}}, **claims}
     mock_descope.exchange_access_key.return_value = descope_access_key_response(user_id="U-alice", tenant=org.name)
-    mock_descope.mgmt.user.load_by_user_id.return_value = {"user": {"email": "alice@vals.ai"}}
+    mock_descope.mgmt.user.load_by_user_id.return_value = {
+        "user": {"email": "alice@vals.ai", "userTenants": [{"tenantId": org.name}]}
+    }
     identity = await get_current_identity(
         (await auth_identity._get_credentials(MagicMock(headers=headers))), empty_database_session
     )
@@ -1680,3 +1687,36 @@ async def test_passkey_org_runs_need_a_passkey_session(
     with pytest.raises(HTTPException) as exc_info:
         (await get_current_runner(identity))
     assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.description("A regular session JWT requires active Descope org membership while unbound key JWTs do not.")
+@pytest.mark.parametrize(
+    ("sub", "user_tenants", "allowed"),
+    [
+        ("U-alice", [{"tenantId": "test-tenant"}], True),
+        ("U-alice", [], False),
+        ("K2abc", [], True),
+    ],
+    ids=["member-session", "removed-member-session", "unbound-key-bearer"],
+)
+async def test_session_jwt_checks_membership(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_descope: MagicMock,
+    sub: str,
+    user_tenants: list[dict[str, str]],
+    allowed: bool,
+) -> None:
+    monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(auth_descope, "DESCOPE_MANAGEMENT_KEY", "management-key")
+    mock_descope.validate_session.return_value = {"sub": sub, "tenants": {"test-tenant": {}}}
+    mock_descope.mgmt.user.load_by_user_id.return_value = {"user": {"userTenants": user_tenants}}
+    request = MagicMock(headers={"authorization": "Bearer session-token"})
+
+    if allowed:
+        credentials = await auth_identity._get_credentials(request)
+        assert credentials is not None and credentials.tenant_name == "test-tenant"
+    else:
+        with pytest.raises(HTTPException) as exc_info:
+            await auth_identity._get_credentials(request)
+        assert (exc_info.value.status_code, exc_info.value.detail) == (401, "Invalid session")
