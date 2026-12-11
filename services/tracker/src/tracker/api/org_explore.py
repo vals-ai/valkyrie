@@ -49,7 +49,7 @@ Billed = dict[UUID, dict[Part, Decimal]]
 
 
 async def get_org_admin(identity: RequestIdentity = Depends(get_current_identity)) -> Org:
-    if not org_console_open(identity):
+    if not await org_console_open(identity):
         raise HTTPException(status_code=404, detail="Not Found")
     if config.AUTH_REQUIRED and not await is_billing_admin(identity):
         raise HTTPException(

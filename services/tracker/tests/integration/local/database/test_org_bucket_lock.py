@@ -15,6 +15,8 @@ from tracker.aws import tenant_storage
 from tracker.aws.tenant_storage import ensure_org_bucket, tenant_bucket_name
 from tracker.database.models import Org
 from tracker.repositories.agent_library import AgentLibraryRepository
+from tracker.repositories.benchmark_definition import BenchmarkDefinitionRepository
+from tracker.services.datasets.starter import STARTER_BENCHMARK_NAME
 
 WAIT_SECONDS = 10.0
 
@@ -106,9 +108,13 @@ def test_concurrent_first_requests_set_up_one_bucket(
     assert buckets == [tenant_bucket_name("acme.example")] * 2
     assert s3.create_bucket.call_count == 1
     assert s3.copy_object.call_count == 1
+    assert s3.put_object.call_count == 10
 
     with Session(postgres_engine) as session:
         assert [entry.name for entry in AgentLibraryRepository(session).list_all(org_id)] == ["codex"]
+        assert [benchmark.name for benchmark in BenchmarkDefinitionRepository(session).list_all(org_id)] == [
+            STARTER_BENCHMARK_NAME
+        ]
 
 
 @pytest.mark.description(

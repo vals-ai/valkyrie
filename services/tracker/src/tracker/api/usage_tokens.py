@@ -125,7 +125,7 @@ async def create_usage_token(
         org_id=org.id,
         project_ids=project_ids,
         now=datetime.now(UTC),
-        admin=project_ids is None and org_console_open(identity) and await is_billing_admin(identity),
+        admin=project_ids is None and await org_console_open(identity) and await is_billing_admin(identity),
     )
     logger.info(
         "Issued usage token for %s <%s>",

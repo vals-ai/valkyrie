@@ -1,5 +1,12 @@
 # Changelog
 
+## v2026.12.10.5
+
+### Tracker
+
+- Enable the organization usage console by default and resolve staff emails from profiles.
+- Seed new organizations with a 10-task starter benchmark during storage setup.
+
 ## v2026.12.10.4
 
 ### Tracker

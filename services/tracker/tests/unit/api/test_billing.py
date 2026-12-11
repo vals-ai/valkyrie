@@ -69,3 +69,25 @@ def test_billing_org(
     )
     if platform_admin:
         assert fga.checks[0]["resource"] == ORG.name
+
+
+@pytest.mark.description(
+    "When the org console is closed, staff access resolves the caller's email from their Descope profile "
+    "if the session token omits email."
+)
+@pytest.mark.parametrize(("profile_email", "expected"), [("motti@vals.ai", True), ("user@gmail.com", False)])
+def test_billing_org_closed_console_resolves_profile_email(
+    monkeypatch: pytest.MonkeyPatch, profile_email: str, expected: bool
+) -> None:
+    from tracker import config
+
+    _login(monkeypatch, "Valkyrie Admin", user_id="U1")
+    monkeypatch.setattr(config, "ORG_CONSOLE_ENABLED", False)
+    monkeypatch.setattr(
+        descope, "load_user_profile", lambda _uid: descope.DescopeUserProfile(email=profile_email, name=None)
+    )
+
+    response = _client.get("/billing/org")
+
+    assert response.status_code == 200
+    assert response.json()["org_console"] is expected

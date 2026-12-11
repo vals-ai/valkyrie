@@ -964,8 +964,14 @@ def test_instant_signup_credit_releases_or_keeps_initial_hold(
     assert len(calls) == 1
     assert calls[0]["url"] == "http://payments.local:8000/internal/signup-credits"
     assert calls[0]["headers"] == {"Authorization": "Bearer export-secret"}
-    assert (calls[0]["json"]["org_id"], calls[0]["json"]["email"], calls[0]["json"]["internal"]) == (
+    assert (
+        calls[0]["json"]["org_id"],
+        calls[0]["json"]["name"],
+        calls[0]["json"]["email"],
+        calls[0]["json"]["internal"],
+    ) == (
         str(org.id),
+        org_name,
         "founder@fresh.io",
         False,
     )

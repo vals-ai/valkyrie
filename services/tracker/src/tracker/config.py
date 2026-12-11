@@ -169,7 +169,7 @@ AUTH_REQUIRED = os.environ.get("AUTH_REQUIRED", "false").lower() == "true"
 SELF_HOSTED_AUTH_FILE = os.environ.get("SELF_HOSTED_AUTH_FILE", "")
 SELF_SERVE_ORGS_ENABLED = os.environ.get("SELF_SERVE_ORGS_ENABLED", "false").lower() == "true"
 VALKYRIE_STAGE = os.environ.get("VALKYRIE_STAGE", "")
-ORG_CONSOLE_ENABLED = os.environ.get("ORG_CONSOLE_ENABLED", str(VALKYRIE_STAGE != "prod")).lower() == "true"
+ORG_CONSOLE_ENABLED = os.environ.get("ORG_CONSOLE_ENABLED", "true").lower() == "true"
 TRACKER_PUBLIC_URL = os.environ.get("TRACKER_PUBLIC_URL", "").rstrip("/")
 USAGE_TOKEN_KMS_KEY_ID = os.environ.get("USAGE_TOKEN_KMS_KEY_ID", "")
 USAGE_TOKEN_PREVIOUS_KMS_KEY_ID = os.environ.get("USAGE_TOKEN_PREVIOUS_KMS_KEY_ID", "")

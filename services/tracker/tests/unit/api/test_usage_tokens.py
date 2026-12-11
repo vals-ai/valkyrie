@@ -199,8 +199,11 @@ def test_usage_token_admin_scope(
     async def _admin(_: RequestIdentity) -> bool:
         return is_admin
 
+    async def _console_open(_: RequestIdentity) -> bool:
+        return console_open
+
     monkeypatch.setattr("tracker.api.usage_tokens.is_billing_admin", _admin)
-    monkeypatch.setattr("tracker.api.usage_tokens.org_console_open", lambda _: console_open)
+    monkeypatch.setattr("tracker.api.usage_tokens.org_console_open", _console_open)
     body: dict[str, Any] = {}
     if scoped_to_project:
         own = _project()

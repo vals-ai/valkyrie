@@ -310,7 +310,7 @@ def create_organization(
 def _grant_instant_signup_credit(org: Org, email: str, started_at: datetime, holds: RunHoldRepository) -> None:
     if is_valsmith_org(org.name) or may_use_shared_secrets(org.name):
         return
-    if not grant_signup_credit(org.id, email, started_at):
+    if not grant_signup_credit(org.id, org.name, email, started_at):
         return
     try:
         holds.release(org.id)

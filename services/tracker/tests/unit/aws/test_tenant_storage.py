@@ -22,9 +22,23 @@ from tracker.aws.tenant_storage import (
     ensure_org_bucket,
     tenant_bucket_name,
 )
-from tracker.database.models import AgentLibraryEntry, Org
+from tracker.database.models import AgentLibraryEntry, DatasetTag, Org
 from tracker.repositories.agent_library import AgentLibraryRepository
+from tracker.repositories.benchmark_definition import BenchmarkDefinitionRepository
+from tracker.repositories.dataset import DatasetRepository
+from tracker.repositories.dataset_version import DatasetVersionRepository
+from tracker.runtime.artifacts import dataset_blob_key
 from tracker.services.agents import seed
+from tracker.services.datasets import seed as dataset_seed
+from tracker.services.datasets.version_ref import VersionRef
+from tracker.services.datasets.starter import (
+    STARTER_BENCHMARK_DESCRIPTION,
+    STARTER_BENCHMARK_NAME,
+    STARTER_DATASET_DESCRIPTION,
+    STARTER_DATASET_NAME,
+    STARTER_DATASET_TAG,
+    starter_task_archives,
+)
 
 _PREFIX = "valkyrie-123456789012-dev"
 _COPIED = {"CopyObjectResult": {"ETag": '"copied"'}}
@@ -502,7 +516,7 @@ def test_new_org_starts_with_the_default_agents(database_session: Session, s3: M
     bucket = ensure_org_bucket(database_session, org)
 
     owner = {"ExpectedBucketOwner": "123456789012"}
-    s3.list_objects_v2.assert_called_once_with(Bucket=bucket, Prefix="agents/", MaxKeys=1, **owner)
+    assert call(Bucket=bucket, Prefix="agents/", MaxKeys=1, **owner) in s3.list_objects_v2.call_args_list
     s3.get_paginator.return_value.paginate.assert_called_once_with(
         Bucket="valkyrie-defaults-bucket", Prefix="agents/", **owner
     )
@@ -546,6 +560,7 @@ def test_stalled_copy_releases_the_org(
     _default_agents(database_session, s3)
     org = _new_org(database_session, s3)
     monkeypatch.setattr(seed, "_SEED_SECONDS", 1.0)
+    monkeypatch.setattr(dataset_seed, "seed_starter_benchmark", MagicMock())
     release = Event()
     finished = Event()
 
@@ -809,3 +824,188 @@ def test_defaults_org_is_not_seeded_from_itself(database_session: Session, s3: M
     ensure_org_bucket(database_session, defaults)
 
     s3.copy_object.assert_not_called()
+    s3.put_object.assert_not_called()
+    assert BenchmarkDefinitionRepository(database_session).list_all(defaults.id, include_archived=True) == []
+
+
+@pytest.mark.description(
+    (
+        "A new org's bucket starts with the 10-task starter benchmark, dataset, and uploaded task archives.\n"
+        "\n"
+        "Test cases:\n"
+        "- All 10 task archives are uploaded under `datasets/{dataset_id}/blobs/sha256/{digest}.zip`.\n"
+        "- The benchmark, dataset, revision 1 version, task rows, and `latest`/`v1` tags are recorded.\n"
+        "- The creator is the defaults org, and uploads never overwrite existing objects."
+    )
+)
+def test_new_org_starts_with_the_starter_benchmark(database_session: Session, s3: MagicMock) -> None:
+    org = _new_org(database_session, s3)
+    s3.list_objects_v2.return_value = {"KeyCount": 0}
+
+    bucket = ensure_org_bucket(database_session, org)
+
+    owner = {"ExpectedBucketOwner": "123456789012"}
+    assert call(Bucket=bucket, Prefix="datasets/", MaxKeys=1, **owner) in s3.list_objects_v2.call_args_list
+
+    database_session.expire_all()
+    benchmarks = BenchmarkDefinitionRepository(database_session).list_all(org.id)
+    assert len(benchmarks) == 1
+    benchmark = benchmarks[0]
+    assert benchmark.name == STARTER_BENCHMARK_NAME
+    assert benchmark.description == STARTER_BENCHMARK_DESCRIPTION
+    assert benchmark.created_by_email == config.DEFAULT_AGENTS_ORG
+
+    datasets = DatasetRepository(database_session).list_all(benchmark.id)
+    assert len(datasets) == 1
+    dataset = datasets[0]
+    assert dataset.name == STARTER_DATASET_NAME
+    assert dataset.description == STARTER_DATASET_DESCRIPTION
+    assert dataset.created_by_email == config.DEFAULT_AGENTS_ORG
+
+    archives = starter_task_archives()
+    assert s3.put_object.call_args_list == [
+        call(
+            Bucket=bucket,
+            Key=dataset_blob_key(str(dataset.id), task.digest),
+            Body=task.archive,
+            ContentType="application/zip",
+            IfNoneMatch="*",
+            **owner,
+        )
+        for task in archives
+    ]
+
+    versions = DatasetVersionRepository(database_session)
+    latest = versions.get(dataset.id, VersionRef("tag", "latest"))
+    tagged = versions.get(dataset.id, VersionRef("tag", STARTER_DATASET_TAG))
+    assert latest is not None and tagged is not None and latest.id == tagged.id
+    assert latest.revision == 1
+    assert latest.task_count == 10
+    assert {row.task_id: (row.digest, row.size_bytes) for row in versions.tasks(latest.id)} == {
+        task.task_id: (task.digest, task.size_bytes) for task in archives
+    }
+
+
+@pytest.mark.description(
+    "When a starter benchmark upload stalls, the org still gets its bucket and no benchmark row is written."
+)
+def test_stalled_starter_upload_releases_the_org(
+    database_session: Session, s3: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org = _new_org(database_session, s3)
+    s3.list_objects_v2.return_value = {"KeyCount": 0}
+    monkeypatch.setattr(dataset_seed, "_SEED_SECONDS", 0.5)
+    release = Event()
+    finished = Event()
+
+    def put_object(**_: Any) -> dict[str, str]:
+        release.wait(10)
+        return {}
+
+    s3.put_object.side_effect = put_object
+    s3.close.side_effect = finished.set
+    try:
+        bucket = ensure_org_bucket(database_session, org)
+
+        assert not finished.is_set()
+        database_session.expire_all()
+        assert org.storage_key == bucket
+        assert BenchmarkDefinitionRepository(database_session).list_all(org.id, include_archived=True) == []
+    finally:
+        release.set()
+
+    assert finished.wait(10)
+
+
+@pytest.mark.description("A failed starter benchmark upload is logged and does not block org bucket setup.")
+@pytest.mark.parametrize(
+    "error",
+    [
+        ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject"),
+        RuntimeError("Credentials were refreshed, but the refreshed credentials are expired"),
+    ],
+)
+def test_failed_starter_upload_does_not_block_the_org(
+    database_session: Session,
+    s3: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+) -> None:
+    monkeypatch.setattr(dataset_seed.logger, "handlers", [caplog.handler])
+    org = _new_org(database_session, s3)
+    s3.list_objects_v2.return_value = {"KeyCount": 0}
+    s3.put_object.side_effect = error
+
+    bucket = ensure_org_bucket(database_session, org)
+
+    database_session.expire_all()
+    stored = database_session.get(Org, org.id)
+    assert stored is not None and stored.storage_key == bucket
+    assert BenchmarkDefinitionRepository(database_session).list_all(org.id, include_archived=True) == []
+    assert f"Failed to seed starter benchmark for org {org.id}" in caplog.text
+
+
+@pytest.mark.description("A starter benchmark database failure rolls back cleanly, and the org still gets its bucket.")
+def test_refused_starter_benchmark_row_does_not_block_the_org(
+    database_session: Session, s3: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org = _new_org(database_session, s3)
+    s3.list_objects_v2.return_value = {"KeyCount": 0}
+    monkeypatch.setattr(
+        DatasetVersionRepository, "publish", MagicMock(side_effect=RuntimeError("database insert refused"))
+    )
+
+    bucket = ensure_org_bucket(database_session, org)
+
+    database_session.expire_all()
+    stored = database_session.get(Org, org.id)
+    assert stored is not None and stored.storage_key == bucket
+    assert BenchmarkDefinitionRepository(database_session).list_all(org.id, include_archived=True) == []
+    assert database_session.get(DatasetTag, (org.id, "latest")) is None
+
+
+@pytest.mark.description(
+    (
+        "Starter benchmark seeding is skipped when disabled or when the org already has benchmark data.\n"
+        "\n"
+        "Test cases:\n"
+        "- Multi-org SaaS installs skip starter benchmark seeding.\n"
+        "- Local storage mode skips starter benchmark seeding.\n"
+        "- An org with an existing benchmark definition is not seeded.\n"
+        "- A bucket that already has objects under `datasets/` is not seeded."
+    )
+)
+@pytest.mark.parametrize("case", ["saas", "local", "existing_benchmark", "existing_bucket"])
+def test_starter_benchmark_seeding_skips_when_present_or_disabled(
+    database_session: Session, s3: MagicMock, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    if case == "saas":
+        monkeypatch.setattr(config, "SAAS_MULTI_ORG", True)
+        org = _org(database_session, "buyer")
+        s3.get_bucket_tagging.side_effect = [
+            ClientError({"Error": {"Code": "NoSuchBucket"}}, "GetBucketTagging"),
+            {
+                "TagSet": [
+                    {"Key": "valkyrie:org-id", "Value": str(org.id)},
+                    {"Key": "valkyrie:tenant-slug", "Value": "buyer"},
+                    {"Key": "valkyrie:tenant-prefix", "Value": _PREFIX},
+                ]
+            },
+        ]
+    else:
+        org = _new_org(database_session, s3)
+    if case == "local":
+        monkeypatch.setattr(dataset_seed.local_config, "resources", MagicMock())
+    if case == "existing_benchmark":
+        BenchmarkDefinitionRepository(database_session).create(org.id, "existing", "Already here", "dev@acme.example")
+    s3.list_objects_v2.return_value = {"KeyCount": 1} if case == "existing_bucket" else {"KeyCount": 0}
+
+    bucket = ensure_org_bucket(database_session, org)
+
+    assert org.storage_key == bucket
+    s3.put_object.assert_not_called()
+    expected = ["existing"] if case == "existing_benchmark" else []
+    assert [
+        b.name for b in BenchmarkDefinitionRepository(database_session).list_all(org.id, include_archived=True)
+    ] == expected

@@ -38,6 +38,7 @@ def ensure_org_bucket(session: Session, org: Org) -> str:
         return org.storage_key
 
     from tracker.services.agents.seed import seed_default_agents
+    from tracker.services.datasets.seed import seed_starter_benchmark
 
     organizations = OrganizationRepository(session)
     organizations.lock(org)
@@ -48,6 +49,7 @@ def ensure_org_bucket(session: Session, org: Org) -> str:
     bucket = tenant_bucket_name(org.name)
     _create_bucket(bucket, org)
     seed_default_agents(session, org, bucket)
+    seed_starter_benchmark(session, org, bucket)
     organizations.set_storage_key(org, bucket)
     return bucket
 

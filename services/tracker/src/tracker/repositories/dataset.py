@@ -22,7 +22,14 @@ class DatasetRepository:
         self._session = session
 
     def create(
-        self, benchmark_definition_id: UUID, name: str, description: str, created_by_email: str | None
+        self,
+        benchmark_definition_id: UUID,
+        name: str,
+        description: str,
+        created_by_email: str | None,
+        *,
+        dataset_id: UUID | None = None,
+        commit: bool = True,
     ) -> Dataset:
         abandoned = self._session.exec(
             select(Dataset)
@@ -39,19 +46,27 @@ class DatasetRepository:
             abandoned.created_by_email = created_by_email
             abandoned.archived_at = None
             abandoned.created_at = abandoned.updated_at = _now()
-            self._session.commit()
+            if commit:
+                self._session.commit()
+            else:
+                self._session.flush()
             return abandoned
         dataset = Dataset(
             benchmark_definition_id=benchmark_definition_id,
             name=name,
             description=description,
             created_by_email=created_by_email,
+            **({"id": dataset_id} if dataset_id is not None else {}),
         )
         self._session.add(dataset)
         try:
-            self._session.commit()
+            if commit:
+                self._session.commit()
+            else:
+                self._session.flush()
         except IntegrityError as error:
-            self._session.rollback()
+            if commit:
+                self._session.rollback()
             raise DatasetNameTakenError(name) from error
         return dataset
 

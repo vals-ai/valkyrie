@@ -1,3 +1,4 @@
+import asyncio
 from uuid import UUID
 
 from fastapi import APIRouter, Depends
@@ -5,6 +6,7 @@ from pydantic import BaseModel, Field
 
 from tracker import config
 from tracker.api.admin import is_staff_email
+from tracker.auth import descope
 from tracker.auth.descope import is_org_admin
 from tracker.auth.identity import RequestIdentity, get_current_identity
 
@@ -22,15 +24,20 @@ async def is_billing_admin(identity: RequestIdentity) -> bool:
     return await is_org_admin(identity.user_id, identity.org.name)
 
 
-def org_console_open(identity: RequestIdentity) -> bool:
-    return config.ORG_CONSOLE_ENABLED or is_staff_email(identity.email)
+async def org_console_open(identity: RequestIdentity) -> bool:
+    if config.ORG_CONSOLE_ENABLED:
+        return True
+    email = identity.email
+    if email is None and identity.user_id is not None:
+        email = (await asyncio.to_thread(descope.load_user_profile, identity.user_id)).email
+    return is_staff_email(email)
 
 
 async def _billing_org(identity: RequestIdentity) -> BillingOrg:
     return BillingOrg(
         org_id=identity.org.id,
         billing_admin=await is_billing_admin(identity),
-        org_console=org_console_open(identity),
+        org_console=await org_console_open(identity),
         user_id=identity.user_id,
     )
 

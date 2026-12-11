@@ -21,15 +21,27 @@ class BenchmarkDefinitionRepository:
     def __init__(self, session: Session = Depends(get_session)) -> None:
         self._session = session
 
-    def create(self, org_id: UUID, name: str, description: str, created_by_email: str | None) -> BenchmarkDefinition:
+    def create(
+        self,
+        org_id: UUID,
+        name: str,
+        description: str,
+        created_by_email: str | None,
+        *,
+        commit: bool = True,
+    ) -> BenchmarkDefinition:
         benchmark = BenchmarkDefinition(
             org_id=org_id, name=name, description=description, created_by_email=created_by_email
         )
         self._session.add(benchmark)
         try:
-            self._session.commit()
+            if commit:
+                self._session.commit()
+            else:
+                self._session.flush()
         except IntegrityError as error:
-            self._session.rollback()
+            if commit:
+                self._session.rollback()
             raise BenchmarkNameTakenError(name) from error
         return benchmark
 
