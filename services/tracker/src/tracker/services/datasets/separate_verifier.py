@@ -63,6 +63,12 @@ NAME_PREFIX_LENGTH = 40
 RETRYABLE_CREATE_MESSAGES = ("already exists", "entered error state")
 MAX_UNPACKED_BYTES = MAX_ARTIFACT_BYTES + MAX_ARTIFACT_FILES * 1024
 NAME_CHARS_IN_MESSAGES = 80
+_VERIFIER_UID_FIXES = {
+    "harborframework/terminal-bench:cumulative-layout-shift-verifier-233a2643a4c87dc8"
+    "@sha256:42cc205ae28a1aef26f4d2bf67e896179316ad7bc8397bfd28e1d84073c78be4": ("worker.py", r"2\*\*30"),
+    "harborframework/terminal-bench:vba-userform-port-verifier-2561c54d4ae37e58"
+    "@sha256:ce013facbe7cdaf21cd60b1930282bcfc3cdb6b0543682bed253453952e82a28": ("app_worker.py", "1000000000"),
+}
 
 
 class SeparateVerifierError(RuntimeError):
@@ -401,6 +407,12 @@ async def grade_separately(
             else None
         )
         await _carry_artifacts(grader, staged, skipped, on_message or ignore)
+        if isinstance(source, ImageSource) and not environment.upload_tests:
+            if uid_fix := _VERIFIER_UID_FIXES.get(source.image):
+                script, bound = uid_fix
+                fixed = await grader.exec(rf"sed -i '/secrets\.randbelow/s/{bound}/50000/' /tests/{script}")
+                if fixed.exit_code != 0:
+                    raise SeparateVerifierError(f"Could not limit the verifier worker UID for {task_id}")
         async with collect_verifier_output(
             task_id, grader, artifact_sink, artifact_folder, result_file=config.verifier.result_file
         ):

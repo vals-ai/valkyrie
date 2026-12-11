@@ -145,6 +145,44 @@ def verifier_sandbox() -> FakeSandbox:
     return FakeSandbox(id="verifier-1", writes={REWARD_TEXT_PATH: b"1"})
 
 
+@pytest.mark.description("The affected verifier images limit the worker UID before grading.")
+@pytest.mark.parametrize(
+    ("image", "script", "bound"),
+    [
+        (
+            "harborframework/terminal-bench:cumulative-layout-shift-verifier-233a2643a4c87dc8"
+            "@sha256:42cc205ae28a1aef26f4d2bf67e896179316ad7bc8397bfd28e1d84073c78be4",
+            "worker.py",
+            r"2\*\*30",
+        ),
+        (
+            "harborframework/terminal-bench:vba-userform-port-verifier-2561c54d4ae37e58"
+            "@sha256:ce013facbe7cdaf21cd60b1930282bcfc3cdb6b0543682bed253453952e82a28",
+            "app_worker.py",
+            "1000000000",
+        ),
+        ("grader:1", None, None),
+    ],
+)
+async def test_the_worker_uid_fix_runs_before_grading(
+    tests_dir: Path, image: str, script: str | None, bound: str | None
+) -> None:
+    verifier = verifier_sandbox()
+    await grade(
+        TaskConfig.parse(f"[verifier.environment]\ndocker_image = '{image}'"),
+        FakeProvider([verifier]),
+        tests_dir,
+    )
+
+    fixes = [command for command in verifier.commands if command.startswith("sed -i ")]
+    if script is None:
+        assert not fixes
+    else:
+        assert fixes == [rf"sed -i '/secrets\.randbelow/s/{bound}/50000/' /tests/{script}"]
+        grading = next(command for command in verifier.commands if command.startswith("bash -c "))
+        assert verifier.commands.index(fixes[0]) < verifier.commands.index(grading)
+
+
 @pytest.mark.description("Separate grading retains verifier files before deletion, including after grading fails.")
 @pytest.mark.parametrize("reward", [b"1", b"bad", None])
 async def test_separate_verifier_archive(tests_dir: Path, reward: bytes | None) -> None:

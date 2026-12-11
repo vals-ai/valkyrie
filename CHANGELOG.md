@@ -1,5 +1,11 @@
 # Changelog
 
+## v2026.12.10.4
+
+### Tracker
+
+- Fix grading of two Terminal-Bench 4.1 tasks that failed on Daytona sandboxes.
+
 ## v2026.12.10.3
 
 ### SDK 0.52.6
