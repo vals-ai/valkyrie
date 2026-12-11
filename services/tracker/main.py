@@ -1409,10 +1409,8 @@ async def _start_run(
                 run_starter.org,
                 provider_secret_names=provider_secret_names,
             )
-            if named_project is not None and await asyncio.to_thread(
-                _uses_project_gateway_key, named_project, run_starter.org, request.model_keys
-            ):
-                request = await _with_project_gateway_secrets(request, named_project, run_starter.org, bind)
+            if await asyncio.to_thread(_uses_project_gateway_key, project, run_starter.org, request.model_keys):
+                request = await _with_project_gateway_secrets(request, project, run_starter.org, bind)
                 selected_project_gateway_root = True
                 allowed_gateway_secrets = _allowed_gateway_secrets(request.contract.secrets.get(MODEL_GATEWAY_API_KEY))
                 request = _authorize_secret_names(
@@ -1461,10 +1459,8 @@ async def _start_run(
             run_starter.org,
             provider_secret_names=provider_secret_names,
         )
-        if named_project is not None and await asyncio.to_thread(
-            _uses_project_gateway_key, named_project, run_starter.org, request.model_keys
-        ):
-            request = await _with_project_gateway_secrets(request, named_project, run_starter.org, bind)
+        if await asyncio.to_thread(_uses_project_gateway_key, project, run_starter.org, request.model_keys):
+            request = await _with_project_gateway_secrets(request, project, run_starter.org, bind)
             selected_project_gateway_root = True
             allowed_gateway_secrets = _allowed_gateway_secrets(request.contract.secrets.get(MODEL_GATEWAY_API_KEY))
             request = _authorize_secret_names(

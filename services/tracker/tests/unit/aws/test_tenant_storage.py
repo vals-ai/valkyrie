@@ -95,22 +95,22 @@ def _store_agents(s3: MagicMock, archives: dict[str, bytes]) -> None:
     s3.get_object.side_effect = get_object
 
 
-def _default_agents(session: Session, s3: MagicMock, storage_key: str | None = "valkyrie-defaults-bucket") -> Org:
-    defaults = _org(session, config.DEFAULT_AGENTS_ORG, storage_key)
-    session.add(
-        AgentLibraryEntry(
-            org_id=defaults.id,
-            name="claude_code",
-            secret_names=["RETIRED_KEY"],
-            uploaded_by_email="staff@vals.ai",
-            source_url="https://github.com/vals-ai/agents",
-        )
-    )
-    session.commit()
+def _default_agents(s3: MagicMock) -> None:
     s3.list_objects_v2.return_value = {"KeyCount": 0}
     s3.get_paginator.return_value.paginate.return_value = [
-        {"Contents": [{"Key": "agents/codex.zip"}, {"Key": "agents/pi.zip"}, {"Key": "agents/notes.txt"}]},
-        {"Contents": [{"Key": "agents/claude_code.zip"}, {"Key": "agents/nested/extra.zip"}]},
+        {
+            "Contents": [
+                {"Key": "default-agents/agents/codex.zip"},
+                {"Key": "default-agents/agents/pi.zip"},
+                {"Key": "default-agents/agents/notes.txt"},
+            ]
+        },
+        {
+            "Contents": [
+                {"Key": "default-agents/agents/claude_code.zip"},
+                {"Key": "default-agents/agents/nested/extra.zip"},
+            ]
+        },
     ]
     _store_agents(
         s3,
@@ -120,7 +120,6 @@ def _default_agents(session: Session, s3: MagicMock, storage_key: str | None = "
             "agents/pi.zip": _agent_zip("pi", []),
         },
     )
-    return defaults
 
 
 def _new_org(session: Session, s3: MagicMock) -> Org:
@@ -498,19 +497,18 @@ def test_every_org_gets_a_bucket_on_its_first_request(
 
 @pytest.mark.description(
     (
-        "A new org's bucket starts with a copy of every agent ZIP in the `DEFAULT_AGENTS_ORG` bucket.\n"
+        "A new org's bucket starts with a copy of every agent ZIP under `default-agents/` in the stage bucket.\n"
         "\n"
         "Test cases:\n"
-        "- Each agent ZIP is copied from the defaults bucket to the same key, checking both bucket owners.\n"
+        "- Each agent ZIP is copied to `agents/` in the org bucket, checking both bucket owners.\n"
         "- A copy never replaces an object that is already at that key.\n"
         "- Files that are not agent ZIPs are left behind.\n"
         "- Each copy is listed with the secret names of its own contract, read from the copied ZIP by its ETag.\n"
-        "- The library rows of the defaults org are not used, so a stale row there changes nothing.\n"
         "- The uploader is the defaults org, and no source URL is recorded."
     )
 )
 def test_new_org_starts_with_the_default_agents(database_session: Session, s3: MagicMock) -> None:
-    _default_agents(database_session, s3)
+    _default_agents(s3)
     org = _new_org(database_session, s3)
 
     bucket = ensure_org_bucket(database_session, org)
@@ -518,13 +516,13 @@ def test_new_org_starts_with_the_default_agents(database_session: Session, s3: M
     owner = {"ExpectedBucketOwner": "123456789012"}
     assert call(Bucket=bucket, Prefix="agents/", MaxKeys=1, **owner) in s3.list_objects_v2.call_args_list
     s3.get_paginator.return_value.paginate.assert_called_once_with(
-        Bucket="valkyrie-defaults-bucket", Prefix="agents/", **owner
+        Bucket=config.AWS_S3_BUCKET, Prefix="default-agents/agents/", **owner
     )
     assert s3.copy_object.call_args_list == [
         call(
             Bucket=bucket,
             Key=f"agents/{name}.zip",
-            CopySource={"Bucket": "valkyrie-defaults-bucket", "Key": f"agents/{name}.zip"},
+            CopySource={"Bucket": config.AWS_S3_BUCKET, "Key": f"default-agents/agents/{name}.zip"},
             ExpectedSourceBucketOwner="123456789012",
             IfNoneMatch="*",
             **owner,
@@ -557,7 +555,7 @@ def test_new_org_starts_with_the_default_agents(database_session: Session, s3: M
 def test_stalled_copy_releases_the_org(
     database_session: Session, s3: MagicMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _default_agents(database_session, s3)
+    _default_agents(s3)
     org = _new_org(database_session, s3)
     monkeypatch.setattr(seed, "_SEED_SECONDS", 1.0)
     monkeypatch.setattr(dataset_seed, "seed_starter_benchmark", MagicMock())
@@ -608,7 +606,7 @@ def test_stalled_copy_releases_the_org(
 def test_failed_default_agent_copy_does_not_block_the_org(
     database_session: Session, s3: MagicMock, error: Exception
 ) -> None:
-    _default_agents(database_session, s3)
+    _default_agents(s3)
     org = _new_org(database_session, s3)
     s3.copy_object.side_effect = [_COPIED, error, _COPIED]
 
@@ -635,7 +633,7 @@ def test_failed_default_agent_copy_does_not_block_the_org(
 )
 @pytest.mark.parametrize("failure", ["not a ZIP", "changed after the copy"])
 def test_unreadable_default_agent_gets_no_library_row(database_session: Session, s3: MagicMock, failure: str) -> None:
-    _default_agents(database_session, s3)
+    _default_agents(s3)
     org = _new_org(database_session, s3)
     if failure == "not a ZIP":
         _store_agents(
@@ -668,7 +666,7 @@ def test_saas_install_orgs_are_not_seeded(
     database_session: Session, s3: MagicMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(config, "SAAS_MULTI_ORG", True)
-    _default_agents(database_session, s3)
+    _default_agents(s3)
     org = _org(database_session, "buyer")
     s3.get_bucket_tagging.side_effect = [
         ClientError({"Error": {"Code": "NoSuchBucket"}}, "GetBucketTagging"),
@@ -699,7 +697,7 @@ def test_failed_listing_does_not_block_the_org(
     failing_call: str,
 ) -> None:
     monkeypatch.setattr(seed.logger, "handlers", [caplog.handler])
-    _default_agents(database_session, s3)
+    _default_agents(s3)
     org = _new_org(database_session, s3)
     getattr(s3, failing_call).side_effect = RuntimeError("Credentials were refreshed, but they are expired")
 
@@ -737,7 +735,7 @@ def test_refused_library_row_does_not_block_the_org(
     "An org that already has library rows gets no default agents, and its rows keep their own secret names and uploader."
 )
 def test_org_with_library_rows_is_not_seeded(database_session: Session, s3: MagicMock) -> None:
-    _default_agents(database_session, s3)
+    _default_agents(s3)
     org = _new_org(database_session, s3)
     database_session.add(
         AgentLibraryEntry(
@@ -760,7 +758,7 @@ def test_org_with_library_rows_is_not_seeded(database_session: Session, s3: Magi
 
 @pytest.mark.description("A bucket that already holds agents keeps them, and no default agent is copied over them.")
 def test_bucket_with_agents_is_not_seeded(database_session: Session, s3: MagicMock) -> None:
-    _default_agents(database_session, s3)
+    _default_agents(s3)
     org = _new_org(database_session, s3)
     s3.list_objects_v2.return_value = {"KeyCount": 1, "Contents": [{"Key": "agents/codex.zip"}]}
 
@@ -775,7 +773,7 @@ def test_bucket_with_agents_is_not_seeded(database_session: Session, s3: MagicMo
     "A bucket that another request recorded after this one loaded the org is reused, with no bucket setup or copy."
 )
 def test_bucket_recorded_by_another_request_is_reused(database_session: Session, s3: MagicMock) -> None:
-    _default_agents(database_session, s3)
+    _default_agents(s3)
     org = _new_org(database_session, s3)
     database_session.execute(
         update(Org)
@@ -795,35 +793,34 @@ def test_bucket_recorded_by_another_request_is_reused(database_session: Session,
         "An org gets no default agents when there is no S3 library to copy from or into.\n"
         "\n"
         "Test cases:\n"
-        "- The defaults org does not exist.\n"
-        "- The defaults org has no bucket of its own.\n"
+        "- The Tracker has no deployment account.\n"
         "- The Tracker keeps agent libraries on local storage."
     )
 )
-@pytest.mark.parametrize("case", ["missing", "without a bucket", "local storage"])
+@pytest.mark.parametrize("case", ["no deployment account", "local storage"])
 def test_no_agents_are_copied_without_an_s3_library(
     database_session: Session, s3: MagicMock, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    if case != "missing":
-        _default_agents(database_session, s3, storage_key=None if case == "without a bucket" else "defaults-bucket")
+    _default_agents(s3)
+    org = _new_org(database_session, s3)
     if case == "local storage":
         monkeypatch.setattr(seed.local_config, "resources", MagicMock())
-    org = _new_org(database_session, s3)
+    else:
+        monkeypatch.setattr(seed.config, "AWS_DEPLOYMENT_ACCOUNT_ID", None)
 
-    ensure_org_bucket(database_session, org)
+    seed.seed_default_agents(database_session, org, "acme-bucket")
 
     s3.copy_object.assert_not_called()
     assert AgentLibraryRepository(database_session).list_all(org.id) == []
 
 
-@pytest.mark.description("Creating the defaults org's own bucket copies nothing into it.")
-def test_defaults_org_is_not_seeded_from_itself(database_session: Session, s3: MagicMock) -> None:
-    defaults = _default_agents(database_session, s3, storage_key=None)
+@pytest.mark.description("Creating the defaults org's own bucket uploads no starter benchmark into it.")
+def test_defaults_org_gets_no_starter_benchmark(database_session: Session, s3: MagicMock) -> None:
+    defaults = _org(database_session, config.DEFAULT_AGENTS_ORG)
     s3.get_bucket_tagging.return_value = {"TagSet": [{"Key": "valkyrie:org-id", "Value": str(defaults.id)}]}
 
     ensure_org_bucket(database_session, defaults)
 
-    s3.copy_object.assert_not_called()
     s3.put_object.assert_not_called()
     assert BenchmarkDefinitionRepository(database_session).list_all(defaults.id, include_archived=True) == []
 
@@ -894,6 +891,7 @@ def test_stalled_starter_upload_releases_the_org(
 ) -> None:
     org = _new_org(database_session, s3)
     s3.list_objects_v2.return_value = {"KeyCount": 0}
+    monkeypatch.setattr(seed, "_copy_default_agents", MagicMock(return_value=[]))
     monkeypatch.setattr(dataset_seed, "_SEED_SECONDS", 0.5)
     release = Event()
     finished = Event()

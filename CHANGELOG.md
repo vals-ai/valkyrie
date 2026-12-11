@@ -1,5 +1,14 @@
 # Changelog
 
+## v2026.12.11
+
+### Tracker
+
+- Auto-accept pending invitations on first login and land users in the invited organization.
+- Start new organizations with the default agents.
+- Provision Vals-provided model keys on the default project and track the wallet balance.
+- Hide decision and CLI-only models from the new-run model picker.
+
 ## v2026.12.10.5
 
 ### Tracker

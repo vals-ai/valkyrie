@@ -16,6 +16,10 @@ REGISTRY_PAYLOAD: dict[str, object] = {
         "provider/deprecated": {"metadata": {"deprecated": True}},
         "provider/realtime": {"metadata": {"realtime": True}},
         "provider/router": {"metadata": {"router": True}},
+        "decision/example": {"provider_name": "decision"},
+        "devin/adaptive": {"provider_name": "devin"},
+        "factory/router": {"provider_name": "factory"},
+        "cursor/example": {},
     }
 }
 
@@ -42,7 +46,7 @@ def _mock_gateway(
 
 class TestListModels:
     @pytest.mark.description(
-        "`GET /models` returns sorted public models and excludes internal, approved-only, deprecated, realtime, and router entries."
+        "`GET /models` returns sorted public models and excludes internal, approved-only, deprecated, realtime, router, decision, and CLI-only entries."
     )
     def test_public_catalog_excludes_non_public_models(
         self,

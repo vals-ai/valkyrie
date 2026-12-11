@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from tracker.runtime.storage import ObjectStore, StoredObjectCopy
 
 AGENTS_PREFIX = "agents"
+DEFAULT_AGENTS_PREFIX = "default-agents"
 BENCHMARKS_PREFIX = "benchmarks"
 DATASETS_PREFIX = "datasets"
 TASK_ARCHIVE_SUFFIX = ".zip"

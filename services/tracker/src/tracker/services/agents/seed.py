@@ -14,8 +14,7 @@ from tracker.database.models import AgentLibraryEntry, Org
 from tracker.local import config as local_config
 from tracker.logging import get_logger
 from tracker.repositories.agent_library import AgentLibraryRepository
-from tracker.repositories.organization import OrganizationRepository
-from tracker.runtime.artifacts import AGENTS_PREFIX, agent_bundle_key
+from tracker.runtime.artifacts import AGENTS_PREFIX, DEFAULT_AGENTS_PREFIX, agent_bundle_key
 from tracker.services.agents import contract_secret_names
 
 if TYPE_CHECKING:
@@ -24,6 +23,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 _AGENTS_FOLDER = f"{AGENTS_PREFIX}/"
+_DEFAULTS_FOLDER = f"{DEFAULT_AGENTS_PREFIX}/{_AGENTS_FOLDER}"
 _SEED_SECONDS = 10.0
 _S3_CONFIG = Config(connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1})
 _SEED_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="default-agents")
@@ -42,14 +42,11 @@ def _copy_default_agents(session: Session, org: Org, bucket: str) -> list[AgentL
     if not account_id or config.SAAS_MULTI_ORG or local_config.resources is not None:
         return []
 
-    source = OrganizationRepository(session).get_by_name(config.DEFAULT_AGENTS_ORG)
-    if source is None or not source.storage_key or source.id == org.id:
-        return []
     if AgentLibraryRepository(session).list_all(org.id):
         return []
 
     deadline = monotonic() + _SEED_SECONDS
-    copies = _copy_bundles(source.storage_key, bucket, account_id, deadline)
+    copies = _copy_bundles(config.AWS_S3_BUCKET, bucket, account_id, deadline)
     seeded: list[AgentLibraryEntry] = []
     while monotonic() < deadline:
         pending = _SEED_EXECUTOR.submit(next, copies, None)
@@ -62,7 +59,9 @@ def _copy_default_agents(session: Session, org: Org, bucket: str) -> list[AgentL
             return seeded
         name, secret_names = copied
         seeded.append(
-            AgentLibraryEntry(org_id=org.id, name=name, secret_names=secret_names, uploaded_by_email=source.name)
+            AgentLibraryEntry(
+                org_id=org.id, name=name, secret_names=secret_names, uploaded_by_email=config.DEFAULT_AGENTS_ORG
+            )
         )
     logger.warning("Default agent seeding timed out for org %s after %d copies", org.id, len(seeded))
     return seeded
@@ -87,7 +86,7 @@ def _copy_bundles(source: str, bucket: str, account_id: str, deadline: float) ->
                 copied = s3.copy_object(
                     Bucket=bucket,
                     Key=key,
-                    CopySource={"Bucket": source, "Key": key},
+                    CopySource={"Bucket": source, "Key": f"{DEFAULT_AGENTS_PREFIX}/{key}"},
                     ExpectedBucketOwner=account_id,
                     ExpectedSourceBucketOwner=account_id,
                     IfNoneMatch="*",
@@ -126,11 +125,11 @@ def _copied_secret_names(s3: "S3Client", bucket: str, name: str, etag: str, acco
 def _default_agent_names(s3: "S3Client", bucket: str, account_id: str) -> list[str]:
     names: list[str] = []
     pages = s3.get_paginator("list_objects_v2").paginate(
-        Bucket=bucket, Prefix=_AGENTS_FOLDER, ExpectedBucketOwner=account_id
+        Bucket=bucket, Prefix=_DEFAULTS_FOLDER, ExpectedBucketOwner=account_id
     )
     for page in pages:
         for stored in page.get("Contents", []):
-            key = stored.get("Key", "")
+            key = stored.get("Key", "").removeprefix(f"{DEFAULT_AGENTS_PREFIX}/")
             name = key.removeprefix(_AGENTS_FOLDER).removesuffix(".zip")
             try:
                 if agent_bundle_key(name) == key:

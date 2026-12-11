@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID
 
 import httpx
@@ -13,9 +14,9 @@ PAYMENT_SERVICE_TIMEOUT = httpx.Timeout(5, connect=1)
 
 def grant_signup_credit(
     org_id: UUID, name: str, email: str, billing_started_at: datetime, *, internal: bool = False
-) -> bool:
+) -> Decimal | None:
     if not config.PAYMENT_SERVICE_URL or not config.USAGE_EXPORT_TOKEN:
-        return False
+        return None
     try:
         response = httpx.post(
             f"{config.PAYMENT_SERVICE_URL}/internal/signup-credits",
@@ -30,10 +31,14 @@ def grant_signup_credit(
             timeout=PAYMENT_SERVICE_TIMEOUT,
         )
         response.raise_for_status()
-        return bool(response.json().get("granted"))
+        body = response.json()
+        if not body.get("granted"):
+            return None
+        amount = body.get("amount_usd")
+        return Decimal(str(amount)) if amount is not None else Decimal(0)
     except Exception as error:
         logger.warning(
             "Instant signup credit grant failed; payments sweep will retry",
             extra={"org_id": str(org_id), "error": type(error).__name__},
         )
-        return False
+        return None

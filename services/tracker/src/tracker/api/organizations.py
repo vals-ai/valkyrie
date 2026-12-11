@@ -35,10 +35,15 @@ from tracker.config import DESCOPE_ORG_ADMIN_ROLE
 from tracker.database.models import DEFAULT_ORG_NAME, Org, OrganizationInvite
 from tracker.database.session import get_session
 from tracker.repositories.organization import OrganizationRepository, OrganizationRepositoryDependency
-from tracker.repositories.organization_invite import OrganizationInviteRepositoryDependency
+from tracker.repositories.organization_invite import (
+    OrganizationInviteRepository,
+    OrganizationInviteRepositoryDependency,
+)
+from tracker.repositories.project import ProjectRepository, ProjectRepositoryDependency
 from tracker.repositories.run_hold import RunHoldRepository, RunHoldRepositoryDependency
 from tracker.logging import get_logger
 from tracker.secret_access import is_valsmith_org, may_use_shared_secrets
+from tracker.services.gateway.keys import sync_default_project_budget
 from tracker.services.invitations.email import email_invitation
 from tracker.services.usage_tokens import UsageTokenIssuer
 
@@ -229,14 +234,18 @@ def list_organizations(
     invites: OrganizationInviteRepositoryDependency,
     organizations: OrganizationRepositoryDependency,
     holds: RunHoldRepositoryDependency,
+    projects: ProjectRepositoryDependency,
     issuer: OptionalUsageTokenIssuerDependency,
     include_usage_token: bool = False,
     login: LoginIdentity = Depends(get_current_login),
 ) -> OrganizationsResponse:
     memberships, current = login.organizations, login.organization
     if not memberships and config.SELF_SERVE_ORGS_ENABLED and login.email is not None:
-        memberships = _ensure_first_organization(organizations, holds, login, login.email)
-        current = next(iter(memberships)) if len(memberships) == 1 else None
+        memberships, current, invitations = _ensure_first_organization(
+            organizations, invites, holds, projects, login, login.email
+        )
+    else:
+        invitations = invites.list_organizations(login.email)
     usage_token = (
         _issue_current_usage_token(
             organizations,
@@ -259,7 +268,7 @@ def list_organizations(
             )
             for organization, roles in memberships.items()
         ],
-        invitations=invites.list_organizations(login.email),
+        invitations=invitations,
         usage_token=usage_token,
     )
 
@@ -274,6 +283,7 @@ def create_organization(
     request: CreateOrganizationRequest,
     organizations: OrganizationRepositoryDependency,
     holds: RunHoldRepositoryDependency,
+    projects: ProjectRepositoryDependency,
     login: LoginIdentity = Depends(get_current_login),
 ) -> OrganizationResponse:
     if not config.SELF_SERVE_ORGS_ENABLED:
@@ -302,15 +312,18 @@ def create_organization(
         if management.tenant.search_all(names=[name]).get("tenants"):
             raise HTTPException(status_code=409, detail=f"An organization is already named {name!r}")
         org, started_at = _create_with_admin(management, organizations, login, request.id, name, email)
-    _grant_instant_signup_credit(org, email, started_at, holds)
+    _grant_instant_signup_credit(org, email, started_at, holds, projects)
     logger.info("Created organization", extra={"organization": request.id})
     return OrganizationResponse(id=request.id, name=name)
 
 
-def _grant_instant_signup_credit(org: Org, email: str, started_at: datetime, holds: RunHoldRepository) -> None:
+def _grant_instant_signup_credit(
+    org: Org, email: str, started_at: datetime, holds: RunHoldRepository, projects: ProjectRepository
+) -> None:
     if is_valsmith_org(org.name) or may_use_shared_secrets(org.name):
         return
-    if not grant_signup_credit(org.id, org.name, email, started_at):
+    granted_usd = grant_signup_credit(org.id, org.name, email, started_at)
+    if granted_usd is None:
         return
     try:
         holds.release(org.id)
@@ -319,6 +332,14 @@ def _grant_instant_signup_credit(org: Org, email: str, started_at: datetime, hol
             "Failed to release run hold after instant signup credit; payments sweep will retry",
             extra={"org_id": str(org.id), "error": type(error).__name__},
         )
+    if granted_usd > 0:
+        try:
+            _ = sync_default_project_budget(org, granted_usd, projects, email)
+        except Exception as error:
+            logger.warning(
+                "Failed to sync default project Gateway budget after instant signup credit; payments sweep will retry",
+                extra={"org_id": str(org.id), "error": type(error).__name__},
+            )
 
 
 def _create_with_admin(
@@ -372,19 +393,48 @@ def _organization_id_free(management: Any, organizations: OrganizationRepository
     )
 
 
-def _ensure_first_organization(
-    organizations: OrganizationRepository,
-    holds: RunHoldRepository,
+def _accept_pending_invitations(
+    management: Any,
+    invites: OrganizationInviteRepository,
     login: LoginIdentity,
     email: str,
-) -> dict[str, tuple[str, ...]]:
+) -> list[str]:
+    pending = invites.list_organizations(email)
+    if not pending:
+        return []
+    accepted: list[str] = []
+    try:
+        for organization in pending:
+            if not invites.delete(organization, email):
+                continue
+            if management.tenant.search_all(ids=[organization]).get("tenants"):
+                management.user.add_tenant(login.login_id, organization)
+                accepted.append(organization)
+            invites.commit()
+    finally:
+        invalidate_user_cache(login.user_id)
+    return accepted
+
+
+def _ensure_first_organization(
+    organizations: OrganizationRepository,
+    invites: OrganizationInviteRepository,
+    holds: RunHoldRepository,
+    projects: ProjectRepository,
+    login: LoginIdentity,
+    email: str,
+) -> tuple[dict[str, tuple[str, ...]], str | None, list[str]]:
     organizations.lock_first_organization(login.user_id)
     management: Any = descope_management()
     with descope_call("create your first organization"):
         memberships = user_tenant_roles(management.user.load_by_user_id(login.user_id).get("user") or {})
         if memberships:
             invalidate_user_cache(login.user_id)
-            return memberships
+            return (
+                memberships,
+                next(iter(memberships)) if len(memberships) == 1 else None,
+                invites.list_organizations(email),
+            )
         candidates = itertools.islice(_first_organization_ids(email), _FIRST_ORGANIZATION_ATTEMPTS)
         organization = next(
             (candidate for candidate in candidates if _organization_id_free(management, organizations, candidate)),
@@ -396,9 +446,14 @@ def _ensure_first_organization(
                 detail="Could not pick an organization ID. Run `valkyrie org create ORGANIZATION` to choose one.",
             )
         org, started_at = _create_with_admin(management, organizations, login, organization, organization, email)
-    _grant_instant_signup_credit(org, email, started_at, holds)
+        accepted = _accept_pending_invitations(management, invites, login, email)
+    _grant_instant_signup_credit(org, email, started_at, holds, projects)
     logger.info("Created a first organization", extra={"organization": organization})
-    return {organization: (DESCOPE_ORG_ADMIN_ROLE,)}
+    return (
+        {**{invited: () for invited in accepted}, organization: (DESCOPE_ORG_ADMIN_ROLE,)},
+        accepted[0] if accepted else organization,
+        [],
+    )
 
 
 @router.get(
@@ -552,6 +607,8 @@ def accept_invitation(
 ) -> None:
     email = _verified_email(login)
     if not invites.delete(organization, email):
+        if organization in login.organizations:
+            return
         raise HTTPException(status_code=404, detail=f"No invitation to {organization} for {email}")
     management: Any = descope_management()
     with descope_call("join the organization"):

@@ -1,4 +1,5 @@
 import asyncio
+from decimal import Decimal
 from typing import cast
 from uuid import UUID
 
@@ -11,12 +12,13 @@ from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_U
 from tracker.clients.model_gateway.machine import (
     ProjectGatewayKeysMode,
     project_gateway_keys_mode,
+    request_project_gateway_key,
     requested_key_id,
     wait_for_gateway_to_accept,
 )
 from tracker.clients.projects import GatewayKeyConflictError, ProjectServiceUnavailableError, project_service
 from tracker.database.models import Org, Project
-from tracker.types import GatewayKeyHandOverResponse
+from tracker.types import GatewayKeyHandOverResponse, ProjectLimit
 from tracker.exceptions import SecretAccessDeniedError, SecretNotFoundError
 from tracker.repositories.project import ProjectRepository
 from tracker.repositories.run_hold import RunHoldRepository
@@ -26,8 +28,13 @@ from tracker.services.gateway.tokens import requires_scoped_gateway
 from tracker.secret_access import (
     GATEWAY_SECRET_NAME_PREFIX,
     PROJECT_SERVICE_GATEWAY_SECRET_PREFIX,
+    is_valsmith_org,
+    may_use_shared_secrets,
     tenant_secret_prefix,
 )
+
+_GATEWAY_AUTO_APPROVAL_CAP_USD = Decimal("500")
+_WALLET_BUDGET_REASON = "Organization wallet balance"
 
 
 def automatic_project_gateway(_org: Org | None = None) -> bool:
@@ -47,6 +54,32 @@ def selects_project_gateway_key(org: Org) -> bool:
 
 def allows_own_model_keys(org: Org) -> bool:
     return selects_project_gateway_key(org) and not requires_scoped_gateway(org.name)
+
+
+def sync_default_project_budget(
+    org: Org, budget_usd: Decimal, projects: ProjectRepository, created_by_email: str | None
+) -> bool:
+    if (
+        budget_usd <= 0
+        or not requests_project_gateway_key(org)
+        or is_valsmith_org(org.name)
+        or may_use_shared_secrets(org.name)
+    ):
+        return False
+    default_project = projects.get_or_create_default(org.id, created_by_email)
+    if default_project.gateway_request_id is None and default_project.gateway_key_id is None:
+        projects.set_gateway_request(
+            default_project,
+            asyncio.run(
+                request_project_gateway_key(
+                    default_project, min(budget_usd, _GATEWAY_AUTO_APPROVAL_CAP_USD), _WALLET_BUDGET_REASON
+                )
+            ),
+        )
+    current = projects.limit(default_project).get("limit_dollars")
+    if current is None or Decimal(str(current)) < budget_usd:
+        projects.set_limit(default_project, ProjectLimit(limit_dollars=budget_usd, reason=_WALLET_BUDGET_REASON))
+    return True
 
 
 def _gateway_secret_reference(org: Org, key_id: UUID) -> str:

@@ -59,11 +59,11 @@ class ProjectRepository:
         return existing
 
     def get_or_create_default(self, org_id: UUID, created_by_email: str | None) -> Project:
-        existing = self.get(org_id, DEFAULT_PROJECT_HANDLE)
+        existing = self.find(org_id, DEFAULT_PROJECT_HANDLE)
         if existing is not None:
             return existing
         name = next(name for name in _default_names() if self.get_by_name(org_id, name) is None)
-        return self.get_or_create(
+        created = self.get_or_create(
             Project(
                 org_id=org_id,
                 handle=DEFAULT_PROJECT_HANDLE,
@@ -73,6 +73,9 @@ class ProjectRepository:
                 created_by_email=created_by_email,
             )
         )
+        if created.gateway_request_id is None and created.gateway_key_id is None:
+            return self.get_by_id(org_id, created.id) or created
+        return created
 
     def update(self, project: Project) -> Project:
         self._reject_taken_name(project.org_id, project.name, project.id)

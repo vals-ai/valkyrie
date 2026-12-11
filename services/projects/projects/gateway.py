@@ -27,6 +27,7 @@ ORG_ID_TAG = "valkyrie:org-id"
 TIMEOUT_SECONDS = 5.0
 BUDGET_TIMEOUT_SECONDS = 10.0
 ANOTHER_VERIFIER = "Key is active with another verifier"
+NON_QUERYABLE_CATALOG_PROVIDERS = frozenset({"cursor", "decision", "devin", "factory"})
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,7 @@ class CatalogMetadata(BaseModel):
 
 
 class CatalogModel(BaseModel):
+    provider_name: str | None = None
     metadata: CatalogMetadata = Field(default_factory=CatalogMetadata)
 
 
@@ -151,7 +153,8 @@ class GatewayClient:
             sorted(
                 key
                 for key, model in registry.models.items()
-                if not model.metadata.deprecated
+                if (model.provider_name or key.partition("/")[0]) not in NON_QUERYABLE_CATALOG_PROVIDERS
+                and not model.metadata.deprecated
                 and not model.metadata.realtime
                 and not model.metadata.router
                 and (

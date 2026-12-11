@@ -280,3 +280,116 @@ async def test_an_uncollected_requested_key_is_not_counted(
         "to_hand_over": 0,
         "without_tracker_copy": [],
     }
+
+
+@pytest.mark.description(
+    "Syncing the default project caps its initial Gateway request at $500 for auto-approval and sets the full wallet limit."
+)
+def test_sync_default_project_budget_caps_initial_request_and_sets_full_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from decimal import Decimal
+    from tracker.repositories.project import ProjectLimit, ProjectRepository
+
+    default_project = _project("default", None)
+    requested: list[tuple[UUID, Decimal, str]] = []
+    limits: list[tuple[UUID, Decimal]] = []
+    request_id = uuid4()
+
+    class FakeProjects:
+        def __init__(self) -> None:
+            self.project = default_project
+            self.current_limit: Decimal | None = None
+
+        def get_or_create_default(self, org_id: UUID, created_by_email: str | None) -> Project:
+            return self.project
+
+        def set_gateway_request(self, project: Project, gateway_request_id: UUID) -> Project:
+            self.project = self.project.model_copy(update={"gateway_request_id": gateway_request_id})
+            return self.project
+
+        def limit(self, project: Project) -> dict[str, object]:
+            return {"limit_dollars": str(self.current_limit)} if self.current_limit is not None else {}
+
+        def set_limit(self, project: Project, project_limit: ProjectLimit) -> dict[str, object]:
+            assert project_limit.limit_dollars is not None
+            self.current_limit = project_limit.limit_dollars
+            limits.append((project.id, project_limit.limit_dollars))
+            return {"limit_dollars": str(project_limit.limit_dollars)}
+
+    async def fake_request(project: Project, budget: Decimal, reason: str) -> UUID:
+        requested.append((project.id, budget, reason))
+        return request_id
+
+    monkeypatch.setattr(keys, "requests_project_gateway_key", lambda _org: True)
+    monkeypatch.setattr(keys, "request_project_gateway_key", fake_request)
+    projects = FakeProjects()
+    org = Org(id=TEST_ORG_ID, name="acme")
+
+    assert keys.sync_default_project_budget(
+        org, Decimal("750.00"), cast(ProjectRepository, cast(object, projects)), "owner@acme.example"
+    )
+    assert requested == [(default_project.id, Decimal("500"), "Organization wallet balance")]
+    assert projects.project.gateway_request_id == request_id
+    assert limits == [(default_project.id, Decimal("750.00"))]
+
+    assert keys.sync_default_project_budget(
+        org, Decimal("750.00"), cast(ProjectRepository, cast(object, projects)), "owner@acme.example"
+    )
+    assert len(requested) == 1
+    assert len(limits) == 1
+
+    assert keys.sync_default_project_budget(
+        org, Decimal("1250.00"), cast(ProjectRepository, cast(object, projects)), "owner@acme.example"
+    )
+    assert len(requested) == 1
+    assert limits == [(default_project.id, Decimal("750.00")), (default_project.id, Decimal("1250.00"))]
+
+    assert keys.sync_default_project_budget(
+        org, Decimal("1000.00"), cast(ProjectRepository, cast(object, projects)), "owner@acme.example"
+    )
+    assert limits == [(default_project.id, Decimal("750.00")), (default_project.id, Decimal("1250.00"))]
+
+
+@pytest.mark.description("Syncing the default project skips shared-secret, ValSmith, and non-Gateway organizations.")
+def test_sync_default_project_budget_skips_ineligible_orgs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from decimal import Decimal
+    from tracker.repositories.project import ProjectRepository
+
+    called = False
+
+    class NeverProjects:
+        def get_or_create_default(self, org_id: UUID, created_by_email: str | None) -> Project:
+            nonlocal called
+            called = True
+            return _project("default", None)
+
+    monkeypatch.setattr(keys, "requests_project_gateway_key", lambda _org: True)
+    monkeypatch.setattr(keys, "may_use_shared_secrets", lambda name: name == "vals.ai")
+    monkeypatch.setattr(keys, "is_valsmith_org", lambda name: name == "valsmith")
+    projects = cast(ProjectRepository, cast(object, NeverProjects()))
+    assert not keys.sync_default_project_budget(Org(id=TEST_ORG_ID, name="vals.ai"), Decimal("25"), projects, None)
+    assert not keys.sync_default_project_budget(Org(id=TEST_ORG_ID, name="valsmith"), Decimal("25"), projects, None)
+    monkeypatch.setattr(keys, "requests_project_gateway_key", lambda _org: False)
+    assert not keys.sync_default_project_budget(Org(id=TEST_ORG_ID, name="acme"), Decimal("25"), projects, None)
+    assert not called
+
+
+@pytest.mark.description(
+    "Resolving the default project hydrates Gateway IDs even when project listing returns summaries without them."
+)
+def test_get_or_create_default_hydrates_gateway_ids(
+    service: FakeProjectService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlmodel import Session
+    import tracker.repositories.project as project_repo
+
+    key_id = uuid4()
+    default_project = _project("default", key_id)
+    service.records = {default_project.id: default_project}
+    monkeypatch.setattr(project_repo, "project_service", lambda: service)
+
+    loaded = project_repo.ProjectRepository(cast(Session, cast(object, None))).get_or_create_default(TEST_ORG_ID, None)
+
+    assert loaded.id == default_project.id
+    assert loaded.gateway_key_id == key_id

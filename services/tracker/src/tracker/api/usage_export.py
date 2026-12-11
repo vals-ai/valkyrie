@@ -15,10 +15,12 @@ import tracker.config as config
 from tracker.database.session import engine
 from tracker.logging import get_logger
 from tracker.repositories.organization import OrganizationRepository, OrganizationRepositoryDependency
+from tracker.repositories.project import ProjectRepositoryDependency
 from tracker.repositories.run_hold import RunHoldRepositoryDependency
 from tracker.repositories.wallet import WalletRepository
 from tracker.secret_access import is_valsmith_org, may_use_shared_secrets
 from tracker.services.costs import as_utc
+from tracker.services.gateway.keys import sync_default_project_budget
 from tracker.services.run_holds import held_now
 from tracker.services.wallet.charges import charge_runs
 
@@ -81,6 +83,10 @@ class UsageResponse(BaseModel):
 
 class HoldRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=500, description="Shown to callers whose run start is refused.")
+
+
+class DefaultProjectBudgetRequest(BaseModel):
+    budget_usd: Decimal = Field(gt=0, description="Cumulative funded wallet balance in USD for the default project.")
 
 
 def usage_engine() -> Engine:
@@ -171,4 +177,23 @@ def hold_org(
 @router.delete("/orgs/{org_id}/hold", status_code=204, description="Release an org's run hold.")
 def release_org(org_id: UUID, holds: RunHoldRepositoryDependency) -> Response:
     holds.release(org_id)
+    return Response(status_code=204)
+
+
+@router.put(
+    "/orgs/{org_id}/default-project-budget",
+    status_code=204,
+    description="Provision the default project's Gateway key and sync its budget to the org's funded wallet total.",
+)
+def sync_org_default_project_budget(
+    org_id: UUID,
+    request: DefaultProjectBudgetRequest,
+    organizations: OrganizationRepositoryDependency,
+    projects: ProjectRepositoryDependency,
+) -> Response:
+    org = organizations.get(org_id)
+    if org is None:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    contact = organizations.billing_contact(org_id)
+    _ = sync_default_project_budget(org, request.budget_usd, projects, contact.email if contact is not None else None)
     return Response(status_code=204)

@@ -333,6 +333,75 @@ def test_no_first_organization_without_self_serve_or_a_verified_email(
     assert descope.tenant.tenants == {}
 
 
+@pytest.mark.description(
+    "First login with live pending invitations auto-accepts them, creates a personal org with its signup credit, and selects the invited org.\n"
+    "\n"
+    "Test cases:\n"
+    "- A live invitation is accepted alongside the personal org, marked current, and still grants the personal org credit.\n"
+    "- Accepting an already-joined organization returns 204 so CLI acceptance stays idempotent.\n"
+    "- An expired invitation creates only the personal org as current.\n"
+    "- A live invitation to a deleted org is dropped and creates only the personal org as current."
+)
+@pytest.mark.usefixtures("self_serve")
+def test_pending_invitations_auto_accept_on_first_login(
+    monkeypatch: pytest.MonkeyPatch, descope: SimpleNamespace, database_session: Session
+) -> None:
+    monkeypatch.setattr(organizations.config, "USAGE_EXPORT_TOKEN", "export-secret")
+    monkeypatch.setattr(organizations.config, "PAYMENT_SERVICE_URL", "http://payments.local:8000")
+    credit_calls: list[dict[str, Any]] = []
+
+    def fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: Any) -> Response:
+        credit_calls.append({"url": url, "headers": headers, "json": json})
+
+        return Response(200, json={"granted": True, "amount_usd": "25.00"}, request=Request("POST", url))
+
+    monkeypatch.setattr(payments_client.httpx, "post", fake_post)
+    descope.tenant.create(name="Acme", id="acme")
+    _invite(database_session, "alice@acme.com", "acme")
+    _as(monkeypatch, {}, None)
+
+    listed_with_invite = _client.get("/orgs")
+
+    assert listed_with_invite.status_code == 200, listed_with_invite.text
+    assert listed_with_invite.json()["organizations"] == [
+        {"id": "acme", "admin": False, "current": True},
+        {"id": "alice-acme-com", "admin": True, "current": False},
+    ]
+    assert listed_with_invite.json()["invitations"] == []
+    assert set(descope.tenant.tenants) == {"acme", "alice-acme-com"}
+    assert descope.user.users["google-alice"]["userTenants"] == [
+        {"tenantId": "alice-acme-com", "roleNames": [ADMIN]},
+        {"tenantId": "acme", "roleNames": []},
+    ]
+    assert database_session.exec(select(OrganizationInvite)).all() == []
+    assert len(credit_calls) == 1
+
+    _as(monkeypatch, {"acme": (), "alice-acme-com": (ADMIN,)}, "acme")
+    assert _client.post("/orgs/invitations/acme/accept").status_code == 204
+
+    descope.user.add("U-carol", "carol-sso", "carol@other.com")
+    _invite(database_session, "carol@other.com", "acme", age=timedelta(days=15))
+    _as(monkeypatch, {}, None, email="carol@other.com", user_id="U-carol", login_id="carol-sso")
+
+    listed_with_expired = _client.get("/orgs")
+
+    assert listed_with_expired.status_code == 200, listed_with_expired.text
+    assert listed_with_expired.json()["organizations"] == [{"id": "carol-other-com", "admin": True, "current": True}]
+    assert listed_with_expired.json()["invitations"] == []
+    assert len(credit_calls) == 2
+
+    descope.user.add("U-dave", "dave-sso", "dave@other.com")
+    _invite(database_session, "dave@other.com", "ghost-org")
+    _as(monkeypatch, {}, None, email="dave@other.com", user_id="U-dave", login_id="dave-sso")
+
+    listed_with_deleted_org = _client.get("/orgs")
+
+    assert listed_with_deleted_org.status_code == 200, listed_with_deleted_org.text
+    assert listed_with_deleted_org.json()["organizations"] == [{"id": "dave-other-com", "admin": True, "current": True}]
+    assert listed_with_deleted_org.json()["invitations"] == []
+    assert len(credit_calls) == 3
+
+
 @pytest.mark.description("Only verified logins on self serve Trackers can create organizations.")
 @pytest.mark.parametrize(("enabled", "verified"), [(False, True), (True, False)], ids=["not-self-serve", "unverified"])
 def test_organizations_are_created_only_by_verified_logins_on_self_serve_trackers(
