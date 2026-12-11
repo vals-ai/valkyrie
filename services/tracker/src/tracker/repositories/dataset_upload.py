@@ -10,6 +10,7 @@ from fastapi import Depends
 from psycopg2 import connect
 from psycopg2.extensions import connection as PGConnection
 from sqlmodel import Session, col, func, select
+from sqlmodel.sql.expression import SelectOfScalar
 
 from tracker.database.session import get_session
 from tracker import config
@@ -63,6 +64,20 @@ def _review_digest(request: VersionCreateRequest) -> str:
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _pending_uploads(now: datetime) -> SelectOfScalar[DatasetUpload]:
+    return (
+        select(DatasetUpload)
+        .where(
+            col(DatasetUpload.expires_at) > now,
+            col(DatasetUpload.attempts) < _UPLOAD_MAX_ATTEMPTS,
+            col(DatasetUpload.processing_deadline).is_(None) | (col(DatasetUpload.processing_deadline) > now),
+            col(DatasetUpload.status).in_(_UPLOAD_QUEUED)
+            | (col(DatasetUpload.status).in_(_UPLOAD_PROCESSING) & (col(DatasetUpload.lease_expires_at) <= now)),
+        )
+        .order_by(col(DatasetUpload.created_at), col(DatasetUpload.id))
+    )
 
 
 def _check_intent(owner: str, archive_sha256: str, archive_size: int) -> None:
@@ -305,22 +320,17 @@ class DatasetUploadRepository:
         self._commit([upload])
         return upload
 
-    def claim_upload(self) -> DatasetUpload | None:
+    def pending_upload_ids(self) -> list[UUID]:
+        return [upload.id for upload in self._session.exec(_pending_uploads(_now()).limit(100)).all()]
+
+    def claim_upload(self, upload_id: UUID | None = None) -> DatasetUpload | None:
         now = _now()
-        upload = self._session.exec(
-            select(DatasetUpload)
-            .where(
-                col(DatasetUpload.expires_at) > now,
-                col(DatasetUpload.attempts) < _UPLOAD_MAX_ATTEMPTS,
-                col(DatasetUpload.processing_deadline).is_(None) | (col(DatasetUpload.processing_deadline) > now),
-                col(DatasetUpload.status).in_(_UPLOAD_QUEUED)
-                | (col(DatasetUpload.status).in_(_UPLOAD_PROCESSING) & (col(DatasetUpload.lease_expires_at) <= now)),
-            )
-            .order_by(col(DatasetUpload.created_at), col(DatasetUpload.id))
-            .with_for_update(skip_locked=True)
-            .execution_options(populate_existing=True)
-            .limit(1)
-        ).first()
+        statement = (
+            _pending_uploads(now).with_for_update(skip_locked=True).execution_options(populate_existing=True).limit(1)
+        )
+        if upload_id is not None:
+            statement = statement.where(DatasetUpload.id == upload_id)
+        upload = self._session.exec(statement).first()
         if upload is None:
             self._session.commit()
             return None

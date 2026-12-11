@@ -389,22 +389,13 @@ class ProjectCreateRequest(BaseModel):
     )
     handle: ProjectHandle
     name: NonBlankText
-    spend_type: SpendType
-    subcategory: str
+    spend_type: NonBlankText
+    subcategory: NonBlankText
     customer: Annotated[str, StringConstraints(strip_whitespace=True)] | None = None
     extra_tags: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def validate_subcategory_and_customer(self) -> "ProjectCreateRequest":
-        allowed = SPEND_SUBCATEGORIES[self.spend_type]
-        if self.subcategory not in allowed:
-            choices = ", ".join(allowed)
-            raise ValueError(
-                f"subcategory '{self.subcategory}' is not allowed for spend type '{self.spend_type.value}'; "
-                f"allowed: {choices}"
-            )
-        if self.spend_type is SpendType.CUSTOMER and not self.customer:
-            raise ValueError("spend type 'customer' requires customer")
+    def validate_extra_tags(self) -> "ProjectCreateRequest":
         shadowed = sorted(set(self.extra_tags) & (set(type(self).model_fields) - {"extra_tags"}))
         if shadowed:
             raise ValueError(f"extra tag keys {shadowed} name core fields; set them as fields instead")
@@ -423,7 +414,7 @@ class ProjectResponse(BaseModel):
     id: UUID
     handle: str
     name: str
-    spend_type: SpendType
+    spend_type: str
     subcategory: str | None = None
     customer: str | None = None
     extra_tags: dict[str, str] = Field(default_factory=dict)

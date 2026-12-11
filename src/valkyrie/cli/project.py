@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation
 import click
 from click.core import ParameterSource
 from click.decorators import FC
-from valkyrie.sdk import SPEND_SUBCATEGORIES, NewProjectRequest, ProjectResponse, SpendType
+from valkyrie.sdk import NewProjectRequest, ProjectResponse
 from valkyrie.sdk.models import FetchBenchmarkMetadataResponse
 
 from valkyrie.cli.client import call
@@ -13,23 +13,20 @@ from valkyrie.cli.display import Failure, command, emit, json_option, format_tab
 
 _CORE_FIELDS = frozenset(name for name in NewProjectRequest.model_fields if name != "extra_tags")
 
-_ALL_SUBCATEGORIES = tuple(subcategory for choices in SPEND_SUBCATEGORIES.values() for subcategory in choices)
-
 
 _HANDLE_PATTERN = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 _HANDLE_MAX_LENGTH = 64
 
 
-class _SpendSubcategory(click.Choice[str]):
-    def convert(self, value: object, param: click.Parameter | None, ctx: click.Context | None) -> str:
-        return str(value)
+class _NonBlankOption(click.types.StringParamType):
+    def __init__(self, label: str) -> None:
+        self._label = label
 
-    def get_missing_message(self, param: click.Parameter, ctx: click.Context | None) -> str:
-        if ctx is None:
-            return f"Choose a subcategory. Allowed: {', '.join(_ALL_SUBCATEGORIES)}."
-        spend_type = SpendType(ctx.params["spend_type"])
-        allowed = ", ".join(SPEND_SUBCATEGORIES[spend_type])
-        return f"Choose a subcategory for spend type '{spend_type.value}'. Allowed: {allowed}."
+    def convert(self, value: object, param: click.Parameter | None, ctx: click.Context | None) -> str:
+        text = super().convert(value, param, ctx).strip()
+        if not text:
+            self.fail(f"must not be blank ({self._label})", param, ctx)
+        return text
 
 
 class _ProjectName(click.types.StringParamType):
@@ -91,7 +88,7 @@ def project_option(*, required: bool, help: str | None = None) -> Callable[[FC],
 
 
 def describe_project(project: ProjectResponse) -> str:
-    parts = [project.spend_type.value, project.handle, project.subcategory, project.customer]
+    parts = [project.spend_type, project.handle, project.subcategory, project.customer]
     parts += [f"{key}={value}" for key, value in project.extra_tags.items()]
     return one_line(" · ".join(part for part in parts if part))
 
@@ -149,15 +146,15 @@ def project() -> None:
 )
 @click.option(
     "--spend-type",
-    type=click.Choice([spend_type.value for spend_type in SpendType]),
+    type=_NonBlankOption("e.g., development, internal, customer, or a custom type"),
     required=True,
-    help="Why this project's runs spend money: development, internal, or customer.",
+    help="Why this project's runs spend money (e.g., development, internal, customer, or a custom type).",
 )
 @click.option(
     "--subcategory",
-    type=_SpendSubcategory(_ALL_SUBCATEGORIES),
+    type=_NonBlankOption("e.g., new_benchmark_generation or a custom subcategory"),
     required=True,
-    help=("Kind of spend within `--spend-type`. The command help lists the subcategories for each spend type."),
+    help="Kind of spend within `--spend-type`.",
 )
 @click.option(
     "--customer",
@@ -196,22 +193,13 @@ def create_project(
     budget_reason: str | None,
     output_format: str,
 ) -> None:
-    resolved_type = SpendType(spend_type)
-    allowed = SPEND_SUBCATEGORIES[resolved_type]
-    if subcategory not in allowed:
-        raise click.BadParameter(
-            f"'{subcategory}' is not a subcategory of spend type '{spend_type}'. Allowed: {', '.join(allowed)}",
-            param_hint="'--subcategory'",
-        )
     if customer is not None:
         customer = customer.strip() or None
-    if resolved_type is SpendType.CUSTOMER and not customer:
-        raise click.UsageError("Missing option '--customer'. --spend-type customer requires the customer's name.")
     created = call(
         lambda client: client.projects.create(
             handle,
             name=name,
-            spend_type=resolved_type,
+            spend_type=spend_type,
             subcategory=subcategory,
             customer=customer,
             extra_tags=tags,
@@ -236,7 +224,7 @@ def list_projects(output_format: str) -> None:
             {
                 "Handle": one_line(entry.handle),
                 "Name": one_line(entry.name),
-                "Spend type": entry.spend_type.value,
+                "Spend type": one_line(entry.spend_type),
                 "Subcategory": one_line(entry.subcategory or ""),
                 "Customer": one_line(entry.customer or ""),
                 "Tags": one_line(", ".join(f"{key}={value}" for key, value in entry.extra_tags.items())),
@@ -253,10 +241,14 @@ def list_projects(output_format: str) -> None:
 @click.option("--name", type=_ProjectLabel(), help="New name people read.")
 @click.option(
     "--spend-type",
-    type=click.Choice([spend_type.value for spend_type in SpendType]),
+    type=_NonBlankOption("e.g., development, internal, customer, or a custom type"),
     help="New reason this project's runs spend money.",
 )
-@click.option("--subcategory", type=str, help="New spend subcategory.")
+@click.option(
+    "--subcategory",
+    type=_NonBlankOption("e.g., new_benchmark_generation or a custom subcategory"),
+    help="New spend subcategory.",
+)
 @click.option("--customer", type=str, help="New customer name.")
 @click.option("--clear-customer", is_flag=True, help="Remove the saved customer.")
 @click.option(
@@ -310,7 +302,7 @@ def update_project(
     if resolved_subcategory is None:
         raise click.ClickException("This project needs a subcategory before it can be updated.")
     resolved_name = name if name is not None else saved.name
-    resolved_type = SpendType(spend_type) if spend_type is not None else saved.spend_type
+    resolved_type = spend_type if spend_type is not None else saved.spend_type
     resolved_customer = None if clear_customer else customer if customer is not None else saved.customer
     resolved_tags = {} if clear_tags else tags if tags_given else saved.extra_tags
     if (

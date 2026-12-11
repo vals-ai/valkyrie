@@ -569,6 +569,42 @@ class TestCostsByProject:
         ]
 
     @pytest.mark.description(
+        "Project spend lists each alive or cost-bearing run once in start and ID order with its newest project."
+    )
+    def test_runs_unifies_alive_and_cost_candidates_in_order(
+        self, client: TestClient, database_session: Session, project_service: MockProjectRoutes
+    ) -> None:
+        old_start = datetime(2026, 9, 20, tzinfo=ZoneInfo("UTC"))
+        stamp = datetime(2026, 10, 1, tzinfo=ZoneInfo("UTC"))
+        first_project = make_project(project_service, "first-project", SpendType.INTERNAL, "blog")
+        newest_project = make_project(project_service, "newest-project", SpendType.INTERNAL, "blog")
+        cost_only = _tagged_run(database_session, started_at=old_start, usage_end=stamp, amounts=[1.0, 2.0])
+        alive_only = _tagged_run(database_session, started_at=stamp, amounts=[])
+        both = _tagged_run(database_session, started_at=stamp, amounts=[4.0, 8.0])
+        _tagged_run(database_session, started_at=old_start, amounts=[16.0])
+        link_run_project(database_session, cost_only, first_project, created_at=stamp)
+        link_run_project(database_session, cost_only, newest_project, created_at=stamp)
+        link_run_project(database_session, both, first_project, created_at=stamp)
+        database_session.commit()
+
+        response = client.get(
+            "/costs/by-project",
+            params={"start": "2026-10-01", "end": "2026-11-01"},
+            headers={"X-Api-Key": "fake"},
+        )
+
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert [(run["run_id"], run["project_handle"]) for run in payload["runs"]] == [
+            (str(cost_only), "newest-project"),
+            *sorted([(str(alive_only), None), (str(both), "first-project")]),
+        ]
+        assert {(row["project_handle"], row["amount_usd"], row["run_count"]) for row in payload["rows"]} == {
+            ("newest-project", 3.0, 1),
+            ("first-project", 12.0, 1),
+        }
+
+    @pytest.mark.description(
         (
             "A run must never show the details of a project that belongs to another organization.\n"
             "\n"

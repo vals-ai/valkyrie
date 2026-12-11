@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, Field, PlainSerializer, TypeAdapter, ValidationError
 
 import tracker.config as config
-from tracker.domain import BenchmarkStatus, SpendType, TaskStatus
+from tracker.domain import BenchmarkStatus, TaskStatus
 from tracker.repositories.benchmark import BenchmarkRepositoryDependency, TaskFact
 from tracker.repositories.cost import CostRepository, CostRepositoryDependency
 from tracker.repositories.project import ProjectRepositoryDependency
@@ -492,7 +492,7 @@ class CatalogProject(BaseModel):
     org_id: UUID
     handle: str
     name: str
-    spend_type: SpendType
+    spend_type: str
     created_at: datetime
     archived_at: datetime | None
     deleted_at: datetime | None

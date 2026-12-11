@@ -355,7 +355,7 @@ def _project_fields(project: Project) -> dict[str, Any]:
     return {
         "handle": project.handle,
         "name": project.name,
-        "spend_type": project.spend_type.value,
+        "spend_type": project.spend_type,
         "subcategory": project.subcategory,
         "customer": project.customer,
         "extra_tags": project.extra_tags,
@@ -574,6 +574,33 @@ def test_vals_project_creation_without_budget_and_reason_names_both_flags_and_fi
 
 
 @pytest.mark.description(
+    "An external organization can create a gateway-provisioned project with a budget and no budget reason."
+)
+def test_external_org_gateway_project_creation_allows_omitted_budget_reason(
+    monkeypatch: MonkeyPatch,
+    database_session: Session,
+    gateway_api: GatewayAPI,
+    project_service: MockProjectRoutes,
+) -> None:
+    monkeypatch.setattr("tracker.api.projects.requests_project_gateway_key", lambda _org: True)
+    response = client.post(
+        "/projects",
+        json={
+            "handle": "ext-gw",
+            "name": "External Gateway Project",
+            "spend_type": "research",
+            "subcategory": "red_teaming",
+            "budget": "250",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert len(gateway_api.requests) == 1
+    assert gateway_api.requests[0]["budget_reason"] == "Project ext-gw initial budget"
+    assert project_service.limits[response.json()["id"]]["reason"] is None
+
+
+@pytest.mark.description(
     "A project created with a budget without gateway requests keeps that budget as its limit after it is read back."
 )
 def test_project_creation_without_gateway_requests_saves_the_budget_as_its_limit(
@@ -637,31 +664,101 @@ def test_project_creation_without_a_budget_saves_no_limit(
     assert client.get("/project-limits").json()["limits"] == []
 
 
-@pytest.mark.description("An invalid project is rejected without being saved.")
+@pytest.mark.description("An external org can create and update projects with custom spend types and subcategories.")
+def test_external_org_accepts_custom_spend_type_subcategory_and_optional_budget_reason(
+    database_session: Session,
+    project_service: MockProjectRoutes,
+) -> None:
+    created = client.post(
+        "/projects",
+        json={
+            "handle": "custom-evals",
+            "name": "Custom Evals",
+            "spend_type": "research",
+            "subcategory": "red_teaming",
+            "budget": "250",
+        },
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["spend_type"] == "research"
+    assert created.json()["subcategory"] == "red_teaming"
+    assert client.get("/project-limits").json()["limits"][0]["reason"] is None
+
+    updated = client.put(
+        "/projects/custom-evals",
+        json={
+            "handle": "custom-evals",
+            "name": "Custom Evals",
+            "spend_type": "product",
+            "subcategory": "launch_qa",
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["spend_type"] == "product"
+    assert updated.json()["subcategory"] == "launch_qa"
+
+
+@pytest.mark.description(
+    "The Vals org rejects spend types, subcategories, and customer fields outside its fixed taxonomy."
+)
 @pytest.mark.parametrize(
     ("project", "message"),
     [
         (
-            {**_BLOG, "subcategory": "report"},
+            {**_BLOG, **_BUDGET, "subcategory": "report"},
             "subcategory 'report' is not allowed for spend type 'internal'; allowed: unpaid_leaderboard_run, other_unpaid_run, fellows_interns, blog, miscellaneous",
         ),
         (
-            {**_BLOG, "subcategory": "blogs", "spend_type": "development"},
+            {**_BLOG, **_BUDGET, "subcategory": "blogs", "spend_type": "development"},
             "subcategory 'blogs' is not allowed for spend type 'development'; allowed: new_benchmark_generation, new_benchmark_launch_runs, post_launch_benchmark_update",
         ),
         (
-            {**_BLOG, "subcategory": "miscellaneous", "spend_type": "development"},
+            {**_BLOG, **_BUDGET, "subcategory": "miscellaneous", "spend_type": "development"},
             "subcategory 'miscellaneous' is not allowed for spend type 'development'; allowed: new_benchmark_generation, new_benchmark_launch_runs, post_launch_benchmark_update",
         ),
         (
-            {**_CUSTOMER_PROJECT, "subcategory": "miscellaneous"},
+            {**_CUSTOMER_PROJECT, **_BUDGET, "subcategory": "miscellaneous"},
             "subcategory 'miscellaneous' is not allowed for spend type 'customer'; allowed: report, paid_run, eval_server, platform",
         ),
+        ({**_CUSTOMER_PROJECT, **_BUDGET, "customer": None}, "spend type 'customer' requires customer"),
+        ({**_CUSTOMER_PROJECT, **_BUDGET, "customer": "   "}, "spend type 'customer' requires customer"),
+        (
+            {**_BLOG, **_BUDGET, "spend_type": "research"},
+            "spend type 'research' is not allowed; allowed: development, internal, customer",
+        ),
+    ],
+    ids=[
+        "subcategory-of-another-spend-type",
+        "retired-development-subcategory",
+        "development-miscellaneous",
+        "customer-miscellaneous",
+        "customer-without-customer",
+        "blank-customer",
+        "unknown-spend-type",
+    ],
+)
+def test_vals_create_rejects_invalid_spend_taxonomy_without_saving(
+    database_session: Session,
+    vals_org: Org,
+    project: dict[str, Any],
+    message: str,
+    project_service: MockProjectRoutes,
+) -> None:
+    response = client.post("/projects", json=project)
+
+    assert response.status_code == 422
+    assert message in response.text
+    assert project_service.projects() == []
+
+
+@pytest.mark.description("An invalid project is rejected without being saved.")
+@pytest.mark.parametrize(
+    ("project", "message"),
+    [
         ({key: value for key, value in _BLOG.items() if key != "subcategory"}, "Field required"),
         ({**_BLOG, "subcategory": None}, "Input should be a valid string"),
-        ({**_CUSTOMER_PROJECT, "customer": None}, "spend type 'customer' requires customer"),
-        ({**_CUSTOMER_PROJECT, "customer": "   "}, "spend type 'customer' requires customer"),
-        ({**_BLOG, "spend_type": "research"}, "Input should be 'development', 'internal'"),
+        ({**_BLOG, "subcategory": "   "}, "at least 1 character"),
+        ({**_BLOG, "spend_type": "   "}, "at least 1 character"),
         ({key: value for key, value in _BLOG.items() if key != "handle"}, "Field required"),
         ({**_BLOG, "handle": ""}, _HANDLE_RULE),
         ({**_BLOG, "handle": "   "}, _HANDLE_RULE),
@@ -679,15 +776,10 @@ def test_project_creation_without_a_budget_saves_no_limit(
         ({**_BLOG, "extra_tags": {"week": 4}}, "Input should be a valid string"),
     ],
     ids=[
-        "subcategory-of-another-spend-type",
-        "retired-development-subcategory",
-        "development-miscellaneous",
-        "customer-miscellaneous",
         "missing-subcategory",
         "null-subcategory",
-        "customer-without-customer",
-        "blank-customer",
-        "unknown-spend-type",
+        "blank-subcategory",
+        "blank-spend-type",
         "missing-handle",
         "empty-handle",
         "blank-handle",
@@ -1222,7 +1314,7 @@ def test_update_rejects_a_body_handle_that_differs_from_the_path(
 
 @pytest.mark.description("An update applies the same spend validation as creation.")
 def test_update_reuses_project_spend_validation(
-    database_session: Session, router_bench: Project, project_service: MockProjectRoutes
+    database_session: Session, vals_org: Org, router_bench: Project, project_service: MockProjectRoutes
 ) -> None:
     project_id = router_bench.id
     before = _project_fields(router_bench)

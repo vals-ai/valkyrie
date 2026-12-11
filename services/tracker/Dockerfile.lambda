@@ -17,5 +17,6 @@ RUN uv export --locked --no-dev --no-emit-project --no-editable --output-file re
 
 COPY services/tracker/src/tracker ./tracker
 COPY services/tracker/src/executor_protocol.py ./executor_protocol.py
+COPY services/tracker/src/metric_process.py ./metric_process.py
 
 CMD ["tracker.sandbox_cleanup.lambda_handler"]

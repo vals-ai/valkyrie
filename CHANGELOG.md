@@ -1,5 +1,21 @@
 # Changelog
 
+## v2026.12.10.2
+
+### CLI
+
+- Accept custom spend type and subcategory values when creating or updating projects.
+
+### SDK 0.52.5
+
+- Allow string spend types on project creation and update requests.
+
+### Tracker
+
+- Speed up cost-by-project reads for large run histories.
+- Allow custom spend types and subcategories for external organizations.
+- Reduce dataset validation and publication delays by reusing warm processing instances.
+
 ## v2026.12.10
 
 ### CLI

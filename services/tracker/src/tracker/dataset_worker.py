@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import errno
 import os
 import signal
 import sys
@@ -47,6 +48,8 @@ def _failure(error: Exception) -> tuple[str, bool]:
         return str(error)[:2000], False
     if isinstance(error, FileNotFoundError):
         return "The uploaded archive is no longer available", False
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return "The archive exceeds the available temporary storage", False
     cause = error if isinstance(error, ClientError) else error.__cause__
     if isinstance(cause, ClientError) and cause.response.get("Error", {}).get("Code") in (
         "403",
@@ -68,7 +71,14 @@ async def _fail(database: Engine, upload_id: UUID, lease_id: UUID, message: str,
         logger.info("Upload %s no longer belongs to this worker", upload_id)
 
 
-async def execute_upload(database: Engine, upload_id: UUID, lease_id: UUID, scratch_root: Path | None = None) -> None:
+async def execute_upload(
+    database: Engine,
+    upload_id: UUID,
+    lease_id: UUID,
+    scratch_root: Path | None = None,
+    *,
+    raise_retryable: bool = False,
+) -> None:
     try:
         upload = await with_upload_repository(
             database, lambda repository: repository.claimed_upload(upload_id, lease_id)
@@ -85,6 +95,8 @@ async def execute_upload(database: Engine, upload_id: UUID, lease_id: UUID, scra
         logger.exception("Upload %s failed", upload_id)
         message, retryable = _failure(error)
         await _fail(database, upload_id, lease_id, message, retryable)
+        if retryable and raise_retryable:
+            raise
 
 
 async def supervise_process(command: Sequence[str], timeout: float, scratch: str) -> int:

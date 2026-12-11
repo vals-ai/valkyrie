@@ -109,6 +109,7 @@ _CUSTOMER = ("--name", "Google Report XYZ", "--spend-type", "customer", "--subca
         ("google-platform", *_CUSTOMER[:-1], "platform", "--customer", "google"),
         ("a" * 64, *_DEVELOPMENT),
         ("x1-2-y3", *_DEVELOPMENT),
+        ("custom-eval", "--name", "Custom Eval", "--spend-type", "research", "--subcategory", "red_teaming"),
     ],
     ids=[
         "new-benchmark-generation",
@@ -125,6 +126,7 @@ _CUSTOMER = ("--name", "Google Report XYZ", "--spend-type", "customer", "--subca
         "platform",
         "handle-64-chars",
         "handle-digits",
+        "custom-spend-type-and-subcategory",
     ],
 )
 def test_create_accepts_each_spend_types_subcategories_and_handle_forms(
@@ -156,10 +158,7 @@ _HANDLE_RULE = "must be lowercase letters, digits and hyphens, at most 64 charac
         ),
         (
             ("router-bench", "--name", "Router Bench", "--spend-type", "development"),
-            (
-                "Missing option '--subcategory'",
-                "Allowed: new_benchmark_generation, new_benchmark_launch_runs, post_launch_benchmark_update",
-            ),
+            ("Missing option '--subcategory'",),
         ),
         (("  ", *_INTERNAL), ("'HANDLE'", _HANDLE_RULE)),
         (("My Project", *_INTERNAL), ("'HANDLE'", _HANDLE_RULE)),
@@ -169,57 +168,13 @@ _HANDLE_RULE = "must be lowercase letters, digits and hyphens, at most 64 charac
         (("a" * 65, *_INTERNAL), ("'HANDLE'", _HANDLE_RULE)),
         (("blog", "--name", "   ", "--spend-type", "internal", "--subcategory", "blog"), ("'--name'", "must name")),
         (
-            (
-                "router-bench",
-                "--name",
-                "Router Bench",
-                "--spend-type",
-                "research",
-                "--subcategory",
-                "new_benchmark_generation",
-            ),
-            ("'--spend-type'", "'research' is not one of 'development', 'internal', 'customer'"),
+            ("blog", "--name", "Blog", "--spend-type", "   ", "--subcategory", "blog"),
+            ("'--spend-type'", "must not be blank"),
         ),
         (
-            ("blog", "--name", "Blog", "--spend-type", "internal", "--subcategory", "report"),
-            (
-                "'--subcategory'",
-                "'report' is not a subcategory of spend type 'internal'",
-                "unpaid_leaderboard_run, other_unpaid_run, fellows_interns, blog, miscellaneous",
-            ),
+            ("blog", "--name", "Blog", "--spend-type", "internal", "--subcategory", "   "),
+            ("'--subcategory'", "must not be blank"),
         ),
-        (
-            (
-                "router-bench",
-                "--name",
-                "Router Bench",
-                "--spend-type",
-                "development",
-                "--subcategory",
-                "blogs",
-            ),
-            (
-                "'--subcategory'",
-                "Allowed: new_benchmark_generation, new_benchmark_launch_runs, post_launch_benchmark_update",
-            ),
-        ),
-        (
-            (
-                "router-bench",
-                "--name",
-                "Router Bench",
-                "--spend-type",
-                "development",
-                "--subcategory",
-                "miscellaneous",
-            ),
-            (
-                "'--subcategory'",
-                "Allowed: new_benchmark_generation, new_benchmark_launch_runs, post_launch_benchmark_update",
-            ),
-        ),
-        (("google-report-xyz", *_CUSTOMER), ("Missing option '--customer'",)),
-        (("google-report-xyz", *_CUSTOMER, "--customer", "   "), ("Missing option '--customer'",)),
         (("blog", *_INTERNAL, "--tag", "engagement"), ("'--tag'", "key=value")),
         (
             ("blog", *_INTERNAL, "--tag", "engagement=a", "--tag", "engagement=b"),
@@ -257,12 +212,8 @@ _HANDLE_RULE = "must be lowercase letters, digits and hyphens, at most 64 charac
         "handle-with-trailing-hyphen",
         "handle-65-chars",
         "blank-name",
-        "unknown-spend-type",
-        "subcategory-of-another-spend-type",
-        "retired-development-subcategory",
-        "internal-only-miscellaneous",
-        "customer-without-customer",
-        "blank-customer",
+        "blank-spend-type",
+        "blank-subcategory",
         "tag-without-value",
         "tag-key-twice",
         "tag-key-shadows-name",

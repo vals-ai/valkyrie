@@ -1,4 +1,5 @@
 import hashlib
+import errno
 import io
 import stat
 import zipfile
@@ -12,6 +13,7 @@ from tracker import config
 from tracker.services.datasets.extract import UnsafeArchiveError
 from tracker.services.datasets.publish import InvalidUploadError, RejectedUploadError, UploadTooLargeError
 from tracker.services.datasets.uploads import PreparedDataset, prepare_dataset_archive
+import tracker.services.datasets.uploads as uploads
 
 
 def _prepare(tmp_path: Path, content: bytes) -> PreparedDataset:
@@ -28,6 +30,33 @@ def _prepare(tmp_path: Path, content: bytes) -> PreparedDataset:
 
 @pytest.mark.description("Dataset ZIP uploads reuse native folder selection, manifest locks, and task validation.")
 class TestPrepareDataset:
+    @pytest.mark.description(
+        "Archive preparation fits the original ZIP and extracted files within the same storage budget."
+    )
+    def test_preparation_storage_budget(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        files = {
+            f"task-{index}/{name}": b"x" * 1024**2 if name.endswith("big.bin") else value
+            for index in range(2)
+            for name, value in TASK.items()
+        }
+        content = zip_bytes(files, compression=zipfile.ZIP_STORED)
+        capacity = len(content) + sum(map(len, files.values()))
+        pack_task = uploads.pack_task
+
+        def pack_with_capacity(folder: Path, destination: Path) -> None:
+            pack_task(folder, destination)
+            if sum(path.stat().st_size for path in tmp_path.rglob("*") if path.is_file()) > capacity:
+                raise OSError(errno.ENOSPC, "The temporary volume is full")
+
+        monkeypatch.setattr(uploads, "pack_task", pack_with_capacity)
+
+        prepared = _prepare(tmp_path, content)
+
+        assert len(prepared.request.tasks) == 2
+        for digest, path in prepared.archives.items():
+            assert archive_digest_of(path.read_bytes()) == digest
+        assert not (tmp_path / "upload.zip").exists()
+
     @pytest.mark.description("Damaged compressed ZIP data is rejected as an invalid upload.")
     def test_damaged_compressed_entry(self, tmp_path: Path) -> None:
         content = bytearray(zip_bytes({"task-a/task.toml": TASK["task.toml"]}))

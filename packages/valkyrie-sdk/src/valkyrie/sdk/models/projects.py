@@ -1,12 +1,13 @@
 """Projects that runs are started in, and the spend fields every run in a project shares."""
 
+from enum import Enum
+
 from valkyrie.sdk.models._generated.projects import (
     NewProjectRequest,
     ProjectBudget,
     ProjectCreateRequest,
     ProjectResponse,
     ProjectsResponse,
-    SpendType,
 )
 
 __all__ = [
@@ -18,6 +19,14 @@ __all__ = [
     "ProjectsResponse",
     "SpendType",
 ]
+
+
+class SpendType(str, Enum):
+    """Why a run spends money."""
+
+    DEVELOPMENT = "development"
+    INTERNAL = "internal"
+    CUSTOMER = "customer"
 
 
 SPEND_SUBCATEGORIES: dict[SpendType, tuple[str, ...]] = {

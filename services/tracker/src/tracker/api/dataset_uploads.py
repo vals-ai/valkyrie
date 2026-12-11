@@ -16,7 +16,7 @@ from tracker.api.dataset_versions import UploadDatasetIdDependency, get_dataset,
 from tracker.api.dependencies import AgentLibraryRuntimeDependency
 from tracker.api.storage_errors import storage_errors
 from tracker.auth.identity import RequestIdentity, get_current_identity, get_current_starter
-from tracker.clients.dataset_uploads import UploadNotifications
+from tracker.clients.dataset_uploads import UploadNotifications, dispatch_upload
 from tracker.database.models import DatasetUpload
 from tracker.database.session import database_call, get_session, server_engine
 from tracker.domain import DatasetUploadStatus
@@ -322,7 +322,10 @@ async def complete_upload(
         with upload_errors():
             return _response(repository.queue_upload(dataset_id, upload.id, owner))
 
-    return await database_call(queue)
+    response = await database_call(queue)
+    if response.status == DatasetUploadStatus.QUEUED:
+        await dispatch_upload(response.id)
+    return response
 
 
 @router.get(
@@ -370,7 +373,7 @@ def reviewed_tasks(
         },
     },
 )
-def publish_upload(
+async def publish_upload(
     dataset_id: UploadDatasetIdDependency,
     upload: UploadDependency,
     request: DatasetUploadPublishRequest,
@@ -379,8 +382,15 @@ def publish_upload(
 ) -> DatasetUploadResponse:
     if upload.metric_digest is not None:
         require_custom_scoring()
-    with upload_errors():
-        return _response(repository.request_publication(dataset_id, upload.id, owner, request.review_digest))
+
+    def queue() -> DatasetUploadResponse:
+        with upload_errors():
+            return _response(repository.request_publication(dataset_id, upload.id, owner, request.review_digest))
+
+    response = await database_call(queue)
+    if response.status == DatasetUploadStatus.PUBLISH_QUEUED:
+        await dispatch_upload(response.id)
+    return response
 
 
 @router.post(

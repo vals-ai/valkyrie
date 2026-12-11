@@ -68,7 +68,7 @@ def gateway_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(base_url=url, headers={"Authorization": f"Bearer {machine_key}"})
 
 
-async def request_project_gateway_key(project: Project, budget: Decimal, budget_reason: str) -> UUID:
+async def request_project_gateway_key(project: Project, budget: Decimal, budget_reason: str | None) -> UUID:
     async with gateway_client() as client:
         response = await client.post(
             f"{_GATEWAY_PATH}/requests",
@@ -79,7 +79,7 @@ async def request_project_gateway_key(project: Project, budget: Decimal, budget_
                 "display_name": project.name,
                 "description": f"Valkyrie project {project.handle}",
                 "requested_budget": str(budget),
-                "budget_reason": budget_reason,
+                "budget_reason": budget_reason or f"Project {project.handle} initial budget",
             },
         )
         response.raise_for_status()

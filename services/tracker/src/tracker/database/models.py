@@ -48,7 +48,7 @@ from tracker.domain import (
     FailureCategory,
     FailurePhase,
     RetryMode as RetryMode,
-    SpendType,
+    SpendType as SpendType,
     TaskStatus,
 )
 from executor_protocol import ExecutorDispatchStatus as ExecutorDispatchStatus
@@ -788,7 +788,7 @@ class Project(SQLModel):
     org_id: UUID
     handle: str
     name: str
-    spend_type: SpendType
+    spend_type: str
     subcategory: str | None = None
     customer: str | None = None
     extra_tags: dict[str, str] = Field(default_factory=dict)

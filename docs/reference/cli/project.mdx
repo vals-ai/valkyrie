@@ -23,8 +23,8 @@ Internal subcategories: `unpaid_leaderboard_run`, `other_unpaid_run`, `fellows_i
 valkyrie project create \
   <HANDLE> \
   --name <TEXT> \
-  --spend-type <CHOICE> \
-  --subcategory <CHOICE> \
+  --spend-type <TEXT> \
+  --subcategory <TEXT> \
   [--customer <TEXT>] \
   [--tag <TEXT>...] \
   [--budget <AMOUNT>] \
@@ -56,13 +56,13 @@ valkyrie project create \
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
-  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--spend-type"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · <code>{"choice"}</code> · constraints: {"one of development, internal, customer"}</span></div>
-  <p className="mb-0 mt-1">{"Why this project's runs spend money: development, internal, or customer."}</p>
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--spend-type"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · <code>{"text"}</code></span></div>
+  <p className="mb-0 mt-1">{"Why this project's runs spend money (e.g., development, internal, customer, or a custom type)."}</p>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
-  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--subcategory"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · <code>{"choice"}</code> · constraints: {"one of new_benchmark_generation, new_benchmark_launch_runs, post_launch_benchmark_update, report, paid_run, eval_server, platform, unpaid_leaderboard_run, other_unpaid_run, fellows_interns, blog, miscellaneous"}</span></div>
-  <p className="mb-0 mt-1">{"Kind of spend within `--spend-type`. The command help lists the subcategories for each spend type."}</p>
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--subcategory"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · <code>{"text"}</code></span></div>
+  <p className="mb-0 mt-1">{"Kind of spend within `--spend-type`."}</p>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
@@ -122,7 +122,7 @@ Update a project's shared spend metadata without changing HANDLE.
 valkyrie project update \
   <HANDLE> \
   [--name <TEXT>] \
-  [--spend-type <CHOICE>] \
+  [--spend-type <TEXT>] \
   [--subcategory <TEXT>] \
   [--customer <TEXT>] \
   [--clear-customer] \
@@ -145,7 +145,7 @@ valkyrie project update \
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
-  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--spend-type"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"choice"}</code> · constraints: {"one of development, internal, customer"}</span></div>
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--spend-type"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"text"}</code></span></div>
   <p className="mb-0 mt-1">{"New reason this project's runs spend money."}</p>
 </div>
 

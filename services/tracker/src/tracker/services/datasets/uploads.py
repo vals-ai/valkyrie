@@ -165,6 +165,7 @@ def _prepare(root: Path, packed: Path, target_name: str) -> PreparedDataset:
             path.unlink()
         else:
             archives[digest] = path
+        shutil.rmtree(folder)
     if locked is not None:
         check_digests(locked, digests)
     request = VersionCreateRequest(
@@ -199,6 +200,7 @@ def prepare_dataset_archive(
                 _unpack(source, size, unpacked)
             except (zlib.error, EOFError) as error:
                 raise InvalidUploadError("The ZIP archive contains damaged compressed data") from error
+        archive_path.unlink()
         prepared = _prepare(_root(unpacked), packed, target_name)
         shutil.rmtree(unpacked)
         return prepared

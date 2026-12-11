@@ -1,31 +1,9 @@
 from __future__ import annotations
-from valkyrie.sdk.models._base import ResponseModel, UTCDateTime
-from enum import Enum
 from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field
 from decimal import Decimal
 from uuid import UUID
-
-
-class ProjectBudget(ResponseModel):
-    """A project's limit and its all-time spend in total and per cost type."""
-
-    limit_dollars: float | None
-    limit_reason: str | None
-    limit_applied: bool
-    total_usd: float
-    by_type_usd: dict[str, float]
-    model_spend_available: bool
-    model_grading_usd: float | None = None
-    model_through: UTCDateTime | None
-
-
-class SpendType(str, Enum):
-    """Why a run spends money."""
-
-    DEVELOPMENT = "development"
-    INTERNAL = "internal"
-    CUSTOMER = "customer"
+from valkyrie.sdk.models._base import ResponseModel, UTCDateTime
 
 
 class ProjectCreateRequest(BaseModel):
@@ -33,8 +11,8 @@ class ProjectCreateRequest(BaseModel):
     A new project: its immutable handle, name, spend type and subcategory, and optional customer and extra tags.
 
     ``handle`` is the string runs are started with (lowercase letters, digits and hyphens, e.g. ``my-project``) and
-    ``name`` is the label people read (``My Project``). The tracker accepts only the subcategories in
-    ``SPEND_SUBCATEGORIES`` for the spend type and requires ``customer`` when the spend type is ``customer``.
+    ``name`` is the label people read (``My Project``). Default subcategories for built-in spend types live in
+    ``SPEND_SUBCATEGORIES``; organizations with fixed spend rules validate against them.
     """
 
     model_config = ConfigDict(
@@ -42,8 +20,8 @@ class ProjectCreateRequest(BaseModel):
     )
     handle: str
     name: Annotated[str, Field(min_length=1)]
-    spend_type: SpendType
-    subcategory: str
+    spend_type: Annotated[str, Field(min_length=1)]
+    subcategory: Annotated[str, Field(min_length=1)]
     customer: str | None = None
     extra_tags: dict[str, str] = {}
 
@@ -64,7 +42,7 @@ class ProjectResponse(ResponseModel):
     id: UUID
     handle: str
     name: str
-    spend_type: SpendType
+    spend_type: str
     subcategory: str | None = None
     customer: str | None = None
     extra_tags: dict[str, str] = {}
@@ -77,3 +55,16 @@ class ProjectsResponse(ResponseModel):
     """The organization's projects, by handle."""
 
     projects: list[ProjectResponse]
+
+
+class ProjectBudget(ResponseModel):
+    """A project's limit and its all-time spend in total and per cost type."""
+
+    limit_dollars: float | None
+    limit_reason: str | None
+    limit_applied: bool
+    total_usd: float
+    by_type_usd: dict[str, float]
+    model_spend_available: bool
+    model_grading_usd: float | None = None
+    model_through: UTCDateTime | None

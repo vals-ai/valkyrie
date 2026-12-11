@@ -27,6 +27,19 @@ class LaunchOutcome(str, Enum):
     FAILED = "failed"
 
 
+class LaunchedRun(ResponseModel):
+    """One run of a launch with its trial number and outcome."""
+
+    run_id: UUID
+    benchmark_name: str
+    model: str | None
+    trial: int
+    outcome: LaunchOutcome
+    variant_id: UUID | None = None
+    error: str | None = None
+    start: runs_1.StartBenchmarkResponse | None = None
+
+
 class RunGroupResponse(ResponseModel):
     """A run group with its run counts by status and its cost."""
 
@@ -44,6 +57,13 @@ class RunGroupResponse(ResponseModel):
     model_spend_available: bool
     benchmarks: list[str]
     models: list[str]
+
+
+class RunGroupLaunchResponse(ResponseModel):
+    """A run group and the outcome of each run a launch asked for."""
+
+    group: RunGroupResponse
+    runs: list[LaunchedRun]
 
 
 class RunGroupsResponse(ResponseModel):
@@ -172,23 +192,3 @@ class NewRunGroupRequest(RunGroupLaunchRequest):
         extra="forbid",
     )
     name: Annotated[str, Field(min_length=1)]
-
-
-class LaunchedRun(ResponseModel):
-    """One run of a launch with its trial number and outcome."""
-
-    run_id: UUID
-    benchmark_name: str
-    model: str | None
-    trial: int
-    outcome: LaunchOutcome
-    variant_id: UUID | None = None
-    error: str | None = None
-    start: runs_1.StartBenchmarkResponse | None = None
-
-
-class RunGroupLaunchResponse(ResponseModel):
-    """A run group and the outcome of each run a launch asked for."""
-
-    group: RunGroupResponse
-    runs: list[LaunchedRun]

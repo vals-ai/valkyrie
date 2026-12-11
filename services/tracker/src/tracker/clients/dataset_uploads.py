@@ -3,14 +3,36 @@ import select
 import threading
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from uuid import UUID
 
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError
 from sqlalchemy import Engine
 
+from tracker import config
+from tracker._lambda import send_lambda_event
+from tracker.aws.clients import AWSClientProvider
+from tracker.exceptions import LambdaError
 from tracker.logging import get_logger
 from tracker.repositories.dataset_upload import listen_uploads
 from tracker.runtime.lifecycle import finish_cleanup
 
 logger = get_logger(__name__)
+_INVOKE_CONFIG = Config(connect_timeout=3, read_timeout=5, retries={"total_max_attempts": 1})
+
+
+async def dispatch_upload(upload_id: UUID) -> None:
+    if not config.DATASET_UPLOAD_FUNCTION:
+        return
+    try:
+        await send_lambda_event(
+            AWSClientProvider(config.AWS_DEPLOYMENT_REGION or "us-east-1"),
+            config.DATASET_UPLOAD_FUNCTION,
+            {"upload_id": str(upload_id)},
+            _INVOKE_CONFIG,
+        )
+    except (LambdaError, BotoCoreError):
+        logger.exception("Upload %s remains queued for scheduled recovery after Lambda dispatch failed", upload_id)
 
 
 class UploadNotifications:

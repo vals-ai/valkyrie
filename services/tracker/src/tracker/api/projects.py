@@ -18,6 +18,7 @@ from tracker.auth.identity import (
 )
 from tracker.config import DESCOPE_ORG_ADMIN_ROLE, PLATFORM_ADMIN_PERMISSION
 from tracker.database.models import Org, Project
+from tracker.domain import SpendType
 from tracker.exceptions import (
     ProjectHandleTakenError,
     ProjectLimitRequestDecidedError,
@@ -51,7 +52,10 @@ from tracker.types import (
     ProjectResponse,
     ProjectsResponse,
     QueuedLimitRequest,
+    SPEND_SUBCATEGORIES,
 )
+
+STRICT_SPEND_TAXONOMY_ORGS = frozenset({"vals.ai"})
 
 router = APIRouter(prefix="/projects")
 limit_requests_router = APIRouter(prefix="/limit-requests")
@@ -131,6 +135,31 @@ def _project_or_404(project: Project | None, handle: str | UUID) -> Project:
     return project
 
 
+def _validate_org_project_metadata(org: Org, request: ProjectCreateRequest) -> None:
+    if org.name not in STRICT_SPEND_TAXONOMY_ORGS:
+        return
+    try:
+        spend_type = SpendType(request.spend_type)
+    except ValueError as error:
+        allowed_types = ", ".join(item.value for item in SpendType)
+        raise HTTPException(
+            status_code=422,
+            detail=f"spend type '{request.spend_type}' is not allowed; allowed: {allowed_types}",
+        ) from error
+    allowed = SPEND_SUBCATEGORIES[spend_type]
+    if request.subcategory not in allowed:
+        choices = ", ".join(allowed)
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"subcategory '{request.subcategory}' is not allowed for spend type '{spend_type.value}'; "
+                f"allowed: {choices}"
+            ),
+        )
+    if spend_type is SpendType.CUSTOMER and not request.customer:
+        raise HTTPException(status_code=422, detail="spend type 'customer' requires customer")
+
+
 @router.post(
     "",
     dependencies=[audited("project.create")],
@@ -149,17 +178,20 @@ def create_project(
     repository: ProjectRepositoryDependency,
     identity: RequestIdentity = Depends(get_current_starter),
 ) -> ProjectResponse:
+    _validate_org_project_metadata(identity.org, request)
     if not requests_project_gateway_key(identity.org):
         return ProjectResponse.from_row(_insert_project(repository, identity, request))
-    if request.budget is not None and request.budget_reason is not None:
+    requires_reason = identity.org.name in STRICT_SPEND_TAXONOMY_ORGS
+    if request.budget is not None and (request.budget_reason is not None or not requires_reason):
         project = _insert_project(repository, identity, request)
         repository.set_gateway_request(
             project, asyncio.run(request_project_gateway_key(project, request.budget, request.budget_reason))
         )
         return ProjectResponse.from_row(project)
+    missing = "--budget and --budget-reason" if requires_reason else "--budget"
     raise HTTPException(
         status_code=422,
-        detail=f"Project '{request.handle}' needs --budget and --budget-reason: "
+        detail=f"Project '{request.handle}' needs {missing}: "
         "creating it requests its main Gateway key, which carries that budget",
     )
 
@@ -198,6 +230,7 @@ def update_project(
 ) -> ProjectResponse:
     if request.handle != handle:
         raise HTTPException(status_code=422, detail="Project handle in the body must match the path")
+    _validate_org_project_metadata(identity.org, request)
     project = _project_or_404(repository.get(identity.org.id, handle), handle)
     project.name = request.name
     project.spend_type = request.spend_type

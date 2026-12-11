@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
 
-from projects.models import LimitRequestStatus, SpendType
+from projects.models import LimitRequestStatus
 
 
 def _utc(value: datetime) -> str:
@@ -24,7 +24,7 @@ class ProjectCopy(BaseModel):
     id: UUID
     handle: str
     name: str
-    spend_type: SpendType
+    spend_type: str = Field(min_length=1)
     subcategory: str | None = None
     customer: str | None = None
     extra_tags: dict[str, str] = Field(default_factory=dict)
@@ -44,7 +44,7 @@ class ProjectRecord(ProjectCopy):
 
 class ProjectChanges(BaseModel):
     name: str
-    spend_type: SpendType
+    spend_type: str = Field(min_length=1)
     subcategory: str | None = None
     customer: str | None = None
     extra_tags: dict[str, str] = Field(default_factory=dict)
@@ -68,7 +68,7 @@ class ProjectResponse(BaseModel):
     id: UUID
     handle: str
     name: str
-    spend_type: SpendType
+    spend_type: str
     subcategory: str | None = None
     customer: str | None = None
     extra_tags: dict[str, str] = Field(default_factory=dict)
@@ -88,7 +88,7 @@ class CatalogProject(BaseModel):
     org_id: UUID
     handle: str
     name: str
-    spend_type: SpendType
+    spend_type: str
     created_at: UTCDateTime
     archived_at: UTCDateTime | None
     deleted_at: UTCDateTime | None

@@ -332,12 +332,14 @@ class CostRepository:
         current = self._current_projects(org_id)
         placed_at = _placed_at()
         runs_with_costs = (
-            select(col(RunCost.benchmark_id))
+            select(col(RunCost.benchmark_id).label("run_id"))
             .join(Benchmark, col(Benchmark.id) == col(RunCost.benchmark_id))
             .where(Benchmark.org_id == org_id)
             .where(placed_at >= start)
             .where(placed_at < end)
         )
+        alive_runs = select(col(Benchmark.id).label("run_id")).where(Benchmark.org_id == org_id).where(alive_in_window)
+        candidates = alive_runs.union(runs_with_costs).subquery()
         runs_statement = (
             cast(Any, select)(
                 col(Benchmark.id).label("run_id"),
@@ -345,9 +347,8 @@ class CostRepository:
                 current.c.project_id.label("project_id"),
             )
             .select_from(Benchmark)
+            .join(candidates, candidates.c.run_id == col(Benchmark.id))
             .outerjoin(current, current.c.benchmark_id == col(Benchmark.id))
-            .where(Benchmark.org_id == org_id)
-            .where(or_(alive_in_window, col(Benchmark.id).in_(runs_with_costs)))
             .order_by(col(Benchmark.started_at), col(Benchmark.id))
         )
         months = _utc_month_starts(start, end)

@@ -1,6 +1,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from dataclasses import replace
 import hashlib
@@ -12,6 +13,7 @@ from zipfile import ZIP_STORED
 
 import pytest
 from botocore.exceptions import ClientError
+from botocore.config import Config
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Engine, event, text
 from sqlalchemy.exc import IntegrityError
@@ -34,6 +36,9 @@ from tracker.local.resources import LocalResources
 from tracker.clients.dataset_uploads import UploadNotifications
 from tracker.runtime.artifacts import dataset_blob_key, dataset_file_key, dataset_upload_key
 import tracker.dataset_worker as dataset_worker
+import tracker.dataset_lambda as dataset_lambda
+from tracker import config
+from tracker.aws.clients import AWSClientProvider
 from tracker.dataset_worker import clean_uploads, execute_upload, run_claimed_upload, run_worker
 import tracker.api.dataset_uploads as upload_routes
 import tracker.services.datasets.worker as upload_processing
@@ -94,13 +99,54 @@ async def upload_client(
         await client.aclose()
 
 
-@pytest.fixture
+class MockUploadLambda:
+    def __init__(self) -> None:
+        self.tasks: list[asyncio.Task[None]] = []
+        self.lock = asyncio.Lock()
+        self.failures = 0
+
+    async def _deliver(self, event: dict[str, object]) -> None:
+        async with self.lock:
+            await asyncio.to_thread(dataset_lambda.lambda_handler, event, None)
+
+    async def invoke(self, *, FunctionName: str, InvocationType: str, Payload: str) -> dict[str, int]:
+        assert FunctionName == "dataset-uploads-test" and InvocationType == "Event"
+        if self.failures:
+            self.failures -= 1
+            raise ClientError({"Error": {"Code": "ServiceException", "Message": "Unavailable"}}, "Invoke")
+        self.tasks.append(asyncio.create_task(self._deliver(json.loads(Payload))))
+        return {"StatusCode": 202}
+
+
+@pytest.fixture(params=["worker", "lambda"])
 async def upload_worker(
     postgres_engine: Engine,
     upload_client: tuple[AsyncClient, FilesystemObjectStore],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> AsyncIterator[None]:
+    request: pytest.FixtureRequest,
+) -> AsyncIterator[MockUploadLambda | None]:
+    if request.param == "lambda":
+        client = MockUploadLambda()
+
+        @asynccontextmanager
+        async def lambda_client(
+            _provider: AWSClientProvider, _config: Config | None = None
+        ) -> AsyncGenerator[MockUploadLambda]:
+            yield client
+
+        monkeypatch.setattr(config, "DATASET_UPLOAD_FUNCTION", "dataset-uploads-test")
+        monkeypatch.setattr(AWSClientProvider, "lambda_client", lambda_client)
+        monkeypatch.setattr(dataset_lambda, "engine", postgres_engine)
+        monkeypatch.setattr(dataset_lambda, "_database", None)
+        monkeypatch.setattr(dataset_lambda, "_SCRATCH_ROOT", tmp_path / "lambda-scratch")
+        monkeypatch.delenv("DATASET_UPLOAD_DATABASE_SECRET", raising=False)
+        try:
+            yield client
+        finally:
+            async with asyncio.timeout(30):
+                await asyncio.gather(*client.tasks)
+        return
     configuration = tmp_path / "worker.json"
     configuration.write_text(json.dumps({"data_root": str(tmp_path)}))
     monkeypatch.setenv("DATABASE_URL", postgres_engine.url.render_as_string(hide_password=False))
@@ -156,6 +202,96 @@ def _ready(
 
 @pytest.mark.description("Upload jobs retain their identity and reviewed version across sessions and worker restarts.")
 class TestDatasetUploads:
+    @pytest.mark.description("A failed Lambda dispatch leaves the upload queued until scheduled recovery validates it.")
+    @pytest.mark.parametrize("upload_worker", ["lambda"], indirect=True)
+    async def test_lambda_dispatch_recovery(
+        self,
+        postgres_engine: Engine,
+        postgres_session: Session,
+        dataset_id: UUID,
+        upload_client: tuple[AsyncClient, FilesystemObjectStore],
+        upload_worker: MockUploadLambda | None,
+        tmp_path: Path,
+    ) -> None:
+        assert upload_worker is not None
+        upload_worker.failures = 1
+        client, objects = upload_client
+        content = zip_bytes({f"task-a/{name}": value for name, value in TASK.items()})
+        upload_id = uuid4()
+        path = f"/v1/benchmarks/bench/datasets/validation/uploads/{upload_id}"
+        created = await client.put(
+            path, json={"archive_sha256": hashlib.sha256(content).hexdigest(), "archive_size": len(content)}
+        )
+        assert created.status_code == 200
+        await objects.put_bytes(dataset_upload_key(str(dataset_id), str(upload_id)), content)
+
+        response = await client.post(f"{path}/complete")
+
+        assert response.status_code == 200 and response.json()["status"] == "QUEUED"
+        assert DatasetUploadRepository(postgres_session).pending_upload_ids() == [upload_id]
+
+        await dataset_lambda.process_event(postgres_engine, dataset_lambda.UploadEvent(maintenance=True), tmp_path)
+        await _wait_status(client, path, DatasetUploadStatus.READY)
+
+        postgres_session.expire_all()
+        ready = DatasetUploadRepository(postgres_session).get_upload(dataset_id, upload_id, _OWNER)
+        assert ready is not None and ready.attempts == 1
+
+    @pytest.mark.description(
+        "Lambda events process only their upload, ignore duplicates, and recover an abandoned claim through maintenance."
+    )
+    @pytest.mark.parametrize("upload_worker", ["lambda"], indirect=True)
+    @pytest.mark.usefixtures("upload_worker")
+    async def test_lambda_claim_recovery(
+        self,
+        postgres_engine: Engine,
+        postgres_session: Session,
+        dataset_id: UUID,
+        upload_client: tuple[AsyncClient, FilesystemObjectStore],
+        clock: list[datetime],
+        tmp_path: Path,
+    ) -> None:
+        client, objects = upload_client
+        repository = DatasetUploadRepository(postgres_session)
+        content = zip_bytes({f"task-a/{name}": value for name, value in TASK.items()})
+        ids: list[UUID] = []
+        for _ in range(2):
+            upload = repository.create_upload(
+                dataset_id, uuid4(), _OWNER, hashlib.sha256(content).hexdigest(), len(content), None
+            )
+            ids.append(upload.id)
+            await objects.put_bytes(dataset_upload_key(str(dataset_id), str(upload.id)), content)
+            repository.queue_upload(dataset_id, upload.id, _OWNER)
+
+        for _ in range(2):
+            await asyncio.to_thread(dataset_lambda.lambda_handler, {"upload_id": str(ids[1])}, None)
+
+        postgres_session.expire_all()
+        untouched = repository.get_upload(dataset_id, ids[0], _OWNER)
+        finished = repository.get_upload(dataset_id, ids[1], _OWNER)
+        assert untouched is not None and untouched.status == DatasetUploadStatus.QUEUED
+        assert finished is not None and finished.status == DatasetUploadStatus.READY and finished.attempts == 1
+        claimed = repository.claim_upload(ids[0])
+        assert claimed is not None and claimed.lease_id is not None
+        assert repository.pending_upload_ids() == []
+        clock[0] += timedelta(minutes=3)
+        stale = tmp_path / "lambda-scratch"
+        stale.mkdir()
+        (stale / "abandoned.zip").write_bytes(b"partial archive")
+
+        await dataset_lambda.process_event(postgres_engine, dataset_lambda.UploadEvent(maintenance=True), tmp_path)
+        await _wait_status(
+            client,
+            f"/v1/benchmarks/bench/datasets/validation/uploads/{ids[0]}",
+            DatasetUploadStatus.READY,
+        )
+
+        postgres_session.expire_all()
+        recovered = repository.get_upload(dataset_id, ids[0], _OWNER)
+        assert recovered is not None and recovered.status == DatasetUploadStatus.READY and recovered.attempts == 2
+        assert not (stale / "abandoned.zip").exists()
+        assert repository.pending_upload_ids() == []
+
     @pytest.mark.description(
         "Upload notifications isolate subscribers and resume after their database connection closes."
     )

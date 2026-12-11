@@ -24,7 +24,7 @@ class Project(Base):
     org_id: Mapped[UUID]
     handle: Mapped[str]
     name: Mapped[str]
-    spend_type: Mapped[SpendType] = mapped_column(String)
+    spend_type: Mapped[str] = mapped_column(String)
     subcategory: Mapped[str | None]
     customer: Mapped[str | None]
     extra_tags: Mapped[dict[str, str]] = mapped_column(JSON)

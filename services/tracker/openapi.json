@@ -18479,10 +18479,13 @@
             "title": "Name"
           },
           "spend_type": {
-            "$ref": "#/components/schemas/SpendType"
+            "type": "string",
+            "minLength": 1,
+            "title": "Spend Type"
           },
           "subcategory": {
             "type": "string",
+            "minLength": 1,
             "title": "Subcategory"
           },
           "customer": {
@@ -19047,10 +19050,13 @@
             "title": "Name"
           },
           "spend_type": {
-            "$ref": "#/components/schemas/SpendType"
+            "type": "string",
+            "minLength": 1,
+            "title": "Spend Type"
           },
           "subcategory": {
             "type": "string",
+            "minLength": 1,
             "title": "Subcategory"
           },
           "customer": {
@@ -19354,7 +19360,8 @@
             "title": "Name"
           },
           "spend_type": {
-            "$ref": "#/components/schemas/SpendType"
+            "type": "string",
+            "title": "Spend Type"
           },
           "subcategory": {
             "anyOf": [
@@ -22299,15 +22306,6 @@
           "agent_caused_exit_reason"
         ],
         "title": "SingleTaskResponse"
-      },
-      "SpendType": {
-        "type": "string",
-        "enum": [
-          "development",
-          "internal",
-          "customer"
-        ],
-        "title": "SpendType"
       },
       "StaffAccessResponse": {
         "properties": {

@@ -9,8 +9,8 @@ from valkyrie.sdk.models._validation import (
     StartBenchmarkRequestBase,
     StoredArgumentsBase,
 )
-from . import agents, config, datasets as datasets_1, projects
 from datetime import datetime
+from . import agents, config, datasets as datasets_1, projects
 
 
 class AgentExecutionAttempt(BaseModel):
@@ -218,6 +218,29 @@ class ShedBenchmarkResponse(ResponseModel):
     task_ids: list[str]
 
 
+class StartBenchmarkResponse(ResponseModel):
+    """Response returned after starting a run."""
+
+    benchmark_name: str
+    agent_name: str
+    benchmark_id: UUID
+    concurrency: int
+    started_at: datetime
+    task_count: int
+    dataset_version: DatasetVersion | None = None
+    dataset_version_warning: str | None = None
+    cloudwatch_url: str
+    s3_bucket_url: str
+    storage_bucket: str | None = None
+    executor_release_id: str | None = None
+    current_execution_release_id: str | None = None
+    executor_artifact_digest: str | None = None
+    executor_protocol_version: str | None = None
+    project: projects.ProjectResponse | None = None
+    group_id: UUID | None = None
+    variant_id: UUID | None = None
+
+
 class StopBenchmarkResponse(StatusResponse):
     """Response returned after stopping a run."""
 
@@ -323,29 +346,6 @@ class StartBenchmarkRequest(StartBenchmarkRequestBase):
     sandbox_provider: str | None = None
     project: Annotated[str | None, Field(min_length=1)] = None
     monitoring: RunMonitoring | None = None
-
-
-class StartBenchmarkResponse(ResponseModel):
-    """Response returned after starting a run."""
-
-    benchmark_name: str
-    agent_name: str
-    benchmark_id: UUID
-    concurrency: int
-    started_at: datetime
-    task_count: int
-    dataset_version: DatasetVersion | None = None
-    dataset_version_warning: str | None = None
-    cloudwatch_url: str
-    s3_bucket_url: str
-    storage_bucket: str | None = None
-    executor_release_id: str | None = None
-    current_execution_release_id: str | None = None
-    executor_artifact_digest: str | None = None
-    executor_protocol_version: str | None = None
-    project: projects.ProjectResponse | None = None
-    group_id: UUID | None = None
-    variant_id: UUID | None = None
 
 
 class FetchBenchmarkMetadataResponse(StoredArgumentsBase):

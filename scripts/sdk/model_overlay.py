@@ -270,8 +270,8 @@ MODELS: dict[str, ModelOverlay] = {
         "doc": "A new project: its immutable handle, name, spend type and subcategory, and optional customer and extra tags.\n"
         "\n"
         "``handle`` is the string runs are started with (lowercase letters, digits and hyphens, e.g. ``my-project``) and\n"
-        "``name`` is the label people read (``My Project``). The tracker accepts only the subcategories in\n"
-        "``SPEND_SUBCATEGORIES`` for the spend type and requires ``customer`` when the spend type is ``customer``.",
+        "``name`` is the label people read (``My Project``). Default subcategories for built-in spend types live in\n"
+        "``SPEND_SUBCATEGORIES``; organizations with fixed spend rules validate against them.",
         "config": {"extra": "'forbid'"},
         "base": REQUEST,
         "fields": {"extra_tags": {"default": {}}},
@@ -298,7 +298,6 @@ MODELS: dict[str, ModelOverlay] = {
         "doc": "A project's limit and its all-time spend in total and per cost type.",
         "fields": {"model_through": {**DATETIME}},
     },
-    "SpendType": {"module": "projects", "doc": "Why a run spends money."},
     "AWSBenchmarkArguments": {
         "module": "runs",
         "doc": "Stored arguments for an AWS run.",
