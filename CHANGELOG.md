@@ -1,5 +1,16 @@
 # Changelog
 
+## v2026.12.11.7
+
+### Tracker
+
+- Rename the Secrets settings section to Bring Your Own Key.
+- Show every new organization member the welcome setup from the first step.
+- Show members the sandbox, model access and credits their admins set up.
+- Show the free signup credit banner at the top of the welcome page.
+- Replace the welcome page's dataset step with an option to use the sample dataset.
+- Start the first run in a new project seconds sooner.
+
 ## v2026.12.11.6
 
 ### Tracker

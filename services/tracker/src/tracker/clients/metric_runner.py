@@ -14,6 +14,8 @@ from tracker import config
 from tracker.services.datasets.rewards import RewardMap
 
 INVOKE_CONFIG = Config(connect_timeout=5, read_timeout=900, retries={"max_attempts": 0})
+THROTTLE_MAX_ATTEMPTS = 5
+THROTTLE_BASE_DELAY_SECONDS = 0.5
 
 
 @dataclass(frozen=True)
@@ -140,12 +142,25 @@ class LambdaMetricInvoker:
         task_results: Mapping[str, object] | None = None,
     ) -> MetricResult:
         payload = json.dumps(_event(script, rewards, task_results)).encode()
+        response: dict[str, object] | None = None
+        for attempt in range(THROTTLE_MAX_ATTEMPTS):
+            try:
+                response = await asyncio.to_thread(
+                    self._client.invoke, FunctionName=self._function_name, TenantId=tenant_id, Payload=payload
+                )
+                break
+            except ClientError as error:
+                error_code = error.response.get("Error", {}).get("Code")
+                if error_code == "TooManyRequestsException" and attempt + 1 < THROTTLE_MAX_ATTEMPTS:
+                    await asyncio.sleep(THROTTLE_BASE_DELAY_SECONDS * (2**attempt))
+                    continue
+                raise MetricRunnerError(f"The metric runner could not be invoked: {error}") from error
+            except BotoCoreError as error:
+                raise MetricRunnerError(f"The metric runner could not be invoked: {error}") from error
+        assert response is not None
         try:
-            response = await asyncio.to_thread(
-                self._client.invoke, FunctionName=self._function_name, TenantId=tenant_id, Payload=payload
-            )
-            body = cast(object, json.loads(response["Payload"].read()))
-        except (BotoCoreError, ClientError, ValueError) as error:
+            body = cast(object, json.loads(cast(object, response["Payload"]).read()))  # type: ignore[union-attr]
+        except (BotoCoreError, ValueError) as error:
             raise MetricRunnerError(f"The metric runner could not be invoked: {error}") from error
         if isinstance(body, dict) and ("FunctionError" in response or "error" in body):
             error_body = cast(dict[str, object], body)

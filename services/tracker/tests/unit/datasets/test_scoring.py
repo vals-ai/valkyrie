@@ -155,15 +155,22 @@ class TestLambdaMetricInvoker:
         assert (call["FunctionName"], call["TenantId"]) == ("valkyrie-metric-runner-dev", "org-1")
         assert json.loads(call["Payload"]) == {"contract": 1, "script": "x = 1", "rewards": [{"reward": 1.0}, None]}
 
-    @pytest.mark.description("A failed invoke is a runner error and not a crash.")
-    async def test_a_failed_invoke_is_a_runner_error_and_not_a_crash(self) -> None:
+    @pytest.mark.description("Throttled invokes are retried before succeeding, and persistent throttling fails.")
+    async def test_a_failed_invoke_is_a_runner_error_and_not_a_crash(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(metric_runner, "THROTTLE_BASE_DELAY_SECONDS", 0.0)
+        throttle = ClientError({"Error": {"Code": "TooManyRequestsException", "Message": "Rate exceeded"}}, "Invoke")
         invoker, client = self.invoker({})
-        client.invoke.side_effect = ClientError(
-            {"Error": {"Code": "TooManyRequestsException", "Message": "Rate exceeded"}}, "Invoke"
-        )
+        client.invoke.side_effect = [throttle, self.reply({"metrics": {"reward": 0.5}, "duration": 1.0})]
 
+        result = await invoker.invoke("org-1", "x = 1", [])
+        assert result == MetricResult(metrics={"reward": 0.5}, duration=1.0)
+        assert client.invoke.call_count == 2
+
+        client.invoke.reset_mock()
+        client.invoke.side_effect = throttle
         with pytest.raises(MetricRunnerError, match="could not be invoked.*Rate exceeded"):
             await invoker.invoke("org-1", "x = 1", [])
+        assert client.invoke.call_count == metric_runner.THROTTLE_MAX_ATTEMPTS
 
     @pytest.mark.description("A reply that is not json is a runner error.")
     async def test_a_reply_that_is_not_json_is_a_runner_error(self) -> None:

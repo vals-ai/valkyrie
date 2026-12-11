@@ -141,6 +141,7 @@ class TestUsageExport:
             ("POST", "/usage"),
             ("PUT", f"/orgs/{TEST_ORG_ID}/hold"),
             ("DELETE", f"/orgs/{TEST_ORG_ID}/hold"),
+            ("PUT", f"/orgs/{TEST_ORG_ID}/payment-method"),
         ],
     )
     def test_routes_need_the_token(self, client: TestClient, method: str, path: str) -> None:

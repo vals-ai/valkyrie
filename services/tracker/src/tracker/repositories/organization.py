@@ -45,7 +45,15 @@ class OrganizationRepository:
             except IntegrityError:
                 self._session.rollback()
         org = self._session.exec(select(Org).where(Org.name == name)).one()
-        self._session.merge(OrgBillingContact(org_id=org.id, email=email, started_at=started_at))
+        existing_contact = self._session.get(OrgBillingContact, org.id)
+        self._session.merge(
+            OrgBillingContact(
+                org_id=org.id,
+                email=email,
+                started_at=started_at,
+                has_payment_method=False if existing_contact is None else existing_contact.has_payment_method,
+            )
+        )
         if (
             config.USAGE_EXPORT_TOKEN
             and not is_valsmith_org(org.name)
@@ -55,6 +63,14 @@ class OrganizationRepository:
             self._session.add(OrgRunHold(org_id=org.id, reason=_INITIAL_HOLD_REASON, held_at=started_at))
         self._session.commit()
         return org
+
+    def set_payment_method(self, org_id: UUID, has_payment_method: bool) -> bool:
+        contact = self._session.get(OrgBillingContact, org_id)
+        if contact is None:
+            return False
+        contact.has_payment_method = has_payment_method
+        self._session.commit()
+        return True
 
     def billing_contacts(self) -> list[tuple[Org, OrgBillingContact]]:
         statement = select(Org, OrgBillingContact).join(OrgBillingContact, col(Org.id) == col(OrgBillingContact.org_id))

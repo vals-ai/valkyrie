@@ -43,6 +43,7 @@ class ContactOrg(BaseModel):
     name: str
     email: str
     since: datetime
+    has_payment_method: bool = False
 
 
 class ContactOrgs(BaseModel):
@@ -85,6 +86,10 @@ class HoldRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=500, description="Shown to callers whose run start is refused.")
 
 
+class PaymentMethodRequest(BaseModel):
+    has_payment_method: bool = Field(description="Whether the org has a saved payment method on file.")
+
+
 class DefaultProjectBudgetRequest(BaseModel):
     budget_usd: Decimal = Field(gt=0, description="Cumulative funded wallet balance in USD for the default project.")
 
@@ -101,7 +106,13 @@ def contact_orgs(organizations: OrganizationRepositoryDependency, holds: RunHold
     return ContactOrgs(
         held_org_ids=holds.held_org_ids(),
         orgs=[
-            ContactOrg(org_id=org.id, name=org.name, email=contact.email, since=as_utc(contact.started_at))
+            ContactOrg(
+                org_id=org.id,
+                name=org.name,
+                email=contact.email,
+                since=as_utc(contact.started_at),
+                has_payment_method=contact.has_payment_method,
+            )
             for org, contact in organizations.billing_contacts()
             if not is_valsmith_org(org.name)
         ],
@@ -177,6 +188,21 @@ def hold_org(
 @router.delete("/orgs/{org_id}/hold", status_code=204, description="Release an org's run hold.")
 def release_org(org_id: UUID, holds: RunHoldRepositoryDependency) -> Response:
     holds.release(org_id)
+    return Response(status_code=204)
+
+
+@router.put(
+    "/orgs/{org_id}/payment-method",
+    status_code=204,
+    description="Record whether an org has a saved payment method.",
+)
+def set_org_payment_method(
+    org_id: UUID,
+    request: PaymentMethodRequest,
+    organizations: OrganizationRepositoryDependency,
+) -> Response:
+    if not organizations.set_payment_method(org_id, request.has_payment_method):
+        raise HTTPException(status_code=404, detail="Organization billing contact not found")
     return Response(status_code=204)
 
 

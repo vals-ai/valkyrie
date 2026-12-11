@@ -368,6 +368,7 @@ class OrgBillingContact(SQLModel, table=True):
     org_id: UUID = Field(primary_key=True, foreign_key="org.id")
     email: str
     started_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+    has_payment_method: bool = Field(default=False)
 
 
 class OrgRunHold(SQLModel, table=True):

@@ -25,14 +25,19 @@ class OrgRunLimits(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     default: NonNegativeInt | None = None
+    cardless_default: NonNegativeInt | None = None
     exempt: frozenset[str] = frozenset()
     exempt_patterns: tuple[re.Pattern[str], ...] = ()
     overrides: dict[str, NonNegativeInt] = {}
 
-    def for_org(self, org_name: str) -> int | None:
+    def for_org(self, org_name: str, *, has_payment_method: bool = True) -> int | None:
         if org_name in self.exempt or any(pattern.fullmatch(org_name) for pattern in self.exempt_patterns):
             return None
-        return self.overrides.get(org_name, self.default)
+        if org_name in self.overrides:
+            return self.overrides[org_name]
+        if not has_payment_method and self.cardless_default is not None:
+            return self.cardless_default
+        return self.default
 
 
 def read_run_limits_parameter() -> str | None:
@@ -88,12 +93,16 @@ class AutomaticRunLimitsRefresh:
 
 
 def ensure_run_capacity(session: Session, org_id: UUID, run_id: UUID) -> None:
-    org = OrganizationRepository(session).get(org_id)
+    organizations = OrganizationRepository(session)
+    org = organizations.get(org_id)
     assert org is not None
-    limit = run_limits.current().for_org(org.name)
+    contact = organizations.billing_contact(org_id)
+    limit = run_limits.current().for_org(
+        org.name, has_payment_method=True if contact is None else contact.has_payment_method
+    )
     if limit is None:
         return
-    OrganizationRepository(session).lock_run_capacity(org_id)
+    organizations.lock_run_capacity(org_id)
     active = BenchmarkRepository(session).count_active(org_id, excluding=run_id)
     if active >= limit:
         raise RunLimitExceededError(limit=limit, active=active)

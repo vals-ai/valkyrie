@@ -11,27 +11,44 @@ from tracker.services.runs.limits import RUN_LIMITS_REFRESH_SECONDS, OrgRunLimit
 
 
 @pytest.mark.description(
-    "An exempt org has no limit, an override replaces the default, and other orgs get the default."
+    "An exempt org has no limit, an override replaces the default, and cardless orgs get `cardless_default`."
 )
-def test_org_run_limits_resolve_by_org_name() -> None:
-    limits = OrgRunLimits(default=10, exempt=frozenset({"vals.ai"}), overrides={"big-co": 25, "paused-co": 0})
+@pytest.mark.parametrize(
+    ("org_name", "has_payment_method", "expected"),
+    [
+        ("vals.ai", True, None),
+        ("vals.ai", False, None),
+        ("big-co", True, 25),
+        ("big-co", False, 25),
+        ("paused-co", True, 0),
+        ("other-co", True, 10),
+        ("other-co", False, 3),
+    ],
+)
+def test_org_run_limits_resolve_by_org_name(org_name: str, has_payment_method: bool, expected: int | None) -> None:
+    limits = OrgRunLimits(
+        default=10,
+        cardless_default=3,
+        exempt=frozenset({"vals.ai"}),
+        overrides={"big-co": 25, "paused-co": 0},
+    )
 
-    assert limits.for_org("vals.ai") is None
-    assert limits.for_org("big-co") == 25
-    assert limits.for_org("paused-co") == 0
-    assert limits.for_org("other-co") == 10
-    assert OrgRunLimits().for_org("other-co") is None
+    assert limits.for_org(org_name, has_payment_method=has_payment_method) == expected
+    assert OrgRunLimits().for_org("other-co", has_payment_method=False) is None
 
 
-@pytest.mark.description("The limits file that deploys write to SSM is valid and caps orgs at 200 by default.")
+@pytest.mark.description(
+    "The limits file that deploys write to SSM caps paid orgs at 200 and cardless orgs at 5 by default."
+)
 def test_deployed_org_run_limits_file_is_valid() -> None:
     limits_file = Path(__file__).resolve().parents[5] / "infra" / "org_run_limits.yaml"
     limits = OrgRunLimits.model_validate(yaml.safe_load(limits_file.read_text(encoding="utf-8")))
 
     assert limits.for_org("acme") == 200
-    assert limits.for_org("vals.ai") is None
-    assert limits.for_org("vals-smith-research") is None
-    assert limits.for_org("smith-research") is None
+    assert limits.for_org("acme", has_payment_method=False) == 5
+    assert limits.for_org("vals.ai", has_payment_method=False) is None
+    assert limits.for_org("vals-smith-research", has_payment_method=False) is None
+    assert limits.for_org("smith-research", has_payment_method=False) is None
 
 
 @pytest.mark.description("An org whose whole name matches an exempt pattern has no limit.")

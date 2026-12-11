@@ -1,3 +1,5 @@
+import ctypes
+import errno
 import functools
 import json
 import math
@@ -6,6 +8,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -31,6 +34,7 @@ MAX_METADATA_DEPTH = 32
 STDERR_TAIL_BYTES = 64 * 1024
 SCRIPT_TIMEOUT_SECONDS = 300
 WHEEL_DIRECTORY = Path("/opt/wheels")
+PR_SET_DUMPABLE = 4
 
 
 class MetricError(Exception):
@@ -56,7 +60,23 @@ def script_env(work: Path) -> dict[str, str]:
     }
     if WHEEL_DIRECTORY.is_dir():
         env["UV_FIND_LINKS"] = str(WHEEL_DIRECTORY)
+        env["UV_OFFLINE"] = "1"
+    elif os.environ.get("UV_OFFLINE") == "1":
+        env["UV_OFFLINE"] = "1"
     return env
+
+
+def _disable_process_dumpable() -> None:
+    if sys.platform != "linux":
+        return
+    prctl = ctypes.CDLL("libc.so.6", use_errno=True).prctl
+    prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    prctl.restype = ctypes.c_int
+    if prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        error = ctypes.get_errno()
+        if error in (errno.EPERM, errno.ENOSYS):
+            return
+        raise MetricError(f"Could not disable process dumpability before running metric.py: {os.strerror(error)}")
 
 
 def tail(path: Path, limit: int) -> str:
@@ -287,6 +307,7 @@ def run(event: Mapping[str, object]) -> dict[str, object]:
     try:
         (work / "metric.py").write_text(script)
         (work / "input.jsonl").write_text(rewards)
+        _disable_process_dumpable()
         started = time.monotonic()
         with (work / "stderr.txt").open("wb") as err:
             try:

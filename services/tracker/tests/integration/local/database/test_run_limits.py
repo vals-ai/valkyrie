@@ -59,3 +59,30 @@ def test_run_capacity_serializes_admissions_under_admission_lock(
     assert len(outcome) == 1
     assert isinstance(outcome[0], RunLimitExceededError)
     assert (outcome[0].limit, outcome[0].active) == (1, 1)
+
+
+@pytest.mark.description(
+    "A newly billed org without a saved payment method is capped at `cardless_default` until a payment method is recorded."
+)
+def test_cardless_org_uses_cardless_default_until_payment_method_is_saved(
+    postgres_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    from tracker.repositories.organization import OrganizationRepository
+
+    cache = OrgRunLimitsCache(read=lambda: json.dumps({"default": 10, "cardless_default": 1}))
+    cache.refresh()
+    monkeypatch.setattr(run_limits_module, "run_limits", cache)
+    organizations = OrganizationRepository(postgres_session)
+    org = organizations.start_billing(f"cardless-{uuid4()}", "founder@startup.example", datetime.now(UTC))
+    first, second = make_benchmark(org_id=org.id), make_benchmark(org_id=org.id)
+    postgres_session.add(first)
+    postgres_session.commit()
+
+    with pytest.raises(RunLimitExceededError) as error:
+        ensure_run_capacity(postgres_session, org.id, second.id)
+    assert (error.value.limit, error.value.active) == (1, 1)
+
+    assert organizations.set_payment_method(org.id, True) is True
+    ensure_run_capacity(postgres_session, org.id, second.id)

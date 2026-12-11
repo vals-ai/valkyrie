@@ -44,32 +44,38 @@ def local_app(
     monkeypatch: pytest.MonkeyPatch,
     database_session: Session,
 ) -> Generator[FastAPI, None, None]:
-    monkeypatch.setattr(config_module, "AUTH_REQUIRED", True)
-    monkeypatch.setattr(config_module, "DESCOPE_PROJECT_ID", "P_fake")
-
-    importlib.reload(auth_descope)
-    importlib.reload(auth_identity)
-    importlib.reload(main_module)
-
-    for key, value in {
-        "AWS_DEPLOYMENT_ACCOUNT_ID": "123456789012",
-        "AWS_DEPLOYMENT_REGION": "us-east-1",
-        "AWS_DEPLOYMENT_S3_BUCKET": "test-bucket",
-        "AWS_DEPLOYMENT_LOG_GROUP": "test-log-group",
-        "AWS_DEPLOYMENT_LOG_RETENTION_DAYS": "30",
-    }.items():
-        monkeypatch.setattr(config_module, key, value)
-
-    def get_test_session() -> Generator[Session, None, None]:
-        yield database_session
-
-    main_module.app.dependency_overrides[get_session] = get_test_session
-    monkeypatch.setattr("tracker.database.session.engine", database_session.bind)
-
     try:
-        yield main_module.app
+        with monkeypatch.context() as mp:
+            mp.setattr(config_module, "AUTH_REQUIRED", True)
+            mp.setattr(config_module, "DESCOPE_PROJECT_ID", "P_fake")
+
+            importlib.reload(auth_descope)
+            importlib.reload(auth_identity)
+            importlib.reload(main_module)
+
+            for key, value in {
+                "AWS_DEPLOYMENT_ACCOUNT_ID": "123456789012",
+                "AWS_DEPLOYMENT_REGION": "us-east-1",
+                "AWS_DEPLOYMENT_S3_BUCKET": "test-bucket",
+                "AWS_DEPLOYMENT_LOG_GROUP": "test-log-group",
+                "AWS_DEPLOYMENT_LOG_RETENTION_DAYS": "30",
+            }.items():
+                mp.setattr(config_module, key, value)
+
+            def get_test_session() -> Generator[Session, None, None]:
+                yield database_session
+
+            main_module.app.dependency_overrides[get_session] = get_test_session
+            mp.setattr("tracker.database.session.engine", database_session.bind)
+
+            try:
+                yield main_module.app
+            finally:
+                main_module.app.dependency_overrides.clear()
     finally:
-        main_module.app.dependency_overrides.clear()
+        importlib.reload(auth_descope)
+        importlib.reload(auth_identity)
+        importlib.reload(main_module)
 
 
 @pytest.fixture
