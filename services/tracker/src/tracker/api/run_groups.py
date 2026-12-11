@@ -76,9 +76,12 @@ def group_response(group: RunGroup, rollup: GroupRollup, model_spend: dict[UUID,
     )
 
 
-async def summarize_group(groups: RunGroupRepository, group: RunGroup) -> RunGroupResponse:
+async def summarize_group(
+    groups: RunGroupRepository, group: RunGroup, *, include_model_spend: bool = True
+) -> RunGroupResponse:
     rollup = await database_call(lambda: groups.rollups([group.id])[group.id])
-    return group_response(group, rollup, await run_model_spend(groups, rollup.run_ids))
+    model_spend = await run_model_spend(groups, rollup.run_ids) if include_model_spend else None
+    return group_response(group, rollup, model_spend)
 
 
 def _stderr(rollup: VariantRollup) -> float | None:

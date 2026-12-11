@@ -1322,7 +1322,7 @@ async def test_retry_keeps_failed_attempt_result_and_error_in_local_storage(
 
 
 @pytest.mark.description(
-    "A group launch starts a run per model and repeat, pairs repeats into variants, and its replay starts nothing new."
+    "A group launch starts a run per model and repeat, pairs repeats into variants, skips the model spend lookup, and its replay starts nothing new."
 )
 def test_group_launch_creates_variants_and_replays_idempotently(
     local_tracker: TestClient, control_postgres_session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1336,12 +1336,14 @@ def test_group_launch_creates_variants_and_replays_idempotently(
     body = NewRunGroupRequest(
         name="sweep", launch_id=uuid4(), run=run, models=["model-a", "model-b"], repeats=2
     ).model_dump(mode="json")
+    monkeypatch.setattr(machine, "run_sums", AsyncMock(side_effect=GatewayUnavailableError("down")))
 
     first = local_tracker.post("/run-groups", json=body)
     replay = local_tracker.post("/run-groups", json=body)
     changed = local_tracker.post("/run-groups", json={**body, "repeats": 3})
 
     assert first.status_code == 200, first.text
+    assert (first.json()["group"]["model_spend_available"], machine.run_sums.await_count) == (False, 0)
     group_id = first.json()["group"]["id"]
     assert [launched["outcome"] for launched in first.json()["runs"]] == ["started"] * 4
     assert [launched["outcome"] for launched in replay.json()["runs"]] == ["existing"] * 4

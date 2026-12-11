@@ -5729,7 +5729,7 @@
             }
           },
           "400": {
-            "description": "Invalid secret value"
+            "description": "Invalid secret value or managed Gateway secret name"
           },
           "403": {
             "description": "Only organization admins can change secrets"
@@ -5775,6 +5775,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Managed Gateway secret cannot be changed"
           },
           "403": {
             "description": "Only organization admins can change secrets"

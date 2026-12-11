@@ -1,5 +1,13 @@
 # Changelog
 
+## v2026.12.11.2
+
+### Tracker
+
+- Hide more models that can't run benchmarks from the new run model picker.
+- Hide managed Gateway secrets from the Secrets list and usage endpoints.
+- Return run group launches faster by leaving model spend out of the launch's group cost.
+
 ## v2026.12.11
 
 ### Tracker

@@ -24,6 +24,7 @@ from tracker.local import config as local_config
 from tracker.outbound_security import validate_custom_service_destination, validate_service_url_syntax
 from tracker.repositories.benchmark import BenchmarkRepositoryDependency
 from tracker.secret_access import (
+    is_generated_project_gateway_secret_name,
     may_use_shared_secrets,
     resolve_secret_name,
     tenant_secret_prefix,
@@ -87,6 +88,14 @@ def _check_provider_urls(value: str, org: Org) -> None:
             raise HTTPException(status_code=400, detail=f"{field} is not an allowed destination") from error
 
 
+def _reject_managed_gateway_secret(name: str) -> None:
+    if is_generated_project_gateway_secret_name(name):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Secret '{name}' is a managed Gateway credential and cannot be changed.",
+        )
+
+
 def _entry(name: str, org: Org, listed: ListedSecret | None = None) -> SecretEntry:
     stored = f"{tenant_secret_prefix(org.id)}{name}"
     resolved = resolve_secret_name(name, org_id=org.id, org_name=org.name, auth_required=AUTH_REQUIRED)
@@ -136,7 +145,13 @@ async def require_own_secret(name: str, org: Org) -> None:
 async def list_secrets_endpoint(org: Org = Depends(get_current_org)) -> SecretsResponse:
     prefix = tenant_secret_prefix(org.id)
     secrets = await secret_store(org).list_secrets(prefix)
-    return SecretsResponse(secrets=[_entry(secret.name.removeprefix(prefix), org, secret) for secret in secrets])
+    return SecretsResponse(
+        secrets=[
+            _entry(secret.name.removeprefix(prefix), org, secret)
+            for secret in secrets
+            if not is_generated_project_gateway_secret_name(secret.name)
+        ]
+    )
 
 
 @router.get(
@@ -151,7 +166,10 @@ def list_secret_uses(
     references: dict[str, set[tuple[str, str]]] = {}
     for agent, secrets in repository.recorded_secret_uses(org.id):
         for env, reference in secrets.items():
-            references.setdefault(reference.removeprefix(prefix), set()).add((agent, env))
+            name = reference.removeprefix(prefix)
+            if is_generated_project_gateway_secret_name(name):
+                continue
+            references.setdefault(name, set()).add((agent, env))
     return SecretUsesResponse(
         secrets={
             name: [SecretUse(agent=agent, env=env) for agent, env in sorted(uses)] for name, uses in references.items()
@@ -163,7 +181,7 @@ def list_secret_uses(
     "/{name}",
     response_model=SecretEntry,
     responses={
-        400: {"description": "Invalid secret value"},
+        400: {"description": "Invalid secret value or managed Gateway secret name"},
         403: ADMINS_ONLY,
         409: {"description": "A secret with this name is still being deleted"},
     },
@@ -178,6 +196,7 @@ async def set_secret_endpoint(
     org: Org = Depends(require_secret_writer),
     identity: RequestIdentity = Depends(get_current_starter),
 ) -> SecretEntry:
+    _reject_managed_gateway_secret(name)
     try:
         size = len(body.value.encode())
     except UnicodeEncodeError:
@@ -202,7 +221,11 @@ async def set_secret_endpoint(
 @router.delete(
     "/{name}",
     response_model=SecretEntry,
-    responses={403: ADMINS_ONLY, 404: {"description": "Secret does not exist"}},
+    responses={
+        400: {"description": "Managed Gateway secret cannot be changed"},
+        403: ADMINS_ONLY,
+        404: {"description": "Secret does not exist"},
+    },
     description=(
         "Delete the secret immediately. It cannot be recovered.\n"
         "\n"
@@ -210,6 +233,7 @@ async def set_secret_endpoint(
     ),
 )
 async def remove_secret_endpoint(name: SecretName, org: Org = Depends(require_secret_writer)) -> SecretEntry:
+    _reject_managed_gateway_secret(name)
     reference = f"{tenant_secret_prefix(org.id)}{name}"
     if not await secret_store(org).delete(reference):
         raise HTTPException(status_code=404, detail=f"Secret '{name}' does not exist")

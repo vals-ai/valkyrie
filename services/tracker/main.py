@@ -3845,7 +3845,7 @@ async def _launch(
 
     runs = await asyncio.gather(*(start(cell) for cell in cells))
     with Session(bind) as session:
-        summary = await summarize_group(RunGroupRepository(session), group)
+        summary = await summarize_group(RunGroupRepository(session), group, include_model_spend=False)
     return RunGroupLaunchResponse(group=summary, runs=list(runs))
 
 

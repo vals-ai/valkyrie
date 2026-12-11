@@ -186,10 +186,18 @@ def test_create_key_survives_a_failed_listing_invalidation(
 
 
 @pytest.mark.description(
-    "Secret usage deduplicates recorded agent references and excludes other organizations without reading values."
+    "Secret usage deduplicates recorded agent references and excludes other orgs and managed Gateway keys."
 )
 def test_usage_comes_from_org_run_contracts(database_session: Session) -> None:
-    contract = AgentContractRequest(name="agent-a", secrets={"API_KEY": "api-key", "OTHER_KEY": f"{_PREFIX}api-key"})
+    contract = AgentContractRequest(
+        name="agent-a",
+        secrets={
+            "API_KEY": "api-key",
+            "OTHER_KEY": f"{_PREFIX}api-key",
+            "MODEL_GATEWAY_API_KEY": f"{_PREFIX}projects/gateway-keys/00000000-0000-0000-0000-0000000000aa",
+            "MODEL_GATEWAY_URL": f"{_PREFIX}model-gateway-00000000-0000-0000-0000-0000000000aa",
+        },
+    )
     database_session.add_all(
         [
             make_benchmark(contract=contract),

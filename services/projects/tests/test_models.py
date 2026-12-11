@@ -17,6 +17,7 @@ REGISTRY_PAYLOAD: dict[str, object] = {
         "provider/realtime": {"metadata": {"realtime": True}},
         "provider/router": {"metadata": {"router": True}},
         "decision/example": {"provider_name": "decision"},
+        "tinker_decision/example": {"provider_name": "tinker_decision"},
         "devin/adaptive": {"provider_name": "devin"},
         "factory/router": {"provider_name": "factory"},
         "cursor/example": {},

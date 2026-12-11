@@ -194,6 +194,36 @@ def test_list_returns_names_and_references_without_values(store: MagicMock) -> N
     store.list_secrets.assert_awaited_once_with(_PREFIX)
 
 
+@pytest.mark.description("Listing secrets hides managed Gateway keys while keeping user-managed secrets.")
+def test_list_hides_managed_gateway_secrets(store: MagicMock) -> None:
+    store.list_secrets.return_value = [
+        ListedSecret(f"{_PREFIX}daytona"),
+        ListedSecret(f"{_PREFIX}model-gateway-00000000-0000-0000-0000-0000000000aa"),
+        ListedSecret(f"{_PREFIX}projects/gateway-keys/00000000-0000-0000-0000-0000000000aa"),
+        ListedSecret(f"{_PREFIX}model-gateway-custom"),
+    ]
+
+    response = _client.get("/secrets")
+
+    assert response.status_code == 200
+    assert [entry["name"] for entry in response.json()["secrets"]] == ["daytona", "model-gateway-custom"]
+
+
+@pytest.mark.description("Setting or deleting a managed Gateway secret name is rejected without touching storage.")
+def test_set_and_remove_reject_managed_gateway_secrets(store: MagicMock) -> None:
+    managed = "model-gateway-00000000-0000-0000-0000-0000000000aa"
+
+    saved = _client.put(f"/secrets/{managed}", json={"value": "value"})
+    removed = _client.delete(f"/secrets/{managed}")
+
+    assert saved.status_code == 400
+    assert removed.status_code == 400
+    assert "managed Gateway credential" in saved.json()["detail"]
+    assert "managed Gateway credential" in removed.json()["detail"]
+    store.put.assert_not_awaited()
+    store.delete.assert_not_awaited()
+
+
 @pytest.mark.description("Removing a missing secret reports that it does not exist.")
 @pytest.mark.parametrize(("deleted", "status"), [(True, 200), (False, 404)])
 def test_remove_reports_a_missing_secret_as_not_existing(store: MagicMock, deleted: bool, status: int) -> None:

@@ -27,7 +27,7 @@ ORG_ID_TAG = "valkyrie:org-id"
 TIMEOUT_SECONDS = 5.0
 BUDGET_TIMEOUT_SECONDS = 10.0
 ANOTHER_VERIFIER = "Key is active with another verifier"
-NON_QUERYABLE_CATALOG_PROVIDERS = frozenset({"cursor", "decision", "devin", "factory"})
+NON_QUERYABLE_CATALOG_PROVIDERS = frozenset({"cursor", "decision", "devin", "factory", "tinker_decision"})
 
 logger = logging.getLogger(__name__)
 
