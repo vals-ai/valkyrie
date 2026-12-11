@@ -1,5 +1,12 @@
 # Changelog
 
+## v2026.12.11.5
+
+### Tracker
+
+- Show unmet password requirements during password setup and reset.
+- Hide the unavailable SSO sign-in option.
+
 ## v2026.12.11.4
 
 ### SDK 0.52.8
