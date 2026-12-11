@@ -659,3 +659,53 @@ class TestUnknownAndArchived:
         assert _client.post(f"{_BASE}/restore").status_code == 200
 
         assert _client.put(f"{_BASE}/blobs/{digest}", content=other, headers=_ZIP).status_code == 201
+
+
+@pytest.mark.description("Built-in dataset versions stay readable while all mutation routes reject changes.")
+class TestBuiltinDataset:
+    @pytest.mark.description(
+        "A built-in benchmark and dataset reject edits, uploads, tags, and archival without changing their published tasks."
+    )
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            ("PATCH", "/v1/benchmarks/swe-bench", {"description": "changed"}),
+            ("DELETE", "/v1/benchmarks/swe-bench", None),
+            ("POST", "/v1/benchmarks/swe-bench/restore", None),
+            ("POST", _DATASETS, {"name": "another"}),
+            ("PATCH", _BASE, {"description": "changed"}),
+            ("DELETE", _BASE, None),
+            ("POST", f"{_BASE}/restore", None),
+            ("PUT", f"{_BASE}/blobs/sha256:{'a' * 64}", None),
+            ("PUT", f"{_BASE}/files/sha256:{'a' * 64}", None),
+            ("POST", f"{_BASE}/versions", {"tasks": {"new": f"sha256:{'a' * 64}"}}),
+            ("PUT", f"{_BASE}/tags/custom", {"ref": "latest"}),
+            ("DELETE", f"{_BASE}/tags/latest", None),
+            (
+                "PUT",
+                f"{_BASE}/uploads/00000000-0000-0000-0000-000000000001",
+                {"archive_sha256": "a" * 64, "archive_size": 100},
+            ),
+        ],
+    )
+    def test_builtin_resources_are_read_only(
+        self, database_session: Session, method: str, path: str, body: dict[str, Any] | None
+    ) -> None:
+        from tracker.repositories.benchmark_definition import BenchmarkDefinitionRepository
+        from tracker.repositories.dataset import DatasetRepository
+
+        published = publish_version(_client, _BASE, {"task": _archive()})
+        benchmark = BenchmarkDefinitionRepository(database_session).get(TEST_ORG_ID, "swe-bench")
+        assert benchmark is not None
+        dataset = DatasetRepository(database_session).get(benchmark.id, "verified")
+        assert dataset is not None
+        benchmark.builtin_key = dataset.builtin_key = "starter"
+        database_session.commit()
+
+        response = _client.request(method, path, json=body)
+
+        assert response.status_code == 409, response.text
+        assert "read-only" in response.json()["detail"]
+        assert _client.get(_BASE).json()["builtin_key"] == "starter"
+        assert _client.get(f"{_BASE}/versions/latest").json()["digest"] == published["digest"]
+        assert len(_tasks()) == 1

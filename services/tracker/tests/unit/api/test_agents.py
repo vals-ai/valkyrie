@@ -257,6 +257,7 @@ class TestAgentRoutes:
         assert agents[1].pop("last_modified").startswith("2026-01-02 00:00:00")
         assert agents == [
             {
+                "builtin_key": None,
                 "name": "agent-a",
                 "last_modified": None,
                 "secret_names": [],
@@ -264,6 +265,7 @@ class TestAgentRoutes:
                 "source_url": None,
             },
             {
+                "builtin_key": None,
                 "name": "agent-b",
                 "secret_names": ["API_KEY"],
                 "uploaded_by": "dev@example.com",
@@ -501,3 +503,34 @@ class TestAgentRoutes:
         assert local_client.delete("/agents/demo").status_code == 200
         assert local_client.get("/agents").json()["agents"] == []
         assert local_client.delete("/agents/demo").status_code == 404
+
+
+@pytest.mark.description(
+    "Built-in agent bundles remain available and unchanged when replacement or deletion is attempted."
+)
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_builtin_agent_is_read_only(
+    database_session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    monkeypatch.setattr(local_config, "resources", LocalResources(data_root=tmp_path))
+    org = app.dependency_overrides[get_current_org]()
+    monkeypatch.setitem(
+        app.dependency_overrides, get_current_starter, lambda: RequestIdentity(org=org, email="dev@example.com")
+    )
+    local_client = TestClient(app, base_url="http://localhost")
+    body = _agent_archive()
+    assert (
+        local_client.put("/agents/demo", content=body, headers={"content-type": "application/zip"}).status_code == 200
+    )
+    org = app.dependency_overrides[get_current_org]()
+    entry = database_session.get(AgentLibraryEntry, (org.id, "demo"))
+    assert entry is not None
+    entry.builtin_key = "demo"
+    database_session.commit()
+
+    response = local_client.request(method, "/agents/demo", content=body, headers={"content-type": "application/zip"})
+
+    assert response.status_code == 409
+    assert "read-only" in response.json()["detail"]
+    assert local_client.get("/agents").json()["agents"][0]["builtin_key"] == "demo"
+    assert local_client.get("/agents/demo/download-url?download=true").content == body

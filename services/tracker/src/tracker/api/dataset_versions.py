@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, 
 from fastapi.responses import FileResponse
 from sqlmodel import Session
 
+from tracker.api.builtin import require_mutable
 from tracker import config
 from tracker.api.benchmark_definitions import BenchmarkDefinitionDependency
 from tracker.api.datasets import ARCHIVED, DatasetRepositoryDependency
@@ -134,12 +135,14 @@ def get_upload_dataset_id(
     request: Request,
     session: Session = Depends(get_session),
 ) -> UUID:
+    require_mutable(benchmark)
     return get_dataset_id(_find_dataset(benchmark, name, datasets, request, include_pending=True), session)
 
 
 def get_active_dataset_id(
     dataset: Annotated[Dataset, Depends(get_dataset)], session: Session = Depends(get_session)
 ) -> UUID:
+    require_mutable(dataset)
     if dataset.archived_at is not None:
         raise HTTPException(status_code=409, detail=str(ResourceArchivedError("Dataset", dataset.name)))
     return get_dataset_id(dataset, session)
@@ -288,7 +291,10 @@ async def put_file(
     "dataset.toml the tasks came from, and the tasks must be exactly the ones it lists with the digests it gives.",
     responses={
         200: {"description": "The dataset already has a version with exactly these tasks"},
-        409: {"description": "The dataset is archived, a task's archive is not stored yet, or a tag points elsewhere"},
+        409: {
+            "model": ErrorMessage,
+            "description": "The dataset is archived or built-in, a task archive is missing, or a tag points elsewhere.",
+        },
         422: {"description": "The tasks are not exactly the ones the manifest lists"},
         **NOT_FOUND,
         **STORAGE_ERRORS,
@@ -523,7 +529,10 @@ async def get_version_task(
     ),
     responses={
         400: {"description": "The tag or the reference is not valid"},
-        409: {"description": "The dataset is archived, or the tag points at another version and `force` is not set"},
+        409: {
+            "model": ErrorMessage,
+            "description": "The dataset is archived or built-in, or the tag points elsewhere without `force`.",
+        },
         **NOT_FOUND,
     },
 )
@@ -535,6 +544,7 @@ def put_tag(
     versions: DatasetVersionRepositoryDependency,
     _identity: RequestIdentity = Depends(get_current_starter),
 ) -> DatasetVersionResponse:
+    require_mutable(dataset)
     if dataset.archived_at is not None:
         raise HTTPException(status_code=409, detail=str(ResourceArchivedError("Dataset", dataset.name)))
     try:
@@ -555,7 +565,10 @@ def put_tag(
     "/tags/{tag}",
     response_model=DatasetVersionResponse,
     description="Remove a tag and return the version it pointed at. `latest` can't be removed.",
-    responses={409: {"description": "The dataset is archived, or the tag is `latest`"}, **NOT_FOUND},
+    responses={
+        409: {"model": ErrorMessage, "description": "The dataset is archived or built-in, or the tag is `latest`."},
+        **NOT_FOUND,
+    },
 )
 def delete_tag(
     benchmark: BenchmarkDefinitionDependency,
@@ -564,6 +577,7 @@ def delete_tag(
     versions: DatasetVersionRepositoryDependency,
     _identity: RequestIdentity = Depends(get_current_starter),
 ) -> DatasetVersionResponse:
+    require_mutable(dataset)
     if dataset.archived_at is not None:
         raise HTTPException(status_code=409, detail=str(ResourceArchivedError("Dataset", dataset.name)))
     if tag == LATEST:

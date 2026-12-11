@@ -430,6 +430,9 @@ class OrgProviderSecret(SQLModel, table=True):
 
 class AgentLibraryEntry(SQLModel, table=True):
     __tablename__ = "agent_library_entry"
+    __table_args__ = (Index("uq_agent_library_builtin", "org_id", "builtin_key", unique=True),)
+
+    builtin_key: str | None = None
 
     org_id: UUID = Field(foreign_key="org.id", primary_key=True)
     name: str = Field(primary_key=True)
@@ -814,7 +817,12 @@ class RunProject(SQLModel, table=True):
 
 class BenchmarkDefinition(SQLModel, table=True):
     __tablename__ = "benchmark_definition"
-    __table_args__ = (Index("uq_benchmark_definition_org_name", "org_id", "name", unique=True),)
+    __table_args__ = (
+        Index("uq_benchmark_definition_org_name", "org_id", "name", unique=True),
+        Index("uq_benchmark_definition_builtin", "org_id", "builtin_key", unique=True),
+    )
+
+    builtin_key: str | None = None
 
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     org_id: UUID = Field(foreign_key="org.id")
@@ -833,6 +841,7 @@ class BenchmarkDefinition(SQLModel, table=True):
 
 
 class Dataset(SQLModel, table=True):
+    builtin_key: str | None = None
     __table_args__ = (Index("uq_dataset_benchmark_name", "benchmark_definition_id", "name", unique=True),)
 
     id: UUID = Field(default_factory=uuid4, primary_key=True)

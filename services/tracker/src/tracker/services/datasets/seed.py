@@ -14,7 +14,7 @@ from tracker.logging import get_logger
 from tracker.repositories.benchmark_definition import BenchmarkDefinitionRepository
 from tracker.repositories.dataset import DatasetRepository
 from tracker.repositories.dataset_version import DatasetVersionRepository
-from tracker.runtime.artifacts import DATASETS_PREFIX, dataset_blob_key
+from tracker.runtime.artifacts import dataset_blob_key
 from tracker.services.datasets.starter import (
     STARTER_BENCHMARK_DESCRIPTION,
     STARTER_BENCHMARK_NAME,
@@ -26,7 +26,6 @@ from tracker.services.datasets.starter import (
 )
 
 logger = get_logger(__name__)
-_DATASETS_FOLDER = f"{DATASETS_PREFIX}/"
 _SEED_SECONDS = 10.0
 _S3_CONFIG = Config(connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1})
 _SEED_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="starter-benchmark")
@@ -48,8 +47,13 @@ def _seed_starter_benchmark(session: Session, org: Org, bucket: str) -> None:
         or org.name == config.DEFAULT_AGENTS_ORG
     ):
         return
-    if BenchmarkDefinitionRepository(session).list_all(org.id, include_archived=True):
+    benchmarks = BenchmarkDefinitionRepository(session).list_all(org.id, include_archived=True)
+    if any(row.builtin_key == "starter" for row in benchmarks):
         return
+    name = STARTER_BENCHMARK_NAME
+    used = {row.name for row in benchmarks}
+    while name in used:
+        name = f"{STARTER_BENCHMARK_NAME}-{uuid4().hex[:12]}"
 
     dataset_id = uuid4()
     archives = starter_task_archives()
@@ -67,9 +71,10 @@ def _seed_starter_benchmark(session: Session, org: Org, bucket: str) -> None:
     with session.begin_nested():
         benchmark = BenchmarkDefinitionRepository(session).create(
             org.id,
-            STARTER_BENCHMARK_NAME,
+            name,
             STARTER_BENCHMARK_DESCRIPTION,
             created_by_email=config.DEFAULT_AGENTS_ORG,
+            builtin_key="starter",
             commit=False,
         )
         dataset = DatasetRepository(session).create(
@@ -78,6 +83,7 @@ def _seed_starter_benchmark(session: Session, org: Org, bucket: str) -> None:
             STARTER_DATASET_DESCRIPTION,
             created_by_email=config.DEFAULT_AGENTS_ORG,
             dataset_id=dataset_id,
+            builtin_key="starter",
             commit=False,
         )
         DatasetVersionRepository(session).publish(
@@ -103,10 +109,6 @@ def _upload_starter_archives(
     s3 = boto3.client("s3", region_name=config.AWS_DEPLOYMENT_REGION, config=_S3_CONFIG)  # pyright: ignore[reportUnknownMemberType]
     with closing(s3):
         s3.meta.events.register_last("before-send.s3", check_deadline)
-        if s3.list_objects_v2(Bucket=bucket, Prefix=_DATASETS_FOLDER, MaxKeys=1, ExpectedBucketOwner=account_id).get(
-            "KeyCount"
-        ):
-            return False
         for task in archives:
             check_deadline()
             s3.put_object(

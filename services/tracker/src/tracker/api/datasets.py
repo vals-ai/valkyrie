@@ -3,12 +3,14 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from tracker.api.benchmark_definitions import ActiveBenchmarkDefinitionDependency, BenchmarkDefinitionDependency
+from tracker.api.builtin import require_mutable
 from tracker.auth.identity import RequestIdentity, get_current_starter
 from tracker.exceptions import DatasetNameTakenError, ResourceArchivedError
 from tracker.database.models import Dataset
 from tracker.repositories.dataset import DatasetRepositoryDependency
 from tracker.repositories.dataset_version import DatasetVersionRepository, DatasetVersionRepositoryDependency
 from tracker.types import (
+    ErrorMessage,
     DatasetResponse,
     DatasetsResponse,
     DatasetVersionResponse,
@@ -23,7 +25,9 @@ router = APIRouter(prefix="/benchmarks/{benchmark}/datasets")
 NOT_FOUND: dict[int | str, dict[str, Any]] = {
     404: {"description": "The organization has no benchmark with this name, or it has no dataset with this name"}
 }
-ARCHIVED: dict[int | str, dict[str, Any]] = {409: {"description": "The dataset is archived; restore it first"}}
+ARCHIVED: dict[int | str, dict[str, Any]] = {
+    409: {"model": ErrorMessage, "description": "The dataset is archived or built-in and read-only."}
+}
 
 
 def _not_found(name: str) -> HTTPException:
@@ -54,7 +58,10 @@ def _with_newest_versions(
     description="Create a dataset. Its name is unique among the benchmark's datasets, archived ones included.",
     responses={
         404: NOT_FOUND[404],
-        409: {"description": "The benchmark is archived, or already has a dataset with this name"},
+        409: {
+            "model": ErrorMessage,
+            "description": "The benchmark is archived or built-in, or the dataset name is taken.",
+        },
     },
 )
 def create_dataset(
@@ -126,6 +133,7 @@ def update_dataset(
     repository: DatasetRepositoryDependency,
     http_request: Request,
 ) -> DatasetResponse:
+    require_mutable(benchmark)
     acceptance = getattr(http_request.state, "install_acceptance", None)
     try:
         dataset = repository.update_description(
@@ -144,11 +152,12 @@ def update_dataset(
     "/{name}",
     response_model=DatasetResponse,
     description="Archive a dataset and return it. It stays readable and keeps its name, and restore brings it back.",
-    responses=NOT_FOUND,
+    responses={**NOT_FOUND, 409: {"model": ErrorMessage, "description": "The dataset is built-in and read-only."}},
 )
 def archive_dataset(
     benchmark: BenchmarkDefinitionDependency, name: ResourceName, repository: DatasetRepositoryDependency
 ) -> DatasetResponse:
+    require_mutable(benchmark)
     dataset = repository.archive(benchmark.id, name)
     if dataset is None:
         raise _not_found(name)
@@ -161,12 +170,13 @@ def archive_dataset(
     description="Restore an archived dataset and return it. A dataset that is not archived is returned as it is.",
     responses={
         **NOT_FOUND,
-        409: {"description": "The benchmark is archived; restore it first"},
+        409: {"model": ErrorMessage, "description": "The benchmark is archived or built-in and read-only."},
     },
 )
 def restore_dataset(
     benchmark: ActiveBenchmarkDefinitionDependency, name: ResourceName, repository: DatasetRepositoryDependency
 ) -> DatasetResponse:
+    require_mutable(benchmark)
     dataset = repository.restore(benchmark.id, name)
     if dataset is None:
         raise _not_found(name)

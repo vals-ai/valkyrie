@@ -15,7 +15,6 @@ from tracker.repositories.organization_invite import INVITATION_LIFETIME
 
 logger = get_logger(__name__)
 
-_HERO_ID = "valkyrie-hero"
 _RESOURCES = files("tracker.services.invitations")
 
 
@@ -33,20 +32,12 @@ def email_invitation(organization: str, email: str, inviter: str | None) -> None
             text=(
                 f"Join {organization} on Valkyrie\n"
                 "\n"
-                f"{who} has saved you a place in {organization}.\n"
-                "Accept your invitation, and the adventure begins.\n"
-                "\n"
-                f"Accept your invitation (sign in with {email}):\n"
-                f"{link}\n"
-                "\n"
-                "Prefer the command line? The same journey takes two steps in your terminal.\n"
-                "\n"
-                f"  1. Sign in with {email}\n"
-                "     valkyrie login\n"
-                "  2. Join the team\n"
-                f"     valkyrie org accept {organization}\n"
-                "\n"
+                f"{who} invited you to join {organization}. Sign in with {email} to accept.\n"
                 f"The invitation expires in {days} days.\n"
+                "\n"
+                f"Accept invitation: {link}\n"
+                "\n"
+                f"Using the CLI? Sign in with `valkyrie login`, then run `valkyrie org accept {organization}`.\n"
                 "\n"
                 "Valkyrie by Vals AI\n"
             ),
@@ -55,10 +46,9 @@ def email_invitation(organization: str, email: str, inviter: str | None) -> None
                 organization=escape(organization),
                 email=escape(email),
                 link=escape(link),
+                platform_url=escape(config.PLATFORM_URL),
                 days=days,
-                hero_id=_HERO_ID,
             ),
-            jpeg_images={_HERO_ID: _RESOURCES.joinpath("hero.jpg").read_bytes()},
         )
     except (BotoCoreError, ClientError) as error:
         logger.warning("Failed to email the invitation to %s: %s", organization, error)

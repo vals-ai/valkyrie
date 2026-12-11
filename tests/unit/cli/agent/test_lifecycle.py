@@ -5,6 +5,7 @@ import pytest
 from click.testing import CliRunner
 
 from valkyrie.cli.agent import agent
+from valkyrie.sdk.models import AgentsResponse
 
 from tests.unit.cli.conftest import MockTracker
 
@@ -20,6 +21,7 @@ def test_list_without_paging(tracker: MockTracker, cli_runner: CliRunner, count:
             "secret_names": [],
             "uploaded_by": "a@b.c",
             "source_url": None,
+            "builtin_key": None,
         }
         for index in range(count)
     ]
@@ -30,7 +32,7 @@ def test_list_without_paging(tracker: MockTracker, cli_runner: CliRunner, count:
     assert result.exit_code == 0, result.output
     assert "\x1b" not in result.output
     if "--json" in arguments:
-        assert json.loads(result.output) == {"agents": agents}
+        assert json.loads(result.output) == AgentsResponse.model_validate({"agents": agents}).model_dump(mode="json")
     elif count:
         assert all(entry["name"] in result.output for entry in agents)
         assert "[q] quit" not in result.output

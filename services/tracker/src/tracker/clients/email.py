@@ -15,27 +15,17 @@ def _ses_client() -> Any:
     return client_factory("sesv2", config=_CONFIG)
 
 
-def send_email(
-    *, sender: str, recipient: str, subject: str, text: str, html: str, jpeg_images: dict[str, bytes]
-) -> None:
+def send_email(*, sender: str, recipient: str, subject: str, text: str, html: str) -> None:
     _ses_client().send_email(
         FromEmailAddress=sender,
         Destination={"ToAddresses": [recipient]},
         Content={
             "Simple": {
-                "Subject": {"Data": subject},
-                "Body": {"Text": {"Data": text}, "Html": {"Data": html}},
-                "Attachments": [
-                    {
-                        "FileName": f"{content_id}.jpg",
-                        "ContentType": "image/jpeg",
-                        "ContentDisposition": "INLINE",
-                        "ContentTransferEncoding": "BASE64",
-                        "ContentId": content_id,
-                        "RawContent": image,
-                    }
-                    for content_id, image in jpeg_images.items()
-                ],
+                "Subject": {"Data": subject, "Charset": "UTF-8"},
+                "Body": {
+                    "Text": {"Data": text, "Charset": "UTF-8"},
+                    "Html": {"Data": html, "Charset": "UTF-8"},
+                },
             }
         },
     )

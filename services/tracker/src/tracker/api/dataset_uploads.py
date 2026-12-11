@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 from sqlmodel import Session
 
 from tracker import config
+from tracker.api.builtin import require_mutable
 from tracker.api.benchmark_definitions import BenchmarkDefinitionDependency
 from tracker.repositories.dataset import DatasetRepositoryDependency
 from tracker.api.dataset_versions import UploadDatasetIdDependency, get_dataset, require_custom_scoring
@@ -129,7 +130,7 @@ def upload_errors() -> Generator[None]:
         **DATASET_NOT_FOUND,
         409: {
             "model": ErrorMessage,
-            "description": "The benchmark or dataset is archived, the dataset name is taken, the upload ID is already reserved for another request, or the dataset has three active uploads.",
+            "description": "The benchmark or dataset is archived or built-in, the dataset name or upload ID is taken, or the dataset has three active uploads.",
         },
         413: {"model": ErrorMessage, "description": "The archive exceeds the configured upload size limit."},
     },
@@ -146,6 +147,7 @@ def create_upload(
     identity: RequestIdentity = Depends(get_current_starter),
     session: Session = Depends(get_session),
 ) -> DatasetUploadResponse:
+    require_mutable(benchmark)
     if request.archive_size > config.DATASET_ARCHIVE_UPLOAD_MAX_BYTES:
         raise HTTPException(status_code=413, detail="The archive exceeds DATASET_ARCHIVE_UPLOAD_MAX_BYTES")
     if request.create_dataset and getattr(http_request.state, "install_acceptance", None) is not None:

@@ -29,6 +29,7 @@ class AgentDownloadURLResponse(ResponseModel):
 class AgentEntry(ResponseModel):
     """One uploaded agent visible to the configured tenant."""
 
+    builtin_key: str | None = None
     name: str
     last_modified: str | None = None
     secret_names: list[str]

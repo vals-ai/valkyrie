@@ -2,6 +2,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from tracker.api.builtin import require_mutable
 from tracker.auth.identity import RequestIdentity, get_current_org, get_current_starter
 from tracker.database.models import BenchmarkDefinition, Org
 from tracker.exceptions import BenchmarkNameTakenError, ResourceArchivedError
@@ -10,6 +11,7 @@ from tracker.repositories.benchmark_definition import (
     BenchmarkDefinitionRepositoryDependency,
 )
 from tracker.types import (
+    ErrorMessage,
     BenchmarkDefinitionResponse,
     BenchmarkDefinitionsResponse,
     ResourceCreateRequest,
@@ -21,7 +23,9 @@ router = APIRouter(prefix="/benchmarks")
 
 
 NOT_FOUND: dict[int | str, dict[str, Any]] = {404: {"description": "The organization has no benchmark with this name"}}
-ARCHIVED: dict[int | str, dict[str, Any]] = {409: {"description": "The benchmark is archived; restore it first"}}
+ARCHIVED: dict[int | str, dict[str, Any]] = {
+    409: {"model": ErrorMessage, "description": "The benchmark is archived or built-in and read-only."}
+}
 
 
 def _response(repository: BenchmarkDefinitionRepository, row: BenchmarkDefinition) -> BenchmarkDefinitionResponse:
@@ -50,6 +54,7 @@ BenchmarkDefinitionDependency = Annotated[BenchmarkDefinition, Depends(get_bench
 
 
 def get_active_benchmark_definition(benchmark: BenchmarkDefinitionDependency) -> BenchmarkDefinition:
+    require_mutable(benchmark)
     if benchmark.archived_at is not None:
         raise HTTPException(status_code=409, detail=str(ResourceArchivedError("Benchmark", benchmark.name)))
     return benchmark
@@ -120,6 +125,7 @@ def update_benchmark_definition(
     repository: BenchmarkDefinitionRepositoryDependency,
     org: Org = Depends(get_current_org),
 ) -> BenchmarkDefinitionResponse:
+    require_mutable(repository.get(org.id, benchmark, "update"))
     try:
         row = repository.update_description(org.id, benchmark, request.description)
     except ResourceArchivedError as error:
@@ -133,13 +139,14 @@ def update_benchmark_definition(
     "/{benchmark}",
     response_model=BenchmarkDefinitionResponse,
     description="Archive a benchmark and all its datasets, and return the benchmark. Their names, versions, and past runs stay readable, and each resource can be restored.",
-    responses=NOT_FOUND,
+    responses={**NOT_FOUND, 409: {"model": ErrorMessage, "description": "The benchmark is built-in and read-only."}},
 )
 def archive_benchmark_definition(
     benchmark: ResourceName,
     repository: BenchmarkDefinitionRepositoryDependency,
     org: Org = Depends(get_current_org),
 ) -> BenchmarkDefinitionResponse:
+    require_mutable(repository.get(org.id, benchmark, "update"))
     row = repository.archive(org.id, benchmark)
     if row is None:
         raise _not_found(benchmark)
@@ -150,13 +157,14 @@ def archive_benchmark_definition(
     "/{benchmark}/restore",
     response_model=BenchmarkDefinitionResponse,
     description="Restore an archived benchmark and return it. A benchmark that is not archived is returned as it is.",
-    responses=NOT_FOUND,
+    responses={**NOT_FOUND, 409: {"model": ErrorMessage, "description": "The benchmark is built-in and read-only."}},
 )
 def restore_benchmark_definition(
     benchmark: ResourceName,
     repository: BenchmarkDefinitionRepositoryDependency,
     org: Org = Depends(get_current_org),
 ) -> BenchmarkDefinitionResponse:
+    require_mutable(repository.get(org.id, benchmark, "update"))
     row = repository.restore(org.id, benchmark)
     if row is None:
         raise _not_found(benchmark)

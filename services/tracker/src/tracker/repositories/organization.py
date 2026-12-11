@@ -69,11 +69,14 @@ class OrganizationRepository:
     def get_by_name(self, name: str) -> Org | None:
         return self._session.exec(select(Org).where(Org.name == name)).first()
 
+    def lock_by_id(self, org_id: UUID) -> Org | None:
+        return self._session.exec(select(Org).where(Org.id == org_id).with_for_update(key_share=True)).first()
+
     def lock_by_name(self, name: str) -> Org | None:
         return self._session.exec(select(Org).where(Org.name == name).with_for_update()).first()
 
-    def lock(self, org: Org) -> None:
-        self._session.refresh(org, with_for_update=True)
+    def lock(self, org: Org, *, nowait: bool = False) -> None:
+        self._session.refresh(org, with_for_update={"nowait": nowait})
 
     def commit_and_refresh(self, org: Org) -> None:
         self._session.commit()

@@ -15,6 +15,8 @@ from sqlalchemy import update
 from sqlmodel import Session, col
 
 from tracker import config
+from tracker.agent.contract import get_contract_from_zip_bytes
+from tracker.agent.schemas import AgentConfig
 from tracker.aws import tenant_storage
 from tracker.aws.tenant_storage import (
     TenantBucketError,
@@ -77,7 +79,7 @@ def _agent_zip(name: str, secrets: list[str]) -> bytes:
                 {
                     "name": name,
                     "install_cmd": "true",
-                    "run_cmd": "echo {problem_statement_path}",
+                    "run_cmd": f"sh /bundle/{name}/run.sh {{problem_statement_path}}",
                     "secrets": {secret: secret.lower() for secret in secrets},
                 }
             ),
@@ -87,8 +89,11 @@ def _agent_zip(name: str, secrets: list[str]) -> bytes:
 
 def _store_agents(s3: MagicMock, archives: dict[str, bytes]) -> None:
     def get_object(**request: Any) -> dict[str, io.BytesIO]:
-        start, end = (int(offset) for offset in request["Range"].removeprefix("bytes=").split("-"))
-        return {"Body": io.BytesIO(archives[request["Key"]][start : end + 1])}
+        content = archives[request["Key"].removeprefix("default-agents/")]
+        if "Range" in request:
+            start, end = (int(offset) for offset in request["Range"].removeprefix("bytes=").split("-"))
+            content = content[start : end + 1]
+        return {"Body": io.BytesIO(content)}
 
     s3.copy_object.return_value = _COPIED
     s3.head_object.side_effect = lambda **request: {"ContentLength": len(archives[request["Key"]])}
@@ -514,7 +519,7 @@ def test_new_org_starts_with_the_default_agents(database_session: Session, s3: M
     bucket = ensure_org_bucket(database_session, org)
 
     owner = {"ExpectedBucketOwner": "123456789012"}
-    assert call(Bucket=bucket, Prefix="agents/", MaxKeys=1, **owner) in s3.list_objects_v2.call_args_list
+    assert call(Bucket=bucket, Prefix="agents/", **owner) in s3.list_objects_v2.call_args_list
     s3.get_paginator.return_value.paginate.assert_called_once_with(
         Bucket=config.AWS_S3_BUCKET, Prefix="default-agents/agents/", **owner
     )
@@ -732,41 +737,49 @@ def test_refused_library_row_does_not_block_the_org(
 
 
 @pytest.mark.description(
-    "An org that already has library rows gets no default agents, and its rows keep their own secret names and uploader."
+    "Default agents get unique aliases without replacing user agents or orphaned bundles, and retries preserve their identity."
 )
-def test_org_with_library_rows_is_not_seeded(database_session: Session, s3: MagicMock) -> None:
+@pytest.mark.parametrize("recorded", [True, False])
+def test_existing_agents_keep_their_names(database_session: Session, s3: MagicMock, recorded: bool) -> None:
     _default_agents(s3)
     org = _new_org(database_session, s3)
-    database_session.add(
-        AgentLibraryEntry(
-            org_id=org.id, name="codex", secret_names=["OPENAI_API_KEY"], uploaded_by_email="dev@acme.example"
+    if recorded:
+        database_session.add(
+            AgentLibraryEntry(
+                org_id=org.id, name="codex", secret_names=["USER_KEY"], uploaded_by_email="dev@acme.example"
+            )
         )
-    )
-    database_session.commit()
-
-    ensure_org_bucket(database_session, org)
-
-    s3.copy_object.assert_not_called()
-    database_session.expire_all()
-    library = AgentLibraryRepository(database_session).list_all(org.id)
-    assert [entry.name for entry in library] == ["codex"]
-    assert (library[0].secret_names, library[0].uploaded_by_email) == (
-        ["OPENAI_API_KEY"],
-        "dev@acme.example",
-    )
-
-
-@pytest.mark.description("A bucket that already holds agents keeps them, and no default agent is copied over them.")
-def test_bucket_with_agents_is_not_seeded(database_session: Session, s3: MagicMock) -> None:
-    _default_agents(s3)
-    org = _new_org(database_session, s3)
+        database_session.commit()
     s3.list_objects_v2.return_value = {"KeyCount": 1, "Contents": [{"Key": "agents/codex.zip"}]}
 
     bucket = ensure_org_bucket(database_session, org)
 
-    assert org.storage_key == bucket
-    s3.copy_object.assert_not_called()
-    assert AgentLibraryRepository(database_session).list_all(org.id) == []
+    library = AgentLibraryRepository(database_session).list_all(org.id)
+    defaults = {entry.builtin_key: entry for entry in library if entry.builtin_key}
+    assert set(defaults) == {"claude_code", "codex", "pi"}
+    assert defaults["codex"].name != "codex"
+    if recorded:
+        user = next(entry for entry in library if entry.name == "codex")
+        assert (user.secret_names, user.uploaded_by_email, user.builtin_key) == (["USER_KEY"], "dev@acme.example", None)
+    renamed = next(write.kwargs for write in s3.put_object.call_args_list if write.kwargs["Key"].startswith("agents/"))
+    assert renamed["Key"] == f"agents/{defaults['codex'].name}.zip"
+    assert renamed["IfNoneMatch"] == "*"
+    contract = get_contract_from_zip_bytes(defaults["codex"].name, renamed["Body"], AgentConfig())
+    assert contract.name == defaults["codex"].name
+    with zipfile.ZipFile(io.BytesIO(renamed["Body"])) as archive:
+        assert f"{defaults['codex'].name}/contract.yaml" in archive.namelist()
+    copies, writes = s3.copy_object.call_count, s3.put_object.call_count
+
+    seed.seed_default_agents(database_session, org, bucket)
+    database_session.commit()
+
+    assert s3.copy_object.call_count == copies
+    assert s3.put_object.call_count == writes
+    assert {
+        entry.builtin_key: entry.name
+        for entry in AgentLibraryRepository(database_session).list_all(org.id)
+        if entry.builtin_key
+    } == {key: entry.name for key, entry in defaults.items()}
 
 
 @pytest.mark.description(
@@ -842,12 +855,12 @@ def test_new_org_starts_with_the_starter_benchmark(database_session: Session, s3
     bucket = ensure_org_bucket(database_session, org)
 
     owner = {"ExpectedBucketOwner": "123456789012"}
-    assert call(Bucket=bucket, Prefix="datasets/", MaxKeys=1, **owner) in s3.list_objects_v2.call_args_list
 
     database_session.expire_all()
     benchmarks = BenchmarkDefinitionRepository(database_session).list_all(org.id)
     assert len(benchmarks) == 1
     benchmark = benchmarks[0]
+    assert benchmark.builtin_key == "starter"
     assert benchmark.name == STARTER_BENCHMARK_NAME
     assert benchmark.description == STARTER_BENCHMARK_DESCRIPTION
     assert benchmark.created_by_email == config.DEFAULT_AGENTS_ORG
@@ -855,6 +868,7 @@ def test_new_org_starts_with_the_starter_benchmark(database_session: Session, s3
     datasets = DatasetRepository(database_session).list_all(benchmark.id)
     assert len(datasets) == 1
     dataset = datasets[0]
+    assert dataset.builtin_key == "starter"
     assert dataset.name == STARTER_DATASET_NAME
     assert dataset.description == STARTER_DATASET_DESCRIPTION
     assert dataset.created_by_email == config.DEFAULT_AGENTS_ORG
@@ -965,16 +979,14 @@ def test_refused_starter_benchmark_row_does_not_block_the_org(
 
 @pytest.mark.description(
     (
-        "Starter benchmark seeding is skipped when disabled or when the org already has benchmark data.\n"
+        "Starter benchmark seeding is skipped in unsupported deployments.\n"
         "\n"
         "Test cases:\n"
         "- Multi-org SaaS installs skip starter benchmark seeding.\n"
-        "- Local storage mode skips starter benchmark seeding.\n"
-        "- An org with an existing benchmark definition is not seeded.\n"
-        "- A bucket that already has objects under `datasets/` is not seeded."
+        "- Local storage mode skips starter benchmark seeding."
     )
 )
-@pytest.mark.parametrize("case", ["saas", "local", "existing_benchmark", "existing_bucket"])
+@pytest.mark.parametrize("case", ["saas", "local"])
 def test_starter_benchmark_seeding_skips_when_present_or_disabled(
     database_session: Session, s3: MagicMock, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -995,15 +1007,111 @@ def test_starter_benchmark_seeding_skips_when_present_or_disabled(
         org = _new_org(database_session, s3)
     if case == "local":
         monkeypatch.setattr(dataset_seed.local_config, "resources", MagicMock())
-    if case == "existing_benchmark":
-        BenchmarkDefinitionRepository(database_session).create(org.id, "existing", "Already here", "dev@acme.example")
-    s3.list_objects_v2.return_value = {"KeyCount": 1} if case == "existing_bucket" else {"KeyCount": 0}
+    s3.list_objects_v2.return_value = {"KeyCount": 0}
 
     bucket = ensure_org_bucket(database_session, org)
 
     assert org.storage_key == bucket
     s3.put_object.assert_not_called()
-    expected = ["existing"] if case == "existing_benchmark" else []
-    assert [
-        b.name for b in BenchmarkDefinitionRepository(database_session).list_all(org.id, include_archived=True)
-    ] == expected
+    assert BenchmarkDefinitionRepository(database_session).list_all(org.id, include_archived=True) == []
+
+
+@pytest.mark.description(
+    "Backfilling a populated organization creates one protected starter benchmark and preserves a conflicting user benchmark."
+)
+def test_starter_backfill_preserves_existing_resources(database_session: Session, s3: MagicMock) -> None:
+    org = _org(database_session, "populated", "existing-bucket")
+    original = BenchmarkDefinitionRepository(database_session).create(
+        org.id, STARTER_BENCHMARK_NAME, "User benchmark", "user@example.com"
+    )
+    s3.list_objects_v2.return_value = {"KeyCount": 1, "Contents": [{"Key": "datasets/existing"}]}
+
+    dataset_seed.seed_starter_benchmark(database_session, org, org.storage_key)
+    database_session.commit()
+    dataset_seed.seed_starter_benchmark(database_session, org, org.storage_key)
+    database_session.commit()
+
+    benchmarks = BenchmarkDefinitionRepository(database_session).list_all(org.id)
+    assert len(benchmarks) == 2
+    builtin = next(row for row in benchmarks if row.builtin_key == "starter")
+    assert builtin.name != original.name
+    assert original.description == "User benchmark"
+    assert original.builtin_key is None
+    dataset = DatasetRepository(database_session).list_all(builtin.id)[0]
+    assert dataset.builtin_key == "starter"
+    assert s3.put_object.call_count == 10
+
+
+@pytest.mark.description(
+    "The defaults backfill previews without writes and safely retries an existing organization after applying its resources."
+)
+def test_backfill_preview_and_apply(
+    database_session: Session, s3: MagicMock, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tracker import backfill_defaults
+
+    _default_agents(s3)
+    org = _org(database_session, "backfill", tenant_bucket_name("backfill"))
+    monkeypatch.setattr(backfill_defaults, "engine", database_session.get_bind())
+    s3.get_caller_identity.return_value = {"Account": "123456789012"}
+    s3.get_bucket_tagging.return_value = {"TagSet": [{"Key": "valkyrie:org-id", "Value": str(org.id)}]}
+
+    backfill_defaults.main(["--org", org.name])
+
+    s3.copy_object.assert_not_called()
+    s3.put_object.assert_not_called()
+    assert json.loads(capsys.readouterr().out)["starter_benchmark"] is None
+
+    backfill_defaults.main(["--org", org.name, "--apply"])
+    copies, writes = s3.copy_object.call_count, s3.put_object.call_count
+    listings, ownership_checks = s3.list_objects_v2.call_count, s3.get_bucket_tagging.call_count
+    backfill_defaults.main(["--org", org.name, "--apply"])
+
+    reports = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert all(
+        report["missing_agents"] == [] and report["starter_benchmark"] == STARTER_BENCHMARK_NAME for report in reports
+    )
+    assert s3.copy_object.call_count == copies == 3
+    assert s3.put_object.call_count == writes == 10
+    assert s3.list_objects_v2.call_count == listings
+    assert s3.get_bucket_tagging.call_count == ownership_checks
+
+
+@pytest.mark.description(
+    "Legacy system agents receive current default bundles under their existing aliases and become read-only without duplicates."
+)
+@pytest.mark.parametrize("alias,source", [("codex", "codex"), ("claude_code-v1.0.0", "claude_code")])
+def test_legacy_defaults_are_replaced(database_session: Session, s3: MagicMock, alias: str, source: str) -> None:
+    _default_agents(s3)
+    org = _org(database_session, "legacy-defaults", "existing-bucket")
+    database_session.add(
+        AgentLibraryEntry(
+            org_id=org.id, name=alias, secret_names=["OLD_KEY"], uploaded_by_email=config.DEFAULT_AGENTS_ORG
+        )
+    )
+    database_session.commit()
+    s3.list_objects_v2.return_value = {"Contents": [{"Key": f"agents/{alias}.zip"}]}
+
+    seed.seed_default_agents(database_session, org, "existing-bucket")
+    database_session.commit()
+
+    library = AgentLibraryRepository(database_session).list_all(org.id)
+    assert len(library) == 3
+    upgraded = next(entry for entry in library if entry.name == alias)
+    assert upgraded.builtin_key == source
+    assert "OLD_KEY" not in upgraded.secret_names
+    replacement = next(
+        write.kwargs for write in s3.put_object.call_args_list if write.kwargs["Key"] == f"agents/{alias}.zip"
+    )
+    assert "IfNoneMatch" not in replacement
+    contract = get_contract_from_zip_bytes(alias, replacement["Body"], AgentConfig())
+    assert contract.name == alias
+    assert contract.run_cmd == f"sh /bundle/{alias}/run.sh {{problem_statement_path}}"
+    assert sorted(contract.secrets) == upgraded.secret_names
+    writes = s3.put_object.call_count
+
+    seed.seed_default_agents(database_session, org, "existing-bucket")
+    database_session.commit()
+
+    assert s3.put_object.call_count == writes
+    assert len(AgentLibraryRepository(database_session).list_all(org.id)) == 3

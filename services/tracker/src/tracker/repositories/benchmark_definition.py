@@ -29,9 +29,14 @@ class BenchmarkDefinitionRepository:
         created_by_email: str | None,
         *,
         commit: bool = True,
+        builtin_key: str | None = None,
     ) -> BenchmarkDefinition:
         benchmark = BenchmarkDefinition(
-            org_id=org_id, name=name, description=description, created_by_email=created_by_email
+            org_id=org_id,
+            name=name,
+            description=description,
+            created_by_email=created_by_email,
+            builtin_key=builtin_key,
         )
         self._session.add(benchmark)
         try:

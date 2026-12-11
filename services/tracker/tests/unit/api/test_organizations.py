@@ -536,7 +536,7 @@ def test_invites_need_the_invitees_acceptance(
     "Test cases:\n"
     "- No email is sent without a sender.\n"
     "- The email names the inviter and organization and sets no reply address.\n"
-    "- The HTML body links to the web app and shows the inline Valkyrie image.\n"
+    "- The HTML body links to the web app and shows the Valkyrie logo.\n"
     "- A send that fails still saves the invitation."
 )
 def test_invites_are_emailed_when_a_sender_is_configured(
@@ -560,18 +560,14 @@ def test_invites_are_emailed_when_a_sender_is_configured(
     assert "ReplyToAddresses" not in sent
 
     content = sent["Content"]["Simple"]
-    assert content["Subject"]["Data"] == "alice@acme.com invited you to join acme on Valkyrie"
+    assert content["Subject"] == {"Data": "alice@acme.com invited you to join acme on Valkyrie", "Charset": "UTF-8"}
+    assert content["Body"]["Text"]["Charset"] == "UTF-8"
+    assert content["Body"]["Html"]["Charset"] == "UTF-8"
     assert "https://app.example.com/?invitation=acme\n" in content["Body"]["Text"]["Data"]
     assert "valkyrie org accept acme" in content["Body"]["Text"]["Data"]
     assert 'href="https://app.example.com/?invitation=acme"' in content["Body"]["Html"]["Data"]
-    assert 'src="cid:valkyrie-hero"' in content["Body"]["Html"]["Data"]
-    (hero,) = content["Attachments"]
-    assert (hero["ContentId"], hero["ContentDisposition"], hero["ContentTransferEncoding"]) == (
-        "valkyrie-hero",
-        "INLINE",
-        "BASE64",
-    )
-    assert hero["RawContent"].startswith(b"\xff\xd8")
+    assert 'src="https://valkyrie.vals.ai/email/valkyrie-logo.png"' in content["Body"]["Html"]["Data"]
+    assert "Attachments" not in content
 
     ses.send_email.side_effect = ClientError({"Error": {"Code": "MessageRejected", "Message": "rejected"}}, "SendEmail")
 

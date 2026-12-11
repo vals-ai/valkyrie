@@ -549,6 +549,7 @@ class ResourceUpdateRequest(BaseModel):
 
 
 class ResourceResponse(BaseModel):
+    builtin_key: str | None = None
     name: str
     description: str
     created_by_email: str | None = None
@@ -1433,6 +1434,7 @@ class SingleTaskResponse(BaseModel):
 
 
 class AgentEntry(BaseModel):
+    builtin_key: str | None = None
     name: str
     last_modified: str | None = None
     secret_names: list[str]

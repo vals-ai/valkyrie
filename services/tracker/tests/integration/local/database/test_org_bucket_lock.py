@@ -1,4 +1,5 @@
 import io
+import json
 import threading
 import zipfile
 from collections.abc import Callable
@@ -10,12 +11,13 @@ from botocore.exceptions import ClientError
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, col, select
 
-from tracker import config
+from tracker import backfill_defaults, config
 from tracker.aws import tenant_storage
 from tracker.aws.tenant_storage import ensure_org_bucket, tenant_bucket_name
-from tracker.database.models import Org
+from tracker.database.models import AgentLibraryEntry, Org
 from tracker.repositories.agent_library import AgentLibraryRepository
 from tracker.repositories.benchmark_definition import BenchmarkDefinitionRepository
+from tracker.repositories.organization import OrganizationRepository
 from tracker.services.datasets.starter import STARTER_BENCHMARK_NAME
 
 WAIT_SECONDS = 10.0
@@ -35,6 +37,8 @@ def s3(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     stored = stream.getvalue()
 
     def get_object(**request: str) -> dict[str, io.BytesIO]:
+        if "Range" not in request:
+            return {"Body": io.BytesIO(stored)}
         start, end = (int(offset) for offset in request["Range"].removeprefix("bytes=").split("-"))
         return {"Body": io.BytesIO(stored[start : end + 1])}
 
@@ -134,3 +138,75 @@ def test_request_that_lost_the_race_holds_no_org_lock(postgres_engine: Engine, s
         assert s3.create_bucket.call_count == 1
         locked = other.exec(select(Org).where(col(Org.id) == org_id).with_for_update(nowait=True)).one()
         assert locked.storage_key == bucket
+
+
+@pytest.mark.description(
+    "A backfill reports a busy organization for retry without waiting for its row lock or writing storage."
+)
+@pytest.mark.timeout(10)
+def test_backfill_does_not_wait_for_busy_org(
+    postgres_engine: Engine,
+    s3: MagicMock,
+    org_id: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(backfill_defaults, "engine", postgres_engine)
+    s3.get_caller_identity.return_value = {"Account": "123456789012"}
+    with Session(postgres_engine) as owner:
+        org = owner.get(Org, org_id)
+        assert org is not None
+        OrganizationRepository(owner).lock(org)
+
+        with pytest.raises(SystemExit) as stopped:
+            backfill_defaults.main(["--org", org.name, "--apply"])
+
+        assert stopped.value.code == 1
+        report = json.loads(capsys.readouterr().out)
+        assert report["org"] == org.name
+        assert "could not obtain lock" in report["error"]
+        s3.create_bucket.assert_not_called()
+        s3.copy_object.assert_not_called()
+        s3.put_object.assert_not_called()
+
+
+@pytest.mark.description(
+    "Backfilling reads agent ownership after locking and preserves a user replacement committed just before the lock."
+)
+def test_backfill_preserves_agent_replaced_before_lock(
+    postgres_engine: Engine, s3: MagicMock, org_id: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Session(postgres_engine) as session:
+        org = session.get(Org, org_id)
+        assert org is not None
+        org.storage_key = tenant_bucket_name(org.name)
+        name = org.name
+        session.add(
+            AgentLibraryEntry(org_id=org_id, name="codex", secret_names=[], uploaded_by_email=config.DEFAULT_AGENTS_ORG)
+        )
+        session.commit()
+    s3.get_caller_identity.return_value = {"Account": config.AWS_DEPLOYMENT_ACCOUNT_ID}
+    monkeypatch.setattr(backfill_defaults, "engine", postgres_engine)
+    original_lock = OrganizationRepository.lock
+
+    def replace_then_lock(repository: OrganizationRepository, org: Org, *, nowait: bool = False) -> None:
+        with Session(postgres_engine) as writer:
+            agent = AgentLibraryRepository(writer).get(org.id, "codex")
+            assert agent is not None
+            agent.uploaded_by_email = "user@example.com"
+            writer.commit()
+        original_lock(repository, org, nowait=nowait)
+
+    monkeypatch.setattr(OrganizationRepository, "lock", replace_then_lock)
+    backfill_defaults.main(["--org", name, "--apply"])
+
+    with Session(postgres_engine) as session:
+        agents = AgentLibraryRepository(session).list_all(org_id)
+        user_agent = next(agent for agent in agents if agent.name == "codex")
+        assert user_agent.uploaded_by_email == "user@example.com"
+        assert user_agent.builtin_key is None
+        builtin = next(agent for agent in agents if agent.builtin_key == "codex")
+        assert builtin.name != user_agent.name
+    writes = s3.copy_object.call_args_list + s3.put_object.call_args_list
+    assert writes
+    assert all(call.kwargs["Key"] != "agents/codex.zip" for call in writes)

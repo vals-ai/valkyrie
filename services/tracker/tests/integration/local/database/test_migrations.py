@@ -208,6 +208,8 @@ def test_dataset_upload_migration_round_trip(migration_database_url: str) -> Non
     try:
         with engine.begin() as connection:
             connection.execute(text("ALTER TABLE dataset ADD COLUMN pending boolean NOT NULL DEFAULT false"))
+            connection.execute(text("ALTER TABLE dataset ADD COLUMN builtin_key varchar"))
+            connection.execute(text("ALTER TABLE benchmark_definition ADD COLUMN builtin_key varchar"))
         with Session(engine) as session:
             org = Org(name="upload-migration")
             session.add(org)
@@ -2590,3 +2592,69 @@ def test_shared_secret_billing_contact_backfill_migration(
     assert contacts[orgs["vals.ai"]][1] >= before
     assert contacts[orgs["vals-internal-billed"]] == ("billing@vals.ai", before - timedelta(days=30))
     engine.dispose()
+
+
+@pytest.mark.description(
+    "The built-in migration preserves user resources and enforces one built-in identity per organization."
+)
+def test_builtin_resources_migration(migration_database_url: str) -> None:
+    result = _run_alembic(migration_database_url, "upgrade", "9f4c2e1b7a80")
+    assert result.returncode == 0, result.stderr
+    engine = create_engine(migration_database_url)
+    try:
+        before = _schema_snapshot(engine)
+        org_id, benchmark_id, dataset_id = uuid4(), uuid4(), uuid4()
+        with engine.begin() as connection:
+            connection.execute(text("INSERT INTO org (id, name) VALUES (:id, 'builtin-migration')"), {"id": org_id})
+            connection.execute(
+                text(
+                    "INSERT INTO benchmark_definition (id, org_id, name, description, created_at, updated_at) "
+                    "VALUES (:id, :org, 'starter-benchmark', '', now(), now())"
+                ),
+                {"id": benchmark_id, "org": org_id},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO dataset (id, benchmark_definition_id, name, description, pending, created_at, updated_at) "
+                    "VALUES (:id, :benchmark, 'starter', '', false, now(), now())"
+                ),
+                {"id": dataset_id, "benchmark": benchmark_id},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO agent_library_entry (org_id, name, secret_names, uploaded_by_email) "
+                    "VALUES (:org, 'claude_code', '[]', 'user@example.com')"
+                ),
+                {"org": org_id},
+            )
+        with engine.connect() as blocker:
+            blocker.execute(text("SELECT name FROM agent_library_entry"))
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(_run_alembic, migration_database_url, "upgrade", "head")
+                try:
+                    blocked = future.result(timeout=10)
+                finally:
+                    blocker.rollback()
+            assert blocked.returncode != 0
+            assert "lock timeout" in blocked.stderr
+        assert _schema_snapshot(engine) == before
+        result = _run_alembic(migration_database_url, "upgrade", "head")
+        assert result.returncode == 0, result.stderr
+        with engine.connect() as connection:
+            for table in ("benchmark_definition", "dataset", "agent_library_entry"):
+                assert connection.execute(text(f"SELECT builtin_key FROM {table}")).scalar_one() is None
+        for table, name in (
+            ("agent_library_entry", "uq_agent_library_builtin"),
+            ("benchmark_definition", "uq_benchmark_definition_builtin"),
+        ):
+            index = next(index for index in inspect(engine).get_indexes(table) if index["name"] == name)
+            assert index["unique"]
+            assert index["column_names"] == ["org_id", "builtin_key"]
+        result = _run_alembic(migration_database_url, "downgrade", "9f4c2e1b7a80")
+        assert result.returncode == 0, result.stderr
+        assert _schema_snapshot(engine) == before
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT name FROM agent_library_entry")).scalar_one() == "claude_code"
+            assert connection.execute(text("SELECT name FROM dataset")).scalar_one() == "starter"
+    finally:
+        engine.dispose()

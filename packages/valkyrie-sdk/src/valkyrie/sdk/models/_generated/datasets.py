@@ -17,6 +17,7 @@ class DatasetTaskResponse(ResponseModel):
 class ResourceResponse(ResponseModel):
     """What a benchmark and a dataset have in common."""
 
+    builtin_key: str | None = None
     name: str
     description: str
     created_by_email: str | None = None

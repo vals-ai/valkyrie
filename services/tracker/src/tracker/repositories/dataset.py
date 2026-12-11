@@ -1,6 +1,6 @@
 from typing import Annotated
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
 from fastapi import Depends
@@ -30,6 +30,7 @@ class DatasetRepository:
         *,
         dataset_id: UUID | None = None,
         commit: bool = True,
+        builtin_key: str | None = None,
     ) -> Dataset:
         abandoned = self._session.exec(
             select(Dataset)
@@ -52,11 +53,12 @@ class DatasetRepository:
                 self._session.flush()
             return abandoned
         dataset = Dataset(
+            builtin_key=builtin_key,
             benchmark_definition_id=benchmark_definition_id,
             name=name,
             description=description,
             created_by_email=created_by_email,
-            **({"id": dataset_id} if dataset_id is not None else {}),
+            id=dataset_id if dataset_id is not None else uuid4(),
         )
         self._session.add(dataset)
         try:

@@ -1,5 +1,20 @@
 # Changelog
 
+## v2026.12.11.4
+
+### SDK 0.52.8
+
+- Expose built-in resource identity on agents and datasets.
+
+### Tracker
+
+- Suggest only your organization's own spend types and subcategories when creating a project.
+- Provide protected starter resources and guide users through first-run setup.
+- Refresh task statuses and clarify dataset upload warnings.
+- Simplify organization invitation emails to match the sign-in email layout.
+- Fix runs of the default Claude Code agent when it is installed under a legacy name.
+- Stop agent uploads from delaying new runs in the same organization.
+
 ## v2026.12.11.3
 
 ### SDK 0.52.7

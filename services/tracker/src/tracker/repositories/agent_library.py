@@ -28,10 +28,15 @@ class AgentLibraryRepository:
         self._session.merge(entry)
         self._session.commit()
 
-    def add_missing(self, entries: list[AgentLibraryEntry]) -> None:
+    def record_defaults(self, entries: list[AgentLibraryEntry]) -> None:
         for entry in entries:
-            if self._session.get(AgentLibraryEntry, (entry.org_id, entry.name)) is None:
+            existing = self.get(entry.org_id, entry.name)
+            if existing is None:
                 self._session.add(entry)
+            elif existing.builtin_key is None and existing.uploaded_by_email == entry.uploaded_by_email:
+                existing.builtin_key = entry.builtin_key
+                existing.secret_names = entry.secret_names
+                existing.last_modified = entry.last_modified
 
     def delete(self, org_id: UUID, name: str) -> None:
         self._session.exec(

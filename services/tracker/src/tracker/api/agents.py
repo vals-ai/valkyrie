@@ -15,6 +15,7 @@ from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
+from tracker.api.builtin import require_mutable
 from tracker import config
 from tracker.agent.archive import ArchiveLimitError, read_agent_contract, validate_agent_archive
 from tracker.agent.schemas import AgentContractSummary, validate_agent_name
@@ -31,7 +32,7 @@ from tracker.repositories.organization import OrganizationRepository, Organizati
 from tracker.runtime.artifacts import agent_bundle_key
 from tracker.services.agents import default_uploader
 from tracker.services.gateway.keys import selects_project_gateway_key
-from tracker.types import AgentDownloadURLResponse, AgentEntry, AgentsResponse
+from tracker.types import AgentDownloadURLResponse, AgentEntry, AgentsResponse, ErrorMessage
 
 PRESIGNED_URL_EXPIRES_SECONDS = 300
 logger = logging.getLogger(__name__)
@@ -107,6 +108,7 @@ async def list_agents_endpoint(
                 secret_names=entry.secret_names,
                 uploaded_by=entry.uploaded_by_email,
                 source_url=entry.source_url,
+                builtin_key=entry.builtin_key,
             )
             for entry in entries
         ]
@@ -192,7 +194,7 @@ async def get_agent_contract(
     responses={
         400: {"description": "Invalid agent archive, or a name reserved for a built-in agent"},
         403: {"description": "Storage permission denied"},
-        409: {"description": "Agent already exists"},
+        409: {"model": ErrorMessage, "description": "The agent already exists, or it is built-in and read-only."},
         413: {"description": "Configured archive limit exceeded"},
     },
     description=(
@@ -213,6 +215,7 @@ async def push_agent_endpoint(
     overwrite: bool = True,
     identity: RequestIdentity = Depends(get_current_starter),
 ) -> AgentEntry:
+    require_mutable(await database_call(lambda: repository.get(identity.org.id, name)))
     key = _agent_key(name)
     if name == ORACLE_AGENT:
         raise HTTPException(
@@ -250,6 +253,8 @@ async def push_agent_endpoint(
             zlib.error,
         ) as error:
             raise HTTPException(status_code=400, detail="Invalid agent archive or contract") from error
+        await database_call(lambda: organizations.lock_by_id(identity.org.id))
+        require_mutable(await database_call(lambda: repository.get(identity.org.id, name)))
         with _storage_errors():
             await runtime.objects.put_stream(key, _file_chunks(stream), overwrite=overwrite)
     secret_names = sorted(contract.secrets)
@@ -280,7 +285,11 @@ async def push_agent_endpoint(
 @router.delete(
     "/{name}",
     response_model=AgentEntry,
-    responses={403: {"description": "Storage permission denied"}, 404: {"description": "Agent not found"}},
+    responses={
+        403: {"description": "Storage permission denied"},
+        404: {"description": "Agent not found"},
+        409: {"model": ErrorMessage, "description": "The agent is built-in and read-only."},
+    },
     description="Remove an agent and its ZIP from the organization's agent library.",
 )
 async def remove_agent_endpoint(
@@ -290,8 +299,10 @@ async def remove_agent_endpoint(
     organizations: OrganizationRepositoryDependency,
     org: Org = Depends(get_current_org),
 ) -> AgentEntry:
+    await database_call(lambda: organizations.lock_by_id(org.id))
     key = _agent_key(name)
     entry = await database_call(lambda: repository.get(org.id, name))
+    require_mutable(entry)
     with _storage_errors():
         stored = await runtime.objects.exists(key)
         if not stored and entry is None:

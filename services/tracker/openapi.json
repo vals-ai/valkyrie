@@ -2373,7 +2373,14 @@
             "description": "Storage permission denied"
           },
           "409": {
-            "description": "Agent already exists"
+            "description": "The agent already exists, or it is built-in and read-only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "413": {
             "description": "Configured archive limit exceeded"
@@ -2432,6 +2439,16 @@
           },
           "404": {
             "description": "Agent not found"
+          },
+          "409": {
+            "description": "The agent is built-in and read-only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -7730,7 +7747,14 @@
             "description": "The organization has no benchmark with this name"
           },
           "409": {
-            "description": "The benchmark is archived; restore it first"
+            "description": "The benchmark is archived or built-in and read-only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -7774,6 +7798,16 @@
           },
           "404": {
             "description": "The organization has no benchmark with this name"
+          },
+          "409": {
+            "description": "The benchmark is built-in and read-only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -7819,6 +7853,16 @@
           },
           "404": {
             "description": "The organization has no benchmark with this name"
+          },
+          "409": {
+            "description": "The benchmark is built-in and read-only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -7876,7 +7920,14 @@
             "description": "The organization has no benchmark with this name, or it has no dataset with this name"
           },
           "409": {
-            "description": "The benchmark is archived, or already has a dataset with this name"
+            "description": "The benchmark is archived or built-in, or the dataset name is taken.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -8084,7 +8135,14 @@
             "description": "The organization has no benchmark with this name, or it has no dataset with this name"
           },
           "409": {
-            "description": "The dataset is archived; restore it first"
+            "description": "The dataset is archived or built-in and read-only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -8139,6 +8197,16 @@
           },
           "404": {
             "description": "The organization has no benchmark with this name, or it has no dataset with this name"
+          },
+          "409": {
+            "description": "The dataset is built-in and read-only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -8197,7 +8265,14 @@
             "description": "The organization has no benchmark with this name, or it has no dataset with this name"
           },
           "409": {
-            "description": "The benchmark is archived; restore it first"
+            "description": "The benchmark is archived or built-in and read-only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -8350,7 +8425,14 @@
             "description": "The archive's files do not hash to the digest in the path, or the task is not valid"
           },
           "409": {
-            "description": "The dataset is archived; restore it first"
+            "description": "The dataset is archived or built-in and read-only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "404": {
             "description": "The benchmark, the dataset, the version or the task does not exist"
@@ -8441,7 +8523,14 @@
             "description": "The bytes do not hash to the digest in the path"
           },
           "409": {
-            "description": "The dataset is archived; restore it first"
+            "description": "The dataset is archived or built-in and read-only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "404": {
             "description": "The benchmark, the dataset, the version or the task does not exist"
@@ -8506,7 +8595,14 @@
             "description": "The dataset already has a version with exactly these tasks"
           },
           "409": {
-            "description": "The dataset is archived, a task's archive is not stored yet, or a tag points elsewhere"
+            "description": "The dataset is archived or built-in, a task archive is missing, or a tag points elsewhere.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "422": {
             "description": "The tasks are not exactly the ones the manifest lists"
@@ -9334,7 +9430,14 @@
             "description": "The tag or the reference is not valid"
           },
           "409": {
-            "description": "The dataset is archived, or the tag points at another version and `force` is not set"
+            "description": "The dataset is archived or built-in, or the tag points elsewhere without `force`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "404": {
             "description": "The benchmark, the dataset, the version or the task does not exist"
@@ -9400,7 +9503,14 @@
             }
           },
           "409": {
-            "description": "The dataset is archived, or the tag is `latest`"
+            "description": "The dataset is archived or built-in, or the tag is `latest`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "404": {
             "description": "The benchmark, the dataset, the version or the task does not exist"
@@ -9499,7 +9609,7 @@
             }
           },
           "409": {
-            "description": "The benchmark or dataset is archived, the dataset name is taken, the upload ID is already reserved for another request, or the dataset has three active uploads.",
+            "description": "The benchmark or dataset is archived or built-in, the dataset name or upload ID is taken, or the dataset has three active uploads.",
             "content": {
               "application/json": {
                 "schema": {
@@ -13659,6 +13769,17 @@
       },
       "AgentEntry": {
         "properties": {
+          "builtin_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Builtin Key"
+          },
           "name": {
             "type": "string",
             "title": "Name"
@@ -13981,6 +14102,17 @@
       },
       "BenchmarkDefinitionResponse": {
         "properties": {
+          "builtin_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Builtin Key"
+          },
           "name": {
             "type": "string",
             "title": "Name"
@@ -15016,6 +15148,17 @@
       },
       "DatasetResponse": {
         "properties": {
+          "builtin_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Builtin Key"
+          },
           "name": {
             "type": "string",
             "title": "Name"
