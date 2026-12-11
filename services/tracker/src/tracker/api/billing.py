@@ -15,6 +15,7 @@ class BillingOrg(BaseModel):
     org_id: UUID
     billing_admin: bool = Field(description="Whether the caller may change how the organization pays.")
     org_console: bool = Field(description="Whether the organization usage console is open to the caller.")
+    user_id: str | None = Field(default=None, description="Authenticated Descope user ID when present.")
 
 
 async def is_billing_admin(identity: RequestIdentity) -> bool:
@@ -27,7 +28,10 @@ def org_console_open(identity: RequestIdentity) -> bool:
 
 async def _billing_org(identity: RequestIdentity) -> BillingOrg:
     return BillingOrg(
-        org_id=identity.org.id, billing_admin=await is_billing_admin(identity), org_console=org_console_open(identity)
+        org_id=identity.org.id,
+        billing_admin=await is_billing_admin(identity),
+        org_console=org_console_open(identity),
+        user_id=identity.user_id,
     )
 
 

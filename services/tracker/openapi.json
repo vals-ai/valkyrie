@@ -5343,8 +5343,22 @@
     "/sandbox-providers": {
       "get": {
         "summary": "List Providers",
-        "description": "List which secret holds each sandbox provider's configuration, by name.",
+        "description": "List each sandbox provider's secret name and optionally its configured region without returning credentials.",
         "operationId": "list_providers",
+        "parameters": [
+          {
+            "name": "include_regions",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Include configured regions when available.",
+              "default": false,
+              "title": "Include Regions"
+            },
+            "description": "Include configured regions when available."
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -5352,6 +5366,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProvidersResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -12119,6 +12143,15 @@
               }
             ]
           },
+          "model_keys": {
+            "type": "string",
+            "enum": [
+              "vals",
+              "own"
+            ],
+            "title": "Model Keys",
+            "default": "vals"
+          },
           "environment": {
             "type": "string",
             "const": "aws",
@@ -14600,6 +14633,18 @@
             "type": "boolean",
             "title": "Org Console",
             "description": "Whether the organization usage console is open to the caller."
+          },
+          "user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id",
+            "description": "Authenticated Descope user ID when present."
           }
         },
         "type": "object",
@@ -16891,6 +16936,12 @@
             "title": "Project Gateway Enabled",
             "default": false
           },
+          "own_model_keys": {
+            "type": "boolean",
+            "title": "Own Model Keys",
+            "description": "Whether runs may use the org's saved model keys instead of the project Gateway key.",
+            "default": false
+          },
           "email": {
             "anyOf": [
               {
@@ -17633,6 +17684,15 @@
                 "type": "null"
               }
             ]
+          },
+          "model_keys": {
+            "type": "string",
+            "enum": [
+              "vals",
+              "own"
+            ],
+            "title": "Model Keys",
+            "default": "vals"
           },
           "environment": {
             "type": "string",
@@ -19583,6 +19643,21 @@
             },
             "type": "object",
             "title": "Providers"
+          },
+          "regions": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Regions",
+            "description": "Configured regions when requested. Null means automatic placement. Missing entries mean the region is unavailable."
           }
         },
         "type": "object",
@@ -22572,6 +22647,16 @@
                 "type": "null"
               }
             ]
+          },
+          "model_keys": {
+            "type": "string",
+            "enum": [
+              "vals",
+              "own"
+            ],
+            "title": "Model Keys",
+            "description": "Whose keys the run's model calls use: `vals` for the project's Gateway key, or `own` for the org's saved keys.",
+            "default": "vals"
           }
         },
         "type": "object",

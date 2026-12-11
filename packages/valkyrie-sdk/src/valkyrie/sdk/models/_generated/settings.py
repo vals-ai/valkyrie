@@ -1,11 +1,19 @@
 from __future__ import annotations
+from typing import Annotated
+from pydantic import Field
 from valkyrie.sdk.models._base import ResponseModel
 
 
 class ProvidersResponse(ResponseModel):
-    """The organization's secret name for each sandbox provider; values are never returned."""
+    """The organization's sandbox provider secret names and optional regions, without credentials."""
 
     providers: dict[str, str]
+    regions: Annotated[
+        dict[str, str | None],
+        Field(
+            description="Configured regions when requested. Null means automatic placement. Missing entries mean the region is unavailable."
+        ),
+    ] = {}
 
 
 class SavedBenchmarkService(ResponseModel):

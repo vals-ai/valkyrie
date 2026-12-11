@@ -1,5 +1,21 @@
 # Changelog
 
+## v2026.12.10.3
+
+### SDK 0.52.6
+
+- Add `include_regions` to `providers.list`.
+
+### Tracker
+
+- Expire run artifact download links after 30 seconds instead of 5 minutes.
+- Hide Vals-managed model key rows on New Run.
+- Choose Vals-provided or your own model keys for each run on New Run.
+- List only models with a saved key when a run brings its own keys.
+- Optionally include configured regions when listing sandbox providers.
+- Let updated default agents use Vals-provided keys for supported models.
+- Add Codex to the agents a new organization starts with.
+
 ## v2026.12.10.2
 
 ### CLI

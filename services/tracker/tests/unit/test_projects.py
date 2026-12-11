@@ -1559,6 +1559,57 @@ def test_collected_project_without_a_key_id_recovers_it_from_the_gateway_request
 
 @pytest.mark.usefixtures("active_executor_release")
 @pytest.mark.description(
+    "A run started with `own` model keys skips the project Gateway key and keeps the caller's secrets, and the choice is saved on the run."
+)
+def test_own_model_keys_skip_the_project_gateway_key(
+    monkeypatch: MonkeyPatch,
+    database_session: Session,
+    contract: AgentContractRequest,
+    mock_launcher: Any,
+    gateway_api: GatewayAPI,
+    vals_org: Org,
+    project_service_api: ProjectServiceAPI,
+    project_service: MockProjectRoutes,
+) -> None:
+    monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_single_task_id)
+    created = client.post("/projects", json={**_BLOG, **_BUDGET})
+    assert created.status_code == 200, created.text
+    supplied = {"ANTHROPIC_API_KEY": "ANTHROPIC_API_KEY"}
+
+    response = client.post(
+        "/start-benchmark",
+        json={**_start_request(contract.model_copy(update={"secrets": supplied}), "blog"), "model_keys": "own"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert project_service_api.mints == []
+    (call,) = mock_launcher.queued_calls
+    assert call["execution_context_json"]["start_benchmark_request"]["contract"]["secrets"] == supplied
+    (run,) = database_session.exec(select(Benchmark)).all()
+    assert run.arguments.model_keys == "own"
+    assert run.arguments.selected_project_gateway_secret_ref is None
+
+
+@pytest.mark.description("An org that must use the Gateway cannot start a run with `own` model keys.")
+def test_own_model_keys_are_refused_for_a_gateway_only_org(
+    monkeypatch: MonkeyPatch,
+    database_session: Session,
+    contract: AgentContractRequest,
+    mock_launcher: Any,
+    vals_org: Org,
+) -> None:
+    monkeypatch.setattr("tracker.services.gateway.tokens.PASSKEY_ORGS", frozenset({"vals.ai"}))
+
+    response = client.post("/start-benchmark", json={**_start_request(contract, None), "model_keys": "own"})
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "Runs in vals.ai must use Vals-provided model keys"
+    assert database_session.exec(select(Benchmark)).all() == []
+    assert mock_launcher.queued_calls == []
+
+
+@pytest.mark.usefixtures("active_executor_release")
+@pytest.mark.description(
     "A project service that cannot be reached on the mint answers 503 and frees the project row, and the next start mints and binds the key."
 )
 def test_project_service_drop_is_503_and_the_next_start_mints(

@@ -202,7 +202,7 @@ EXPECTED_SIGNATURES = {
     SecretsResource.list: "self",
     SecretsResource.set: "self, name, value",
     SecretsResource.remove: "self, name",
-    ProvidersResource.list: "self",
+    ProvidersResource.list: "self, *, include_regions=False",
     ProvidersResource.set: "self, provider, secret_name",
     ProvidersResource.remove: "self, provider",
     SettingsResource.get: "self",

@@ -62,3 +62,22 @@ async def test_requests_hit_the_settings_routes_and_reject_dot_names(
         ("DELETE", "/settings/benchmark-services/a%2Fb", None),
         ("GET", "/settings", None),
     ]
+
+
+@pytest.mark.description("Provider lists opt into region metadata and accept responses from older Trackers.")
+async def test_provider_regions(make_client: Callable[..., ValkyrieClient]) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("include_regions") == "true":
+            return httpx.Response(
+                200,
+                json={
+                    "providers": {"daytona_v2": "Valkyrie default", "modal": "modal"},
+                    "regions": {"daytona_v2": "us", "modal": None},
+                },
+            )
+        assert not request.url.params
+        return httpx.Response(200, json=_PROVIDERS)
+
+    async with make_client(handler) as client:
+        assert (await client.providers.list(include_regions=True)).regions == {"daytona_v2": "us", "modal": None}
+        assert (await client.providers.list()).regions == {}

@@ -184,7 +184,7 @@ async def _download_link(
         route_name="get_run_artifact_url",
         route_params={"benchmark_id": benchmark_id},
         query_params={"path": f"{task_id}/{output_path}"},
-        expires_in=300,
+        expires_in=30,
     )
 
 

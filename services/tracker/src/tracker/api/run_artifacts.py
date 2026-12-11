@@ -161,7 +161,7 @@ async def get_run_artifact_url(
             route_name="get_run_artifact_url",
             route_params={"benchmark_id": benchmark_id},
             query_params={"path": path, "attempts": "true"} if attempts else {"path": path},
-            expires_in=300,
+            expires_in=30,
             filename=Path(path).name,
         )
     return RunArtifactDownloadResponse(path=path, download_url=url, expires_in=ttl, size=metadata.size)

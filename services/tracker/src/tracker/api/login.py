@@ -21,7 +21,7 @@ from tracker.services.access_keys import (
     refresh_access_key_listing,
     search_user_access_keys,
 )
-from tracker.services.gateway.keys import selects_project_gateway_key
+from tracker.services.gateway.keys import allows_own_model_keys, selects_project_gateway_key
 
 router = APIRouter(tags=["login"])
 
@@ -38,6 +38,9 @@ class IdentityResponse(BaseModel):
     organization: str
     requires_project: bool = False
     project_gateway_enabled: bool = False
+    own_model_keys: bool = Field(
+        default=False, description="Whether runs may use the org's saved model keys instead of the project Gateway key."
+    )
     email: str | None
     name: str | None
     credential: Literal["login", "access_key", "none"]
@@ -140,6 +143,7 @@ def current_identity(identity: RequestIdentity = Depends(get_current_starter)) -
         organization=identity.org.name,
         requires_project=identity.org.requires_project,
         project_gateway_enabled=selects_project_gateway_key(identity.org),
+        own_model_keys=allows_own_model_keys(identity.org),
         email=identity.email,
         name=identity.name,
         credential="access_key" if identity.access_key_id else "login" if identity.user_id else "none",

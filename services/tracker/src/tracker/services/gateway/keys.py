@@ -22,6 +22,7 @@ from tracker.repositories.project import ProjectRepository
 from tracker.repositories.run_hold import RunHoldRepository
 from tracker.local import config as local_config
 from tracker.local.resources import reads_secrets_file
+from tracker.services.gateway.tokens import requires_scoped_gateway
 from tracker.secret_access import (
     GATEWAY_SECRET_NAME_PREFIX,
     PROJECT_SERVICE_GATEWAY_SECRET_PREFIX,
@@ -42,6 +43,10 @@ def requests_project_gateway_key(org: Org) -> bool:
 
 def selects_project_gateway_key(org: Org) -> bool:
     return project_gateway_keys_mode() is ProjectGatewayKeysMode.AUTOMATIC and automatic_project_gateway(org)
+
+
+def allows_own_model_keys(org: Org) -> bool:
+    return selects_project_gateway_key(org) and not requires_scoped_gateway(org.name)
 
 
 def _gateway_secret_reference(org: Org, key_id: UUID) -> str:

@@ -9,11 +9,19 @@ Access these methods through `client.providers`.
 
 ## `client.providers.list` {#list}
 
-List the secret behind each sandbox provider, by name.
+List each sandbox provider's secret name and optionally its configured region.
+
+Region lookup failures leave the provider listed with no region entry. A null region means automatic placement.
 
 ```python Signature
-async def list() -> ProvidersResponse
+async def list(*, include_regions: bool = False) -> ProvidersResponse
 ```
+
+**Parameters**
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"include_regions"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · bool · default: <code>{"False"}</code></span></div>
+</div>
 
 **Returns**
 

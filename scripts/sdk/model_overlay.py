@@ -29,6 +29,7 @@ MODELS: dict[str, ModelOverlay] = {
         "module": "account",
         "doc": "The organization and user behind a request's credential.",
         "fields": {"credential": {"x-enum-field-as-literal": True}},
+        "drop": ("own_model_keys",),
     },
     "InviteResponse": {"module": "account", "doc": "An invitation to the current organization."},
     "MemberEntry": {
@@ -302,6 +303,7 @@ MODELS: dict[str, ModelOverlay] = {
         "module": "runs",
         "doc": "Stored arguments for an AWS run.",
         "fields": {"agent_attempts": {"default": []}},
+        "drop": ("model_keys",),
     },
     "AnalyzeBenchmarkRequest": {
         "module": "runs",
@@ -344,6 +346,7 @@ MODELS: dict[str, ModelOverlay] = {
         "module": "runs",
         "doc": "Stored arguments for a local run.",
         "fields": {"agent_attempts": {"default": []}},
+        "drop": ("model_keys",),
     },
     "Order": {"module": "runs", "doc": "Sort order for run listings."},
     "RescoreBenchmarkResponse": {
@@ -403,6 +406,7 @@ MODELS: dict[str, ModelOverlay] = {
         },
         "base": "valkyrie.sdk.models._validation.StartBenchmarkRequestBase",
         "drop": (
+            "model_keys",
             "properties",
             "custom_benchmark_service",
             "sandbox_provider_secret_name",
@@ -573,7 +577,8 @@ MODELS: dict[str, ModelOverlay] = {
     },
     "ProvidersResponse": {
         "module": "settings",
-        "doc": "The organization's secret name for each sandbox provider; values are never returned.",
+        "doc": "The organization's sandbox provider secret names and optional regions, without credentials.",
+        "fields": {"regions": {"default": {}}},
     },
     "RunSettingsResponse": {
         "module": "settings",

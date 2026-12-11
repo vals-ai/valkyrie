@@ -203,7 +203,7 @@ def test_task_artifacts_only_presign_existing_output(
     expected_key = f"benchmarks/{benchmark.id}/{task.task_id}/agent_output.tar.gz"
     assert found_response.status_code == 200
     assert found_response.json()["agent_output_url"] == "https://example.test/presigned"
-    assert found_response.json()["agent_output_expires_in"] == 300
+    assert found_response.json()["agent_output_expires_in"] == 30
     assert found_response.json()["agent_output_zip_url"] is None
     assert found_response.json()["agent_output_zip_expires_in"] is None
     cloudwatch_url = found_response.json()["cloudwatch_url"]
@@ -213,7 +213,7 @@ def test_task_artifacts_only_presign_existing_output(
     object_exists.assert_any_await(expected_key)
     create_presigned_url.assert_awaited_once_with(
         expected_key,
-        expires_in=300,
+        expires_in=30,
     )
     assert missing_response.status_code == 200
     assert missing_response.json()["agent_output_url"] is None
@@ -324,13 +324,13 @@ def test_task_artifacts_link_the_zip_beside_the_tarball(
     expected_links = [name for name in (expected_tar, expected_zip) if name is not None]
     assert response.status_code == 200
     assert (body["agent_output_url"] is not None) is (expected_tar is not None)
-    assert (body["agent_output_expires_in"] == 300) is (expected_tar is not None)
+    assert (body["agent_output_expires_in"] == 30) is (expected_tar is not None)
     assert (body["agent_output_zip_url"] is not None) is (expected_zip is not None)
-    assert (body["agent_output_zip_expires_in"] == 300) is (expected_zip is not None)
+    assert (body["agent_output_zip_expires_in"] == 30) is (expected_zip is not None)
     assert [call.args for call in create_presigned_url.await_args_list] == [
         (f"{prefix}{name}",) for name in expected_links
     ]
-    assert all(call.kwargs == {"expires_in": 300} for call in create_presigned_url.await_args_list)
+    assert all(call.kwargs == {"expires_in": 30} for call in create_presigned_url.await_args_list)
 
 
 @pytest.mark.description("Run artifacts are scoped to the run, and storage errors map to HTTP statuses.")
@@ -393,7 +393,7 @@ def test_run_artifacts_are_scoped_and_storage_errors_are_mapped(
             "Key": root + f"{task_id}/result.json",
             "ResponseContentDisposition": "attachment; filename*=UTF-8''result.json",
         },
-        ExpiresIn=300,
+        ExpiresIn=30,
     )
     for endpoint, params in (("artifacts", {}), ("artifacts/download-url", {"path": "file"})):
         assert _client.get(f"/benchmarks/{other.id}/{endpoint}", params=params).status_code == 404

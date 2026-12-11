@@ -77,7 +77,7 @@ async def test_agent_catalog_and_download_url_round_trip_real_s3(
         "Task artifact signing must expose existing output and suppress missing output.\n"
         "\n"
         "Test cases:\n"
-        "- A real output object is discovered, signed for five minutes, and downloaded byte-for-byte.\n"
+        "- A real output object is discovered, signed for 30 seconds, and downloaded byte-for-byte.\n"
         "- Deleting the object makes the same route return no output URL."
     )
 )
@@ -114,7 +114,7 @@ async def test_task_artifact_route_round_trips_real_s3_and_handles_missing_outpu
             headers=api_headers,
         )
         assert artifact_response.status_code == 200
-        assert artifact_response.json()["agent_output_expires_in"] == 300
+        assert artifact_response.json()["agent_output_expires_in"] == 30
         assert artifact_response.json()["cloudwatch_url"] is not None
 
         async with httpx.AsyncClient() as http_client:

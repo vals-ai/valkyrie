@@ -122,6 +122,7 @@ from tracker.aws.s3 import (
 )
 from tracker.aws.runtime import AWSResources, AWSRuntime
 from tracker.services.gateway.keys import prepare_project_gateway_key, selects_project_gateway_key
+from tracker.services.gateway.tokens import requires_scoped_gateway
 from tracker.repositories.benchmark_definition import BenchmarkDefinitionRepository
 from tracker.repositories.dataset import DatasetRepository
 from tracker.repositories.dataset_version import DatasetVersionRepository
@@ -154,7 +155,7 @@ from tracker.config import (
 )
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
 from tracker.clients.model_gateway.machine import validate_enabled_project_gateway
-from tracker.types import AgentContractRequest, AgentReleaseSelection, AgentExecutionAttempt, ErrorMessage
+from tracker.types import AgentContractRequest, AgentReleaseSelection, AgentExecutionAttempt, ErrorMessage, ModelKeys
 from tracker.database.models import (
     Benchmark,
     Dataset,
@@ -996,8 +997,8 @@ def _authorize_secret_names(
     return request
 
 
-def _uses_project_gateway_key(project: Project | None, org: Org) -> bool:
-    if project is None or not selects_project_gateway_key(org):
+def _uses_project_gateway_key(project: Project | None, org: Org, model_keys: ModelKeys = "vals") -> bool:
+    if project is None or model_keys == "own" or not selects_project_gateway_key(org):
         return False
     return (
         project.handle != DEFAULT_PROJECT_HANDLE
@@ -1334,6 +1335,8 @@ async def _start_run(
         )
     if request.admission_id is not None and request.contract.agent_release is None:
         raise HTTPException(status_code=400, detail="admission_id requires an exact agent release")
+    if request.model_keys == "own" and requires_scoped_gateway(run_starter.org.name):
+        raise HTTPException(status_code=400, detail=f"Runs in {run_starter.org.name} must use Vals-provided model keys")
     provider_file_config = None
     if local_config.resources is not None and (provider_file := os.environ.get("SANDBOX_PROVIDER_FILE")):
         try:
@@ -1407,7 +1410,7 @@ async def _start_run(
                 provider_secret_names=provider_secret_names,
             )
             if named_project is not None and await asyncio.to_thread(
-                _uses_project_gateway_key, named_project, run_starter.org
+                _uses_project_gateway_key, named_project, run_starter.org, request.model_keys
             ):
                 request = await _with_project_gateway_secrets(request, named_project, run_starter.org, bind)
                 selected_project_gateway_root = True
@@ -1459,7 +1462,7 @@ async def _start_run(
             provider_secret_names=provider_secret_names,
         )
         if named_project is not None and await asyncio.to_thread(
-            _uses_project_gateway_key, named_project, run_starter.org
+            _uses_project_gateway_key, named_project, run_starter.org, request.model_keys
         ):
             request = await _with_project_gateway_secrets(request, named_project, run_starter.org, bind)
             selected_project_gateway_root = True
@@ -3391,7 +3394,9 @@ def _apply_recovery(
     get_executor_admission(session, for_update=True)
     benchmark_row = assert_org(BenchmarkRepository(session).get(org.id, benchmark_id), org)
     _validate_run_sandbox_provider(benchmark_row.arguments)
-    if _uses_project_gateway_key(current_project, org) and not reads_secrets_file(benchmark_row.arguments.properties):
+    if _uses_project_gateway_key(current_project, org, benchmark_row.arguments.model_keys) and not reads_secrets_file(
+        benchmark_row.arguments.properties
+    ):
         secrets = {
             env_name: name
             for env_name, name in secrets.items()
@@ -3600,9 +3605,9 @@ def _apply_recovery(
             if pre_action_status == BenchmarkStatus.IN_PROGRESS:
                 raise HTTPException(status_code=409, detail=_UPDATE_AGENT_IN_PROGRESS)
             replacement_contract = preparation.replacement_contract
-            if _uses_project_gateway_key(current_project, org) and not reads_secrets_file(
-                benchmark_row.arguments.properties
-            ):
+            if _uses_project_gateway_key(
+                current_project, org, benchmark_row.arguments.model_keys
+            ) and not reads_secrets_file(benchmark_row.arguments.properties):
                 replacement_secrets = dict(replacement_contract.secrets)
                 for name in (MODEL_GATEWAY_URL, MODEL_GATEWAY_API_KEY):
                     replacement_secrets.pop(name, None)

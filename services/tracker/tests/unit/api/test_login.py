@@ -69,7 +69,7 @@ def test_login_settings_need_a_cli_client(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.mark.description(
-    "`whoami` reports the credential, project requirement, and whether automatic project Gateway is enabled."
+    "`whoami` reports the credential, project requirement, and whether automatic project Gateway and own model keys are enabled."
 )
 @pytest.mark.parametrize("requires_project", [False, True])
 @pytest.mark.parametrize(
@@ -105,6 +105,7 @@ def test_whoami_reports_the_credential(
         "organization": "acme",
         "requires_project": requires_project,
         "project_gateway_enabled": project_gateway_enabled,
+        "own_model_keys": project_gateway_enabled,
         "email": "alice@example.com",
         "name": "Alice",
         "credential": credential,
@@ -180,3 +181,17 @@ def test_users_revoke_only_their_own_keys(access_keys: _LoadableAccessKeys, desc
     assert _client.delete("/access-keys/K-missing").status_code == descope_status
     assert _client.delete("/access-keys/K1").status_code == 204
     assert access_keys.deleted == ["K1"]
+
+
+@pytest.mark.description("`whoami` reports no own model keys for an org that must use the Gateway.")
+def test_whoami_reports_no_own_model_keys_for_a_gateway_only_org(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "automatic")
+    monkeypatch.setattr("tracker.services.gateway.tokens.PASSKEY_ORGS", frozenset({"acme"}))
+    starter = RequestIdentity(org=_ORG, email="alice@example.com", name="Alice", user_id="U-alice")
+    monkeypatch.setitem(app.dependency_overrides, get_current_starter, lambda: starter)
+
+    response = _client.get("/auth/me")
+
+    assert response.status_code == 200
+    assert response.json()["project_gateway_enabled"] is True
+    assert response.json()["own_model_keys"] is False

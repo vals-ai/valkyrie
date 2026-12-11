@@ -56,6 +56,7 @@ def start_benchmark_request_to_benchmark(
                 "sandbox_provider": request.sandbox_provider,
                 "sandbox_provider_secret_name": provider_secret_name,
                 "monitoring": request.monitoring,
+                "model_keys": request.model_keys,
                 "monitoring_rules": request.monitoring_rules if isinstance(request, RunExecutionRequest) else None,
             },
         ),

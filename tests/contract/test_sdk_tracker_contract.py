@@ -313,7 +313,7 @@ ROUTES = (
     ("/orgs/members/{email}", "delete", "email"),
     ("/orgs/invitations/{organization}/accept", "post", "organization"),
     ("/orgs/invitations/{organization}", "delete", "organization"),
-    ("/sandbox-providers", "get", ""),
+    ("/sandbox-providers", "get", "include_regions"),
     ("/sandbox-providers/{provider}", "put", "provider"),
     ("/sandbox-providers/{provider}", "delete", "provider"),
     ("/settings", "get", ""),
@@ -580,6 +580,7 @@ INTERNAL_ROUTES = {
 
 TRACKER_ONLY_FIELDS: dict[type[BaseModel], set[str]] = {
     StartBenchmarkRequest: {
+        "model_keys",
         "properties",
         "custom_benchmark_service",
         "sandbox_provider_secret_name",
@@ -592,6 +593,9 @@ TRACKER_ONLY_FIELDS: dict[type[BaseModel], set[str]] = {
     BenchmarkDefinitionResponse: {"dataset_count"},
     DatasetResponse: {"newest_version"},
     OrganizationsResponse: {"usage_token"},
+    IdentityResponse: {"own_model_keys"},
+    AWSBenchmarkArguments: {"model_keys"},
+    LocalBenchmarkArguments: {"model_keys"},
 }
 
 TRACKER_ONLY_NESTED_FIELDS: dict[type[BaseModel], dict[str, Any]] = {

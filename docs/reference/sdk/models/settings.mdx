@@ -9,14 +9,19 @@ This page documents all 3 public types in the `Settings` family in source order.
 
 ## `ProvidersResponse` {#providers-response}
 
-The organization's secret name for each sandbox provider; values are never returned.
+The organization's sandbox provider secret names and optional regions, without credentials.
 
-Settings model · 1 field
+Settings model · 2 fields
 
 **Fields**
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"providers"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · dict[str, str]</span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"regions"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · dict[str, str | None] · default: <code>{"{}"}</code></span></div>
+  <p className="mb-0 mt-1">{"Configured regions when requested. Null means automatic placement. Missing entries mean the region is unavailable."}</p>
 </div>
 
 ---

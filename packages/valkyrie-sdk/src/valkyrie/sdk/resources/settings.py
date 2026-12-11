@@ -15,9 +15,17 @@ class ProvidersResource:
     def __init__(self, client: ValkyrieClient) -> None:
         self._sdk = client
 
-    async def list(self) -> ProvidersResponse:
-        """List the secret behind each sandbox provider, by name."""
-        return await self._sdk.request_model("GET", "/sandbox-providers", ProvidersResponse)
+    async def list(self, *, include_regions: bool = False) -> ProvidersResponse:
+        """List each sandbox provider's secret name and optionally its configured region.
+
+        Region lookup failures leave the provider listed with no region entry. A null region means automatic placement.
+        """
+        return await self._sdk.request_model(
+            "GET",
+            "/sandbox-providers",
+            ProvidersResponse,
+            params={"include_regions": True} if include_regions else None,
+        )
 
     async def set(self, provider: str, secret_name: str) -> ProvidersResponse:
         """Use an organization secret for every member's runs on this provider.

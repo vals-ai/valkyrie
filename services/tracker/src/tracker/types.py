@@ -189,6 +189,9 @@ class RunMonitoringRules(BaseModel):
     allowed_hosts: list[str] = []
 
 
+ModelKeys = Literal["vals", "own"]
+
+
 class AgentExecutionAttempt(BaseModel):
     dispatch_id: str | None = None
     successor_dispatch_ids: list[str] = Field(default_factory=list)
@@ -223,6 +226,7 @@ class _BenchmarkArguments(BaseModel):
     monitoring_rules: RunMonitoringRules | None = None
     regraded_from_run_id: UUID | None = Field(default=None, exclude=True)
     regrade_skipped_task_ids: list[str] | None = Field(default=None, exclude=True)
+    model_keys: ModelKeys = Field(default="vals", exclude_if=lambda value: value == "vals")
 
     def with_dataset_metadata(self) -> Self:
         ref = self.dataset_ref
@@ -803,6 +807,10 @@ class StartBenchmarkRequest(FetchBenchmarkTasksRequest):
     service_auth_secret_name: str | None = None
     project: NonBlankText | None = None
     monitoring: RunMonitoring | None = None
+    model_keys: ModelKeys = Field(
+        default="vals",
+        description="Whose keys the run's model calls use: `vals` for the project's Gateway key, or `own` for the org's saved keys.",
+    )
 
     @model_validator(mode="after")
     def validate_run_source(self) -> "StartBenchmarkRequest":
@@ -1464,6 +1472,10 @@ class ProviderSecretRequest(BaseModel):
 
 class ProvidersResponse(BaseModel):
     providers: dict[str, str]
+    regions: dict[str, str | None] = Field(
+        default_factory=dict,
+        description="Configured regions when requested. Null means automatic placement. Missing entries mean the region is unavailable.",
+    )
 
 
 class DefaultProviderRequest(BaseModel):

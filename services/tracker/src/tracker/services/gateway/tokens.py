@@ -35,7 +35,7 @@ _ROTATION_RETRY_SECONDS = 60
 _MANAGED_GATEWAY_KEY_PREFIX = "mgwk_"
 
 
-def _requires_scoped_gateway(org_name: str) -> bool:
+def requires_scoped_gateway(org_name: str) -> bool:
     return config.SAAS_MULTI_ORG or org_name in PASSKEY_ORGS
 
 
@@ -58,7 +58,7 @@ async def validate_gateway_models(
     if registry is None:
         return
     if not registry.serves(attested_model):
-        if _requires_scoped_gateway(org_name):
+        if requires_scoped_gateway(org_name):
             raise ModelGatewayConfigurationError(
                 f"Model '{attested_model}' isn't served by the Model Gateway, and Valkyrie runs in org {org_name} "
                 "must use it. Pick a Gateway model with --model, or run in an org that allows direct provider keys."
@@ -120,7 +120,7 @@ async def task_scoped_gateway_key(
     validate_gateway_model(
         requested_model=requested_model, attested_model=attested_model, org_name=org_name, is_oracle=is_oracle
     )
-    requires_scoped = _requires_scoped_gateway(org_name) or _has_managed_gateway_key(env_vars)
+    requires_scoped = requires_scoped_gateway(org_name) or _has_managed_gateway_key(env_vars)
     if is_oracle or (requires_scoped and not requested_model):
         yield {name: value for name, value in env_vars.items() if not name.startswith("MODEL_GATEWAY_")}
         return
@@ -136,7 +136,7 @@ async def task_scoped_gateway_key(
     api_key = env_vars[MODEL_GATEWAY_API_KEY]
     registry = await gateway_registry(url, api_key)
     if registry is not None and not registry.serves(attested_model):
-        if _requires_scoped_gateway(org_name):
+        if requires_scoped_gateway(org_name):
             raise ModelGatewayConfigurationError(
                 f"Valkyrie runs in org {org_name} must use the Model Gateway. "
                 f"Pick a Gateway model with --model instead of '{attested_model}'."
@@ -184,7 +184,7 @@ async def task_scoped_gateway_key(
 def validate_gateway_model(
     *, requested_model: str | None, attested_model: str | None, org_name: str, is_oracle: bool = False
 ) -> None:
-    if _requires_scoped_gateway(org_name) and requested_model and not is_oracle and not attested_model:
+    if requires_scoped_gateway(org_name) and requested_model and not is_oracle and not attested_model:
         raise InvalidSandboxConfigurationError(
             f"Runs in {org_name} that request a model need tracker-attested inference settings"
         )

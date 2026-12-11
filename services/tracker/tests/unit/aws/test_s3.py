@@ -476,7 +476,7 @@ async def test_managed_run_artifact_calls_guard_aws_without_changing_presigned_u
             "Key": root + "result.json",
             "ResponseContentDisposition": "attachment; filename*=UTF-8''result.json",
         },
-        ExpiresIn=300,
+        ExpiresIn=30,
     )
     assert isinstance(response, RunArtifactDownloadResponse)
     assert response.download_url == "https://download.test/file"
