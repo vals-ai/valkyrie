@@ -26,6 +26,10 @@ async def _run_git_command(repo_path: Path | None, *args: str) -> str:
         "http.followRedirects=false",
         "-c",
         "submodule.recurse=false",
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "gc.auto=0",
     ]
     if repo_path is not None:
         command.extend(["-C", str(repo_path)])

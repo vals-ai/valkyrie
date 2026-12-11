@@ -3625,7 +3625,7 @@ dev = [
 
 [[package]]
 name = "valkyrie-sdk"
-version = "0.52.6"
+version = "0.52.7"
 source = { editable = "packages/valkyrie-sdk" }
 dependencies = [
     { name = "filelock" },

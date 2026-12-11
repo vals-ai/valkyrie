@@ -1,5 +1,11 @@
 # Changelog
 
+## v2026.12.11.3
+
+### SDK 0.52.7
+
+- Disable background git maintenance during GitHub downloads to prevent lock races.
+
 ## v2026.12.11.2
 
 ### Tracker

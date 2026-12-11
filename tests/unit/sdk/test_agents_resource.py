@@ -627,6 +627,17 @@ class TestAgentsResource:
         assert (checkout / "child" / "version").read_text() == "1"
         assert "Shallow fetch of submodule child failed" in caplog.text
 
+    @pytest.mark.description(
+        "Git commands disable background maintenance and auto-gc so temporary checkouts do not race."
+    )
+    @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+    async def test_git_commands_disable_background_maintenance(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _isolate_git(monkeypatch)
+        run_git = github_download._run_git_command  # pyright: ignore[reportPrivateUsage]
+
+        assert (await run_git(None, "config", "--get", "maintenance.auto")).strip() == "false"
+        assert (await run_git(None, "config", "--get", "gc.auto")).strip() == "0"
+
     @pytest.mark.description("A nested shallow fetch rejection recovers through the parent Git directory.")
     @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
     async def test_shallow_fetch_fallback_recovers_for_nested_submodule_with_real_git(
