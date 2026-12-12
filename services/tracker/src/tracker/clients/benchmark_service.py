@@ -7,7 +7,6 @@ from urllib.parse import urlsplit
 
 import httpx
 from packaging.version import Version
-from benchmark_service import SandboxProviderConfig
 from benchmark_service.client import (
     BenchmarkServiceClient,
     BenchmarkServiceError,
@@ -28,10 +27,10 @@ from tracker.logging import get_logger
 from tracker.outbound_security import (
     create_public_http_transport,
     resolve_public_host_ips,
+    validate_service_header_value,
     validate_service_headers,
     validate_service_url_syntax,
 )
-from tracker.runtime.secrets import SecretStore, sandbox_provider_config_from_secret
 from tracker.services.failures import BenchmarkServiceWebSocketDNSResolutionError
 
 
@@ -52,14 +51,6 @@ logger = get_logger(__name__)
 _WAKE_TIMEOUT_SECONDS = 15 * 60.0
 _WAKE_POLL_SECONDS = 15.0
 _PROVIDER_FRAMEWORK_MINIMUM = {"daytona_v2": Version("0.69.0")}
-
-
-async def fetch_sandbox_provider_config(
-    secret_name: str,
-    secret_store: SecretStore,
-    provider_type: str,
-) -> SandboxProviderConfig:
-    return sandbox_provider_config_from_secret(await secret_store.get(secret_name), provider_type)
 
 
 SANDBOX_PROVIDER_HEADER = "X-Vals-Sandbox-Provider"
@@ -134,9 +125,9 @@ def create_benchmark_service_client(
         for name, value in (service_headers or {}).items()
         if sandbox_provider is None or name.lower() != SANDBOX_PROVIDER_HEADER.lower()
     }
-    if sandbox_provider is not None:
-        headers[SANDBOX_PROVIDER_HEADER] = sandbox_provider
     validate_service_headers(headers)
+    if sandbox_provider is not None:
+        headers[SANDBOX_PROVIDER_HEADER] = validate_service_header_value(sandbox_provider)
 
     client_cls = _PinnedBenchmarkServiceClient if pin_public_ips else BenchmarkServiceClient
     return client_cls(

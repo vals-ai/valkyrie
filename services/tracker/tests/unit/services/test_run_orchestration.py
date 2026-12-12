@@ -624,6 +624,29 @@ async def test_queued_coordinator_retires_stale_evaluation_runner(
     assert calls == 1
 
 
+@pytest.mark.description("The runner refuses a dispatch that sends a former default credential to a custom service.")
+@pytest.mark.usefixtures("process_benchmark_env")
+async def test_runner_blocks_custom_service_with_previous_default(
+    contract: AgentContractRequest, control_postgres_session: Session, bound_controls: Any
+) -> None:
+    request, benchmark = _queued_run(contract, control_postgres_session, ["task"])
+    benchmark.arguments = benchmark.arguments.model_copy(update={"uses_default_sandbox_provider": True})
+    control_postgres_session.add(benchmark)
+    control_postgres_session.commit()
+    request.custom_benchmark_service = "https://8.8.8.8"
+    authority = bound_controls(benchmark, session=control_postgres_session)
+
+    snapshot = await authority["run_control"].read_run_state(["task"])
+    assert "uses_default_sandbox_provider" not in snapshot.arguments
+
+    await process_benchmark(execution_context_json=_context(request, benchmark, ["task"]), **authority)
+
+    control_postgres_session.refresh(benchmark)
+    assert benchmark.status == BenchmarkStatus.ERROR
+    assert benchmark.error_message is not None
+    assert "connect your own secret" in benchmark.error_message
+
+
 @pytest.mark.usefixtures("process_benchmark_env")
 @pytest.mark.parametrize("close_fails", [False, True])
 async def test_direct_provider_setup_failure_closes_client(

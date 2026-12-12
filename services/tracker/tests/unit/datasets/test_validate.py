@@ -168,6 +168,23 @@ class TestSteps:
         assert valid.ok, problems(valid)
         assert "[steps.first.verifier].env can't set MODEL_GATEWAY_URL" in problems(report)
 
+    @pytest.mark.description("Validation names the step verifier that sets passthrough without models.")
+    def test_step_passthrough_requires_models(self, tmp_path: Path) -> None:
+        report = validate_task(steps_task(tmp_path, STEPS_TOML + "[steps.verifier]\npassthrough = true\n"))
+
+        assert "[steps.second.verifier].passthrough needs [steps.second.verifier].models" in report.errors
+
+    @pytest.mark.description("Inherited passthrough requires models on each step that uses it.")
+    def test_inherited_passthrough_uses_step_models(self, tmp_path: Path) -> None:
+        shared = STEPS_TOML.replace("[verifier]\n", "[verifier]\npassthrough = true\n")
+        first = shared.replace('name = "first"', 'name = "first"\n[steps.verifier]\nmodels = ["model-a"]')
+        both = first + '[steps.verifier]\nmodels = ["model-b"]\n'
+
+        assert validate_task(steps_task(tmp_path / "both", both)).ok
+        assert validate_task(steps_task(tmp_path / "missing", first)).errors == (
+            "[steps.second.verifier].passthrough needs [steps.second.verifier].models",
+        )
+
     @pytest.mark.description("Every step needs its instruction.")
     def test_every_step_needs_its_instruction(self, tmp_path: Path) -> None:
         task = steps_task(tmp_path)
@@ -491,6 +508,7 @@ class TestNotSupportedYet:
                 "[verifier]\nmodels = ['openai/gpt-4o']\nenv = { MODEL_GATEWAY_API_KEY = '${KEY}' }",
                 "[verifier].env can't set MODEL_GATEWAY_API_KEY",
             ),
+            ("[verifier]\npassthrough = true", "[verifier].passthrough needs [verifier].models"),
         ],
     )
     def test_env_values_that_would_silently_misbehave_are_refused(

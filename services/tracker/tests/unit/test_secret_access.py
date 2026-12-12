@@ -71,6 +71,21 @@ async def test_org_secret_store_candidate_fallback(error_type: type[SecretsError
 
 
 @pytest.mark.description(
+    "A run reading another org's tenant secret gets a not found error before any Secrets Manager call."
+)
+@pytest.mark.parametrize("org_name", ["acme.example", "internal.example"], ids=["customer", "shared-tenant"])
+async def test_org_secret_store_refuses_another_orgs_secret(org_name: str) -> None:
+    source = AsyncMock()
+    name = f"valkyrie/tenants/{_OTHER_ORG_ID}/daytona"
+    store = OrgSecretStore(source, [name], org_id=_ORG_ID, org_name=org_name, auth_required=True)
+
+    with pytest.raises(SecretNotFoundError, match="Secret 'daytona' does not exist"):
+        await store.get(name)
+
+    source.get.assert_not_awaited()
+
+
+@pytest.mark.description(
     "Dataset fallback reads an overlapping shared secret exactly while contract names stay tenant-first."
 )
 @pytest.mark.parametrize("shared_value", [{"FIELD": "shared-field"}, {"OTHER": "shared-other"}, None])
@@ -263,16 +278,19 @@ def test_legacy_research_tenants_keep_explicit_shared_secret_access(
     )
 
 
-@pytest.mark.description("Shared tenants cannot name another org's gateway key.")
+@pytest.mark.description(
+    "Shared tenants may name their own tenant secrets but get a not found error for another org's."
+)
 @pytest.mark.parametrize(
     "key",
     [
+        "daytona",
         "model-gateway-00000000-0000-0000-0000-0000000000aa",
         "projects/gateway-keys/00000000-0000-0000-0000-0000000000aa",
     ],
-    ids=["tracker-copy", "project-service"],
+    ids=["provider-key", "tracker-copy", "project-service"],
 )
-def test_shared_tenants_cannot_name_another_orgs_gateway_key(key: str) -> None:
+def test_shared_tenants_cannot_name_another_orgs_secret(key: str) -> None:
     validate_secret_names(
         [f"valkyrie/tenants/{_ORG_ID}/{key}"], org_id=_ORG_ID, org_name="internal.example", auth_required=True
     )

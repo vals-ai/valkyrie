@@ -119,6 +119,7 @@ from tracker.executor.release_control import promote_release
 import tracker.remote_grader as remote_grader
 import tracker.services.gateway.tokens as tokens
 from tracker.clients.dataset_tasks import DatasetTaskService
+from tracker.services.datasets.config import VerifierConfig
 from tracker.clients.model_gateway import tenant
 import tracker.scheduler.admission as admission
 import tracker.scheduler.coordinator as coordinator
@@ -4099,6 +4100,7 @@ async def test_control_remote_grader_grant_assignment_and_project(
     [
         "project",
         "dataset",
+        "dataset-passthrough",
         "remote-direct",
         "remote-queued",
         "old-service",
@@ -4119,6 +4121,7 @@ async def test_evaluation_uses_saved_project_grading_root(
     grading_path: str,
 ) -> None:
     events: list[str] = []
+    dataset = grading_path in {"dataset", "dataset-passthrough"}
     remote = grading_path in {"remote-direct", "remote-queued"}
     provider_pool_id = f"daytona:{uuid4()}"
     org, benchmark, (task,) = _run(
@@ -4228,7 +4231,7 @@ async def test_evaluation_uses_saved_project_grading_root(
     monkeypatch.setattr(task_execution, "upload_agent_artifacts", AsyncMock())
     monkeypatch.setattr(task_execution, "install_agent_dependencies", AsyncMock())
     monkeypatch.setattr(task_execution, "run_agent", AsyncMock(side_effect=_run_agent_success))
-    service = AsyncMock(spec=DatasetTaskService if grading_path == "dataset" else BenchmarkServiceClient)
+    service = AsyncMock(spec=DatasetTaskService if dataset else BenchmarkServiceClient)
     _use_real_sandbox_recovery(service)
     service.retrieve_task.return_value = RetrieveTaskResponse(
         source=_SOURCE, resources=_RESOURCES, problem_path="/tmp/problem.txt", cwd="/testbed"
@@ -4239,6 +4242,10 @@ async def test_evaluation_uses_saved_project_grading_root(
         remote_grader_service="vcb" if remote else None,
     )
     service.grading_requirements.return_value = ["openai/gpt-5", "anthropic/claude-sonnet"]
+    if dataset:
+        service.grading_verifier.return_value = VerifierConfig(
+            models=["openai/gpt-5", "anthropic/claude-sonnet"], passthrough=grading_path == "dataset-passthrough"
+        )
     if grading_path == "old-service":
         service.grading_requirements_response.side_effect = BenchmarkServiceError("Not found", status_code=404)
         service.grading_requirements.side_effect = BenchmarkServiceError("Not found", status_code=404)
@@ -4289,7 +4296,7 @@ async def test_evaluation_uses_saved_project_grading_root(
     assert result == {"task_0": {"score": 1.0}}
     assert _task(postgres_engine, task).status == TaskStatus.FINISHED
     evaluation = service.evaluate_instance.await_args
-    if grading_path == "dataset":
+    if dataset:
         assert evaluation.kwargs["grading_gateway"] == ScopedGateway("https://gateway.test", "grading-child")
         assert "grading_token" not in evaluation.kwargs
     else:
@@ -4322,10 +4329,12 @@ async def test_evaluation_uses_saved_project_grading_root(
         if remote:
             service.grading_requirements_response.assert_awaited_once_with("task_0", dataset=None)
             service.grading_requirements.assert_not_awaited()
+        elif dataset:
+            service.grading_verifier.assert_awaited_once_with("task_0", None)
         else:
             service.grading_requirements_response.assert_not_awaited()
             service.grading_requirements.assert_awaited_once_with("task_0", dataset=None)
-    if grading_path in {"project", "dataset"}:
+    if grading_path == "project" or dataset:
         assert gateway_calls == [
             (
                 "/service-auth",
@@ -4334,7 +4343,11 @@ async def test_evaluation_uses_saved_project_grading_root(
                     "task_id": "task_0",
                     "attempt_id": task_execution.task_attempt_id(task.id, task.started_at),
                     "allowed_models": ["openai/gpt-5", "anthropic/claude-sonnet"],
-                    "allowed_operations": ["query", "tokens_count"],
+                    "allowed_operations": [
+                        "query",
+                        "tokens_count",
+                        *(["passthrough"] if grading_path == "dataset-passthrough" else []),
+                    ],
                     "identity": {"benchmark_name": benchmark.name, "agent_name": "grader", "model_role": "judge"},
                     "egress": "*",
                     "ttl_seconds": tokens.GATEWAY_TOKEN_TTL_SECONDS,

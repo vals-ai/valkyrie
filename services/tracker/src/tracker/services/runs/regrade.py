@@ -22,6 +22,7 @@ from tracker.runtime.services import RuntimeServices
 from tracker.secret_access import OrgSecretStore, selected_project_gateway_reference
 from tracker.services.datasets.artifacts import SAVED_ARTIFACTS_RUN
 from tracker.services.datasets.ref import HostedDataset
+from tracker.services.runs.providers import restrict_default_provider
 from tracker.services.runs.start import task_secret_reader
 from tracker.types import OrgContext, RunExecutionRequest
 
@@ -151,6 +152,7 @@ async def _grading_models(
         read_secret,
         tasks=task_digests,
         regrade_only=True,
+        restrict_snapshots=restrict_default_provider(run.arguments, org.name),
     )
     try:
         return await service.regrade_requirements(run.arguments.task_ids or [])

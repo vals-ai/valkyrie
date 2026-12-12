@@ -3717,7 +3717,7 @@
     "/costs/runs/{run_id}/reported": {
       "post": {
         "summary": "Report Run Costs",
-        "description": "Record costs that the benchmark service of a run paid outside the Tracker's view, authenticated by the `X-Valkyrie-Cost-Report-Token` header the Tracker sent that service.\n\nA repeated `source_id` within an attempt replaces the earlier cost.",
+        "description": "Record costs that the benchmark service of a run paid outside the Tracker's view, authenticated by the `X-Valkyrie-Cost-Report-Token` header the Tracker sent that service.\n\nA repeated `source_id` within an attempt replaces the earlier cost. A run accepts up to 100,000 rows totaling at most $1,000,000.",
         "operationId": "report_run_costs",
         "parameters": [
           {
@@ -3758,6 +3758,7 @@
                 "items": {
                   "$ref": "#/components/schemas/ReportedCost"
                 },
+                "maxItems": 1000,
                 "description": "Costs to record against the run.",
                 "title": "Costs"
               }
@@ -3782,7 +3783,7 @@
             "description": "Only the benchmark service of an unfinished run can report its costs"
           },
           "422": {
-            "description": "A cost has a type that can't be reported"
+            "description": "A cost is invalid or the report exceeds a limit."
           }
         }
       }
@@ -20198,6 +20199,7 @@
           },
           "attempt_id": {
             "type": "string",
+            "maxLength": 200,
             "minLength": 1,
             "title": "Attempt Id",
             "description": "Attempt the cost belongs to."
@@ -20217,6 +20219,7 @@
           },
           "amount_usd": {
             "type": "number",
+            "maximum": 1000000.0,
             "minimum": 0.0,
             "title": "Amount Usd",
             "description": "What the service paid for this usage, in USD."

@@ -44,6 +44,10 @@ def may_use_shared_secrets(org_name: str) -> bool:
     return False
 
 
+def is_other_tenant_secret(name: str, org_id: UUID) -> bool:
+    return name.startswith(TENANT_SECRET_ROOT) and not name.startswith(tenant_secret_prefix(org_id))
+
+
 def resolve_secret_name(name: str, *, org_id: UUID, org_name: str, auth_required: bool) -> str:
     if not auth_required or may_use_shared_secrets(org_name) or name.startswith(TENANT_SECRET_ROOT):
         return name
@@ -76,6 +80,8 @@ class OrgSecretStore:
         candidates = secret_name_candidates(
             name, org_id=self._org_id, org_name=self._org_name, auth_required=self._auth_required
         )
+        if self._auth_required and any(is_other_tenant_secret(candidate, self._org_id) for candidate in candidates):
+            raise SecretNotFoundError(f"Secret '{secret_display_name(name)}' does not exist")
         tenant_missing: SecretNotFoundError | None = None
         for candidate in candidates[:-1]:
             try:
@@ -100,7 +106,9 @@ def validate_secret_names(names: Iterable[str], *, org_id: UUID, org_name: str, 
     prefix = tenant_secret_prefix(org_id)
     shared = may_use_shared_secrets(org_name)
     for name in names:
-        if not name.startswith(prefix) and (not shared or is_generated_project_gateway_secret_name(name)):
+        if is_other_tenant_secret(name, org_id) or (
+            not name.startswith(prefix) and (not shared or is_generated_project_gateway_secret_name(name))
+        ):
             raise ValueError(f"Secret '{secret_display_name(name)}' does not exist")
 
 

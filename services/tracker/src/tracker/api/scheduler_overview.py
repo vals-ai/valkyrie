@@ -26,7 +26,7 @@ from tracker.types import (
     SchedulerSummaryResponse,
     SchedulerWaitingEntryResponse,
 )
-from tracker.clients.benchmark_service import fetch_sandbox_provider_config
+from tracker.runtime.secrets import fetch_sandbox_provider_config
 
 router = APIRouter(prefix="/scheduler")
 logger = get_logger(__name__)
@@ -145,6 +145,7 @@ async def _read_provider_capacity(
                     secret_name,
                     SecretsManagerStore(runtime.clients),
                     provider_type,
+                    org.id,
                 )
                 provider = provider_config.create_provider()
                 provider_pool_id = provider.admission_pool_id

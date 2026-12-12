@@ -135,7 +135,14 @@ from tracker.runtime.artifacts import (
     benchmark_prefix as benchmark_artifact_prefix,
     copy_agent_to_benchmark,
 )
-from tracker.runtime.secrets import SecretStore, resolve_secrets
+from tracker.runtime.secrets import (
+    SecretStore,
+    fetch_sandbox_provider_config,
+    is_vals_sandbox_credential,
+    resolve_secrets,
+    validate_provider_secret_type,
+)
+from tracker.services.runs.providers import validate_provider_destination
 from tracker.services.gateway.tokens import validate_gateway_models
 from tracker.runtime.services import RuntimeServices
 from tracker.runtime.storage import ObjectStore, StoredObjectCopy
@@ -307,7 +314,7 @@ from tracker.services.benchmarks import (
     update_benchmark_concurrency,
     update_benchmark_resume_arguments,
 )
-from tracker.clients.benchmark_service import create_benchmark_service_client, fetch_sandbox_provider_config
+from tracker.clients.benchmark_service import create_benchmark_service_client
 from tracker.services.results import (
     InvalidCursorError,
     fetch_benchmark_response,
@@ -958,7 +965,7 @@ def _authorize_secret_names(
         *secrets.values(),
         *([service_auth_secret_name] if service_auth_secret_name else []),
     ):
-        if is_default_sandbox_provider_secret(resolved_name):
+        if is_default_sandbox_provider_secret(resolved_name) or is_vals_sandbox_credential(resolved_name):
             raise HTTPException(status_code=404, detail=f"Secret '{resolved_name}' does not exist")
     request = request.model_copy(
         update={
@@ -1048,22 +1055,11 @@ def _reject_docker_with_hosted_service(sandbox_provider: str, destination: Bench
         raise HTTPException(status_code=400, detail="The Docker sandbox provider requires a local benchmark service")
 
 
-def _reject_default_provider_with_custom_service(
-    request: StartBenchmarkRequest, destination: BenchmarkServiceDestination, org: Org
-) -> None:
-    if (
-        destination == BenchmarkServiceDestination.CUSTOM
-        and is_default_sandbox_provider_secret(request.sandbox_provider_secret_name)
-        and not may_use_shared_secrets(org.name)
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Custom benchmark services cannot use the Valkyrie default {request.sandbox_provider} provider; "
-                f"connect your own secret with `valkyrie provider set {request.sandbox_provider} SECRET` "
-                "or choose another provider."
-            ),
-        )
+def _authorize_saved_service(benchmark: Benchmark, url: str, org: Org) -> None:
+    validate_provider_destination(
+        benchmark.arguments, classify_benchmark_service_destination(benchmark.name, url), org.name
+    )
+    _authorize_custom_benchmark_destination(url, org)
 
 
 class _StartAdmissionRollbackError(Exception):
@@ -1452,6 +1448,11 @@ async def _start_run(
                 detail=f"No secret is set for provider {provider}; run `valkyrie provider set {provider} SECRET`, "
                 "or choose another with --provider or `valkyrie provider default`",
             )
+        validate_provider_secret_type(
+            request.sandbox_provider,
+            _resolve_secret_name(request.sandbox_provider_secret_name, run_starter.org),
+            run_starter.org.id,
+        )
         assert not isinstance(request.properties, LocalResources)
         aws_runtime = resolve_start_aws_runtime(_org_context(run_starter.org), request.properties)
         runtime = CloudRuntimeFactory.create_runtime(aws_runtime)
@@ -1496,7 +1497,7 @@ async def _start_run(
     if request.dataset_ref is None:
         destination = classify_benchmark_service_destination(request.benchmark_name, request.custom_benchmark_service)
         _reject_docker_with_hosted_service(request.sandbox_provider, destination)
-        _reject_default_provider_with_custom_service(request, destination, run_starter.org)
+        validate_provider_destination(request, destination, run_starter.org.name)
         run_key = await run_service_key(http_request, run_starter.org, destination, service_headers, issued_keys)
         service_headers = forward_tracker_api_key(service_headers, run_key, destination=destination)
         service_headers = with_cost_report_token(service_headers)
@@ -1540,6 +1541,7 @@ async def _start_run(
                 provider_secret_name,
                 runtime.secrets,
                 request.sandbox_provider,
+                run_starter.org.id,
             )
         provider = provider_config.create_provider()
         try:
@@ -1815,6 +1817,8 @@ async def fetch_benchmark_tasks(
         header, name = credential
         org = identity.org
         reference = _resolve_secret_name(name, org)
+        if is_vals_sandbox_credential(reference):
+            raise HTTPException(status_code=404, detail="Service credential not found")
         try:
             validate_secret_names([reference], org_id=org.id, org_name=org.name, auth_required=AUTH_REQUIRED)
         except ValueError as exc:
@@ -2461,6 +2465,13 @@ def _run_objects(benchmark_row: Benchmark, org: Org) -> ObjectStore:
 
 
 def _force_stop_runtime(benchmark_row: Benchmark, org: Org) -> RuntimeServices:
+    try:
+        _validate_run_sandbox_provider(benchmark_row.arguments, org)
+    except SecretConfigurationError as error:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot force stop this sandbox provider. Stop without force and contact an operator for cleanup.",
+        ) from error
     if benchmark_row.arguments.environment == "local":
         return LocalRuntimeFactory.create_runtime(
             benchmark_row.arguments.properties,
@@ -2643,12 +2654,22 @@ def _rebinding_project(session: Session, benchmark: Benchmark, org: Org, state: 
     return ProjectRepository(session).get_for_run(benchmark.id, strict=True)
 
 
-def _validate_run_sandbox_provider(arguments: BenchmarkArguments) -> None:
+def _validate_run_sandbox_provider(arguments: BenchmarkArguments, org: Org) -> None:
     if arguments.environment == "local" and (provider_file := os.environ.get("SANDBOX_PROVIDER_FILE")):
         try:
             load_sandbox_provider_file(Path(provider_file), arguments.sandbox_provider)
         except InvalidSandboxConfigurationError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+    elif arguments.environment == "local" and (
+        arguments.sandbox_provider == "docker" or reads_secrets_file(arguments.properties)
+    ):
+        return
+    elif arguments.sandbox_provider_secret_name:
+        validate_provider_secret_type(
+            arguments.sandbox_provider,
+            arguments.sandbox_provider_secret_name,
+            org.id if arguments.environment == "aws" else None,
+        )
 
 
 def _prepare_recovery(
@@ -2666,7 +2687,7 @@ def _prepare_recovery(
         org = OrganizationRepository(session).get(org_id)
         assert org is not None
         benchmark = assert_org(BenchmarkRepository(session).get(org.id, benchmark_id), org)
-        _validate_run_sandbox_provider(benchmark.arguments)
+        _validate_run_sandbox_provider(benchmark.arguments, org)
         if benchmark.arguments.dataset_version is not None and benchmark_url is not None:
             raise HTTPException(status_code=400, detail="A pinned run cannot change its benchmark service URL")
         if benchmark.status == BenchmarkStatus.STOPPING:
@@ -2680,7 +2701,7 @@ def _prepare_recovery(
             )
         effective_url = benchmark_url if benchmark_url is not None else benchmark.custom_benchmark_service
         if effective_url is not None:
-            _authorize_custom_benchmark_destination(effective_url, org)
+            _authorize_saved_service(benchmark, effective_url, org)
         queued = (
             benchmark.status == BenchmarkStatus.IN_PROGRESS
             and not retry
@@ -3060,7 +3081,7 @@ def _regrade_source(session: Session, org: Org, source_run_id: UUID, *, for_upda
     source = assert_org(
         repository.lock(org.id, source_run_id) if for_update else repository.get(org.id, source_run_id), org
     )
-    _validate_run_sandbox_provider(source.arguments)
+    _validate_run_sandbox_provider(source.arguments, org)
     if source.status != BenchmarkStatus.FINISHED:
         raise HTTPException(
             status_code=409,
@@ -3072,7 +3093,10 @@ def _regrade_source(session: Session, org: Org, source_run_id: UUID, *, for_upda
         raise HTTPException(status_code=400, detail=f"Run {source_run_id} has no tasks with saved evaluation state.")
     snapshot = Benchmark.model_validate(source.model_dump())
     snapshot.arguments = snapshot.arguments.model_copy(
-        update={"selected_project_gateway_secret_ref": source.arguments.selected_project_gateway_secret_ref}
+        update={
+            "selected_project_gateway_secret_ref": source.arguments.selected_project_gateway_secret_ref,
+            "uses_default_sandbox_provider": source.arguments.uses_default_sandbox_provider,
+        }
     )
     return RegradeSource(
         snapshot,
@@ -3102,7 +3126,7 @@ def _commit_regrade(
     payload_key = generate_payload_key(dispatch_id)
     with Session(bind, expire_on_commit=False) as session:
         run = Benchmark.model_validate(json.loads(run_json))
-        _validate_run_sandbox_provider(run.arguments)
+        _validate_run_sandbox_provider(run.arguments, org)
         run.arguments = run.arguments.model_copy(
             update={
                 "regraded_from_run_id": source_id,
@@ -3117,7 +3141,10 @@ def _commit_regrade(
             if locked.tasks != tasks:
                 raise HTTPException(status_code=409, detail="Source run changed during regrade; retry the request.")
             run.arguments = run.arguments.model_copy(
-                update={"selected_project_gateway_secret_ref": locked.gateway_secret_ref}
+                update={
+                    "selected_project_gateway_secret_ref": locked.gateway_secret_ref,
+                    "uses_default_sandbox_provider": locked.run.arguments.uses_default_sandbox_provider,
+                }
             )
             dispatch = admit_start_dispatch(session, benchmark=run, dispatch_id=dispatch_id, task_ids=tasks.task_ids)
             _ensure_run_capacity(session, run.org_id, run.id)
@@ -3169,6 +3196,7 @@ async def _service_regrade(
     if source.run.custom_benchmark_service is not None:
         await _authorize_custom_benchmark_destination_async(source.run.custom_benchmark_service, org)
     destination = classify_benchmark_service_destination(source.run.name, source.run.custom_benchmark_service)
+    validate_provider_destination(arguments, destination, org.name)
     _reject_docker_with_hosted_service(arguments.sandbox_provider, destination)
     run_key = await run_service_key(http_request, org, destination, request.service_headers, issued_keys)
     service_headers = forward_tracker_api_key(request.service_headers, run_key, destination=destination)
@@ -3402,7 +3430,7 @@ def _apply_recovery(
     current_project = _linked_project(projects, benchmark_id)
     get_executor_admission(session, for_update=True)
     benchmark_row = assert_org(BenchmarkRepository(session).get(org.id, benchmark_id), org)
-    _validate_run_sandbox_provider(benchmark_row.arguments)
+    _validate_run_sandbox_provider(benchmark_row.arguments, org)
     if _uses_project_gateway_key(current_project, org, benchmark_row.arguments.model_keys) and not reads_secrets_file(
         benchmark_row.arguments.properties
     ):
@@ -3436,7 +3464,7 @@ def _apply_recovery(
 
     effective_benchmark_url = benchmark_url if benchmark_url is not None else benchmark_row.custom_benchmark_service
     if effective_benchmark_url is not None:
-        _authorize_custom_benchmark_destination(effective_benchmark_url, org)
+        _authorize_saved_service(benchmark_row, effective_benchmark_url, org)
 
     queued_running_recovery = (
         benchmark_row.status == BenchmarkStatus.IN_PROGRESS
@@ -3498,7 +3526,7 @@ def _apply_recovery(
         benchmark_row = fetch_benchmark_row(benchmark_id, session, org, for_update=True)
         effective_benchmark_url = benchmark_url if benchmark_url is not None else benchmark_row.custom_benchmark_service
         if effective_benchmark_url is not None:
-            _authorize_custom_benchmark_destination(effective_benchmark_url, org)
+            _authorize_saved_service(benchmark_row, effective_benchmark_url, org)
         if benchmark_row.status == BenchmarkStatus.STOPPING:
             raise HTTPException(
                 status_code=400,

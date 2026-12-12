@@ -133,6 +133,26 @@ class TestListModels:
         assert second.status_code == 200
         assert calls == 1
 
+    @pytest.mark.description("`GET /models` requests the Model Gateway registry with `include_alt_keys=false`.")
+    def test_requests_registry_without_alt_keys(
+        self,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("VALKYRIE_STAGE", "prod")
+        seen: list[str] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            seen.append(f"{request.url.path}?{request.url.query.decode()}")
+            return httpx.Response(200, json=REGISTRY_PAYLOAD)
+
+        _mock_gateway(monkeypatch, httpx.MockTransport(respond))
+
+        response = client.get("/models", headers=TOKEN)
+
+        assert response.status_code == 200
+        assert seen == ["/registry?include_alt_keys=false"]
+
     @pytest.mark.description("`GET /models` returns 503 when the Model Gateway catalog payload is invalid.")
     def test_invalid_gateway_payload_returns_503(
         self,

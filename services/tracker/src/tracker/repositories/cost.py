@@ -10,11 +10,13 @@ from dataclasses import dataclass
 from sqlalchemy import JSON, ColumnElement, case, delete, extract, func, literal, or_, text, tuple_, type_coerce, update
 from sqlalchemy import DateTime, Numeric, String, Uuid, cast as sql_cast, column, values
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import InstrumentedAttribute, defer
 from fastapi import Depends
 from sqlmodel import Session, col, select
 
 from tracker.database.session import get_session
 from tracker.domain import FailureCategory, SandboxResource
+from tracker.exceptions import ReportedCostLimitExceededError
 from tracker.search_cost import SearchCharge, attempt_totals
 from tracker.repositories.project import ProjectRepository
 from tracker.database.models import (
@@ -49,6 +51,8 @@ _DAYTONA_USD_PER_SECOND = {
 SEARCH_COST_TYPE = "search"
 SEARCH_CREDIT_UNIT = "credit"
 PROJECT_COST_TYPES = (SANDBOX_COST_TYPE, SEARCH_COST_TYPE)
+MAX_REPORTED_USD_PER_RUN = 1_000_000
+MAX_REPORTED_ROWS_PER_RUN = 100_000
 _HOUR = timedelta(hours=1)
 _LAST_MOMENT_OF_HOUR = _HOUR - timedelta(microseconds=1)
 _SANDBOX_HOUR_COST_BATCH = 1000
@@ -243,8 +247,10 @@ def _utc_month_starts(start: datetime, end: datetime) -> list[datetime]:
     return starts
 
 
-def _placed_at() -> Any:
-    return func.coalesce(col(RunCost.usage_end), col(Benchmark.finished_at), col(Benchmark.started_at))
+def cost_placed_at() -> Any:
+    usage_end = col(RunCost.usage_end)
+    supported = usage_end.between(datetime.min.replace(tzinfo=UTC), datetime.max.replace(tzinfo=UTC))
+    return func.coalesce(case((supported, usage_end)), col(Benchmark.finished_at), col(Benchmark.started_at))
 
 
 def _is_hourly_source() -> Any:
@@ -330,7 +336,7 @@ class CostRepository:
             unfinished & (col(Benchmark.started_at) >= start),
         )
         current = self._current_projects(org_id)
-        placed_at = _placed_at()
+        placed_at = cost_placed_at()
         runs_with_costs = (
             select(col(RunCost.benchmark_id).label("run_id"))
             .join(Benchmark, col(Benchmark.id) == col(RunCost.benchmark_id))
@@ -396,14 +402,14 @@ class CostRepository:
             .where(Benchmark.org_id == org_id)
             .where(col(RunCost.cost_type) == SANDBOX_COST_TYPE)
             .where(col(RunCost.provider) == provider)
-            .where(_placed_at() >= start)
-            .where(_placed_at() < end)
+            .where(cost_placed_at() >= start)
+            .where(cost_placed_at() < end)
         )
 
     def sandbox_rows(
         self, org_id: UUID, provider: str, start: datetime, end: datetime, *, limit: int, offset: int
     ) -> Sequence[SandboxCostRow]:
-        placed_at = _placed_at()
+        placed_at = cost_placed_at()
         current = self._current_projects(org_id)
         statement = (
             self._placed_sandbox_costs(
@@ -445,7 +451,7 @@ class CostRepository:
     def sandbox_day_totals(
         self, org_id: UUID, provider: str, start: datetime, end: datetime
     ) -> Sequence[SandboxDayTotalRow]:
-        epoch_day = func.floor(extract("epoch", _placed_at()) / _SECONDS_PER_DAY)
+        epoch_day = func.floor(extract("epoch", cost_placed_at()) / _SECONDS_PER_DAY)
         hourly = _is_hourly_source()
         statement = self._placed_sandbox_costs(
             cast(Any, select)(
@@ -528,7 +534,7 @@ class CostRepository:
         current = self._latest_project_links(col(Benchmark.id).in_(candidate_runs))
         same_org = col(Benchmark.org_id) == requested.c.org_id
         project_cost = col(RunCost.cost_type).in_(PROJECT_COST_TYPES)
-        since_start = _placed_at() >= requested.c.since
+        since_start = cost_placed_at() >= requested.c.since
         statement = (
             cast(Any, select)(
                 requested.c.project_id,
@@ -768,7 +774,7 @@ class CostRepository:
             select(RunCostReportToken.benchmark_id).where(col(RunCostReportToken.token_hash) == token_hash)
         ).first()
 
-    def upsert_reported_costs(self, rows: Sequence[dict[str, Any]]) -> int:
+    def upsert_reported_costs(self, run_id: UUID, rows: Sequence[dict[str, Any]]) -> int:
         now = datetime.now(UTC)
         statement = insert(RunCost).values([{"id": uuid4(), "updated_at": now, **row} for row in rows])
         result = self._session.exec(
@@ -781,6 +787,19 @@ class CostRepository:
                 },
             )
         )
+        reported_usd, count = self._session.exec(
+            select(func.sum(sql_cast(sql_cast(col(RunCost.amount_usd), String()), Numeric())), func.count()).where(
+                col(RunCost.benchmark_id) == run_id, col(RunCost.reporter).is_not(None)
+            )
+        ).one()
+        if count > MAX_REPORTED_ROWS_PER_RUN:
+            self._session.rollback()
+            raise ReportedCostLimitExceededError(
+                f"Reported costs cannot exceed {MAX_REPORTED_ROWS_PER_RUN:,} rows per run"
+            )
+        if reported_usd > MAX_REPORTED_USD_PER_RUN:
+            self._session.rollback()
+            raise ReportedCostLimitExceededError(f"Reported costs cannot exceed ${MAX_REPORTED_USD_PER_RUN:,} per run")
         self._session.commit()
         return result.rowcount
 
@@ -817,7 +836,7 @@ class CostRepository:
                 col(RunCost.amount_usd),
                 col(RunCost.quantity),
                 col(RunCost.unit),
-                _placed_at(),
+                cost_placed_at(),
             )
             .join(RunCost, (col(RunCost.benchmark_id) == page.c.run_id) & _counted())
             .join(Benchmark, col(Benchmark.id) == page.c.run_id)
@@ -1090,7 +1109,12 @@ class CostRepository:
         return [(finished, orgs[finished.id]) for finished in self._finished_runs(col(Benchmark.id).in_(run_ids))]
 
     def cost_rows(self, run_ids: Sequence[UUID]) -> list[RunCost]:
-        return list(self._session.exec(select(RunCost).where(col(RunCost.benchmark_id).in_(run_ids))).all())
+        statement = (
+            select(RunCost)
+            .options(defer(cast(InstrumentedAttribute[datetime | None], RunCost.usage_end), raiseload=True))
+            .where(col(RunCost.benchmark_id).in_(run_ids))
+        )
+        return list(self._session.exec(statement).all())
 
     def infrastructure_failures(self, run_ids: Sequence[UUID]) -> list[InfrastructureFailure]:
         statement = (

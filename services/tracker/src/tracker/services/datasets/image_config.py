@@ -5,7 +5,7 @@ from typing import Any, NamedTuple
 
 import httpx
 
-from tracker.outbound_security import is_public_host
+from tracker.outbound_security import create_public_http_transport, is_public_host
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +46,12 @@ def image_reference(image: str) -> tuple[str, str, str]:
 
 
 async def _public_https_only(request: httpx.Request) -> None:
-    if request.url.scheme != "https" or not is_public_host(request.url.host):
+    port = request.url.port
+    if (
+        request.url.scheme != "https"
+        or (port is not None and not 1 <= port <= 65535)
+        or not is_public_host(request.url.host)
+    ):
         raise httpx.RequestError(f"Refusing to contact {request.url.host} for image config", request=request)
 
 
@@ -55,7 +60,11 @@ async def image_config(image: str) -> ImageConfig | None:
     base = f"https://{registry}/v2/{repository}"
     try:
         async with httpx.AsyncClient(
-            timeout=TIMEOUT_SEC, follow_redirects=True, event_hooks={"request": [_public_https_only]}
+            timeout=TIMEOUT_SEC,
+            follow_redirects=True,
+            event_hooks={"request": [_public_https_only]},
+            transport=create_public_http_transport(),
+            trust_env=False,
         ) as client:
             headers = {"Accept": MANIFEST_TYPES}
             try:

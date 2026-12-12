@@ -14,6 +14,7 @@ from benchmark_service.client import BenchmarkServiceClient, BenchmarkServiceErr
 from pydantic import ValidationError
 
 from tracker.services.runs.export import publish_completion
+from tracker.services.runs.providers import restrict_default_provider, validate_provider_destination
 from tracker.clients.task_service import TaskService
 
 
@@ -46,6 +47,7 @@ from tracker.clients.dataset_tasks import dataset_service
 from tracker.local.resources import LocalResources, reads_secrets_file
 from tracker.local.secrets import SecretsFile
 from tracker.runtime.artifacts import task_artifact_key
+from tracker.runtime.secrets import is_vals_sandbox_credential
 from tracker.secret_access import OrgSecretStore, secret_name_candidates, validate_secret_names
 from tracker.services.failures import classify_failure, describe_failure
 from tracker.services.tasks.error_summary import summarize_task_errors
@@ -70,6 +72,8 @@ def task_secret_reader(request: RunExecutionRequest, runtime: RuntimeServices, o
         return secret_reader(SecretsFile(properties.secrets_file), lambda name: [name])
 
     def stored_names(name: str) -> list[str]:
+        if is_vals_sandbox_credential(name, org.id):
+            raise ValueError("A sandbox credential cannot be used in a dataset.")
         candidates = secret_name_candidates(name, org_id=org.id, org_name=org.name, auth_required=AUTH_REQUIRED)
         validate_secret_names(candidates, org_id=org.id, org_name=org.name, auth_required=AUTH_REQUIRED)
         return candidates
@@ -433,6 +437,8 @@ async def _process_benchmark(
         if snapshot.status in _TERMINAL or not snapshot.authority_current:
             return
         arguments = benchmark_arguments_adapter.validate_python(snapshot.arguments)
+        if snapshot.uses_default_sandbox_provider:
+            arguments.uses_default_sandbox_provider = True
         queued = snapshot.queue_pool_id is not None
         org = OrgContext(id=snapshot.org_id, name=snapshot.org_name, storage_key=snapshot.org_storage_key)
         sentry_sdk.set_tag("agent_name", request.contract.name)
@@ -454,7 +460,17 @@ async def _process_benchmark(
             and request.custom_benchmark_service != snapshot.custom_benchmark_service
         ):
             raise TrackerServiceError("Queued benchmark service does not match the pinned run")
+        if request.environment == "aws" and (
+            request.sandbox_provider != arguments.sandbox_provider
+            or request.sandbox_provider_secret_name != arguments.sandbox_provider_secret_name
+        ):
+            raise TrackerServiceError("Queued sandbox provider does not match the saved run")
         if request.custom_benchmark_service is not None:
+            validate_provider_destination(
+                arguments,
+                classify_benchmark_service_destination(request.benchmark_name, request.custom_benchmark_service),
+                org.name,
+            )
             validate_custom_service_destination(
                 request.custom_benchmark_service, org_name=org.name, auth_required=AUTH_REQUIRED
             )
@@ -482,6 +498,7 @@ async def _process_benchmark(
                 _artifact_sink(runtime, benchmark_id),
                 dataset_version.task_digests if dataset_version is not None else None,
                 regrade_only=arguments.regraded_from_run_id is not None,
+                restrict_snapshots=restrict_default_provider(arguments, org.name),
             )
         )
         if (

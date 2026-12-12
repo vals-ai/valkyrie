@@ -210,6 +210,7 @@ async def grading_gateway_token(
     attempt_id: str,
     identity: dict[str, str],
     org_name: str,
+    passthrough: bool,
 ) -> AsyncGenerator[ScopedGateway]:
     url = validate_gateway_destination(env_vars[MODEL_GATEWAY_URL], org_name=org_name)
     async with _gateway_lease(
@@ -221,7 +222,7 @@ async def grading_gateway_token(
         allowed_models=models,
         identity=_lease_identity(identity, "judge"),
         egress="*",
-        operations=["query", "tokens_count"],
+        operations=["query", "tokens_count", *(["passthrough"] if passthrough else [])],
     ) as token:
         yield ScopedGateway(url, token)
 

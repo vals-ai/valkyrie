@@ -14,6 +14,7 @@ from sqlmodel.sql.expression import Select
 
 from tracker.database.models import Benchmark, ErrorResult, Org, PhaseDuration, RunCost, Task
 from tracker.database.session import get_session
+from tracker.repositories.cost import cost_placed_at
 from tracker.domain import BenchmarkStatus, FailureCategory, FailurePhase, TaskStatus
 
 RUNNING_TASK_STATUSES = (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
@@ -273,7 +274,7 @@ class FleetRepository:
         ]
 
     def costs_since(self, since: datetime) -> list[FleetCost]:
-        incurred_at = func.coalesce(col(RunCost.usage_end), col(Benchmark.finished_at), col(Benchmark.started_at))
+        incurred_at = cost_placed_at()
         statement = cast(
             Select[tuple[UUID, str | None, str, str, float, datetime]],
             sa_select(
@@ -294,7 +295,7 @@ class FleetRepository:
         ]
 
     def spend_total(self, start: datetime, end: datetime) -> float:
-        incurred_at = func.coalesce(col(RunCost.usage_end), col(Benchmark.finished_at), col(Benchmark.started_at))
+        incurred_at = cost_placed_at()
         total = self._session.exec(
             cast(
                 Select[tuple[Any]],
@@ -439,7 +440,7 @@ class FleetRepository:
         ]
 
     def spend_amounts(self, span: FleetSpan) -> list[FleetAmount]:
-        incurred_at = func.coalesce(col(RunCost.usage_end), col(Benchmark.finished_at), col(Benchmark.started_at))
+        incurred_at = cost_placed_at()
         columns, grouping = _grouping(span, incurred_at, naive=False)
         category = _spend_category()
         statement = (

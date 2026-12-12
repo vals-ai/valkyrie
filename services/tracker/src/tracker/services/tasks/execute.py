@@ -1024,7 +1024,9 @@ async def _process_task_attempt(
         remote_grading_authorization = RemoteGradingAuthorization(issuer=VALKYRIE_STAGE, token=grant)
 
     @asynccontextmanager
-    async def grading_credentials(secrets: dict[str, str] | None) -> AsyncGenerator[ScopedGateway | None]:
+    async def grading_credentials(
+        secrets: dict[str, str] | None, step_name: str | None = None
+    ) -> AsyncGenerator[ScopedGateway | None]:
         if gateway_reference is None or remote_grading_authorization is not None:
             yield None
             return
@@ -1034,21 +1036,27 @@ async def _process_task_attempt(
                 {name: references[name] for name in (MODEL_GATEWAY_URL, MODEL_GATEWAY_API_KEY)},
                 runtime.secrets,
             )
-        try:
-            models = await benchmark_service.grading_requirements(
-                task_row.task_id, dataset=start_benchmark_request.dataset
-            )
-        except BenchmarkServiceError as exc:
-            if exc.status_code != 404:
-                raise
-            yield None
-            return
+        passthrough = False
+        if isinstance(benchmark_service, DatasetTaskService):
+            verifier = await benchmark_service.grading_verifier(task_row.task_id, step_name)
+            models, passthrough = verifier.models, verifier.passthrough
+        else:
+            try:
+                models = await benchmark_service.grading_requirements(
+                    task_row.task_id, dataset=start_benchmark_request.dataset
+                )
+            except BenchmarkServiceError as exc:
+                if exc.status_code != 404:
+                    raise
+                yield None
+                return
         if not models:
             yield None
             return
         async with grading_gateway_token(
             secrets,
             models=models,
+            passthrough=passthrough,
             run_id=str(benchmark_id),
             task_id=task_row.task_id,
             attempt_id=attempt_id,
@@ -2171,7 +2179,7 @@ async def _process_task_attempt(
                             set_phase=set_phase,
                             redact=lambda text: redact_error(text) if redact_error is not None else text,
                             restrict_egress=restrict_egress,
-                            grading_gateway=lambda: grading_credentials(resolved_secrets),
+                            grading_gateway=lambda step_name: grading_credentials(resolved_secrets, step_name),
                         ),
                         deadline_controller,  # noqa: F821
                         scope_gateway_credit=(

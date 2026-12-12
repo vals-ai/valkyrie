@@ -98,6 +98,8 @@ class TestForwardTrackerApiKey:
             "Transfer-Encoding",
             "Forwarded",
             "X-Forwarded-For",
+            "x-VALS-Remote-Grading-Issuer",
+            "X-Vals-Run-ID",
             "Sec-WebSocket-Key",
             "X-Api-Key",
         ],

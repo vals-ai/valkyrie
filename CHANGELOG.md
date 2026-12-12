@@ -1,5 +1,20 @@
 # Changelog
 
+## v2026.12.11.8
+
+### Tracker
+
+- Exclude model registry aliases from the model picker.
+- Require your own sandbox provider for custom services and uploaded dataset snapshots.
+- Reject unsupported provider mappings and reserved service headers.
+- Require an admin login session to change billing settings or charge a saved card.
+- Hide other organizations from project-limit lookups.
+- Limit reports to 1,000 entries and each run to 100,000 reported costs totaling $1 million.
+- Reject cost report attempt IDs over 200 characters and timestamps outside the UTC range.
+- Add `[verifier].passthrough` so a verifier can call the Gateway's passthrough routes.
+- Allow regrades when a separate verifier replaces an unused agent snapshot.
+- Accept inherited passthrough when each step supplies its own models.
+
 ## v2026.12.11.7
 
 ### Tracker

@@ -1047,12 +1047,15 @@ class TestTrackerAPI:
     ) -> None:
         from tracker.local.resources import LocalResources
 
+        monkeypatch.setattr("tracker.config.AUTH_REQUIRED", True)
+        monkeypatch.delenv("SANDBOX_PROVIDER_FILE", raising=False)
         example_benchmark_object.arguments = LocalBenchmarkArguments.model_validate(
             {
                 **example_benchmark_object.arguments.model_dump(),
                 "environment": "local",
-                "properties": LocalResources(data_root=tmp_path),
+                "properties": LocalResources(data_root=tmp_path, secrets_manager_region="us-east-1"),
                 "sandbox_provider": "docker",
+                "sandbox_provider_secret_name": "unused",
             }
         )
         self._add_shed_tasks(database_session, example_benchmark_object)
@@ -3302,8 +3305,22 @@ class TestTrackerAPI:
             ("acme.example", "daytona", "keys", 200),
             ("partner-acme", "SharedDaytonaSecrets", "SharedModelSecrets", 200),
             ("internal.example", "SharedDaytonaSecrets", "SharedModelSecrets", 200),
+            (
+                "internal.example",
+                "SharedDaytonaSecrets",
+                "valkyrie/tenants/00000000-0000-4000-8000-000000000002/keys",
+                404,
+            ),
         ],
-        ids=["other-org-provider", "other-org-contract", "own-prefix", "short-names", "listed-prefix", "listed-tenant"],
+        ids=[
+            "other-org-provider",
+            "other-org-contract",
+            "own-prefix",
+            "short-names",
+            "listed-prefix",
+            "listed-tenant",
+            "listed-tenant-other-org",
+        ],
     )
     def test_start_benchmark_limits_secret_names_to_the_organization(
         self,
@@ -3417,6 +3434,75 @@ class TestTrackerAPI:
             provider,
             f"{_TENANT_SECRETS}{secret}",
         )
+
+    @pytest.mark.description("A saved service cannot export the sandbox key through a task-list request.")
+    async def test_service_cannot_read_sandbox_key(self, monkeypatch: MonkeyPatch, database_session: Session) -> None:
+        _as_user(monkeypatch, "U-alice")
+        monkeypatch.setattr("tracker.api.run_settings.is_org_admin", AsyncMock(return_value=True))
+        monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+        monkeypatch.setattr(config, "MANAGED_VALS_SANDBOX_SECRETS", {f"{_TENANT_SECRETS}vals-sandbox-valsmith-dev"})
+        get = AsyncMock()
+        monkeypatch.setattr(SecretsManagerStore, "get", get)
+        auth = {"auth_header_name": "VALS_SANDBOX_API_KEY", "auth_secret_name": "vals-sandbox-valsmith-dev"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as http:
+            saved = await http.put("/settings/benchmark-services/swebench", json={"url": _SAVED_URL, **auth})
+            assert saved.status_code == 400, saved.text
+            _save_service(database_session, _SAVED_URL, "U-alice", **auth)
+            listed = await http.post("/fetch-benchmark-tasks", json={"benchmark_name": "swebench"})
+            assert listed.status_code == 404, listed.text
+        get.assert_not_awaited()
+
+    @pytest.mark.description("The managed sandbox credential starts a queued run but cannot go to a custom service.")
+    async def test_managed_vals_sandbox_start(
+        self,
+        contract: AgentContractRequest,
+        monkeypatch: MonkeyPatch,
+        database_session: Session,
+        mock_launcher: Any,
+    ) -> None:
+        _as_user(monkeypatch, "U-alice")
+        monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+        monkeypatch.setattr(main_module, "SANDBOX_QUEUE_ENABLED", True)
+        monkeypatch.setattr(
+            config, "MANAGED_VALS_SANDBOX_SECRETS", {f"valkyrie/tenants/{TEST_ORG_ID}/vals-sandbox-valsmith-dev"}
+        )
+        monkeypatch.setattr(config, "MANAGED_VALS_SANDBOX_URL", "https://sandbox.example.com")
+        secret = {"VALS_SANDBOX_API_URL": "https://sandbox.example.com", "VALS_SANDBOX_API_KEY": "runner-key"}
+        monkeypatch.setattr(SecretsManagerStore, "get", AsyncMock(return_value=secret))
+        database_session.add(
+            OrgProviderSecret(org_id=TEST_ORG_ID, provider="vals_sandbox", secret_name="vals-sandbox-valsmith-dev")
+        )
+        _save_service(database_session, _SAVED_URL, user_id="U-alice")
+        body = _start_body(contract, sandbox_provider="vals_sandbox")
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as http:
+            denied = await http.post("/start-benchmark", json=body)
+            assert denied.status_code == 400
+            assert "managed Vals Sandbox" in denied.json()["detail"]
+            assert not database_session.exec(select(Benchmark)).all()
+
+            response = await http.post("/start-benchmark", json={**body, "ignore_custom_services": True})
+
+        assert response.status_code == 200, response.text
+
+        queued = mock_launcher.queued_calls[0]["execution_context_json"]["start_benchmark_request"]
+        assert queued["sandbox_provider"] == "vals_sandbox"
+        assert queued["sandbox_provider_secret_name"] == f"{_TENANT_SECRETS}vals-sandbox-valsmith-dev"
+
+    @pytest.mark.description("An existing provider mapping cannot route a managed run to a tenant's sandbox server.")
+    def test_saved_provider_cannot_select_an_untrusted_endpoint(
+        self, contract: AgentContractRequest, monkeypatch: MonkeyPatch, database_session: Session
+    ) -> None:
+        _as_user(monkeypatch, "U-alice")
+        monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+        database_session.add(OrgProviderSecret(org_id=TEST_ORG_ID, provider="vals_sandbox", secret_name="mine"))
+        database_session.commit()
+
+        response = client.post("/start-benchmark", json=_start_body(contract, sandbox_provider="vals_sandbox"))
+
+        assert response.status_code == 400
+        assert "Sandbox provider secrets" in response.json()["detail"]
+        assert not database_session.exec(select(Benchmark)).all()
 
     @pytest.mark.description("A run start without a provider secret returns 400.")
     async def test_start_without_a_provider_secret_is_a_400(

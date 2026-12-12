@@ -148,7 +148,7 @@ class GatewayClient:
         return tuple(sorted(key for key, model in registry.models.items() if model.metadata.ignored_for_cost))
 
     def available_models(self, *, include_internal: bool = False) -> tuple[str, ...]:
-        registry = read_response(self._get("/registry"), CatalogRegistry)
+        registry = read_response(self._get("/registry?include_alt_keys=false"), CatalogRegistry)
         return tuple(
             sorted(
                 key

@@ -20,7 +20,7 @@ from tests.project_service import MockProjectRoutes
 from tests.utils import TEST_ORG_ID
 from tracker.auth.identity import RequestIdentity
 from tracker.exceptions import ExecutionAuthorityRevoked
-from tracker.runtime.secrets import SecretValue
+from tracker.runtime.secrets import SecretValue, fetch_sandbox_provider_config
 from tracker.database.models import (
     Benchmark,
     ErrorResult,
@@ -55,7 +55,6 @@ from tracker.executor.release_control import promote_release
 from tracker.types import FetchBenchmarksRequest, RunExecutionRequest, StartBenchmarkRequest
 from tracker.services.results import fetch_filtered_benchmark_rows
 from tracker.services.benchmarks import fetch_benchmark_row, start_benchmark_request_to_benchmark
-from tracker.clients.benchmark_service import fetch_sandbox_provider_config
 
 
 client = TestClient(app)

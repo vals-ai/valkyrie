@@ -36,7 +36,7 @@ async def org_console_open(identity: RequestIdentity) -> bool:
 async def _billing_org(identity: RequestIdentity) -> BillingOrg:
     return BillingOrg(
         org_id=identity.org.id,
-        billing_admin=await is_billing_admin(identity),
+        billing_admin=identity.access_key_id is None and await is_billing_admin(identity),
         org_console=await org_console_open(identity),
         user_id=identity.user_id,
     )

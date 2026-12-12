@@ -1,3 +1,4 @@
+from collections.abc import Collection
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
@@ -84,6 +85,22 @@ class OrganizationRepository:
 
     def get_by_name(self, name: str) -> Org | None:
         return self._session.exec(select(Org).where(Org.name == name)).first()
+
+    def project_limit_org(
+        self, name: str | None, org_id: UUID | None, memberships: Collection[str] | None
+    ) -> Org | None:
+        if org_id is None:
+            if memberships is not None and name not in memberships:
+                return None
+            return self.get_by_name(name) if name is not None else None
+        by_id = col(Org.id) == org_id
+        statement = select(Org).where(by_id)
+        if name is not None:
+            selected_id = select(Org.id).where(by_id | (col(Org.name) == name)).order_by(by_id.desc()).limit(1)
+            statement = select(Org).where(col(Org.id) == selected_id.scalar_subquery())
+        if memberships is not None:
+            statement = statement.where(col(Org.name).in_(memberships))
+        return self._session.exec(statement).first()
 
     def lock_by_id(self, org_id: UUID) -> Org | None:
         return self._session.exec(select(Org).where(Org.id == org_id).with_for_update(key_share=True)).first()

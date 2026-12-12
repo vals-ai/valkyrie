@@ -1,6 +1,7 @@
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -17,8 +18,9 @@ from tracker import config
 from tracker.auth.identity import get_current_org
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.database.models import Org, OrgProviderSecret
-from tracker.exceptions import SecretNotFoundError
+from tracker.exceptions import SecretConfigurationError, SecretNotFoundError
 from tracker.sandbox_cost import DaytonaUsageAccessError
+from tracker.services.runs.providers import validate_provider_destination
 from tracker.services.wallet.price import runs_on_own_sandbox_account
 from tracker.types import AgentContractRequest, RunSettingsResponse, StartBenchmarkRequest
 
@@ -126,7 +128,38 @@ def test_underscored_provider_names_map(store: MagicMock) -> None:
     assert _client.get("/sandbox-providers").json() == {"providers": {"daytona_v2": "v2secret"}}
 
 
-@pytest.mark.description("An unknown provider or invalid secret name returns 422 and saves no mapping.")
+@pytest.mark.description("Authenticated users cannot map an organization secret to a local or unapproved provider.")
+@pytest.mark.parametrize("provider", ["vals_sandbox", "docker", "untrusted"])
+def test_unsupported_provider_mapping(provider: str, store: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+    _stored(store, "mine")
+
+    response = _client.put(f"/sandbox-providers/{provider}", json={"secret_name": "mine"})
+
+    assert response.status_code == 400
+    assert _client.get("/sandbox-providers").json() == {"providers": {}}
+
+
+@pytest.mark.description("A runner can map its existing Vals Sandbox key but cannot select a different credential.")
+async def test_managed_sandbox_mapping(store: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(
+        config, "MANAGED_VALS_SANDBOX_SECRETS", {f"valkyrie/tenants/{TEST_ORG_ID}/vals-sandbox-valsmith-dev"}
+    )
+    monkeypatch.setattr(config, "MANAGED_VALS_SANDBOX_URL", "https://sandbox.example.com")
+    _stored(store, "vals-sandbox-valsmith-dev", "other")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        mapped = await client.put("/sandbox-providers/vals_sandbox", json={"secret_name": "vals-sandbox-valsmith-dev"})
+        denied = await client.put("/sandbox-providers/vals_sandbox", json={"secret_name": "other"})
+        providers = await client.get("/sandbox-providers")
+
+    assert mapped.status_code == 200
+    assert denied.status_code == 400
+    assert providers.json()["providers"] == {"vals_sandbox": "vals-sandbox-valsmith-dev"}
+
+
+@pytest.mark.description("An invalid provider or secret name returns 422 and saves no mapping.")
 @pytest.mark.parametrize(
     ("provider", "body"),
     [
@@ -278,11 +311,6 @@ def test_platform_default_provider_authorization_and_billing(monkeypatch: pytest
     assert shared_exc_info.value.status_code == 404
 
     monkeypatch.setattr(config, "AWS_SHARED_SECRET_TENANTS", "")
-    with pytest.raises(HTTPException) as custom_exc_info:
-        tracker_main._reject_default_provider_with_custom_service(
-            authorized, tracker_main.BenchmarkServiceDestination.CUSTOM, org
-        )
-    assert custom_exc_info.value.status_code == 400
-    tracker_main._reject_default_provider_with_custom_service(
-        authorized, tracker_main.BenchmarkServiceDestination.HOSTED, org
-    )
+    with pytest.raises(SecretConfigurationError, match="connect your own secret"):
+        validate_provider_destination(authorized, tracker_main.BenchmarkServiceDestination.CUSTOM, org.name)
+    validate_provider_destination(authorized, tracker_main.BenchmarkServiceDestination.HOSTED, org.name)

@@ -28,7 +28,7 @@ _FORBIDDEN_HEADER_NAMES = {
     "x-benchmark-dataset-version",
     "x-real-ip",
 }
-_FORBIDDEN_HEADER_PREFIXES = ("forwarded", "proxy-", "sec-websocket-", "x-forwarded-")
+_FORBIDDEN_HEADER_PREFIXES = ("forwarded", "proxy-", "sec-websocket-", "x-forwarded-", "x-vals-")
 _VALS_DOMAIN = "vals.ai"
 _RESTRICTED_HOSTNAMES = {"internal", "local", "localhost"}
 _RESTRICTED_HOSTNAME_SUFFIXES = (".localhost", ".local", ".internal")
@@ -52,16 +52,22 @@ def validate_benchmark_name(value: str) -> str:
     return value
 
 
+def validate_service_header_value(value: str) -> str:
+    if not _HEADER_VALUE_RE.fullmatch(value):
+        raise ValueError("Unsupported benchmark service header")
+    return value
+
+
 def validate_service_headers(headers: Mapping[str, str]) -> None:
     for name, value in headers.items():
         normalized = name.lower()
         if (
             not _HEADER_NAME_RE.fullmatch(name)
-            or not _HEADER_VALUE_RE.fullmatch(value)
             or normalized in _FORBIDDEN_HEADER_NAMES
             or normalized.startswith(_FORBIDDEN_HEADER_PREFIXES)
         ):
             raise ValueError("Unsupported benchmark service header")
+        validate_service_header_value(value)
 
 
 def validate_service_header_name(name: str) -> str:

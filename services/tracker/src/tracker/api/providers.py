@@ -11,6 +11,7 @@ from tracker.auth.identity import get_current_org
 from tracker.database.models import Org
 from tracker.logging import get_logger
 from tracker.repositories.provider_secret import ProviderSecretRepository, ProviderSecretRepositoryDependency
+from tracker.runtime.secrets import validate_provider_secret_type
 from tracker.sandbox_cost import DAYTONA_PROVIDER, DaytonaUsageAccessError, check_daytona_usage_access
 from tracker.secret_access import resolve_secret_name, validate_secret_names
 from tracker.types import ProviderName, ProviderSecretRequest, ProvidersResponse
@@ -111,6 +112,10 @@ async def set_provider(
     repository: ProviderSecretRepositoryDependency,
     org: Org = Depends(require_secret_writer),
 ) -> ProvidersResponse:
+    reference = resolve_secret_name(
+        body.secret_name, org_id=org.id, org_name=org.name, auth_required=config.AUTH_REQUIRED
+    )
+    validate_provider_secret_type(provider, reference, org.id)
     await require_own_secret(body.secret_name, org)
     if provider == DAYTONA_PROVIDER:
         await _require_daytona_usage_access(org, body.secret_name)

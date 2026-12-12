@@ -366,6 +366,7 @@ class VerifierConfig(NetworkSettings):
     environment: EnvironmentConfig | None = None
     collect: list[CollectConfig] = Field(default_factory=list)
     models: list[str] = Field(default_factory=list)
+    passthrough: bool = False
 
     @field_validator("result_file")
     @classmethod

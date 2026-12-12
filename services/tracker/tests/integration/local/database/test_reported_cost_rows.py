@@ -141,13 +141,88 @@ class TestReportRunCosts:
         assert _reporters(postgres_session, custom.id) == ["custom:https://bench.customer.example"]
 
     @pytest.mark.description(
+        "Zero-cost entries count toward the run limit while corrections can replace an existing row."
+    )
+    def test_cumulative_report_rows(
+        self,
+        reporting_client: TestClient,
+        postgres_session: Session,
+        run: tuple[Benchmark, str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("tracker.repositories.cost.MAX_REPORTED_ROWS_PER_RUN", 1)
+        benchmark, token = run
+        assert _report(reporting_client, benchmark.id, [_cost(amount_usd=0)], token).status_code == 200
+        extra = _cost(source_id="other", amount_usd=0)
+        assert _report(reporting_client, benchmark.id, [_cost(), extra], token).status_code == 422
+        assert _rows(postgres_session, benchmark.id) == [("cluster_gpu", "coreweave", "attempt-1", 2.5, "node_hour", 0)]
+        assert _report(reporting_client, benchmark.id, [_cost()], token).status_code == 200
+        assert _rows(postgres_session, benchmark.id)[0][-1] == 40
+
+    @pytest.mark.description("The run limit includes prior reports and counts corrected costs only once.")
+    def test_cumulative_report_limit(
+        self, reporting_client: TestClient, postgres_session: Session, run: tuple[Benchmark, str]
+    ) -> None:
+        benchmark, token = run
+        assert _report(reporting_client, benchmark.id, [_cost(amount_usd=600_000)], token).status_code == 200
+
+        excess = _report(reporting_client, benchmark.id, [_cost(source_id="extra", amount_usd=500_000)], token)
+        correction = _report(reporting_client, benchmark.id, [_cost(amount_usd=700_000)], token)
+
+        assert excess.status_code == 422
+        assert correction.status_code == 200
+        assert [row[-1] for row in _rows(postgres_session, benchmark.id)] == [700_000]
+
+    @pytest.mark.description(
+        "Decimal amounts totaling the run cap are accepted and a further fractional charge is refused."
+    )
+    def test_exact_report_limit(
+        self, reporting_client: TestClient, postgres_session: Session, run: tuple[Benchmark, str]
+    ) -> None:
+        benchmark, token = run
+        amounts = [99_021.16, 324_374.53, 576_604.31]
+        report = [_cost(source_id=str(index), amount_usd=amount) for index, amount in enumerate(amounts)]
+        extra = _cost(source_id="extra", amount_usd=0.0000000001)
+
+        accepted = _report(reporting_client, benchmark.id, report, token)
+        refused = _report(reporting_client, benchmark.id, [extra], token)
+
+        assert accepted.status_code == 200
+        assert refused.status_code == 422
+        assert sorted(row[-1] for row in _rows(postgres_session, benchmark.id)) == amounts
+
+    @pytest.mark.description("An oversized list is rejected before duplicate costs can collapse to one row.")
+    def test_oversized_report(
+        self, reporting_client: TestClient, postgres_session: Session, run: tuple[Benchmark, str]
+    ) -> None:
+        benchmark, token = run
+
+        response = _report(reporting_client, benchmark.id, [_cost()] * 1001, token)
+
+        assert response.status_code == 422
+        assert _rows(postgres_session, benchmark.id) == []
+
+    @pytest.mark.description(
         "A report is refused with 422 and stores nothing when any cost in it is invalid.\n"
         "\n"
         "Test cases:\n"
         "- A cost type the Tracker records itself, such as `sandbox`.\n"
-        "- A cost without `amount_usd`."
+        "- A cost without `amount_usd`.\n"
+        "- An attempt ID longer than 200 characters.\n"
+        "- An amount too large for the wallet.\n"
+        "- An end time outside the supported UTC range."
     )
-    @pytest.mark.parametrize("bad_cost", [_cost(cost_type="sandbox"), _cost(amount_usd=None)])
+    @pytest.mark.parametrize(
+        "bad_cost",
+        [
+            _cost(cost_type="sandbox"),
+            _cost(amount_usd=None),
+            _cost(amount_usd=1e11),
+            _cost(attempt_id="a" * 201),
+            _cost(usage_end="9999-12-31T23:59:59-12:00"),
+            _cost(usage_end="0001-01-01T00:00:00+12:00"),
+        ],
+    )
     def test_bad_cost_is_refused(
         self,
         reporting_client: TestClient,

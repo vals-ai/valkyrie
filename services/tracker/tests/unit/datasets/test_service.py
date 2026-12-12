@@ -15,7 +15,13 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from benchmark_service import DockerfileSource, ImageSource, Resources, Sandbox, UnsupportedSandboxConfigError
-from benchmark_service.sandbox import DockerProviderConfig, ModalProviderConfig, SandboxProviderConfig
+from benchmark_service.sandbox import (
+    DockerProviderConfig,
+    ModalProviderConfig,
+    SandboxProviderConfig,
+    SnapshotSource,
+    TargetedSnapshotSource,
+)
 from benchmark_service.remote_grading import RemoteGradingAuthorization
 
 from tests.unit.datasets.support import CommandSandbox, FakeSandbox, OuterSandbox, store_archive, zip_bytes
@@ -28,6 +34,7 @@ from tracker.services.datasets.artifacts import (
     MissingSavedArtifactError,
 )
 from tracker.services.datasets.env import SecretReader
+from tracker.services.datasets.ref import HostedDataset
 from tracker.services.datasets.grading import (
     REWARD_TEXT_PATH,
     RESET_STEP_LOG_DIRS,
@@ -1002,7 +1009,7 @@ class TestSteps:
 
         await service.grade_step("task-s", "sandbox-1", "two", PROVIDER, grading_gateway=GATEWAY)
 
-        assert await service.grading_requirements("task-s") == ["openai/gpt-4o"]
+        assert (await service.grading_verifier("task-s", "two")).models == ["openai/gpt-4o"]
         assert any("MODEL_GATEWAY_API_KEY=mgwt_grading" in command for command in sandbox.commands)
 
     @pytest.mark.description("A task with steps cannot be graded as one.")
@@ -1354,6 +1361,48 @@ class TestRegrade:
     def store(self, tmp_path: Path) -> FilesystemObjectStore:
         return FilesystemObjectStore(tmp_path / "objects", tmp_path / "staging")
 
+    @pytest.mark.description("A platform regrade can use a separate verifier image but cannot open the agent snapshot.")
+    @pytest.mark.parametrize("own_image", [True, False], ids=["verifier-image", "inherited-snapshot"])
+    async def test_regrade_snapshot_source(
+        self, store: FilesystemObjectStore, monkeypatch: pytest.MonkeyPatch, own_image: bool
+    ) -> None:
+        toml = "[environment]\nsnapshot = 'private'\nworkdir = '/app'\n[verifier]\nenvironment_mode = 'separate'\n"
+        if own_image:
+            toml += "[verifier.environment]\ndocker_image = 'grader:1'\n"
+        dataset_id = uuid4()
+        archive = zip_bytes({"task.toml": toml, "instruction.md": "Task", "tests/test.sh": "#!/bin/bash\n"})
+        tasks = {"task": await store_archive(store, dataset_id, archive)}
+        ref = HostedDataset(benchmark="bench", dataset="data", dataset_id=dataset_id, revision=1)
+        provider = SimpleNamespace(
+            create_sandbox=AsyncMock(return_value=FakeSandbox(writes={REWARD_TEXT_PATH: b"1"})),
+            delete_sandbox=AsyncMock(),
+        )
+
+        async with dataset_tasks.dataset_service(ref, store, tasks=tasks, restrict_snapshots=True) as start:
+            with pytest.raises(InvalidTaskError, match="uses a snapshot"):
+                await start.retrieve_task("task")
+        async with dataset_tasks.dataset_service(
+            ref, store, tasks=tasks, restrict_snapshots=True, regrade_only=True
+        ) as regrade:
+            monkeypatch.setattr(regrade, "get_sandbox_provider", lambda _config: provider)
+
+            async def run() -> None:
+                await regrade.regrade(
+                    "task", {SAVED_ARTIFACTS_RUN: SAVED_RUN}, objects=store, labels={}, sandbox_provider=PROVIDER
+                )
+
+            if own_image:
+                await regrade.regrade_requirements(["task"])
+                await run()
+                provider.create_sandbox.assert_awaited_once()
+                assert provider.create_sandbox.await_args.args[0].source == ImageSource(image="grader:1")
+            else:
+                with pytest.raises(InvalidTaskError, match="uses a snapshot"):
+                    await regrade.regrade_requirements(["task"])
+                with pytest.raises(InvalidTaskError, match="uses a snapshot"):
+                    await run()
+                provider.create_sandbox.assert_not_awaited()
+
     @pytest.fixture
     def graded(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
         calls: list[tuple[Any, ...]] = []
@@ -1507,6 +1556,32 @@ class TestRegrade:
 
 @pytest.mark.description("A hosted dataset: the same answers from task archives in storage.")
 class TestFromAnArchive:
+    @pytest.mark.description("Dataset snapshots require the organization's own provider on both start and regrade.")
+    @pytest.mark.parametrize("target", ["", "snapshot_target = 'us'"])
+    async def test_snapshots_need_an_organization_provider(self, tmp_path: Path, target: str) -> None:
+        store = FilesystemObjectStore(tmp_path / "objects", tmp_path / "staging")
+        dataset_id = uuid4()
+        archive = zip_bytes(
+            {
+                "task.toml": f"[environment]\nsnapshot = 'private'\n{target}",
+                "instruction.md": "Task",
+                "tests/test.sh": "#!/bin/bash\n",
+            }
+        )
+        tasks = {"task": await store_archive(store, dataset_id, archive)}
+        ref = HostedDataset(benchmark="bench", dataset="data", dataset_id=dataset_id, revision=1)
+
+        async with dataset_tasks.dataset_service(ref, store, tasks=tasks, restrict_snapshots=True) as restricted:
+            with pytest.raises(InvalidTaskError, match="Connect your own sandbox provider"):
+                await restricted.retrieve_task("task")
+            with pytest.raises(InvalidTaskError, match="Connect your own sandbox provider"):
+                await restricted.regrade_requirements(["task"])
+
+        async with dataset_tasks.dataset_service(ref, store, tasks=tasks) as own:
+            result = await own.retrieve_task("task")
+            assert isinstance(result.source, (SnapshotSource, TargetedSnapshotSource))
+            assert result.source.snapshot == "private"
+
     @pytest.mark.description("A task in storage is selected retrieved and graded.")
     async def test_a_task_in_storage_is_selected_retrieved_and_graded(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

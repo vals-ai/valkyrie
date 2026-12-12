@@ -25,6 +25,8 @@ PROVIDER_SPLIT_BENCHMARKS = frozenset(
     name.strip() for name in os.environ.get("PROVIDER_SPLIT_BENCHMARKS", "").split(",") if name.strip()
 )
 PROVIDER_SPLIT_PROVIDERS = ("daytona", "daytona_v2", "modal")
+MANAGED_VALS_SANDBOX_SECRETS = frozenset(filter(None, os.environ.get("MANAGED_VALS_SANDBOX_SECRETS", "").split(",")))
+MANAGED_VALS_SANDBOX_URL = os.environ.get("MANAGED_VALS_SANDBOX_URL")
 DEFAULT_SANDBOX_PROVIDER = os.environ.get("DEFAULT_SANDBOX_PROVIDER", "").strip()
 DEFAULT_SANDBOX_PROVIDER_SECRET_NAME = os.environ.get("DEFAULT_SANDBOX_PROVIDER_SECRET_NAME", "").strip()
 PLATFORM_DEFAULT_PROVIDER_SECRET_LABEL = "Valkyrie default"

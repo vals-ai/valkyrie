@@ -7,7 +7,8 @@ from fastapi import HTTPException
 from main import _validate_run_sandbox_provider
 from tracker import config
 from tracker.clients.benchmark_service import create_benchmark_service_client
-from tracker.exceptions import SecretNotFoundError, SecretsError
+from tracker.database.models import Org
+from tracker.exceptions import SecretConfigurationError, SecretNotFoundError, SecretsError
 from tracker.local.resources import LocalResources
 from tracker.local.secrets import InMemorySecretStore, SecretsFile, load_execution_secrets
 from tracker.runtime.secrets import resolve_secrets
@@ -34,12 +35,32 @@ def test_self_hosted_provider_admission(
         provider_file.write_text(json.dumps({"type": "vals_sandbox"}))
         monkeypatch.setenv("SANDBOX_PROVIDER_FILE", str(provider_file))
         with pytest.raises(HTTPException) as error:
-            _validate_run_sandbox_provider(arguments)
+            _validate_run_sandbox_provider(arguments, Org(name="default"))
         assert error.value.status_code == 400
         assert "Requested sandbox provider does not match SANDBOX_PROVIDER_FILE" in error.value.detail
     else:
         monkeypatch.delenv("SANDBOX_PROVIDER_FILE", raising=False)
-        _validate_run_sandbox_provider(arguments)
+        _validate_run_sandbox_provider(arguments, Org(name="default"))
+
+
+@pytest.mark.description("A local run cannot reuse the managed sandbox exception for the same organization.")
+def test_local_run_rejects_managed_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    org = Org(name="runner")
+    reference = f"valkyrie/tenants/{org.id}/vals-sandbox-valsmith-dev"
+    monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(config, "MANAGED_VALS_SANDBOX_SECRETS", {reference})
+    monkeypatch.setattr(config, "MANAGED_VALS_SANDBOX_URL", "https://sandbox.example.com")
+    monkeypatch.delenv("SANDBOX_PROVIDER_FILE", raising=False)
+    arguments = LocalBenchmarkArguments(
+        contract=AgentContractRequest(name="agent"),
+        concurrency=1,
+        properties=LocalResources(data_root=tmp_path, secrets_manager_region="us-east-1"),
+        sandbox_provider="vals_sandbox",
+        sandbox_provider_secret_name=reference,
+    )
+
+    with pytest.raises(SecretConfigurationError):
+        _validate_run_sandbox_provider(arguments, org)
 
 
 @pytest.mark.description("A historical run with a hosted provider can construct a client for result reads.")

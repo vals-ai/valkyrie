@@ -18,7 +18,7 @@ from tracker.aws.secrets import SecretsManagerStore
 from tracker.config import AWS_DEPLOYMENT_REGION
 from tracker.logging import configure_logging, get_logger
 from tracker.sandbox import audit_sandbox_delete
-from tracker.clients.benchmark_service import fetch_sandbox_provider_config
+from tracker.runtime.secrets import fetch_sandbox_provider_config
 
 logger = get_logger(__name__)
 

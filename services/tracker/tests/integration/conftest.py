@@ -25,7 +25,7 @@ from tracker.runtime.artifacts import agent_bundle_key
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.database.models import DEFAULT_ORG_NAME, Org
 from tracker.types import AgentContractRequest
-from tracker.clients.benchmark_service import fetch_sandbox_provider_config
+from tracker.runtime.secrets import fetch_sandbox_provider_config
 from tracker.clients.dataset_tasks import DatasetTaskService
 from tracker.services.datasets.ref import LocalDataset
 from tracker.services.datasets.source import LocalFolderSource

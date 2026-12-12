@@ -6,14 +6,18 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from botocore.exceptions import ClientError
 from benchmark_service.sandbox.modal import ModalProviderConfig
+from benchmark_service.sandbox.vals_sandbox import ValsSandboxProviderConfig
 
+from tests.utils import TEST_ORG_ID
+from tracker import config as tracker_config
 from tracker.aws.clients import AWSClientProvider
+from tracker.aws.resolver import deployment_aws_runtime
 from tracker.aws.runtime import AWSResources, AWSRuntime
 from tracker.aws.services import CloudRuntimeFactory
-from tracker.exceptions import InvalidSandboxConfigurationError, SecretNotFoundError
+from tracker.exceptions import InvalidSandboxConfigurationError, SecretConfigurationError, SecretNotFoundError
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.aws.cloudwatch_logs import CloudWatchBenchmarkLogSink
-from tracker.types import AgentContractRequest, StartBenchmarkRequest
+from tracker.types import AgentContractRequest, OrgContext, StartBenchmarkRequest
 
 
 @pytest.mark.description("Read the persisted secret only when sandbox configuration is needed.")
@@ -21,7 +25,15 @@ async def test_runtime_resolves_provider_configuration_when_requested(
     monkeypatch: pytest.MonkeyPatch,
     aws_runtime: AWSRuntime,
 ) -> None:
-    resolve = AsyncMock(return_value={"MODAL_TOKEN_ID": "id", "MODAL_TOKEN_SECRET": "secret"})
+    monkeypatch.setattr("tracker.config.AUTH_REQUIRED", True)
+    resolve = AsyncMock(
+        return_value={
+            "MODAL_TOKEN_ID": "id",
+            "MODAL_TOKEN_SECRET": "secret",
+            "type": "vals_sandbox",
+            "VALS_SANDBOX_API_URL": "http://internal",
+        }
+    )
     monkeypatch.setattr(SecretsManagerStore, "get", resolve)
     runtime = CloudRuntimeFactory.create_runtime(
         aws_runtime,
@@ -36,6 +48,63 @@ async def test_runtime_resolves_provider_configuration_when_requested(
     assert isinstance(config, ModalProviderConfig)
     assert config.MODAL_TOKEN_ID == "id"
     assert config.MODAL_TOKEN_SECRET == "secret"
+
+
+@pytest.mark.description("Loading a historical run cannot turn a tenant secret into a sandbox server connection.")
+async def test_runtime_refuses_a_tenant_sandbox_server(
+    monkeypatch: pytest.MonkeyPatch, aws_runtime: AWSRuntime
+) -> None:
+    monkeypatch.setattr("tracker.config.AUTH_REQUIRED", True)
+    resolve = AsyncMock(return_value={"VALS_SANDBOX_API_URL": "http://internal", "VALS_SANDBOX_API_KEY": "key"})
+    monkeypatch.setattr(SecretsManagerStore, "get", resolve)
+    runtime = CloudRuntimeFactory.create_runtime(
+        aws_runtime, sandbox_provider="vals_sandbox", sandbox_provider_secret_name="tenant-secret"
+    )
+
+    with pytest.raises(SecretConfigurationError, match="Sandbox provider secrets"):
+        await runtime.get_sandbox_provider_config()
+
+    resolve.assert_not_awaited()
+
+
+@pytest.mark.description("Only the selected managed tenant can open its credential and rotations cannot redirect it.")
+async def test_managed_sandbox_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    stage = "dev"
+    reference = f"valkyrie/tenants/{TEST_ORG_ID}/vals-sandbox-valsmith-{stage}"
+    monkeypatch.setattr(tracker_config, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(tracker_config, "MANAGED_VALS_SANDBOX_SECRETS", {reference})
+    monkeypatch.setattr(tracker_config, "MANAGED_VALS_SANDBOX_URL", f"https://{stage}.example.com")
+    secret = {"VALS_SANDBOX_API_KEY": "first"}
+    resolve = AsyncMock(return_value=secret)
+    monkeypatch.setattr(SecretsManagerStore, "get", resolve)
+    org = OrgContext(id=TEST_ORG_ID, name="runner", storage_key="bucket")
+    other = org.model_copy(update={"id": uuid4()})
+    unauthorized = CloudRuntimeFactory.create_runtime(
+        deployment_aws_runtime(other), sandbox_provider="vals_sandbox", sandbox_provider_secret_name=reference
+    )
+
+    with pytest.raises(SecretConfigurationError):
+        await unauthorized.get_sandbox_provider_config()
+    wrong_credential = CloudRuntimeFactory.create_runtime(
+        deployment_aws_runtime(org),
+        sandbox_provider="vals_sandbox",
+        sandbox_provider_secret_name=f"valkyrie/tenants/{TEST_ORG_ID}/vals-sandbox-valsmith-prod",
+    )
+    with pytest.raises(SecretConfigurationError):
+        await wrong_credential.get_sandbox_provider_config()
+    resolve.assert_not_awaited()
+
+    runtime = CloudRuntimeFactory.create_runtime(
+        deployment_aws_runtime(org), sandbox_provider="vals_sandbox", sandbox_provider_secret_name=reference
+    )
+    provider = await runtime.get_sandbox_provider_config()
+
+    assert isinstance(provider, ValsSandboxProviderConfig)
+    assert provider.VALS_SANDBOX_API_URL == f"https://{stage}.example.com"
+
+    secret["VALS_SANDBOX_API_URL"] = "https://sandbox.example.com@169.254.169.254"
+    with pytest.raises(SecretConfigurationError, match="API URL"):
+        await runtime.get_sandbox_provider_config()
 
 
 @pytest.mark.description("Artifact locations work without touching AWS or sandbox credentials.")

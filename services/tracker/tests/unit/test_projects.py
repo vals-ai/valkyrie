@@ -1147,7 +1147,7 @@ def test_only_an_admin_of_the_projects_org_can_set_its_limit(
     response = _set_limit(router_bench)
 
     assert response.status_code == 403, response.text
-    assert response.json()["detail"] == f"Only {DESCOPE_ORG_ADMIN_ROLE}s of default or platform admins can set a limit"
+    assert "default" not in response.json()["detail"]
     assert limit_route.sent == []
 
 
@@ -1187,17 +1187,8 @@ def test_a_platform_admin_outside_the_org_sets_a_project_limit_by_org_id(
     response = _set_limit(router_bench)
 
     assert response.status_code == 200, response.text
+    assert _set_limit(router_bench, org_id=uuid4()).status_code == 404
     assert [sent.url.path for sent in limit_route.sent] == [f"/orgs/{TEST_ORG_ID}/projects/{router_bench.id}/limit"]
-
-
-@pytest.mark.description("A limit save for an organization id Tracker does not know answers 404.")
-def test_a_limit_save_for_an_unknown_org_answers_404(
-    database_session: Session, router_bench: Project, gateway_key_login: MagicMock, limit_route: LimitRoute
-) -> None:
-    response = _set_limit(router_bench, org_id=uuid4())
-
-    assert response.status_code == 404, response.text
-    assert limit_route.sent == []
 
 
 @pytest.mark.description("A project service failure on a limit save answers 503 with a try-again message.")

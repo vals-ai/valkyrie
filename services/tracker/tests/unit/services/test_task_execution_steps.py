@@ -15,6 +15,7 @@ from benchmark_service.sandbox import SandboxProviderConfig
 from benchmark_service.schemas import ChildEgress, EgressPolicy, RetrieveTaskResponse, SetupTaskResponse
 from sqlmodel import Session, col, select
 
+from tests.unit.datasets.test_service import STEPS_TOML, write_steps_task
 from tests.unit.services.task_execution_support import (
     FixedClock,
     create_task_environment,
@@ -31,6 +32,7 @@ from tracker.services.datasets.egress import NO_INFERENCE_HOST_WARNING
 from tracker.services.datasets.oracle import ORACLE_CONTRACT
 from tracker.services.datasets.retrieve_task import StepPlan, TaskFolderResponse
 from tracker.clients.dataset_tasks import DatasetTaskService
+from tracker.clients.model_gateway.tenant import GatewayLease
 from tracker.services.datasets.source import LocalFolderSource
 from tracker.services.datasets.steps import StepOutcome, StepSetupError
 from tracker.exceptions import AgentRunFailedError, OutputArtifactError
@@ -291,6 +293,49 @@ class TestSteps:
         assert result is not None
         assert result["rewards"] == {"reward": 0.75}
         assert [step["name"] for step in result["metadata"]["steps"]] == ["one", "two"]
+
+    @pytest.mark.description("Each step's grading lease allows only its verifier's models and operations.")
+    async def test_grading_lease_is_scoped_to_each_step(
+        self,
+        stepped: StepStarter,
+        contract: AgentContractRequest,
+        database_session: Session,
+        bound_controls: Any,
+        runtime_services: RuntimeServices,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        write_steps_task(
+            tmp_path,
+            STEPS_TOML.replace(
+                '[[steps]]\nname = "two"',
+                '[steps.verifier]\nmodels = ["anthropic/claude-opus-5"]\npassthrough = true\n[[steps]]\nname = "two"',
+            ).replace('env = { MODE = "two" }', 'models = ["openai/gpt-4o", "openai/gpt-4o"]\npassthrough = false'),
+        )
+        (tmp_path / "task-s").rename(tmp_path / "task_0")
+        run = stepped(_response("one", "two"), [_grade(1.0), _grade(1.0)])
+        monkeypatch.setattr(run.service, "_image_user", AsyncMock(return_value=None))
+        monkeypatch.setattr(
+            "tracker.services.tasks.execute.selected_project_gateway_reference", Mock(return_value="key")
+        )
+        monkeypatch.setattr(
+            "tracker.services.tasks.execute.resolve_secrets",
+            AsyncMock(return_value={"MODEL_GATEWAY_URL": "https://gateway.test", "MODEL_GATEWAY_API_KEY": "key"}),
+        )
+        mint = AsyncMock(return_value=GatewayLease(token="grading-token", lease_id="grading-lease", expires_at=0))
+        monkeypatch.setattr("tracker.services.gateway.tokens.mint_gateway_lease", mint)
+        monkeypatch.setattr("tracker.services.gateway.tokens.revoke_gateway_lease", AsyncMock())
+
+        await _run(run, contract, database_session, runtime_services, bound_controls)
+
+        assert [(call.kwargs["allowed_models"], call.kwargs["operations"]) for call in mint.await_args_list] == [
+            (["anthropic/claude-opus-5"], ["query", "tokens_count", "passthrough"]),
+            (["openai/gpt-4o"], ["query", "tokens_count"]),
+        ]
+        assert (await run.service.grading_requirements_response("task_0")).models == [
+            "anthropic/claude-opus-5",
+            "openai/gpt-4o",
+        ]
 
     @pytest.mark.description(
         "A verifier sandbox announced while grading one step is last seen when that grading ends, not after later steps."

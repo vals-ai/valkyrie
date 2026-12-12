@@ -181,6 +181,21 @@ async def test_run_secret_reader_tries_the_run_org_first(
         assert await read("TOKEN") == expected
 
 
+@pytest.mark.description("Dataset environment fields cannot read the Vals Sandbox credential.")
+async def test_task_cannot_read_sandbox_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+    org = OrgContext(id=UUID("00000000-0000-0000-0000-000000000001"), name="runner", storage_key=None)
+    monkeypatch.setattr(
+        config, "MANAGED_VALS_SANDBOX_SECRETS", {f"valkyrie/tenants/{org.id}/vals-sandbox-valsmith-dev"}
+    )
+    request = cast(Any, SimpleNamespace(properties=None))
+    runtime = cast(Any, SimpleNamespace(secrets=StubStore({})))
+    read = start.task_secret_reader(request, runtime, org)
+    for prefix in ("", f"valkyrie/tenants/{org.id}/"):
+        with pytest.raises(SecretConfigurationError, match="may not reference"):
+            await read(f"{prefix}vals-sandbox-valsmith-dev#VALS_SANDBOX_API_KEY")
+
+
 @pytest.mark.description("Decryption faults on any candidate cannot be masked by fallbacks or explicit defaults.")
 @pytest.mark.parametrize("fallback", [None, "shared-value"])
 @pytest.mark.parametrize("fault_index", [0, 1])

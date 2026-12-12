@@ -51,7 +51,7 @@ class StepRun:
     set_phase: Callable[[FailurePhase], None]
     redact: Callable[[str], str]
     restrict_egress: Callable[[EgressPolicy | None, str, str], Awaitable[None]] | None
-    grading_gateway: Callable[[], AbstractAsyncContextManager[ScopedGateway | None]]
+    grading_gateway: Callable[[str], AbstractAsyncContextManager[ScopedGateway | None]]
 
 
 @dataclass
@@ -155,7 +155,7 @@ async def run_steps(
         if run.restrict_egress is not None:
             await run.restrict_egress(step.egress_evaluation, step.name, "evaluation")
         run.task_logs.last_log_time = time.monotonic()
-        async with run.grading_gateway() as gateway:
+        async with run.grading_gateway(step.name) as gateway:
             outcome = await run.until_stream_ends(
                 run_benchmark_service_websocket(
                     run.service.grade_step(

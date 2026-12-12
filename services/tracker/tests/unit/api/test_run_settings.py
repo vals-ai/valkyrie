@@ -209,6 +209,10 @@ def test_self_hosted_callers_can_bind_a_secret_without_descope_admin(monkeypatch
             "/settings/benchmark-services/swebench",
             {"url": "https://a.dev", "auth_secret_name": "k", "auth_header_name": "Host"},
         ),
+        (
+            "/settings/benchmark-services/swebench",
+            {"url": "https://a.dev", "auth_secret_name": "k", "auth_header_name": "x-Vals-Email"},
+        ),
     ],
 )
 def test_invalid_providers_benchmarks_urls_and_auth_are_rejected(

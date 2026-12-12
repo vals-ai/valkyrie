@@ -8,7 +8,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from tracker.audit import audited
 from tracker.auth.credentials import read_credential
 from tracker.auth.identity import (
-    NOT_A_MEMBER,
     LoginIdentity,
     RequestIdentity,
     get_current_login,
@@ -55,6 +54,7 @@ from tracker.types import (
     SPEND_SUBCATEGORIES,
 )
 
+_LIMIT_FORBIDDEN = "Insufficient access to project limits for the requested organization"
 STRICT_SPEND_TAXONOMY_ORGS = frozenset({"vals.ai"})
 
 router = APIRouter(prefix="/projects")
@@ -430,69 +430,69 @@ def set_project_limit(
     organizations: OrganizationRepositoryDependency,
     login: LoginIdentity = Depends(get_current_login),
 ) -> ProjectLimit:
-    org = organizations.get(org_id)
-    if org is None:
-        raise HTTPException(status_code=404, detail="Not found")
-    _require_limit_admin(login, org, "set a limit")
+    org = _limit_org(organizations, login, None, org_id, allow_platform_admin=True)
+    _require_limit_admin(login, org)
     project = _project_or_404(repository.get_by_id(org.id, project_id), project_id)
     repository.set_limit(project, request)
     return request
 
 
-def _require_limit_admin(login: LoginIdentity, org: Org, action: str) -> None:
+def _require_limit_admin(login: LoginIdentity, org: Org) -> None:
     if (
         DESCOPE_ORG_ADMIN_ROLE not in login.organizations.get(org.name, ())
         and PLATFORM_ADMIN_PERMISSION not in login.permissions
     ):
-        raise HTTPException(
-            status_code=403, detail=f"Only {DESCOPE_ORG_ADMIN_ROLE}s of {org.name} or platform admins can {action}"
-        )
+        raise HTTPException(status_code=403, detail=_LIMIT_FORBIDDEN)
 
 
 def limit_admin_org(
     request: Request, organizations: OrganizationRepositoryDependency, login: LoginIdentity = Depends(get_current_login)
 ) -> Org:
-    org = _requested_org(request, organizations, login)
-    _require_limit_admin(login, org, "decide a limit request")
+    org = _requested_org(request, organizations, login, allow_platform_admin=True)
+    _require_limit_admin(login, org)
     return org
 
 
 def member_or_platform_admin_org(
     request: Request, organizations: OrganizationRepositoryDependency, login: LoginIdentity = Depends(get_current_login)
 ) -> Org:
-    org = _requested_org(request, organizations, login)
-    if PLATFORM_ADMIN_PERMISSION not in login.permissions:
-        _require_member(login, org)
-    return org
+    return _requested_org(request, organizations, login, allow_platform_admin=True)
 
 
 def member_org(
     request: Request, organizations: OrganizationRepositoryDependency, login: LoginIdentity = Depends(get_current_login)
 ) -> Org:
-    org = _requested_org(request, organizations, login)
-    _require_member(login, org)
-    return org
+    return _requested_org(request, organizations, login, allow_platform_admin=False)
 
 
-def _require_member(login: LoginIdentity, org: Org) -> None:
-    if org.name not in login.organizations:
-        raise HTTPException(status_code=403, detail=NOT_A_MEMBER)
-
-
-def _requested_org(request: Request, organizations: OrganizationRepository, login: LoginIdentity) -> Org:
+def _requested_org(
+    request: Request, organizations: OrganizationRepository, login: LoginIdentity, *, allow_platform_admin: bool
+) -> Org:
     tenant = read_credential(request).tenant
-    name = tenant or login.current_organization
-    org = (_org_by_id(organizations, tenant) if tenant else None) or organizations.get_by_name(name)
-    if org is None:
-        raise HTTPException(status_code=404, detail=f"Organization '{name}' not found")
-    return org
-
-
-def _org_by_id(organizations: OrganizationRepository, value: str) -> Org | None:
     try:
-        return organizations.get(UUID(value))
+        org_id = UUID(tenant) if tenant else None
     except ValueError:
-        return None
+        org_id = None
+    return _limit_org(
+        organizations, login, tenant or login.current_organization, org_id, allow_platform_admin=allow_platform_admin
+    )
+
+
+def _limit_org(
+    organizations: OrganizationRepository,
+    login: LoginIdentity,
+    name: str | None,
+    org_id: UUID | None,
+    *,
+    allow_platform_admin: bool,
+) -> Org:
+    platform_admin = allow_platform_admin and PLATFORM_ADMIN_PERMISSION in login.permissions
+    org = organizations.project_limit_org(name, org_id, None if platform_admin else login.organizations.keys())
+    if org is None:
+        if platform_admin:
+            raise HTTPException(status_code=404, detail="Not found")
+        raise HTTPException(status_code=403, detail=_LIMIT_FORBIDDEN)
+    return org
 
 
 @router.post(

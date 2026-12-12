@@ -19,7 +19,7 @@ from tracker.local.resources import LocalResources
 from tracker.runtime.services import RuntimeServices
 from tracker.sandbox import SANDBOX_AUTO_STOP_INTERVAL, SANDBOX_CREATE_TIMEOUT
 from tracker.types import ActiveNativeOutput
-from tracker.clients.benchmark_service import fetch_sandbox_provider_config
+from tracker.runtime.secrets import fetch_sandbox_provider_config
 
 
 @pytest.fixture(

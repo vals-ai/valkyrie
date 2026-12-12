@@ -83,6 +83,7 @@ def deployment_aws_runtime(org: OrgContext, properties: AWSResources | None = No
         resources=resources,
         clients=_client_provider(org, resources.region),
         expected_bucket_owner=_deployment_account_id(),
+        org_id=org.id,
     )
 
 

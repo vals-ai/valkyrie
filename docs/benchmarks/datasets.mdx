@@ -72,6 +72,8 @@ API_KEY = "${ClientConfig#API_KEY}"
 - Only the sandbox that runs the verifier can reach the Gateway host, and only while it grades.
   A separate verifier starts with no network and gets the Gateway host before the verifier
   runs.
+- To let the verifier call provider APIs through the Gateway's passthrough routes, such as a coding agent CLI that talks to the provider API directly, also set `passthrough = true`. It needs `models`.
+- Each step's verifier can call only its effective `models`. Set `passthrough = false` on a step's verifier to override an inherited opt-in.
 - A task that lists models fails to grade when the run has no grading token.
 - A compose verifier can't list models while its environment has `network_mode = "no-network"`.
 - To move a verifier from a Gateway secret to `models`, remove `MODEL_GATEWAY_URL` and

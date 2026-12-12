@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from tracker import config
 from tracker.api.secrets import require_own_secret
+from tracker.runtime.secrets import is_vals_sandbox_credential
 from tracker.auth.descope import is_org_admin
 from tracker.auth.identity import RequestIdentity, get_current_identity
 from tracker.config import AUTH_REQUIRED, DESCOPE_ORG_ADMIN_ROLE
@@ -124,6 +125,8 @@ async def set_benchmark_service(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     if body.auth_secret_name is not None:
         await require_service_secret_admin(identity)
+        if is_vals_sandbox_credential(body.auth_secret_name, identity.org.id):
+            raise HTTPException(status_code=400, detail="A sandbox credential cannot authenticate a benchmark service.")
         await require_own_secret(body.auth_secret_name, identity.org)
     repository.save(
         UserBenchmarkService(org_id=identity.org.id, user_id=user_id, benchmark=benchmark, **body.model_dump())

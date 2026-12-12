@@ -673,6 +673,7 @@ async def test_grading_lease_attests_the_judge(monkeypatch: pytest.MonkeyPatch) 
         attempt_id="attempt-1",
         identity=identity,
         org_name="vals.ai",
+        passthrough=False,
     ):
         pass
 

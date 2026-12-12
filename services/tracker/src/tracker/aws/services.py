@@ -103,6 +103,7 @@ class CloudRuntimeFactory:
             logs=CloudWatchBenchmarkLogSink(clients, resources.log_group),
             log_reader=CloudWatchLogProvider(clients, resources.log_group),
             log_locations=CloudWatchBenchmarkLogLocations(resources),
+            managed_org_id=runtime.org_id,
             artifacts=S3ArtifactLocations(resources),
             sandbox_provider=sandbox_provider,
             sandbox_provider_secret_name=sandbox_provider_secret_name,

@@ -85,9 +85,11 @@ from tracker.services.datasets.user import non_root_user, root_source
 from tracker.services.datasets.rewards import extract_rewards
 from tracker.services.datasets.separate_verifier import (
     Layers,
+    VerifierKind,
     compose_verifier_resources,
     grade_separately,
     verifier_environment,
+    verifier_kind,
     verifier_request,
 )
 from tracker.services.datasets.source import ArchiveSource, LocalFolderSource, TaskSource
@@ -138,6 +140,7 @@ class ResolvedStep(NamedTuple):
     instruction: str
     verifier_env: dict[str, str]
     verifier_sandbox_env: dict[str, str]
+    verifier: VerifierConfig
 
 
 class ResolvedTask(NamedTuple):
@@ -148,7 +151,7 @@ class ResolvedTask(NamedTuple):
     secret_values: list[str]
     compose_verifier_resources: list[Resources]
     steps: dict[str, ResolvedStep]
-    grading_models: list[str]
+    verifier: VerifierConfig
     verifier_image: SandboxCreateRequest | None
 
 
@@ -160,12 +163,14 @@ class DatasetTaskService:
         artifact_sink: ArtifactSink | None = None,
         *,
         regrade_only: bool = False,
+        restrict_snapshots: bool = False,
     ) -> None:
         self._sandbox_providers = SandboxProviders()
         self.source = source
         self._read_secret = read_secret
         self._artifact_sink = artifact_sink
         self._regrade_only = regrade_only
+        self._restrict_snapshots = restrict_snapshots
         self._tasks: dict[str, ResolvedTask] = {}
         self._image_configs: dict[str, ImageConfig] = {}
         self._image_config_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -242,15 +247,13 @@ class DatasetTaskService:
                     )
                     secret_values.extend(env[name] for name in secret_env)
                     steps: dict[str, ResolvedStep] = {}
-                    grading_models = dict.fromkeys(config.verifier.models)
                     for step in [] if self._regrade_only else config.steps:
                         verifier = step_verifier(config, step)
-                        grading_models.update(dict.fromkeys(verifier.models))
                         step_env, step_sandbox_env, step_secrets = await self._resolve_grader(
                             f"Task {task_id!r} step {step.name!r}", verifier
                         )
                         instruction = read_instruction(step_dir(task_dir, step) / INSTRUCTION_FILE)
-                        steps[step.name] = ResolvedStep(instruction, step_env, step_sandbox_env)
+                        steps[step.name] = ResolvedStep(instruction, step_env, step_sandbox_env, verifier)
                         secret_values.extend(step_secrets)
                     instruction_path = task_dir / INSTRUCTION_FILE
                     verifier_image = None
@@ -268,7 +271,7 @@ class DatasetTaskService:
                         secret_values,
                         compose_verifier_resources(config, task_dir),
                         steps,
-                        list(grading_models),
+                        config.verifier,
                         verifier_image,
                     )
                     self._build_contexts.push_async_exit(pending.pop_all())
@@ -619,7 +622,16 @@ class DatasetTaskService:
         )
 
     async def grading_requirements(self, task_id: str, dataset: str | None = None) -> list[str]:
-        return list((await self._task(task_id)).grading_models)
+        task = await self._task(task_id)
+        models = dict.fromkeys(task.verifier.models)
+        for step in task.steps.values():
+            models.update(dict.fromkeys(step.verifier.models))
+        return list(models)
+
+    async def grading_verifier(self, task_id: str, step_name: str | None = None) -> VerifierConfig:
+        task = await self._task(task_id)
+        verifier = task.verifier if step_name is None else task.steps[step_name].verifier
+        return verifier.model_copy(update={"models": list(dict.fromkeys(verifier.models))})
 
     async def grading_requirements_response(
         self, task_id: str, dataset: str | None = None
@@ -635,7 +647,17 @@ class DatasetTaskService:
         report = validate_task(task_dir)
         if report.config is None or not report.ok:
             raise InvalidTaskError(f"Task {task_id!r} is not valid: {'; '.join(report.errors)}")
-        return report.config
+        config = report.config
+        if self._restrict_snapshots and config.environment.snapshot:
+            if (
+                not self._regrade_only
+                or not config.verifier.is_separate
+                or verifier_kind([(config.verifier.environment, task_dir / TESTS_PART)]) == VerifierKind.AGENT
+            ):
+                raise InvalidTaskError(
+                    f"Task {task_id!r} uses a snapshot. Connect your own sandbox provider to use dataset snapshots."
+                )
+        return config
 
     async def evaluate_instance(
         self,
@@ -825,6 +847,7 @@ def dataset_service(
     tasks: Mapping[str, str] | None = None,
     *,
     regrade_only: bool = False,
+    restrict_snapshots: bool = False,
 ) -> DatasetTaskService:
     if isinstance(ref, LocalDataset):
         return DatasetTaskService(
@@ -833,5 +856,9 @@ def dataset_service(
     if ref.dataset_id is None or tasks is None:
         raise ValueError(f"The dataset {ref.benchmark}/{ref.dataset} has not been resolved to a version")
     return DatasetTaskService(
-        ArchiveSource(objects, ref.dataset_id, tasks), read_secret, artifact_sink, regrade_only=regrade_only
+        ArchiveSource(objects, ref.dataset_id, tasks),
+        read_secret,
+        artifact_sink,
+        regrade_only=regrade_only,
+        restrict_snapshots=restrict_snapshots,
     )

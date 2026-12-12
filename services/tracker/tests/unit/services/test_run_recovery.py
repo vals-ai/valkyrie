@@ -1850,6 +1850,36 @@ class TestRunRecovery:
             "task_ids": None,
         }
 
+    @pytest.mark.description(
+        "A blocked provider prevents a force stop or shed before changing a run or contacting its provider."
+    )
+    @pytest.mark.parametrize("action", ["stop", "shed"])
+    def test_unsupported_force_stop_provider(
+        self, action: str, example_benchmark_object: Benchmark, database_session: Session, monkeypatch: MonkeyPatch
+    ) -> None:
+        run = example_benchmark_object
+        run.status = BenchmarkStatus.IN_PROGRESS
+        run.arguments = run.arguments.model_copy(
+            update={"sandbox_provider": "vals_sandbox", "sandbox_provider_secret_name": "legacy", "concurrency": 5}
+        )
+        database_session.add(run)
+        database_session.commit()
+        monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+        force_stop = AsyncMock()
+        monkeypatch.setattr("main.force_stop_sandboxes", force_stop)
+
+        if action == "stop":
+            response = client.post(f"/stop-benchmark/{run.id}?force=true")
+        else:
+            response = client.post(f"/benchmarks/{run.id}/shed", json={"concurrency": 1})
+
+        assert response.status_code == 400
+        assert "contact an operator" in response.json()["detail"]
+        force_stop.assert_not_awaited()
+        database_session.refresh(run)
+        assert run.status == BenchmarkStatus.IN_PROGRESS
+        assert run.arguments.concurrency == 5
+
     @pytest.mark.description("Reject an invalid managed force stop without changing run state.")
     async def test_force_stop_missing_provider_secret_does_not_mutate_run(
         self,
@@ -2338,6 +2368,49 @@ class TestRunRecovery:
         assert stored is not None
         assert stored.arguments.concurrency == 3
         assert stored.arguments.selected_project_gateway_secret_ref == original_ref
+        assert mock_launcher.queued_calls == []
+
+    @pytest.mark.description(
+        "Recovery and regrade withhold current and former default credentials from custom services."
+    )
+    @pytest.mark.parametrize("action", ["retry", "resume", "regrade"])
+    def test_default_provider_cannot_move_to_a_custom_service(
+        self,
+        action: str,
+        example_benchmark_object: Benchmark,
+        database_session: Session,
+        monkeypatch: MonkeyPatch,
+        mock_launcher: MockLauncher,
+    ) -> None:
+        run = example_benchmark_object
+        url = "https://8.8.8.8"
+        monkeypatch.setattr(config, "DEFAULT_SANDBOX_PROVIDER", "daytona")
+        monkeypatch.setattr(config, "DEFAULT_SANDBOX_PROVIDER_SECRET_NAME", run.arguments.sandbox_provider_secret_name)
+        if action == "regrade":
+            run.custom_benchmark_service = url
+            run.status = BenchmarkStatus.FINISHED
+            run.arguments.uses_default_sandbox_provider = True
+            monkeypatch.setattr(config, "DEFAULT_SANDBOX_PROVIDER_SECRET_NAME", "rotated")
+        if action == "retry":
+            run.status = BenchmarkStatus.STOPPED
+        task = Task(
+            org_id=TEST_ORG_ID, task_id="task", benchmark=run.id, status=TaskStatus.FINISHED, eval_resume_state={"a": 1}
+        )
+        database_session.add_all([run, task])
+        database_session.commit()
+
+        response = (
+            client.post(f"/regrade-benchmark/{run.id}", json={"dataset": "new"})
+            if action == "regrade"
+            else client.post(
+                f"/retry-or-resume-benchmark/{run.id}", params={"retry": action == "retry"}, json={"benchmark_url": url}
+            )
+        )
+
+        assert response.status_code == 400, response.text
+        assert "connect your own secret" in response.json()["detail"]
+        database_session.refresh(run)
+        assert run.custom_benchmark_service == (url if action == "regrade" else None)
         assert mock_launcher.queued_calls == []
 
     @pytest.mark.description(
@@ -3500,7 +3573,7 @@ class TestRunRecovery:
             concurrency=2,
             task_ids=["task_retry", "task_original"],
             sandbox_provider="daytona",
-            sandbox_provider_secret_name="provider-secret",
+            sandbox_provider_secret_name=benchmark_row.arguments.sandbox_provider_secret_name,
             properties=_RESOURCES,
         )
 

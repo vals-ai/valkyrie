@@ -1,8 +1,9 @@
 import json
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from functools import cache
@@ -198,19 +199,20 @@ def part_of(cost_type: str) -> Part:
     return Part.SERVICE
 
 
-def attempt_started_at(attempt_id: str) -> datetime:
-    _, _, micros = attempt_id.rpartition("-")
-    return datetime.fromtimestamp(int(micros, 16) / 1_000_000, tz=UTC)
-
-
 def _latest_attempt_before(failure: InfrastructureFailure, attempts: set[str]) -> str | None:
     prefix = f"{failure.task_row_id.hex}-"
-    started = [
-        (attempt_started_at(attempt_id), attempt_id)
-        for attempt_id in attempts
-        if attempt_id.startswith(prefix) and attempt_started_at(attempt_id) <= as_utc(failure.failed_at)
-    ]
-    return max(started)[1] if started else None
+    failed_micros = int(as_utc(failure.failed_at).timestamp() * 1_000_000)
+    latest: tuple[int, str | None] = (-1, None)
+    for attempt_id in attempts:
+        if not attempt_id.startswith(prefix):
+            continue
+        suffix = attempt_id[len(prefix) :]
+        if not re.fullmatch("[0-9a-f]{1,15}", suffix):
+            continue
+        micros = int(suffix, 16)
+        if latest[0] < micros <= failed_micros:
+            latest = micros, attempt_id
+    return latest[1]
 
 
 def waived_attempts(failures: Iterable[InfrastructureFailure], attempt_ids: Iterable[str]) -> frozenset[str]:

@@ -599,7 +599,8 @@ def sandbox_markup(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     "Test cases:\n"
     "- A $10 sandbox row bills $12 with markup and a $1 search row bills at cost.\n"
     "- A $4 sandbox row from an attempt lost to infrastructure bills $0.\n"
-    "- A $5 sandbox row on the org's own provider account bills $0."
+    "- A $5 sandbox row on the org's own provider account bills $0.\n"
+    "- A reported cost with an unreadable timestamp and an unfamiliar attempt ID still bills at cost."
 )
 def test_run_costs_carry_billed_usd(postgres_machine_client: TestClient, control_postgres_session: Session) -> None:
     session = control_postgres_session
@@ -634,6 +635,19 @@ def test_run_costs_carry_billed_usd(postgres_machine_client: TestClient, control
                 updated_at=STAMP + timedelta(hours=1),
             )
         )
+    session.add(
+        RunCost(
+            benchmark_id=billed_run.id,
+            cost_type="cluster_gpu",
+            source_id="nodes",
+            provider="coreweave",
+            reporter="custom:https://bench.example",
+            amount_usd=2.0,
+            attempt_id=f"{task.id.hex}-unknown",
+            usage_end=datetime.fromisoformat("9999-12-31T23:59:59-12:00"),
+            updated_at=STAMP + timedelta(hours=1),
+        )
+    )
     session.commit()
 
     response = postgres_machine_client.get("/project-service/run-costs", headers=_AUTH)
@@ -645,6 +659,7 @@ def test_run_costs_carry_billed_usd(postgres_machine_client: TestClient, control
         for cost in entry["costs"]
     }
     assert billed == {
+        (str(billed_run.id), 2.0): 2.0,
         (str(billed_run.id), 4.0): 0.0,
         (str(billed_run.id), 10.0): 12.0,
         (str(billed_run.id), 1.0): 1.0,

@@ -127,7 +127,7 @@ async def _org_usage(bind: Engine, query: UsageQuery, now: datetime) -> OrgUsage
     if org is None or is_valsmith_org(org.name):
         return None
     try:
-        for run_id, error in (await charge_runs(bind, org, query.since, now)).failed.items():
+        for run_id, error in (await charge_runs(bind, org, query.since, now)).items():
             logger.error("Pricing a run failed", extra={"run_id": str(run_id)}, exc_info=error)
     except Exception as error:
         logger.error("Pricing an org's runs failed", extra={"org_id": str(org.id)}, exc_info=error)

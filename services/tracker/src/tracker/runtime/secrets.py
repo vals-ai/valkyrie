@@ -1,9 +1,11 @@
 import re
 from typing import Protocol, TypeAlias
+from uuid import UUID
 
 from benchmark_service import SandboxProviderConfig, sandbox_provider_config_from_mapping
 from pydantic import ValidationError
 
+from tracker import config
 from tracker.exceptions import InvalidSandboxConfigurationError, SecretConfigurationError
 
 
@@ -26,6 +28,30 @@ def secret_set_instruction(name: str) -> str:
     return "Set it with `valkyrie secret set` and use the printed reference."
 
 
+def is_vals_sandbox_credential(name: str, org_id: UUID | None = None) -> bool:
+    if not config.AUTH_REQUIRED:
+        return False
+    if org_id is not None and not name.startswith(TENANT_SECRET_ROOT):
+        name = f"{TENANT_SECRET_ROOT}{org_id}/{name}"
+    return name in config.MANAGED_VALS_SANDBOX_SECRETS
+
+
+def validate_provider_secret_type(provider_type: str, secret_name: str, managed_org_id: UUID | None) -> None:
+    if not config.AUTH_REQUIRED:
+        return
+    if is_vals_sandbox_credential(secret_name):
+        if (
+            provider_type == "vals_sandbox"
+            and managed_org_id is not None
+            and secret_name.startswith(f"{TENANT_SECRET_ROOT}{managed_org_id}/")
+            and config.MANAGED_VALS_SANDBOX_URL
+        ):
+            return
+    elif provider_type in {"daytona", "daytona_v2", "modal"}:
+        return
+    raise SecretConfigurationError("Sandbox provider secrets do not support this provider for this organization.")
+
+
 def sandbox_provider_config_from_secret(secret: SecretValue, provider_type: str) -> SandboxProviderConfig:
     if not isinstance(secret, dict):
         raise InvalidSandboxConfigurationError("Expected sandbox provider secret to be a JSON object")
@@ -43,10 +69,28 @@ class SecretStore(Protocol):
         raise NotImplementedError
 
 
+async def fetch_sandbox_provider_config(
+    secret_name: str,
+    secret_store: SecretStore,
+    provider_type: str,
+    managed_org_id: UUID | None = None,
+) -> SandboxProviderConfig:
+    validate_provider_secret_type(provider_type, secret_name, managed_org_id)
+    secret = await secret_store.get(secret_name)
+    if config.AUTH_REQUIRED and provider_type == "vals_sandbox":
+        url = config.MANAGED_VALS_SANDBOX_URL
+        if not url or not isinstance(secret, dict) or secret.get("VALS_SANDBOX_API_URL", url) != url:
+            raise SecretConfigurationError("Vals Sandbox requires the deployment's configured API URL.")
+        secret = {**secret, "VALS_SANDBOX_API_URL": url}
+    return sandbox_provider_config_from_secret(secret, provider_type)
+
+
 async def resolve_secrets(secrets: dict[str, str], secret_store: SecretStore) -> dict[str, str]:
     resolved: dict[str, str] = {}
     fetched: dict[str, SecretValue] = {}
     for env_name, secret_name in secrets.items():
+        if is_vals_sandbox_credential(secret_name):
+            raise SecretConfigurationError("The Vals Sandbox credential can only be used by its provider.")
         if secret_name not in fetched:
             fetched[secret_name] = await secret_store.get(secret_name)
         secret_value = fetched[secret_name]

@@ -38,6 +38,7 @@ class RunSnapshot(BaseModel):
     custom_benchmark_service: str | None
     benchmark_service_woken: bool
     arguments: dict[str, Any]
+    uses_default_sandbox_provider: bool = False
 
 
 class ReadRunStateRequest(BaseModel):

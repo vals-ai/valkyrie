@@ -227,9 +227,8 @@ def _env_problems(config: TaskConfig) -> list[str]:
         for key in config.environment.env
         if key in PLATFORM_ENV_NAMES or key.startswith("VALKYRIE_")
     )
-    verifiers = {
-        "[verifier]": config.verifier,
-        **{f"[steps.{step.name}.verifier]": step_verifier(config, step) for step in config.steps},
+    verifiers = {f"[steps.{step.name}.verifier]": step_verifier(config, step) for step in config.steps} or {
+        "[verifier]": config.verifier
     }
     problems.extend(
         f"{label}.env can't set {key}; the platform sets it for [verifier].models"
@@ -237,6 +236,11 @@ def _env_problems(config: TaskConfig) -> list[str]:
         if verifier.models
         for key in (MODEL_GATEWAY_URL, MODEL_GATEWAY_API_KEY)
         if key in verifier.env
+    )
+    problems.extend(
+        f"{label}.passthrough needs {label}.models"
+        for label, verifier in verifiers.items()
+        if verifier.passthrough and not verifier.models
     )
     return problems
 

@@ -19,7 +19,7 @@ from tracker.logging import get_logger
 from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.sandbox import SandboxCreationState, create_sandbox
 from tracker.types import ManagedExecutionContext
-from tracker.clients.benchmark_service import fetch_sandbox_provider_config
+from tracker.runtime.secrets import fetch_sandbox_provider_config
 from tracker.clients.dataset_tasks import DatasetTaskService
 from tracker.services.runs.stop import initiate_stop_benchmark
 from tracker.services.sandboxes import force_stop_sandboxes

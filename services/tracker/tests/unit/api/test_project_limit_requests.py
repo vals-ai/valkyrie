@@ -150,9 +150,6 @@ def test_only_an_admin_of_the_projects_org_decides(
     response = client.post(f"/projects/by-id/{project.id}/limit-requests/{uuid4()}/{action}", headers=DASHBOARD_TENANT)
 
     assert response.status_code == 403, response.text
-    assert response.json() == {
-        "detail": f"Only {DESCOPE_ORG_ADMIN_ROLE}s of default or platform admins can decide a limit request"
-    }
     assert limit_requests.sent == []
 
 
@@ -411,6 +408,35 @@ def test_a_member_of_another_org_cannot_list_raises_by_org_id(
     response = client.get(f"/projects/by-id/{project.id}/limit-requests", headers=DASHBOARD_TENANT)
 
     assert response.status_code == 403, response.text
+    assert limit_requests.sent == []
+
+
+@pytest.mark.parametrize("route", ["list", "set"])
+@pytest.mark.description("Foreign and nonexistent org IDs produce the same refusal without disclosing the org's name.")
+async def test_foreign_org_is_indistinguishable_from_an_unknown_org(
+    database_session: Session, project: Project, descope: MagicMock, limit_requests: LimitRequestRoutes, route: str
+) -> None:
+    descope.mgmt.user.load_by_user_id.return_value["user"]["userTenants"] = [{"tenantId": "other-org"}]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tracker.test") as http:
+
+        async def request(org_id: str) -> httpx.Response:
+            if route == "set":
+                return await http.put(
+                    f"/projects/by-id/{project.id}/limit",
+                    params={"org_id": org_id},
+                    headers=HUMAN,
+                    json={"limit_dollars": "5"},
+                )
+            return await http.get(
+                f"/projects/by-id/{project.id}/limit-requests", headers=HUMAN | {"x-valkyrie-tenant": org_id}
+            )
+
+        foreign = await request(str(TEST_ORG_ID))
+        missing = await request(str(uuid4()))
+
+    assert foreign.status_code == missing.status_code == 403
+    assert foreign.json() == missing.json()
+    assert "default" not in foreign.text
     assert limit_requests.sent == []
 
 

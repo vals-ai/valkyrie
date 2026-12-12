@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from main import app
 from tests.utils import TEST_ORG_ID
 import tracker.auth.descope as descope
+import tracker.auth.identity as auth_identity
 from tracker.auth.identity import RequestIdentity, get_current_identity
 from tracker.database.models import Org
 
@@ -24,7 +25,11 @@ class FakeFga:
 
 
 def _login(
-    monkeypatch: pytest.MonkeyPatch, *roles: str, user_id: str | None = "U1", platform_admin: bool = False
+    monkeypatch: pytest.MonkeyPatch,
+    *roles: str,
+    user_id: str | None = "U1",
+    platform_admin: bool = False,
+    access_key_id: str | None = None,
 ) -> FakeFga:
     async def membership_roles(_user_id: str) -> dict[str, tuple[str, ...]]:
         return {ORG.name: roles}
@@ -32,7 +37,7 @@ def _login(
     fga = FakeFga(platform_admin)
     monkeypatch.setattr(descope, "descope_management", lambda: SimpleNamespace(fga=fga))
     monkeypatch.setattr(descope, "_cached_membership_roles", membership_roles)
-    identity = RequestIdentity(org=ORG, access_key_id="K1", user_id=user_id)
+    identity = RequestIdentity(org=ORG, access_key_id=access_key_id, user_id=user_id)
     monkeypatch.setitem(app.dependency_overrides, get_current_identity, lambda: identity)
     return fga
 
@@ -69,6 +74,46 @@ def test_billing_org(
     )
     if platform_admin:
         assert fga.checks[0]["resource"] == ORG.name
+
+
+@pytest.mark.description("An org admin's API key can identify its billing org but cannot authorize a billing change.")
+def test_admin_access_key_cannot_authorize_billing_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    _login(monkeypatch, "Valkyrie Admin", access_key_id="K1")
+
+    response = _client.post("/billing/org")
+
+    assert response.status_code == 200
+    assert response.json()["org_id"] == str(TEST_ORG_ID)
+    assert response.json()["billing_admin"] is False
+
+
+@pytest.mark.description(
+    "A bearer token exchanged from an API key never authorizes a billing change.\n"
+    "\n"
+    "Test cases:\n"
+    "- An admin's login session token gets `billing_admin` true.\n"
+    "- A token for a key bound to an admin gets `billing_admin` false.\n"
+    "- A token for a key with no bound user gets `billing_admin` false."
+)
+@pytest.mark.parametrize(
+    ("claims", "admin"),
+    [({"sub": "U1"}, True), ({"sub": "K1", "user_id": "U1"}, False), ({"sub": "K1"}, False)],
+)
+def test_exchanged_key_bearer_cannot_authorize_billing_changes(
+    monkeypatch: pytest.MonkeyPatch, claims: dict[str, str], admin: bool
+) -> None:
+    async def membership_roles(user_id: str) -> dict[str, tuple[str, ...]]:
+        return {"default": ("Valkyrie Admin",)} if user_id == "U1" else {}
+
+    monkeypatch.setattr(auth_identity, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(descope, "validate_bearer", lambda _token: claims | {"tenants": {"default": {}}})
+    monkeypatch.setattr(descope, "descope_management", lambda: SimpleNamespace(fga=FakeFga(False)))
+    monkeypatch.setattr(descope, "_cached_membership_roles", membership_roles)
+
+    response = _client.post("/billing/org", headers={"authorization": "Bearer token"})
+
+    assert response.status_code == 200
+    assert response.json()["billing_admin"] is admin
 
 
 @pytest.mark.description(

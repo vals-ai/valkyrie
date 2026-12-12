@@ -175,6 +175,7 @@ def read_run_state(body: ReadRunStateRequest, request: Request, session: Session
         custom_benchmark_service=benchmark.custom_benchmark_service,
         benchmark_service_woken=wake_recorded(session, benchmark.name),
         arguments=benchmark.arguments.model_dump(mode="json"),
+        uses_default_sandbox_provider=benchmark.arguments.uses_default_sandbox_provider,
     )
     session.commit()
     return complete_response(session, snapshot)

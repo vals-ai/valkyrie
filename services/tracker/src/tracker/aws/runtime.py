@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Annotated
+from uuid import UUID
 
 from pydantic import ConfigDict, Field, with_config
 
@@ -22,3 +23,4 @@ class AWSRuntime:
     resources: AWSResources
     clients: AWSClientProvider
     expected_bucket_owner: str | None = None
+    org_id: UUID | None = None

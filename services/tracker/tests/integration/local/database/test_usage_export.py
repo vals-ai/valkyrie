@@ -17,6 +17,7 @@ from tracker.api import usage_export
 from tracker.clients.model_gateway.machine import RunSums
 from tracker.database.models import Benchmark, BenchmarkStatus, Org, RunCharge, RunCost
 from tracker.database.session import get_session
+from tracker.repositories.fleet import FleetRepository
 from tracker.repositories.organization import OrganizationRepository
 from tracker.repositories.run_hold import RunHoldRepository
 from tracker.services import run_holds
@@ -206,6 +207,51 @@ class TestUsageExport:
         assert (orgs["linked"].email, orgs["linked"].total_usd) == (None, Decimal(0))
         assert (orgs["default"].internal, orgs["linked"].internal) == (False, True)
         assert second.unknown_org_ids == [ghost]
+
+    @pytest.mark.description(
+        "An old, invalid cost never interrupts billing for other runs.\n"
+        "\n"
+        "Test cases:\n"
+        "- A charge that overflows keeps the previous total for its run.\n"
+        "- A cost whose timestamp falls outside the supported UTC range still counts toward its run."
+    )
+    @pytest.mark.parametrize(
+        ("amount", "usage_end", "expected"),
+        [(1e11, None, 3), (2, datetime.fromisoformat("9999-12-31T23:59:59-12:00"), 6)],
+    )
+    def test_legacy_costs(
+        self, client: TestClient, contact_org: Engine, amount: float, usage_end: datetime | None, expected: int
+    ) -> None:
+        poisoned = _run(contact_org)
+        healthy = _run(contact_org)
+        _cost(contact_org, poisoned, 3.0)
+        _cost(contact_org, healthy, 2.0)
+        assert _usage(client, TEST_ORG_ID).orgs[0].total_usd == 5
+
+        with Session(contact_org) as session:
+            session.add(
+                RunCost(
+                    benchmark_id=poisoned,
+                    attempt_id="attempt-1",
+                    cost_type="cluster_gpu",
+                    source_id="nodes",
+                    provider="coreweave",
+                    reporter="custom:https://bench.example",
+                    amount_usd=amount,
+                    usage_end=usage_end,
+                    updated_at=NOW,
+                )
+            )
+            session.commit()
+        _cost(contact_org, poisoned, 1.0)
+        _cost(contact_org, healthy, 7.0)
+        usage = _usage(client, TEST_ORG_ID).orgs[0]
+
+        with Session(contact_org) as session:
+            costs = FleetRepository(session).costs_since(SINCE)
+            assert [row.incurred_at for row in costs if row.provider == "coreweave"] == [NOW - timedelta(hours=1)]
+        assert usage.total_usd == expected + 9
+        assert {run.run_id: run.usd for run in usage.runs} == {poisoned: expected, healthy: 9}
 
     @pytest.mark.description(
         "A run that costs under a cent is saved at its exact amount, and exporting again keeps it."
