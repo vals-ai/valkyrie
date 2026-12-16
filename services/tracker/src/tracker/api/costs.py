@@ -42,6 +42,10 @@ def _parse_window_bound(value: Any) -> date | datetime:
     moment = datetime.fromisoformat(value)
     if moment.tzinfo is None:
         raise ValueError("a datetime bound must carry a timezone, e.g. 2026-10-30T21:00:00Z")
+    try:
+        moment.astimezone(ZoneInfo("UTC"))
+    except OverflowError as exc:
+        raise ValueError("datetime bound is out of range") from exc
     return moment
 
 
@@ -448,7 +452,7 @@ def get_sandbox_cost_rows(
         int,
         Query(ge=1, le=SANDBOX_ROWS_MAX_PAGE_SIZE, description="Most rows returned in one page."),
     ] = SANDBOX_ROWS_PAGE_SIZE,
-    offset: Annotated[int, Query(ge=0, description="Rows skipped before the page starts.")] = 0,
+    offset: Annotated[int, Query(ge=0, le=2**63 - 1, description="Rows skipped before the page starts.")] = 0,
     org: Org = Depends(get_current_org),
 ) -> SandboxCostRowsResponse:
     window_start, window_end = _window(start, end)

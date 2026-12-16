@@ -109,7 +109,7 @@ def get_run_error_history(
     benchmark: RunBenchmarkDependency,
     repository: BenchmarkRepositoryDependency,
     limit: int = Query(default=500, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
 ) -> RunErrorHistoryPage:
     events = repository.task_error_history(benchmark, limit + 1, offset)
     return RunErrorHistoryPage(
@@ -141,7 +141,7 @@ def get_benchmark_tasks(
     sort: TaskSort = Query(default="started_at"),
     sort_dir: Literal["asc", "desc"] = Query(default="desc"),
     limit: int = Query(default=50, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
     outcome: Literal["solved", "unsolved", "unscored"] | None = Query(default=None),
     org: Org = Depends(get_current_org),
 ) -> TasksResponse:

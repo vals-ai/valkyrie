@@ -1,9 +1,0 @@
-{
-  "organization": "customer.example",
-  "principals": {
-    "replace-with-stable-hydra-subject": {
-      "email": "engineer@customer.example",
-      "role": "runner"
-    }
-  }
-}

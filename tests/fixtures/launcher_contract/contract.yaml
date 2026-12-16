@@ -1,0 +1,10 @@
+name: launcher_fixture
+install_cmd: 'true'
+task_environment: launcher
+kwargs:
+  model:
+    type: str
+    required: true
+run_cmd: >-
+  python3 /bundle/fixture/check.py {model} {problem_statement_path}
+final_output: /logs/fixture

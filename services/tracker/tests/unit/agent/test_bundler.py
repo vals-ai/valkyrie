@@ -6,6 +6,7 @@ import pytest
 
 from pydantic import ValidationError
 
+from tracker.agent.archive import read_agent_contract, validate_agent_archive
 from tracker.agent.contract import get_contract_from_zip_bytes, read_agent_name
 from tracker.agent.schemas import AgentConfig, AgentContract, OutputArtifact, validate_agent_name
 from tracker.exceptions import BundlerError
@@ -56,6 +57,30 @@ secrets:
         serialized_artifact = contract.model_dump(mode="json")["output_artifacts"][0]
         assert serialized_artifact["required"] is False
         assert contract.secrets == {"API_KEY": "API key"}
+
+    @pytest.mark.description("Publishing, inspecting and running an agent reject oversized or aliased YAML contracts.")
+    @pytest.mark.parametrize(
+        ("extension", "extra", "error"),
+        [
+            (".yml", " " * 1024**2, "contract exceeds"),
+            (".yaml", "base: &a {key: x}\nkwargs:\n  opt: {type: dict, required: false, default: *a}", "aliases"),
+        ],
+        ids=["large", "alias"],
+    )
+    def test_rejects_unsafe_agent_contracts(self, extension: str, extra: str, error: str) -> None:
+        stream = BytesIO()
+        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(
+                f"demo/contract{extension}",
+                "name: demo\ninstall_cmd: 'true'\nrun_cmd: 'echo {problem_statement_path}'\n" + extra,
+            )
+
+        with pytest.raises(ValueError, match=error):
+            validate_agent_archive(stream, "demo")
+        with pytest.raises(ValueError, match=error):
+            read_agent_contract(stream, "demo")
+        with pytest.raises(BundlerError, match=error):
+            get_contract_from_zip_bytes("demo", stream.getvalue(), AgentConfig())
 
     @pytest.mark.description("An agent zip without a contract reports the missing contract.")
     def test_get_contract_from_zip_bytes_reports_missing_contract(self) -> None:

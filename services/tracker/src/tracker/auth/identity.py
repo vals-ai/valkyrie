@@ -21,6 +21,7 @@ from tracker.auth.self_hosted import load_self_hosted_keys
 from tracker.config import AUTH_REQUIRED, PASSKEY_ORGS
 from tracker.aws.tenant_storage import TenantBucketError, ensure_managed_org_bucket
 from tracker.database.models import DEFAULT_ORG_NAME, Org
+from tracker.repositories.access_key_revocation import AccessKeyRevocationRepository
 from tracker.repositories.organization import OrganizationRepository
 from tracker.services.access_keys import access_key_usage
 from tracker.database.session import database_call, get_session
@@ -46,7 +47,9 @@ class RequestIdentity:
     user_id: str | None = None
     passkey: bool = False
     self_hosted: bool = False
+    read_only: bool = False
     acceptance_dataset_id: UUID | None = None
+    descope_session_subject: str | None = None
 
     @property
     def tenant_name(self) -> str:
@@ -63,9 +66,11 @@ class _Credentials:
     user_id: str | None = None
     passkey: bool = False
     self_hosted: bool = False
+    read_only: bool = False
     oidc_role: str | None = None
     acceptance_dataset_id: UUID | None = None
     existing_org_only: bool = False
+    descope_session_subject: str | None = None
 
 
 _Identity = TypeVar("_Identity", RequestIdentity, _Credentials)
@@ -105,8 +110,14 @@ def get_or_create_org(tenant_name: str, session: Session) -> Org:
     return OrganizationRepository(session).get_by_name(tenant_name) or _create_org(tenant_name, session)
 
 
-def _require_org(tenant_name: str, session: Session) -> Org:
-    org = get_or_create_org(tenant_name, session)
+def _require_org(credentials: _Credentials, session: Session) -> Org:
+    if (
+        not credentials.self_hosted
+        and credentials.access_key_id
+        and AccessKeyRevocationRepository(session).is_revoked(credentials.access_key_id)
+    ):
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    org = get_or_create_org(credentials.tenant_name, session)
     prepare_org_storage(session, org)
     return org
 
@@ -199,7 +210,27 @@ def require_install_provisioning_client(request: Request) -> None:
 async def _get_credentials(request: Request) -> _Credentials | None:
     if not AUTH_REQUIRED and not isinstance(getattr(request.state, "install_acceptance", None), OIDCIdentity):
         return None
-    return await _authenticate(request, read_credential(request))
+    credentials = await _authenticate(request, read_credential(request))
+    require_read_method(request, credentials.read_only)
+    return credentials
+
+
+def _bearer_subject(claims: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    subject = descope.string_claim(claims, "sub")
+    canonical = descope.string_claim(claims, "dsub") or subject
+    key_id = descope.string_claim(claims, "keyId")
+    owner = descope.string_claim(claims, "user_id")
+    custom = claims.get("customClaims")
+    nested: Mapping[str, object] = cast(Mapping[str, object], custom) if isinstance(custom, Mapping) else {}
+    nested_owner = descope.string_claim(nested, "user_id")
+    key_subject = canonical and canonical.startswith("K")
+    if not (key_id or owner or nested_owner or key_subject or descope.has_claim(claims, descope.KeyClaim.USER)):
+        return None, subject
+    if not (key_id or canonical):
+        raise HTTPException(status_code=401, detail="Invalid session")
+    if owner is None and nested.get(descope.KeyClaim.USER) is True:
+        owner = nested_owner
+    return key_id or canonical, owner
 
 
 async def _authenticate(request: Request, credential: Credential) -> _Credentials:
@@ -214,8 +245,8 @@ async def _authenticate(request: Request, credential: Credential) -> _Credential
             if isinstance(acceptance, OIDCIdentity)
             else await asyncio.to_thread(verifier.authenticate, token, credential.tenant)
         )
-        require_read_method(request, oidc.role == "reader")
         return _Credentials(
+            read_only=oidc.role == "reader",
             tenant_name=oidc.organization,
             email=oidc.email,
             user_id=oidc.user_id,
@@ -229,8 +260,8 @@ async def _authenticate(request: Request, credential: Credential) -> _Credential
             raise HTTPException(status_code=401, detail="This Tracker requires an x-api-key access key")
         keys = await asyncio.to_thread(load_self_hosted_keys, config.SELF_HOSTED_AUTH_FILE)
         key = keys.authenticate(token, credential.tenant)
-        require_read_method(request, key.read_only)
         return _Credentials(
+            read_only=key.read_only,
             tenant_name=keys.organization,
             access_key_id=key.id,
             email=key.email.lower(),
@@ -245,33 +276,33 @@ async def _authenticate(request: Request, credential: Credential) -> _Credential
             if isinstance(tenants_claim, Mapping)
             else []
         )
+        key_id, user_id = _bearer_subject(claims)
+        if key_id:
+            descope.require_single_key_tenant(tenants)
         tenant = require_organization(tenants, _chosen_organization(tenants, credential.tenant, claims))
-        bound_user_id = descope.string_claim(claims, "user_id")
-        is_access_key = bound_user_id is not None
-        user_id = bound_user_id if is_access_key else descope.string_claim(claims, "sub")
-        requires_membership = descope.has_claim(claims, descope.KeyClaim.USER) or (
-            not is_access_key and user_id is not None and not user_id.startswith("K")
-        )
+        user_key = descope.has_claim(claims, descope.KeyClaim.USER)
+        requires_membership = user_key or (key_id is None and user_id is not None)
         if requires_membership and not await descope.is_member(user_id, tenant):
             raise HTTPException(status_code=401, detail="Invalid session")
 
-        require_read_method(request, descope.has_claim(claims, descope.KeyClaim.READ_ONLY))
         return _Credentials(
+            read_only=descope.has_claim(claims, descope.KeyClaim.READ_ONLY),
             tenant_name=tenant,
-            access_key_id=descope.string_claim(claims, "sub") if is_access_key else None,
-            record_key_usage=descope.has_claim(claims, descope.KeyClaim.USER),
+            access_key_id=key_id,
+            descope_session_subject=descope.string_claim(claims, "sub"),
+            record_key_usage=user_key,
             email=descope.string_claim(claims, "email", lowercase=True),
             name=descope.string_claim(claims, "name"),
             user_id=user_id,
-            passkey=not is_access_key and "webauthn" in (claims.get("amr") or ()),
+            passkey=key_id is None and "webauthn" in (claims.get("amr") or ()),
         )
 
     key = await descope.run_in_executor(exchange_and_normalize_access_key, token, executor=descope.credential_executor)
     if key.requires_membership and not await descope.is_member(key.user_id, key.tenant_name):
         raise HTTPException(status_code=401, detail="Invalid API key")
-    require_read_method(request, key.read_only)
     return _Credentials(
         tenant_name=key.tenant_name,
+        read_only=key.read_only,
         access_key_id=key.access_key_id,
         record_key_usage=key.requires_membership,
         email=key.email,
@@ -298,7 +329,7 @@ async def _identity_from_credentials(credentials: _Credentials | None, session: 
         if org is None:
             raise HTTPException(status_code=403, detail="This login cannot access the requested organization")
     else:
-        org = await database_call(lambda: _require_org(credentials.tenant_name, session))
+        org = await database_call(lambda: _require_org(credentials, session))
     add_request_fields(
         auth_method=_auth_method(credentials),
         actor=credentials.user_id or credentials.access_key_id or credentials.oidc_role,
@@ -309,11 +340,13 @@ async def _identity_from_credentials(credentials: _Credentials | None, session: 
     return RequestIdentity(
         org=org,
         access_key_id=credentials.access_key_id,
+        descope_session_subject=credentials.descope_session_subject,
         email=credentials.email,
         name=credentials.name,
         user_id=credentials.user_id,
         passkey=credentials.passkey,
         self_hosted=credentials.self_hosted,
+        read_only=credentials.read_only,
         acceptance_dataset_id=credentials.acceptance_dataset_id,
     )
 
@@ -340,7 +373,8 @@ async def get_current_login(request: Request) -> LoginIdentity:
         if credential.is_session
         else {}
     )
-    if (user_id := descope.string_claim(claims, "sub")) is None:
+    key_id, user_id = _bearer_subject(claims)
+    if key_id is not None or user_id is None:
         raise HTTPException(status_code=403, detail=LOGIN_REQUIRED)
     if (user := await descope.live_user(user_id)) is None:
         raise HTTPException(status_code=403, detail=LOGIN_REQUIRED)

@@ -1,20 +1,35 @@
 from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import Depends
-from sqlalchemy import text
+from sqlalchemy import String, cast, func, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
 import tracker.config as config
-from tracker.database.models import Org, OrgBillingContact, OrgRunHold
+from tracker.database.models import Benchmark, Org, OrgBillingContact, OrgRunHold
 from tracker.database.session import get_session
 from tracker.repositories.advisory_lock import advisory_lock_key
 from tracker.secret_access import is_valsmith_org, may_use_shared_secrets
 
 _INITIAL_HOLD_REASON = "Your Valkyrie balance is $0.00. Add funds in the console's Credits tab to start runs."
+
+
+@dataclass(frozen=True)
+class OrgDirectoryEntry:
+    org_id: UUID
+    name: str
+    email: str | None
+    billing_started_at: datetime | None
+    has_payment_method: bool
+    runs_count: int
+    last_run_at: datetime | None
+    held: bool
+    hold_reason: str | None
+    held_at: datetime | None
 
 
 class OrganizationRepository:
@@ -126,6 +141,93 @@ class OrganizationRepository:
         org.storage_key = storage_key
         self._session.add(org)
         self.commit_and_refresh(org)
+
+    def _directory_query(self):
+        run_stats = (
+            select(
+                col(Benchmark.org_id).label("org_id"),
+                func.count(col(Benchmark.id)).label("runs_count"),
+                func.max(col(Benchmark.started_at)).label("last_run_at"),
+            )
+            .group_by(col(Benchmark.org_id))
+            .subquery()
+        )
+        return (
+            select(
+                Org,
+                OrgBillingContact,
+                OrgRunHold,
+                func.coalesce(run_stats.c.runs_count, 0).label("runs_count"),
+                run_stats.c.last_run_at.label("last_run_at"),
+            )
+            .outerjoin(OrgBillingContact, col(Org.id) == col(OrgBillingContact.org_id))
+            .outerjoin(OrgRunHold, col(Org.id) == col(OrgRunHold.org_id))
+            .outerjoin(run_stats, col(Org.id) == run_stats.c.org_id),
+            run_stats,
+        )
+
+    @staticmethod
+    def _to_directory_entry(
+        org: Org,
+        contact: OrgBillingContact | None,
+        hold: OrgRunHold | None,
+        runs_count: int,
+        last_run_at: datetime | None,
+    ) -> OrgDirectoryEntry:
+        return OrgDirectoryEntry(
+            org_id=org.id,
+            name=org.name,
+            email=contact.email if contact is not None else None,
+            billing_started_at=contact.started_at if contact is not None else None,
+            has_payment_method=contact.has_payment_method if contact is not None else False,
+            runs_count=int(runs_count),
+            last_run_at=last_run_at,
+            held=hold is not None,
+            hold_reason=hold.reason if hold is not None else None,
+            held_at=hold.held_at if hold is not None else None,
+        )
+
+    def list_directory(
+        self,
+        *,
+        q: str | None = None,
+        held_only: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[OrgDirectoryEntry], int]:
+        statement, run_stats = self._directory_query()
+        filters = []
+        if held_only:
+            filters.append(col(OrgRunHold.org_id).is_not(None))
+        needle = q.strip() if q else ""
+        if needle:
+            pattern = f"%{needle}%"
+            filters.append(
+                or_(
+                    col(Org.name).ilike(pattern),
+                    col(OrgBillingContact.email).ilike(pattern),
+                    cast(col(Org.id), String).ilike(pattern),
+                )
+            )
+        if filters:
+            statement = statement.where(*filters)
+        total = int(self._session.exec(select(func.count()).select_from(statement.subquery())).one())
+        latest = func.coalesce(col(OrgBillingContact.started_at), run_stats.c.last_run_at)
+        rows = self._session.exec(
+            statement.order_by(latest.desc().nullslast(), col(Org.name).asc()).offset(offset).limit(limit)
+        ).all()
+        return [
+            self._to_directory_entry(org, contact, hold, runs_count, last_run_at)
+            for org, contact, hold, runs_count, last_run_at in rows
+        ], total
+
+    def directory_entry(self, org_id: UUID) -> OrgDirectoryEntry | None:
+        statement, _ = self._directory_query()
+        row = self._session.exec(statement.where(col(Org.id) == org_id)).first()
+        if row is None:
+            return None
+        org, contact, hold, runs_count, last_run_at = row
+        return self._to_directory_entry(org, contact, hold, runs_count, last_run_at)
 
 
 OrganizationRepositoryDependency = Annotated[OrganizationRepository, Depends(OrganizationRepository)]

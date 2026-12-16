@@ -1,16 +1,17 @@
 import asyncio
+import shlex
 import shutil
 import sys
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import DEFAULT, AsyncMock, MagicMock
 from uuid import UUID
 
 import pytest
 from benchmark_service import ComposeSource, ImageSource, SandboxError
-from benchmark_service.sandbox.types import ExecResult, SandboxNotFoundError
+from benchmark_service.sandbox.types import SandboxNotFoundError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlmodel import Session
@@ -45,6 +46,17 @@ class NativeCase:
         return self.task.active_native_output
 
 
+async def _stream(command: str, *, timeout: float, **_kwargs: object) -> AsyncIterator[str]:
+    assert command.isascii() and command.isprintable()
+    process = await asyncio.create_subprocess_exec(
+        "sh", "-c", command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    output, error = await asyncio.wait_for(process.communicate(), timeout=timeout)
+    assert process.returncode == 0, error
+    yield output[:11].decode()
+    yield output[11:].decode()
+
+
 @pytest.fixture
 def native_case(
     local_app: FastAPI,
@@ -66,22 +78,8 @@ def native_case(
     database_session.commit()
     database_session.refresh(task)
 
-    async def execute(command: str, *, timeout: float) -> ExecResult:
-        process = await asyncio.create_subprocess_exec(
-            "sh", "-c", command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        output, error = await asyncio.wait_for(process.communicate(), timeout=timeout)
-        assert process.returncode is not None
-
-        return ExecResult(exit_code=process.returncode, output=(output + error).decode())
-
-    async def download(remote_path: str) -> bytes:
-        assert Path(remote_path).is_absolute()
-        return Path(remote_path).read_bytes()
-
     sandbox = MagicMock()
-    sandbox.exec = AsyncMock(side_effect=execute)
-    sandbox.download_file = AsyncMock(side_effect=download)
+    sandbox.command = MagicMock(wraps=_stream)
     provider = MagicMock()
     provider.get_sandbox = AsyncMock(return_value=sandbox)
     config = MagicMock()
@@ -133,13 +131,106 @@ class TestNativeOutput:
         assert response.headers["x-native-output-generation"] == generation
         assert response.headers["cache-control"] == listing.headers["cache-control"] == "no-store"
         native_case.provider.get_sandbox.assert_awaited_with("sandbox-current")
-        native_case.sandbox.download_file.assert_awaited_once_with(str(file))
         assert native_case.runtime.objects.mock_calls == []
 
         detail = client.get(native_case.url.removesuffix("/native-output"), headers=_HEADERS)
 
         assert "active_native_output" not in detail.json()
         assert "active_native_output" not in native_case.task.model_dump()
+
+    @pytest.mark.description("Native paths with terminal controls stay literal through listing and download.")
+    def test_terminal_control_paths(
+        self, client: TestClient, native_case: NativeCase, database_session: Session
+    ) -> None:
+        root = native_case.root / "root\x15\n"
+        root.mkdir()
+        file = root / "file\x15'$(false)\n"
+        file.write_bytes(b"control")
+        native_case.task.active_native_output = native_case.descriptor.model_copy(update={"output_path": str(root)})
+        database_session.add(native_case.task)
+        database_session.commit()
+
+        response = client.get(
+            f"{native_case.url}/file",
+            params={"path": file.name, "generation": native_case.descriptor.generation},
+            headers=_HEADERS,
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.content == b"control"
+
+    @pytest.mark.description("Native output rejects an oversized listing before returning any names or bytes.")
+    @pytest.mark.parametrize("limit", ["MAX_NATIVE_LIST_BYTES", "MAX_NATIVE_FILES"])
+    def test_native_listing_limits(
+        self, client: TestClient, native_case: NativeCase, monkeypatch: pytest.MonkeyPatch, limit: str
+    ) -> None:
+        monkeypatch.setattr(f"tracker.runtime.native_output.{limit}", 1)
+        (native_case.root / "a").write_bytes(b"a")
+        (native_case.root / "b").write_bytes(b"b")
+
+        listing = client.get(f"{native_case.url}/files", headers=_HEADERS)
+        response = client.get(
+            f"{native_case.url}/file",
+            params={"path": "a", "generation": native_case.descriptor.generation},
+            headers=_HEADERS,
+        )
+
+        assert listing.status_code == response.status_code == 413
+
+    @pytest.mark.description("Native reads bound both the listed size and the bytes returned after a file grows.")
+    @pytest.mark.parametrize(
+        ("before", "after", "status"),
+        [(0, 0, 200), (5, 5, 200), (6, 6, 413), (5, 6, 413), (5, 8, 413), (1, 2048, 413)],
+    )
+    def test_native_file_limit(
+        self,
+        client: TestClient,
+        native_case: NativeCase,
+        monkeypatch: pytest.MonkeyPatch,
+        before: int,
+        after: int,
+        status: int,
+    ) -> None:
+        monkeypatch.setattr("tracker.runtime.native_output.MAX_NATIVE_FILE_BYTES", 5)
+        file = native_case.root / "it's data; echo hello"
+        file.write_bytes(b"a" * before)
+
+        def grow(command: str, *, timeout: float) -> AsyncIterator[str]:
+            if native_case.sandbox.command.call_count == 2:
+                file.write_bytes(b"b" * after)
+            return _stream(command, timeout=timeout)
+
+        native_case.sandbox.command.side_effect = grow
+        response = client.get(
+            f"{native_case.url}/file",
+            params={"path": file.name, "generation": native_case.descriptor.generation},
+            headers=_HEADERS,
+        )
+
+        assert response.status_code == status
+        if status == 200:
+            assert response.content == b"b" * after
+        else:
+            assert response.json() == {"detail": "Native file is too large to return"}
+        if before > 5:
+            assert file.read_bytes() == b"a" * before
+
+    @pytest.mark.description("Native reads reject corrupted or truncated transfers without returning partial bytes.")
+    @pytest.mark.parametrize("payload", ["YWJj", "!!:end:", "YQ==:end:"])
+    def test_truncated_native_response(self, client: TestClient, native_case: NativeCase, payload: str) -> None:
+        (native_case.root / "file").write_bytes(b"abc")
+
+        async def truncated() -> AsyncIterator[str]:
+            yield f"\n:begin:\n{payload}"
+
+        native_case.sandbox.command.side_effect = [DEFAULT, truncated()]
+
+        with pytest.raises(SandboxError, match="Incomplete native output download|Invalid native output encoding"):
+            client.get(
+                f"{native_case.url}/file",
+                params={"path": "file", "generation": native_case.descriptor.generation},
+                headers=_HEADERS,
+            )
 
     @pytest.mark.description("Listing nested native files leaves out symlinks.")
     def test_nested_files_exclude_symlinks(self, client: TestClient, native_case: NativeCase, tmp_path: Path) -> None:
@@ -163,7 +254,6 @@ class TestNativeOutput:
                 headers=_HEADERS,
             )
             assert response.status_code == 404
-        native_case.sandbox.download_file.assert_not_awaited()
 
     @pytest.mark.description("Native output rejects malformed paths.")
     @pytest.mark.parametrize("path", ["", "/etc/passwd", "../secret", "a/../b", "a//b", "./a", "a/", "a\\b", "a\x00b"])
@@ -273,13 +363,12 @@ class TestNativeOutput:
                 other_session.add(task)
                 other_session.commit()
 
-        async def download(_path: str) -> bytes:
+        async def download() -> AsyncIterator[str]:
             replace()
-
-            return b"old bytes"
+            yield "\n:begin:\nb2xkIGJ5dGVz\n:end:\n"
 
         if after_read:
-            native_case.sandbox.download_file.side_effect = download
+            native_case.sandbox.command.side_effect = [DEFAULT, download()]
         else:
             replace()
             database_session.refresh(native_case.task)
@@ -306,16 +395,13 @@ class TestNativeOutput:
         database_session.expire_all()
         commands: list[str] = []
 
-        async def execute(command: str, **_kwargs: Any) -> ExecResult:
+        (native_case.root / "trajectory.json").write_bytes(b"{}")
+
+        def compose(command: str, *, timeout: float, **_kwargs: object) -> AsyncIterator[str]:
             commands.append(command)
-            if "-T worker sh -lc" in command:
-                return ExecResult(exit_code=0, output=f"d\0{native_case.root}/trajectory.json\0{2}\0")
+            return _stream(shlex.split(command)[-1], timeout=timeout)
 
-            return ExecResult(exit_code=0)
-
-        native_case.sandbox.exec.side_effect = execute
-        native_case.sandbox.download_file.side_effect = None
-        native_case.sandbox.download_file.return_value = b"{}"
+        native_case.sandbox.command.side_effect = compose
 
         response = client.get(
             f"{native_case.url}/file",
@@ -326,10 +412,10 @@ class TestNativeOutput:
         assert response.status_code == 200, response.text
         assert response.content == b"{}"
         assert native_case.descriptor.runtime_source == source
-        assert any(
+        assert len(commands) == 2
+        assert all(
             "docker compose -f /custom.yml exec" in command and "-T worker sh -lc" in command for command in commands
         )
-        assert any("docker compose -f /custom.yml ps -q worker" in command for command in commands)
         assert native_case.runtime.objects.mock_calls == []
 
     @pytest.mark.description("A file that vanished is left out, and other metadata errors still surface.")
@@ -405,7 +491,7 @@ class TestNativeOutput:
             native_case.provider.get_sandbox.side_effect = error
         else:
             (native_case.root / "file.log").write_text("content")
-            native_case.sandbox.download_file.side_effect = error
+            native_case.sandbox.command.side_effect = [DEFAULT, error]
 
         with pytest.raises(SandboxError) as raised:
             client.get(
@@ -424,9 +510,9 @@ class TestNativeOutput:
         if stage == "attach":
             native_case.provider.get_sandbox.side_effect = error
         elif stage == "discover":
-            native_case.sandbox.exec.side_effect = error
+            native_case.sandbox.command.side_effect = error
         else:
-            native_case.sandbox.download_file.side_effect = error
+            native_case.sandbox.command.side_effect = [DEFAULT, DEFAULT, error]
 
         listing = client.get(f"{native_case.url}/files", headers=_HEADERS)
         response = client.get(

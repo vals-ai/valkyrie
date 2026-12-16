@@ -2287,6 +2287,57 @@ class TestTaskExecutionRetry:
         captured_error = capture_exception.call_args.args[0]
         assert isinstance(captured_error, SandboxNotFoundError)
 
+    @pytest.mark.description(
+        "A sandbox loss whose failure write is rejected or revoked does not log an error or alert Sentry."
+    )
+    @pytest.mark.parametrize("failure_outcome", ["stopped", "revoked"])
+    async def test_sandbox_loss_after_stop_skips_sentry_and_error_log(
+        self,
+        contract: AgentContractRequest,
+        control_postgres_session: Session,
+        bound_controls: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+        caplog: pytest.LogCaptureFixture,
+        failure_outcome: str,
+    ) -> None:
+        start_benchmark_request, task_row, benchmark_id, control = create_task_environment(
+            contract,
+            control_postgres_session,
+            bound_controls,
+        )
+
+        async def _lost_sandbox(*_args: Any, **_kwargs: Any) -> RetrieveTaskResponse:
+            if failure_outcome == "stopped":
+                task_row.status = TaskStatus.STOPPED
+                control_postgres_session.add(task_row)
+                control_postgres_session.commit()
+            raise SandboxNotFoundError("Sandbox not found: state=destroyed")
+
+        if failure_outcome == "revoked":
+            monkeypatch.setattr(
+                control,
+                "fail",
+                AsyncMock(side_effect=ExecutionAuthorityRevoked("Dispatch authority expired")),
+            )
+
+        capture_exception = Mock()
+        monkeypatch.setattr(task_execution_module.TaskLogBuffer, "buffer_logs", Mock())
+        monkeypatch.setattr(task_execution_module, "capture_exception", capture_exception)
+        monkeypatch.setattr(BenchmarkServiceClient, "retrieve_task", _lost_sandbox)
+
+        with caplog.at_level(logging.ERROR, logger="tracker.services.tasks.execute"):
+            if failure_outcome == "revoked":
+                with pytest.raises(ExecutionAuthorityRevoked):
+                    await run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, control)
+            else:
+                assert await run_process_task(
+                    start_benchmark_request, task_row, benchmark_id, runtime_services, control
+                ) == {"task_0": None}
+
+        capture_exception.assert_not_called()
+        assert not any(record.getMessage() == "Task execution failed" for record in caplog.records)
+
     @pytest.mark.description("Task processing records spans for timed status changes.")
     async def test_process_task_spans_timed_status_transitions(
         self,

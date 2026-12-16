@@ -9,31 +9,12 @@ from typing import Protocol
 from uuid import UUID
 
 from tracker import config
+from tracker.archives import open_archive
 from tracker.services.datasets.extract import UnsafeArchiveError, extract
-from tracker.services.datasets.folder import (
-    COMPOSE_FILE,
-    CONFIG_FILE,
-    DOCKERFILE,
-    ENVIRONMENT_DIR,
-    INSTRUCTION_FILE,
-    REQUIRED_FILES,
-    TEST_SCRIPT,
-)
-from tracker.services.datasets.steps import STEP_TESTS, STEPS_DIR
+from tracker.services.datasets.folder import CONFIG_FILE, TASK_FILES
 from tracker.runtime.artifacts import dataset_blob_key
 from tracker.runtime.storage import ObjectStore
 
-TASK_FILES = (
-    *REQUIRED_FILES,
-    f"{ENVIRONMENT_DIR}/{DOCKERFILE}",
-    f"{ENVIRONMENT_DIR}/{COMPOSE_FILE}",
-    f"tests/{DOCKERFILE}",
-    f"tests/{COMPOSE_FILE}",
-    f"{STEPS_DIR}/*/{INSTRUCTION_FILE}",
-    f"{STEPS_DIR}/*/{TEST_SCRIPT}",
-    f"{STEPS_DIR}/*/{STEP_TESTS}/{DOCKERFILE}",
-    f"{STEPS_DIR}/*/{STEP_TESTS}/{COMPOSE_FILE}",
-)
 STAGED_ARCHIVE_BYTES = config.DATASET_TASK_UPLOAD_MAX_BYTES
 
 
@@ -128,7 +109,7 @@ class ArchiveSource:
     @staticmethod
     def _unpack(archive_path: Path, task_dir: Path, parts: Collection[str]) -> None:
         try:
-            with zipfile.ZipFile(archive_path) as archive:
+            with archive_path.open("rb") as source, open_archive(source, limit_error=UnsafeArchiveError) as archive:
                 extract(archive, parts, task_dir)
         except zipfile.BadZipFile as error:
             raise UnsafeArchiveError(f"The task archive is not a readable zip file: {error}") from error

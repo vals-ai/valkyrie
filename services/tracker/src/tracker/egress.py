@@ -1,11 +1,21 @@
+from collections.abc import Sequence
 from typing import Literal
 from contextvars import ContextVar
 
+from tracker.exceptions import InvalidSandboxConfigurationError
 from tracker.logging import get_logger
 
 EgressPolicy = Literal["*"] | list[str]
 logger = get_logger(__name__)
 policy_context: ContextVar[dict[str, str]] = ContextVar("egress_policy_context", default={})
+
+
+_MAX_POLICY_ENTRIES = 1024
+
+
+def validate_egress_size(entries: Sequence[str]) -> None:
+    if len(entries) > _MAX_POLICY_ENTRIES:
+        raise InvalidSandboxConfigurationError(f"Egress lists cannot exceed {_MAX_POLICY_ENTRIES} entries")
 
 
 def select_policy(

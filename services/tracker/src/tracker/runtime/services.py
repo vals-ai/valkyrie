@@ -26,6 +26,7 @@ class RuntimeServices(ABC):
     sandbox_provider: str = "daytona"
     sandbox_provider_secret_name: str | None = None
     managed_org_id: UUID | None = None
+    operator_approved_org: bool = False
 
     @abstractmethod
     async def prepare_execution(self, request: "StartBenchmarkRequest", benchmark_id: UUID) -> None:
@@ -45,5 +46,9 @@ class RuntimeServices(ABC):
             raise InvalidSandboxConfigurationError("Sandbox access requires a provider secret name")
 
         return await fetch_sandbox_provider_config(
-            self.sandbox_provider_secret_name, self.secrets, self.sandbox_provider, self.managed_org_id
+            self.sandbox_provider_secret_name,
+            self.secrets,
+            self.sandbox_provider,
+            self.managed_org_id,
+            operator_approved=self.operator_approved_org,
         )

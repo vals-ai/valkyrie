@@ -23,7 +23,7 @@ from executor_protocol import ExecutorDispatchStatus
 from tracker.domain import BenchmarkStatus, ExecutorDispatchKind, FailureCategory, TaskStatus
 from tracker.egress_proxy.policy import PolicyStore
 from tracker.executor import dispatch_recovery, launcher
-from tracker.executor.dispatch_control import DISPATCH_CLAIM_WINDOW
+from tracker.executor.dispatch_control import DISPATCH_CLAIM_WINDOW, record_dispatch_failure
 from tracker.executor.dispatch_payload import generate_payload_key, seal_payload
 from tracker.executor.release_control import create_executor_dispatch, pin_benchmark_to_release, register_release
 from tracker.repositories.executor_dispatch import ExecutorDispatchRepository
@@ -176,7 +176,7 @@ def test_recovery_loop_retries_after_a_failed_pass(monkeypatch: MonkeyPatch) -> 
 
     monkeypatch.setattr(dispatch_recovery, "reconcile_dispatches_once", reconcile)
 
-    monkeypatch.setattr(dispatch_recovery, "report_unowned_pending_tasks", lambda: None)
+    monkeypatch.setattr(dispatch_recovery, "recover_unowned_pending_tasks", lambda: None)
     monkeypatch.setattr(PolicyStore, "revoke_finished", skip_policy_sweep)
     monkeypatch.setattr(dispatch_recovery.RemoteGraderRepository, "clear_expired_child_tokens", lambda self: None)
     monkeypatch.setattr(dispatch_recovery, "_logger", logger)
@@ -879,10 +879,75 @@ def test_recovery_flags_pending_tasks_whose_dispatch_failed(
     assert dispatch_recovery.reconcile_dispatches_once() == 0
     assert warning.call_count == 0
 
-    dispatch_recovery.report_unowned_pending_tasks()
+    dispatch_recovery.recover_unowned_pending_tasks()
     assert warning.call_count == 1
     message, *args = warning.call_args.args
     assert message % tuple(args) == (
         f"Run {benchmark.id} has 1 PENDING task(s) that no active executor dispatch will run: task-a"
     )
     assert warning.call_args.kwargs["extra"]["event"] == "pending_tasks_without_executor"
+
+
+@pytest.mark.description(
+    (
+        "A failed start dispatch leaves a PENDING attempt restarted after its creation.\n"
+        "\n"
+        "The next recovery pass marks it ERROR unless an active dispatch lists it."
+    )
+)
+def test_recovery_errors_pending_tasks_no_active_dispatch_lists(
+    control_postgres_session: Session,
+    example_benchmark_object: Benchmark,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    session = control_postgres_session
+    benchmark = example_benchmark_object
+    release = ExecutorRelease(
+        id="unlisted-release", artifact_uri="source:///artifacts/runner", artifact_digest="a" * 64, protocol_version="3"
+    )
+    register_release(session, release)
+    pin_benchmark_to_release(benchmark, release)
+    start = create_executor_dispatch(benchmark.id, release, ExecutorDispatchKind.START, dispatch_id=uuid4())
+    start.status = ExecutorDispatchStatus.RUNNING
+    retry = create_executor_dispatch(
+        benchmark.id, release, ExecutorDispatchKind.RETRY, dispatch_id=uuid4(), task_ids=["retried"]
+    )
+    retry.status = ExecutorDispatchStatus.RUNNING
+    tasks = [
+        Task(org_id=benchmark.org_id, benchmark=benchmark.id, task_id=task_id, started_at=started_at)
+        for task_id, started_at in (("restarted", start.created_at + timedelta(hours=2)), ("retried", retry.created_at))
+    ]
+    session.add_all([benchmark, start, retry, *tasks])
+    session.commit()
+    monkeypatch.setattr(dispatch_recovery, "engine", session.get_bind())
+    warning = Mock()
+    monkeypatch.setattr(dispatch_recovery._logger, "warning", warning)
+
+    assert record_dispatch_failure(
+        session,
+        benchmark_id=benchmark.id,
+        dispatch_id=start.id,
+        task_ids=["restarted", "retried"],
+        error_message="Run failed",
+        producer="tracker",
+        operation="process_benchmark",
+        error_type="ConnectTimeout",
+        category=FailureCategory.INFRASTRUCTURE,
+        failure_reason="RUN_ERROR",
+    )
+    session.commit()
+    for row in tasks:
+        session.refresh(row)
+    assert [row.status for row in tasks] == [TaskStatus.PENDING, TaskStatus.PENDING]
+
+    dispatch_recovery.recover_unowned_pending_tasks()
+
+    for row in (benchmark, *tasks):
+        session.refresh(row)
+    assert [row.status for row in tasks] == [TaskStatus.ERROR, TaskStatus.PENDING]
+    assert benchmark.status == BenchmarkStatus.IN_PROGRESS
+    error = session.exec(select(ErrorResult).where(ErrorResult.task == tasks[0].id)).one()
+    assert (error.category, error.cause_code) == (FailureCategory.INFRASTRUCTURE, "NO_ACTIVE_DISPATCH")
+    assert [call.kwargs["extra"]["event"] for call in warning.call_args_list] == [
+        "pending_tasks_without_executor_failed"
+    ]

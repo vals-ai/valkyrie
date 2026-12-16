@@ -1,17 +1,18 @@
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, update
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from projects import gateway
 from projects.database import engine
 from projects.main import app
-from projects.models import Base, Project, ProjectLimit
+from projects.models import Base, Project, ProjectLimit, ProjectLimitRequest
 
 ORG = UUID("00000000-0000-0000-0000-0000000000a1")
 TOKEN = {"Authorization": "Bearer project-token"}
@@ -77,6 +78,46 @@ class TestLimitRequests:
         assert (filed["status"], Decimal(filed["limit_dollars"])) == ("pending", Decimal(120))
         assert filed["requested_by_email"] == RAISE["requested_by_email"]
         assert (_limit(project_id), sent) == (None, [])
+
+    @pytest.mark.description("A full organization queue blocks new requests across projects until a decision.")
+    @pytest.mark.usefixtures("sent")
+    def test_pending_limit_by_org(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("projects.main.MAX_LIMIT_REQUESTS_PER_ORG", 1)
+        first = _project()
+        filed = _file(first)
+        second = str(uuid4())
+        body = ROW | {"id": second, "handle": "other", "name": "Other"}
+        assert client.post(f"/orgs/{ORG}/projects", json=body, headers=TOKEN).status_code == 201
+
+        url = f"/orgs/{ORG}/projects/{second}/limit-requests"
+        blocked = client.post(url, json=RAISE, headers=TOKEN)
+
+        assert blocked.status_code == 409
+        assert "Daily" in blocked.json()["detail"]
+        with Session(app.state.bound) as session:
+            _ = session.execute(update(ProjectLimitRequest).values(created_at=datetime.now(UTC) - timedelta(days=2)))
+            session.commit()
+        assert client.post(url, json=RAISE, headers=TOKEN).status_code == 409
+        assert _listed(second) == []
+        other = uuid4()
+        assert _file(_project(other), other)["status"] == "pending"
+        assert _decide(first, filed["id"], "deny") == 200
+        assert _file(second)["status"] == "pending"
+
+    @pytest.mark.description("Deleted projects count toward the daily limit but leave the pending queue.")
+    @pytest.mark.usefixtures("sent")
+    def test_deletion_does_not_reset_daily_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("projects.main.MAX_LIMIT_REQUESTS_PER_ORG", 1)
+        first = _project()
+        _ = _file(first)
+        assert client.post(f"/orgs/{ORG}/projects/{first}/delete", headers=TOKEN).status_code == 204
+        second = _project()
+        url = f"/orgs/{ORG}/projects/{second}/limit-requests"
+        assert client.post(url, json=RAISE, headers=TOKEN).status_code == 409
+        with Session(app.state.bound) as session:
+            _ = session.execute(update(ProjectLimitRequest).values(created_at=datetime.now(UTC) - timedelta(days=2)))
+            session.commit()
+        assert _file(second)["status"] == "pending"
 
     @pytest.mark.description("Approving a raise saves its limit and reason through the limit setter and pushes it.")
     def test_approval_sets_and_pushes_the_limit(self, sent: list[Decimal]) -> None:

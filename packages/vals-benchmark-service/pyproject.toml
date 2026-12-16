@@ -1,12 +1,12 @@
 [project]
 name = "vals-benchmark-service"
-version = "0.1.0"
+version = "0.1.1"
 description = "Vals hosted policy and lab-facing /v1 API for create-benchmark-service services"
 readme = "README.md"
 requires-python = ">=3.12"
 
 dependencies = [
-    "create-benchmark-service[vals-ai]",
+    "create-benchmark-service[vals-ai]>=0.84.0",
     "cachetools>=5.5.0",
     "descope>=1.13.0",
 ]

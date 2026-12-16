@@ -119,6 +119,119 @@
         ]
       }
     },
+    "/admin/totals": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin Totals",
+        "description": "Return all-time fleet run, task, user, organization, and spend totals for an audience.",
+        "operationId": "admin_totals",
+        "parameters": [
+          {
+            "name": "audience",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "external",
+                "internal"
+              ],
+              "type": "string",
+              "description": "Limit totals to external users, internal Vals staff, or all users. Defaults to `all`.",
+              "default": "all",
+              "title": "Audience"
+            },
+            "description": "Limit totals to external users, internal Vals staff, or all users. Defaults to `all`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminAllTimeTotals"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/runs/{run_id}": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin Run Detail",
+        "description": "Return cross-tenant run metadata, cost breakdown, and recent errored tasks for one run ID.",
+        "operationId": "admin_run_detail",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "description": "ID of the run to inspect.",
+              "title": "Run Id"
+            },
+            "description": "ID of the run to inspect."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminRunDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
     "/admin/live": {
       "get": {
         "tags": [
@@ -140,6 +253,159 @@
           },
           "404": {
             "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/orgs": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin Org Directory",
+        "description": "List all organizations with billing contact, run counts, and hold state, including organizations with zero runs.",
+        "operationId": "admin_org_directory",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter organizations by name, billing email, or ID.",
+              "title": "Q"
+            },
+            "description": "Filter organizations by name, billing email, or ID."
+          },
+          {
+            "name": "held_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Return only organizations currently on a run hold.",
+              "default": false,
+              "title": "Held Only"
+            },
+            "description": "Return only organizations currently on a run hold."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "description": "Maximum number of organizations to return.",
+              "default": 50,
+              "title": "Limit"
+            },
+            "description": "Maximum number of organizations to return."
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Number of organizations to skip for pagination.",
+              "default": 0,
+              "title": "Offset"
+            },
+            "description": "Number of organizations to skip for pagination."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminOrgDirectoryResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/admin/orgs/{org_id}": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin Org Detail",
+        "description": "Return one organization's billing contact, run counts, and run-hold state by ID.",
+        "operationId": "admin_org_detail",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "description": "ID of the organization to inspect.",
+              "title": "Org Id"
+            },
+            "description": "ID of the organization to inspect."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminOrgSummary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The route is hidden from anyone not signed in with a verified Vals AI email"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -320,6 +586,23 @@
               "title": "Dataset"
             },
             "description": "Only count runs of these datasets."
+          },
+          {
+            "name": "audience",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "external",
+                "internal"
+              ],
+              "type": "string",
+              "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`.",
+              "default": "all",
+              "title": "Audience"
+            },
+            "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`."
           }
         ],
         "responses": {
@@ -558,6 +841,23 @@
               "title": "Dataset"
             },
             "description": "Only count runs of these datasets."
+          },
+          {
+            "name": "audience",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "external",
+                "internal"
+              ],
+              "type": "string",
+              "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`.",
+              "default": "all",
+              "title": "Audience"
+            },
+            "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`."
           }
         ],
         "responses": {
@@ -639,6 +939,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "description": "How many runs to skip.",
               "default": 0,
@@ -808,6 +1109,23 @@
               "title": "Dataset"
             },
             "description": "Only count runs of these datasets."
+          },
+          {
+            "name": "audience",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "external",
+                "internal"
+              ],
+              "type": "string",
+              "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`.",
+              "default": "all",
+              "title": "Audience"
+            },
+            "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`."
           }
         ],
         "responses": {
@@ -1013,6 +1331,23 @@
               "title": "Dataset"
             },
             "description": "Only count runs of these datasets."
+          },
+          {
+            "name": "audience",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "external",
+                "internal"
+              ],
+              "type": "string",
+              "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`.",
+              "default": "all",
+              "title": "Audience"
+            },
+            "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`."
           }
         ],
         "responses": {
@@ -1390,6 +1725,23 @@
               "title": "Dataset"
             },
             "description": "Only count runs of these datasets."
+          },
+          {
+            "name": "audience",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "external",
+                "internal"
+              ],
+              "type": "string",
+              "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`.",
+              "default": "all",
+              "title": "Audience"
+            },
+            "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`."
           }
         ],
         "responses": {
@@ -1625,6 +1977,23 @@
               "title": "Dataset"
             },
             "description": "Only count runs of these datasets."
+          },
+          {
+            "name": "audience",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "external",
+                "internal"
+              ],
+              "type": "string",
+              "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`.",
+              "default": "all",
+              "title": "Audience"
+            },
+            "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`."
           }
         ],
         "responses": {
@@ -1704,6 +2073,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "description": "How many runs to skip.",
               "default": 0,
@@ -1873,6 +2243,23 @@
               "title": "Dataset"
             },
             "description": "Only count runs of these datasets."
+          },
+          {
+            "name": "audience",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "external",
+                "internal"
+              ],
+              "type": "string",
+              "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`.",
+              "default": "all",
+              "title": "Audience"
+            },
+            "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`."
           }
         ],
         "responses": {
@@ -2076,6 +2463,23 @@
               "title": "Dataset"
             },
             "description": "Only count runs of these datasets."
+          },
+          {
+            "name": "audience",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "external",
+                "internal"
+              ],
+              "type": "string",
+              "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`.",
+              "default": "all",
+              "title": "Audience"
+            },
+            "description": "Limit runs to external users, internal Vals staff, or all users. Defaults to `all`."
           }
         ],
         "responses": {
@@ -3682,6 +4086,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "description": "Rows skipped before the page starts.",
               "default": 0,
@@ -4006,7 +4411,7 @@
     "/models": {
       "get": {
         "summary": "Get Models",
-        "description": "List available model IDs from the public catalog for the New Run picker. Internal models are included only for `vals.ai` in `dev`.",
+        "description": "List available model IDs and display labels from the public catalog for the New Run picker. Internal models are included only for `vals.ai` in `dev`.",
         "operationId": "get_models",
         "responses": {
           "200": {
@@ -4411,6 +4816,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "default": 0,
               "title": "Waiting Offset"
@@ -4422,6 +4828,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "default": 0,
               "title": "Active Offset"
@@ -4578,6 +4985,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "default": 0,
               "title": "Offset"
@@ -4699,6 +5107,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "default": 0,
               "title": "Offset"
@@ -4896,6 +5305,16 @@
           "409": {
             "description": "Native output generation changed"
           },
+          "413": {
+            "description": "The native file listing is too large to return.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -4983,6 +5402,16 @@
           },
           "409": {
             "description": "Native output generation changed"
+          },
+          "413": {
+            "description": "The native file or listing is too large to return.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -6417,6 +6846,111 @@
         }
       }
     },
+    "/projects/{handle}/gateway-session": {
+      "post": {
+        "summary": "Create Project Gateway Session",
+        "description": "Mint a 12-hour pass-through Model Gateway session token backed by a project's key for the caller's passkey login.",
+        "operationId": "create_project_gateway_session",
+        "parameters": [
+          {
+            "name": "handle",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Handle"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GatewaySessionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GatewaySessionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The Model Gateway rejected the requested model list.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks a passkey login or Model Gateway approval.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organization has no project with this handle.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The project is archived or has no automatic Gateway key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The project service or Model Gateway is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
     "/projects/by-id/{project_id}": {
       "get": {
         "summary": "Get Project By Id",
@@ -6866,6 +7400,152 @@
         }
       }
     },
+    "/raw-key-links": {
+      "get": {
+        "summary": "List Raw Key Links",
+        "description": "List the org's raw provider keys linked to a live project, each with the project's handle, for platform admins.",
+        "operationId": "list_raw_key_links",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RawKeyLink"
+                  },
+                  "title": "Response List Raw Key Links"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Platform administrator required"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Set Raw Key Link",
+        "description": "Link a raw provider key to one of the org's live projects by handle, replacing its earlier link.",
+        "operationId": "set_raw_key_link",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RawKeyLink"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RawKeyLink"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Platform administrator required"
+          },
+          "404": {
+            "description": "The org has no live project with that handle.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Delete Raw Key Link",
+        "description": "Remove a raw provider key's project link in the org. Returns 204 whether or not it was linked.",
+        "operationId": "delete_raw_key_link",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Provider"
+            }
+          },
+          {
+            "name": "account",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Account"
+            }
+          },
+          {
+            "name": "key_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Key Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "Platform administrator required"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
     "/run-groups": {
       "get": {
         "summary": "List Run Groups",
@@ -7013,6 +7693,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "default": 0,
               "title": "Offset"
@@ -7420,7 +8101,7 @@
           "usage"
         ],
         "summary": "Create Usage Token",
-        "description": "Issue a 15-minute `usage:read` token for the current organization's usage data. Org admins also get `usage:admin` when `project_ids` is omitted. Read-only access keys may call it.",
+        "description": "Issue a 15-minute `usage:read` token for the current organization's usage data. Org admins get `usage:admin` only without `project_ids` and with write access.",
         "operationId": "create_usage_token",
         "requestBody": {
           "content": {
@@ -11994,6 +12675,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "default": 0,
               "title": "Offset"
@@ -12479,6 +13161,65 @@
           "keys"
         ],
         "title": "AccessKeysResponse"
+      },
+      "AdminAllTimeTotals": {
+        "properties": {
+          "generated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Generated At"
+          },
+          "audience": {
+            "type": "string",
+            "enum": [
+              "all",
+              "external",
+              "internal"
+            ],
+            "title": "Audience"
+          },
+          "runs_total": {
+            "type": "integer",
+            "title": "Runs Total"
+          },
+          "tasks_total": {
+            "type": "integer",
+            "title": "Tasks Total"
+          },
+          "tasks_finished": {
+            "type": "integer",
+            "title": "Tasks Finished"
+          },
+          "tasks_errored": {
+            "type": "integer",
+            "title": "Tasks Errored"
+          },
+          "active_organizations": {
+            "type": "integer",
+            "title": "Active Organizations"
+          },
+          "active_users": {
+            "type": "integer",
+            "title": "Active Users"
+          },
+          "spend_usd": {
+            "type": "number",
+            "title": "Spend Usd"
+          }
+        },
+        "type": "object",
+        "required": [
+          "generated_at",
+          "audience",
+          "runs_total",
+          "tasks_total",
+          "tasks_finished",
+          "tasks_errored",
+          "active_organizations",
+          "active_users",
+          "spend_usd"
+        ],
+        "title": "AdminAllTimeTotals"
       },
       "AdminBreakdownResponse": {
         "properties": {
@@ -12978,6 +13719,124 @@
         ],
         "title": "AdminMover"
       },
+      "AdminOrgDirectoryResponse": {
+        "properties": {
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "orgs": {
+            "items": {
+              "$ref": "#/components/schemas/AdminOrgSummary"
+            },
+            "type": "array",
+            "title": "Orgs"
+          }
+        },
+        "type": "object",
+        "required": [
+          "total",
+          "orgs"
+        ],
+        "title": "AdminOrgDirectoryResponse"
+      },
+      "AdminOrgSummary": {
+        "properties": {
+          "org_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Org Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
+          "billing_started_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Billing Started At"
+          },
+          "has_payment_method": {
+            "type": "boolean",
+            "title": "Has Payment Method"
+          },
+          "runs_count": {
+            "type": "integer",
+            "title": "Runs Count"
+          },
+          "last_run_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Run At"
+          },
+          "held": {
+            "type": "boolean",
+            "title": "Held"
+          },
+          "hold_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hold Reason"
+          },
+          "held_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Held At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "org_id",
+          "name",
+          "email",
+          "billing_started_at",
+          "has_payment_method",
+          "runs_count",
+          "last_run_at",
+          "held",
+          "hold_reason",
+          "held_at"
+        ],
+        "title": "AdminOrgSummary"
+      },
       "AdminOrganization": {
         "properties": {
           "name": {
@@ -13172,6 +14031,226 @@
           "samples"
         ],
         "title": "AdminPhase"
+      },
+      "AdminRunDetail": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "organization_id": {
+            "type": "string",
+            "title": "Organization Id"
+          },
+          "organization": {
+            "type": "string",
+            "title": "Organization"
+          },
+          "user": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User"
+          },
+          "agent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "dataset": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset"
+          },
+          "status": {
+            "$ref": "#/components/schemas/BenchmarkStatus"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Started At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "tasks_finished": {
+            "type": "integer",
+            "title": "Tasks Finished"
+          },
+          "tasks_errored": {
+            "type": "integer",
+            "title": "Tasks Errored"
+          },
+          "tasks_total": {
+            "type": "integer",
+            "title": "Tasks Total"
+          },
+          "spend_usd": {
+            "type": "number",
+            "title": "Spend Usd"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "spend_by_type": {
+            "additionalProperties": {
+              "type": "number"
+            },
+            "type": "object",
+            "title": "Spend By Type"
+          },
+          "errored_tasks": {
+            "items": {
+              "$ref": "#/components/schemas/AdminRunErroredTask"
+            },
+            "type": "array",
+            "title": "Errored Tasks"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "organization_id",
+          "organization",
+          "user",
+          "agent",
+          "model",
+          "dataset",
+          "status",
+          "started_at",
+          "finished_at",
+          "tasks_finished",
+          "tasks_errored",
+          "tasks_total",
+          "spend_usd",
+          "error_message",
+          "spend_by_type",
+          "errored_tasks"
+        ],
+        "title": "AdminRunDetail"
+      },
+      "AdminRunErroredTask": {
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "title": "Task Id"
+          },
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category"
+          },
+          "phase": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phase"
+          },
+          "cause_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cause Code"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "duration_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Seconds"
+          }
+        },
+        "type": "object",
+        "required": [
+          "task_id",
+          "category",
+          "phase",
+          "cause_code",
+          "error_message",
+          "duration_seconds"
+        ],
+        "title": "AdminRunErroredTask"
       },
       "AdminRunsResponse": {
         "properties": {
@@ -17002,6 +18081,58 @@
         ],
         "title": "GatewayKeyEligibilityResponse"
       },
+      "GatewaySessionRequest": {
+        "properties": {
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Models"
+          }
+        },
+        "type": "object",
+        "required": [
+          "models"
+        ],
+        "title": "GatewaySessionRequest"
+      },
+      "GatewaySessionResponse": {
+        "properties": {
+          "gateway_url": {
+            "type": "string",
+            "title": "Gateway Url"
+          },
+          "token": {
+            "type": "string",
+            "title": "Token"
+          },
+          "lease_id": {
+            "type": "string",
+            "title": "Lease Id"
+          },
+          "expires_at": {
+            "type": "number",
+            "title": "Expires At"
+          },
+          "provider_models": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Provider Models"
+          }
+        },
+        "type": "object",
+        "required": [
+          "gateway_url",
+          "token",
+          "lease_id",
+          "expires_at"
+        ],
+        "title": "GatewaySessionResponse"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -18353,6 +19484,13 @@
             },
             "type": "array",
             "title": "Models"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Labels"
           }
         },
         "type": "object",
@@ -19901,6 +21039,38 @@
           "organization"
         ],
         "title": "QueuedLimitRequest"
+      },
+      "RawKeyLink": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Provider"
+          },
+          "account": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Account"
+          },
+          "key_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Key Id"
+          },
+          "project_handle": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Project Handle"
+          }
+        },
+        "type": "object",
+        "required": [
+          "provider",
+          "account",
+          "key_id",
+          "project_handle"
+        ],
+        "title": "RawKeyLink"
       },
       "Readiness": {
         "properties": {

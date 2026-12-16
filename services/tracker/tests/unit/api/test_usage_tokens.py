@@ -177,25 +177,28 @@ def test_usage_token_logs_the_caller_email(monkeypatch: pytest.MonkeyPatch, capl
 
 
 @pytest.mark.parametrize(
-    ("is_admin", "console_open", "scoped_to_project", "expected_scope"),
+    ("is_admin", "console_open", "scoped_to_project", "read_only", "expected_scope"),
     [
-        (True, True, False, "usage:read usage:admin"),
-        (False, True, False, "usage:read"),
-        (True, False, False, "usage:read"),
-        (True, True, True, "usage:read"),
+        (True, True, False, False, "usage:read usage:admin"),
+        (True, True, False, True, "usage:read"),
+        (False, True, False, False, "usage:read"),
+        (True, False, False, False, "usage:read"),
+        (True, True, True, False, "usage:read"),
     ],
 )
-@pytest.mark.description(
-    "Org admins receive `usage:admin` only on org-wide tokens when the organization console is open."
-)
+@pytest.mark.description("Only writable admin credentials can obtain an org-wide admin token for an open console.")
 def test_usage_token_admin_scope(
     monkeypatch: pytest.MonkeyPatch,
     project_service: MockProjectRoutes,
     is_admin: bool,
     console_open: bool,
     scoped_to_project: bool,
+    read_only: bool,
     expected_scope: str,
 ) -> None:
+    identity = RequestIdentity(org=Org(id=TEST_ORG_ID, name="default"), user_id="U123", read_only=read_only)
+    monkeypatch.setitem(app.dependency_overrides, get_current_identity, lambda: identity)
+
     async def _admin(_: RequestIdentity) -> bool:
         return is_admin
 

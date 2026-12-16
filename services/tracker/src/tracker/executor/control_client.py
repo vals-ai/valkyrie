@@ -12,12 +12,16 @@ from tracker.executor.control_protocol import AUTHORITY_REVOKED_CODE, MAINTENANC
 
 
 def _retry_pause(
-    operation: str, error: httpx.TransportError | httpx.HTTPStatusError, deadline: float, backoff: float
+    operation: str,
+    error: httpx.TransportError | httpx.HTTPStatusError,
+    deadline: float,
+    backoff: float,
+    replayable: bool,
 ) -> float:
     remaining = deadline - time.monotonic()
     retryable_statuses = (500, 502, 503, 504) if operation == "monitor_tasks" else (502, 503, 504)
     if (
-        operation not in RETRYABLE_OPERATIONS
+        (not replayable and not isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)))
         or remaining <= 0
         or (isinstance(error, httpx.HTTPStatusError) and error.response.status_code not in retryable_statuses)
     ):
@@ -76,7 +80,10 @@ class ControlClient:
         self.bootstrap_key = bootstrap_key
         self._http = http
 
-    async def call(self, operation: str, request: BaseModel, response_type: type[Response]) -> Response:
+    async def call(
+        self, operation: str, request: BaseModel, response_type: type[Response], *, replayable: bool = False
+    ) -> Response:
+        replayable = replayable or operation in RETRYABLE_OPERATIONS
         delay = 0.1
         backoff = 0.5
         deadline = time.monotonic() + RETRY_BUDGET_SECONDS
@@ -84,7 +91,7 @@ class ControlClient:
             try:
                 return await self.send(operation, request, response_type)
             except (httpx.TransportError, httpx.HTTPStatusError) as error:
-                pause = _retry_pause(operation, error, deadline, backoff)
+                pause = _retry_pause(operation, error, deadline, backoff, replayable)
                 backoff = min(backoff * 2, 8.0)
             except _AdmissionPaused:
                 pause = delay

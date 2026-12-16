@@ -85,7 +85,7 @@ _TRIAL_ALLOWED_PATH = re.compile(r"/v1/(?:evaluate|score|datasets/[^/]+/tasks)")
 
 
 def _trial_tenant_may_access_path(path: str) -> bool:
-    return path in {"/resolve-dataset", "/v1/datasets"} or _TRIAL_ALLOWED_PATH.fullmatch(path) is not None
+    return path in {"/resolve-dataset", "/v1/datasets", "/version"} or _TRIAL_ALLOWED_PATH.fullmatch(path) is not None
 
 
 GRADING_SANDBOX_PROVIDER_ENV = "GRADING_SANDBOX_PROVIDER"
@@ -314,7 +314,7 @@ class ValsBenchmarkServiceApp(BenchmarkServiceApp):
         if _is_trial_tenant(tenant) and not _trial_tenant_may_access_path(path):
             raise HTTPException(
                 status_code=403,
-                detail="Trial tenants may only access approved /v1 endpoints (/v1/*)",
+                detail="Trial tenants may only access approved /v1 endpoints (/v1/*), /version, and /resolve-dataset.",
             )
 
     async def consume_evaluation_request(self, tenant: str) -> None:

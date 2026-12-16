@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Generator
+from collections.abc import AsyncIterator, Generator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from benchmark_service import ImageSource
-from benchmark_service.sandbox.types import ExecResult
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import Response
@@ -76,25 +75,26 @@ def test_native_output_provider_wait_does_not_block_task_ddl_or_stale_generation
 
     local_app.dependency_overrides[get_session] = request_session
 
-    async def execute(command: str, *, timeout: float) -> ExecResult:
-        process = await asyncio.create_subprocess_exec(
-            "sh", "-c", command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        output, error = await asyncio.wait_for(process.communicate(), timeout=timeout)
-        assert process.returncode is not None
-        return ExecResult(exit_code=process.returncode, output=(output + error).decode())
-
     entered = Event()
     release = Event()
 
     async def stall(*_args: object) -> object:
         entered.set()
         await asyncio.to_thread(release.wait)
-        return sandbox if endpoint == "files" else b"old bytes"
+        return sandbox
+
+    async def stream(command: str, *, timeout: float) -> AsyncIterator[str]:
+        if sandbox.command.call_count == 2:
+            await stall()
+        process = await asyncio.create_subprocess_exec(
+            "sh", "-c", command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        output, error = await asyncio.wait_for(process.communicate(), timeout=timeout)
+        assert process.returncode == 0, error
+        yield output.decode()
 
     sandbox = MagicMock()
-    sandbox.exec = AsyncMock(side_effect=execute)
-    sandbox.download_file = AsyncMock(side_effect=stall if endpoint == "file" else None)
+    sandbox.command.side_effect = stream
     provider = MagicMock()
     provider.get_sandbox = AsyncMock(side_effect=stall if endpoint == "files" else None)
     if endpoint == "file":

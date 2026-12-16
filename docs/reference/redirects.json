@@ -816,6 +816,10 @@
     "destination": "/reference/sdk/projects#delete"
   },
   {
+    "source": "/reference/sdk/projects/create_gateway_session",
+    "destination": "/reference/sdk/projects#create-gateway-session"
+  },
+  {
     "source": "/reference/sdk/costs/by_project",
     "destination": "/reference/sdk/costs#by-project"
   },
@@ -1154,6 +1158,14 @@
   {
     "source": "/reference/sdk/models/agents/parameter",
     "destination": "/reference/sdk/models/agents#parameter"
+  },
+  {
+    "source": "/reference/sdk/models/projects/gateway-session-request",
+    "destination": "/reference/sdk/models/projects#gateway-session-request"
+  },
+  {
+    "source": "/reference/sdk/models/projects/gateway-session-response",
+    "destination": "/reference/sdk/models/projects#gateway-session-response"
   },
   {
     "source": "/reference/sdk/models/projects/new-project-request",

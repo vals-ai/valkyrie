@@ -4,13 +4,11 @@ import pytest
 
 from valkyrie.sdk.models.agents import AgentContract
 
-_PROBE = Path(__file__).parents[3] / "internal" / "customer-vpc-responses-probe"
+_FIXTURE = Path(__file__).parents[2] / "fixtures" / "launcher_contract"
 
 
-@pytest.mark.description(
-    "The Responses probe contract loads as a valid agent contract that receives the problem statement."
-)
+@pytest.mark.description("A launcher agent contract loads with the problem statement in its run command.")
 def test_probe_contract_is_valid() -> None:
-    contract = AgentContract.from_directory(_PROBE)
-    assert contract.name == "responses_probe"
-    assert contract.run_cmd == "python3 /bundle/responses_probe/probe.py {model} {problem_statement_path}"
+    contract = AgentContract.from_directory(_FIXTURE)
+    assert contract.name == "launcher_fixture"
+    assert contract.run_cmd == "python3 /bundle/fixture/check.py {model} {problem_statement_path}"

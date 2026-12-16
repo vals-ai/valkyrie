@@ -25,10 +25,13 @@ from tracker.database.models import BenchmarkDefinition, Dataset, DatasetUpload,
 from tracker.database.session import get_session
 from tracker.domain import DatasetUploadStatus
 from tracker.exceptions import DatasetUploadConflictError, ResourceArchivedError
+from tracker.repositories.access_key_revocation import AccessKeyRevocationRepository
 from tracker.repositories.benchmark_definition import BenchmarkDefinitionRepository
 from tracker.repositories.dataset import DatasetRepository
 from tracker.repositories.dataset_upload import DatasetUploadRepository
 from tracker.repositories.dataset_version import DatasetVersionRepository
+from tracker.services.access_keys import AccessKeyUsageRecorder
+from tracker.services.memberships import MembershipCache
 from tracker.types import DatasetUploadResponse, VersionCreateRequest
 from tracker.local.storage import FilesystemObjectStore
 from tracker.local import config as local_config
@@ -570,6 +573,76 @@ class TestDatasetUploads:
             assert len(review_reads) == 1
         finally:
             event.remove(postgres_engine, "before_cursor_execute", record_query)
+
+    @pytest.mark.description("Raw and exchanged keys can resume their own earlier uploads, and revocation blocks both.")
+    async def test_key_upload_ownership(
+        self,
+        upload_client: tuple[AsyncClient, FilesystemObjectStore],
+        postgres_engine: Engine,
+        postgres_session: Session,
+        dataset_id: UUID,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async def roles(user_id: str) -> dict[str, tuple[str, ...]]:
+            return {"uploads-org": ()} if user_id == "U-author" else {}
+
+        claims: dict[str, object] = {"sub": "K-upload", "tenants": {"uploads-org": {}}}
+        bound = {"user_id": "U-author", "valkyrie_user_key": True}
+        sessions: dict[str, dict[str, object]] = {
+            "unbound-upload": claims,
+            "alias": {**claims, "dsub": "K-other"},
+            "bound-upload": {**claims, "email": "author@example.com", "customClaims": bound},
+            "flat": {**claims, "email": "author@example.com", **bound},
+        }
+
+        class Provider:
+            mgmt = object()
+
+            def validate_session(self, token: str, **_kwargs: object) -> dict[str, object]:
+                return sessions[token]
+
+            def exchange_access_key(self, key: str) -> dict[str, object]:
+                return {**sessions[key], "keyId": "K-upload"}
+
+        client, _ = upload_client
+        for dependency in (get_current_identity, get_current_starter, get_current_org):
+            monkeypatch.delitem(app.dependency_overrides, dependency)
+        monkeypatch.setattr("tracker.auth.identity.AUTH_REQUIRED", True)
+        monkeypatch.setattr("tracker.auth.identity.access_key_usage", AccessKeyUsageRecorder())
+        monkeypatch.setattr("tracker.auth.descope.DESCOPE_MANAGEMENT_KEY", "test")
+        monkeypatch.setattr("tracker.auth.descope._membership_cache", MembershipCache(postgres_engine, roles))
+        monkeypatch.setattr("tracker.auth.descope.client", Provider())
+        repository = DatasetUploadRepository(postgres_session)
+        exchanged = repository.create_upload(dataset_id, uuid4(), "user:K-upload", _SHA256, 100, None)
+        direct = repository.create_upload(dataset_id, uuid4(), "key:K-upload", _SHA256, 100, None)
+        personal = repository.create_upload(dataset_id, uuid4(), "user:U-author", _SHA256, 100, None)
+        bearer = {"Authorization": "Bearer unbound-upload"}
+        raw = {"x-api-key": "unbound-upload"}
+        base = "/v1/benchmarks/bench/datasets/validation/uploads"
+
+        for headers, own, other in (
+            (bearer, exchanged, direct),
+            (raw, direct, exchanged),
+            ({"Authorization": "Bearer bound-upload"}, personal, exchanged),
+            ({"Authorization": "Bearer flat"}, personal, exchanged),
+            ({"x-api-key": "bound-upload"}, personal, exchanged),
+        ):
+            listing = await client.get(base, headers=headers)
+            resumed = await client.put(
+                f"{base}/{own.id}", headers=headers, json={"archive_sha256": _SHA256, "archive_size": 100}
+            )
+
+            assert resumed.status_code == 200, resumed.text
+            assert listing.json() == {"uploads": [resumed.json()]}
+            assert (await client.get(f"{base}/{other.id}", headers=headers)).status_code == 404
+
+        alias = {"Authorization": "Bearer alias"}
+        assert (await client.get(base, headers=alias)).json() == {"uploads": []}
+        assert (await client.get(f"{base}/{exchanged.id}", headers=alias)).status_code == 404
+
+        AccessKeyRevocationRepository(postgres_session).revoke(["K-upload"])
+        for headers in (bearer, raw):
+            assert (await client.get(base, headers=headers)).status_code == 401
 
     @pytest.mark.description("Upload routes hide another caller's or organization's uploads before storage access.")
     @pytest.mark.parametrize("scope", ["user", "organization"])

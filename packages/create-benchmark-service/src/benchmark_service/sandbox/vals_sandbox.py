@@ -584,10 +584,19 @@ class ValsSandboxProvider(SandboxProvider):
             headers={"Authorization": f"Bearer {config.VALS_SANDBOX_API_KEY}"},
             timeout=60.0,
             limits=uncapped,
-            transport=transport,
+            transport=transport if transport is not None else self._http_transport(verify=True, limits=uncapped),
         )
-        self.envd = httpx.AsyncClient(timeout=60.0, limits=uncapped, transport=transport)
+        self.envd = httpx.AsyncClient(
+            timeout=60.0,
+            limits=uncapped,
+            transport=transport if transport is not None else self._http_transport(verify=True, limits=uncapped),
+        )
         self.pinned: dict[str, httpx.AsyncClient] = {}
+
+    def _http_transport(
+        self, *, verify: bool | ssl.SSLContext, limits: httpx.Limits | None = None
+    ) -> httpx.AsyncBaseTransport | None:
+        return None
 
     def envd_client(self, sandbox_id: str, endpoint: _Endpoint) -> httpx.AsyncClient:
         """A sandbox with its own certificate gets a client that trusts only it, so the host name is not checked.
@@ -600,7 +609,11 @@ class ValsSandboxProvider(SandboxProvider):
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.check_hostname = False
             context.load_verify_locations(cadata=endpoint.tls_cert)
-            self.pinned[sandbox_id] = httpx.AsyncClient(verify=context, timeout=60.0)
+            self.pinned[sandbox_id] = httpx.AsyncClient(
+                verify=context,
+                timeout=60.0,
+                transport=self._http_transport(verify=context),
+            )
         return self.pinned[sandbox_id]
 
     def fit(self, resources: Resources, *, requires_nested_docker: bool = False) -> Resources:

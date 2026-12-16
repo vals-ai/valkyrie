@@ -88,6 +88,11 @@ class ModelGatewayConfigurationError(TrackerServiceError):
     status_code = 400
     cause_code = "model_gateway_configuration"
 
+    def __init__(self, *args: object, status_code: int | None = None, transient: bool | None = None) -> None:
+        super().__init__(*args, transient=transient)
+        if status_code is not None:
+            self.status_code = status_code
+
 
 class OutputArtifactError(TrackerServiceError):
     transient = False
@@ -207,6 +212,10 @@ class ProjectLimitRequestNotFoundError(TrackerServiceError):
 
 
 class ProjectLimitRequestDecidedError(TrackerServiceError):
+    pass
+
+
+class ProjectServiceNotFoundError(TrackerServiceError):
     pass
 
 

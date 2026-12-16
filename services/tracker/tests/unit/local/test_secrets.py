@@ -43,6 +43,25 @@ def test_self_hosted_provider_admission(
         _validate_run_sandbox_provider(arguments, Org(name="default"))
 
 
+@pytest.mark.description(
+    "A local run reading Secrets Manager refuses Vals Sandbox even for a shared-secret organization."
+)
+def test_local_secrets_manager_run_refuses_vals_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(config, "AWS_SHARED_SECRET_TENANTS", "default")
+    monkeypatch.delenv("SANDBOX_PROVIDER_FILE", raising=False)
+    arguments = LocalBenchmarkArguments(
+        contract=AgentContractRequest(name="agent", install_cmd="true", run_cmd="true"),
+        concurrency=1,
+        properties=LocalResources(data_root=tmp_path, secrets_manager_region="us-east-1"),
+        sandbox_provider="vals_sandbox",
+        sandbox_provider_secret_name="mine",
+    )
+
+    with pytest.raises(SecretConfigurationError):
+        _validate_run_sandbox_provider(arguments, Org(name="default"))
+
+
 @pytest.mark.description("A local run cannot reuse the managed sandbox exception for the same organization.")
 def test_local_run_rejects_managed_sandbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     org = Org(name="runner")

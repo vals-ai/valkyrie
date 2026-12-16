@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
@@ -229,6 +230,46 @@ def unowned_pending_task_ids(session: Session, benchmark: Benchmark) -> list[str
         if not any(owner.status in _ACTIVE_DISPATCH_STATUSES for owner in owners):
             unowned.append(task.task_id)
     return unowned
+
+
+def _unlisted(session: Session, benchmark: Benchmark, tasks: Sequence[Task]) -> list[Task]:
+    dispatches = ExecutorDispatchRepository(session).list_for_benchmark(benchmark.id)
+    active = [dispatch for dispatch in dispatches if dispatch.status in _ACTIVE_DISPATCH_STATUSES]
+    return [task for task in tasks if dispatches and not any(_lists(dispatch, task) for dispatch in active)]
+
+
+def fail_unlisted_pending_tasks(session: Session, benchmark: Benchmark) -> list[str]:
+    repository = BenchmarkRepository(session)
+    unlisted = _unlisted(session, benchmark, repository.pending_tasks(benchmark))
+    if not unlisted or repository.lock_by_id(benchmark.id).status != BenchmarkStatus.IN_PROGRESS:
+        return []
+    now = datetime.now(ZoneInfo("UTC"))
+    failed = _unlisted(
+        session,
+        benchmark,
+        repository.lock_tasks(
+            benchmark.org_id, benchmark.id, task_ids=[task.task_id for task in unlisted], statuses=[TaskStatus.PENDING]
+        ),
+    )
+    for task in failed:
+        repository.save(
+            ErrorResult(
+                org_id=task.org_id,
+                task=task.id,
+                attempt_id=attempt_id_for(task),
+                error_message="No active executor dispatch lists this task",
+                producer="executor_dispatch",
+                operation="dispatch_reconciliation",
+                error_type="ExecutorDispatchMissing",
+                category=FailureCategory.INFRASTRUCTURE,
+                cause_code="NO_ACTIVE_DISPATCH",
+                retry_scheduled=False,
+            )
+        )
+        RemoteGraderRepository(session).close_attempt(task.id, attempt_id_for(task))
+        task.status = TaskStatus.ERROR
+        task.finished_at = now
+    return [task.task_id for task in failed]
 
 
 def _terminalize_dispatch_tasks(

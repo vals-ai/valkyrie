@@ -48,7 +48,7 @@ from tracker.local.resources import LocalResources, reads_secrets_file
 from tracker.local.secrets import SecretsFile
 from tracker.runtime.artifacts import task_artifact_key
 from tracker.runtime.secrets import is_vals_sandbox_credential
-from tracker.secret_access import OrgSecretStore, secret_name_candidates, validate_secret_names
+from tracker.secret_access import OrgSecretStore, is_managed_secret, secret_name_candidates, validate_secret_names
 from tracker.services.failures import classify_failure, describe_failure
 from tracker.services.tasks.error_summary import summarize_task_errors
 from tracker.services.tasks.execute import ResizableLimiter, TaskMonitor, TrackedTask, process_task
@@ -76,7 +76,10 @@ def task_secret_reader(request: RunExecutionRequest, runtime: RuntimeServices, o
             raise ValueError("A sandbox credential cannot be used in a dataset.")
         candidates = secret_name_candidates(name, org_id=org.id, org_name=org.name, auth_required=AUTH_REQUIRED)
         validate_secret_names(candidates, org_id=org.id, org_name=org.name, auth_required=AUTH_REQUIRED)
-        return candidates
+        allowed = [candidate for candidate in candidates if not is_managed_secret(candidate)]
+        if not allowed:
+            raise ValueError(name)
+        return allowed
 
     store = runtime.secrets.store if isinstance(runtime.secrets, OrgSecretStore) else runtime.secrets
     return secret_reader(store, stored_names)
@@ -513,7 +516,7 @@ async def _process_benchmark(
                 await wait_for_benchmark_service(service)
         config = await runtime.get_sandbox_provider_config()
         if isinstance(service, BenchmarkServiceClient):
-            await require_provider_support(service, config.type)
+            await require_provider_support(service, config.type, request.dataset)
         stack.enter_context(sandbox_provider_scope(config.type))
         provider = config.create_provider()
         stack.push_async_callback(lambda: finish_cleanup(asyncio.create_task(provider.close())))

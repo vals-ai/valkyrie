@@ -533,6 +533,15 @@ def test_wildcard_egress_entries_are_rejected(egress: list[str], inspect: list[s
         resolve_run_egress_proxy(egress, "attempt-1", inspect=inspect)
 
 
+@pytest.mark.description("Oversized allowlists and inspection lists cannot become proxy policies.")
+@pytest.mark.parametrize("inspect", [False, True])
+def test_large_proxy_lists_are_rejected(inspect: bool) -> None:
+    domains = ["example.com"] * 1025
+
+    with pytest.raises(InvalidSandboxConfigurationError, match="entries"):
+        resolve_run_egress_proxy([] if inspect else domains, "attempt-1", inspect=domains if inspect else [])
+
+
 @pytest.mark.description("Child egress through the proxy has its own credential and policy.")
 @pytest.mark.parametrize("domains", [[], ["example.com", "pypi.org"]])
 async def test_proxy_child_egress_has_its_own_credential_and_policy(

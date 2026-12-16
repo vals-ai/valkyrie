@@ -3,6 +3,8 @@
 from enum import Enum
 
 from valkyrie.sdk.models._generated.projects import (
+    GatewaySessionRequest,
+    GatewaySessionResponse,
     NewProjectRequest,
     ProjectBudget,
     ProjectCreateRequest,
@@ -12,6 +14,8 @@ from valkyrie.sdk.models._generated.projects import (
 
 __all__ = [
     "SPEND_SUBCATEGORIES",
+    "GatewaySessionRequest",
+    "GatewaySessionResponse",
     "NewProjectRequest",
     "ProjectBudget",
     "ProjectCreateRequest",

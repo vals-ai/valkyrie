@@ -110,7 +110,7 @@ async def validate_regrade(
     request = _execution_request(run)
     try:
         if isinstance(ref := run.arguments.dataset_ref, HostedDataset):
-            if not await _grading_models(run, ref, request, runtime, org, task_digests):
+            if not await _needs_grading_gateway(run, ref, request, runtime, org, task_digests):
                 run.arguments = run.arguments.model_copy(
                     update={"contract": run.arguments.contract.model_copy(update={"secrets": {}})}
                 )
@@ -130,14 +130,14 @@ def _execution_request(run: Benchmark) -> RunExecutionRequest:
     )
 
 
-async def _grading_models(
+async def _needs_grading_gateway(
     run: Benchmark,
     dataset_ref: HostedDataset,
     request: RunExecutionRequest,
     runtime: RuntimeServices,
     org: Org,
     task_digests: dict[str, str] | None,
-) -> list[str]:
+) -> bool:
     reader = task_secret_reader(request, runtime, OrgContext(id=org.id, name=org.name, storage_key=org.storage_key))
 
     async def read_secret(name: str) -> str | None:

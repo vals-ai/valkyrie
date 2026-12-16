@@ -87,6 +87,7 @@ class CatalogMetadata(BaseModel):
 
 
 class CatalogModel(BaseModel):
+    label: str | None = None
     provider_name: str | None = None
     metadata: CatalogMetadata = Field(default_factory=CatalogMetadata)
 
@@ -147,21 +148,16 @@ class GatewayClient:
         registry = read_response(response, Registry)
         return tuple(sorted(key for key, model in registry.models.items() if model.metadata.ignored_for_cost))
 
-    def available_models(self, *, include_internal: bool = False) -> tuple[str, ...]:
+    def available_models(self, *, include_internal: bool = False) -> tuple[tuple[str, str | None], ...]:
         registry = read_response(self._get("/registry?include_alt_keys=false"), CatalogRegistry)
         return tuple(
-            sorted(
-                key
-                for key, model in registry.models.items()
-                if (model.provider_name or key.partition("/")[0]) not in NON_QUERYABLE_CATALOG_PROVIDERS
-                and not model.metadata.deprecated
-                and not model.metadata.realtime
-                and not model.metadata.router
-                and (
-                    include_internal
-                    or (not model.metadata.internal_only and not model.metadata.approved_identities_only)
-                )
-            )
+            (key, model.label.strip() if model.label and model.label.strip() else None)
+            for key, model in sorted(registry.models.items())
+            if (model.provider_name or key.partition("/")[0]) not in NON_QUERYABLE_CATALOG_PROVIDERS
+            and not model.metadata.deprecated
+            and not model.metadata.realtime
+            and not model.metadata.router
+            and (include_internal or (not model.metadata.internal_only and not model.metadata.approved_identities_only))
         )
 
     def key_state(self, key_id: UUID) -> tuple[KeyStatus, int]:

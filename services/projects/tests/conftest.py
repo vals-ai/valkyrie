@@ -1,4 +1,5 @@
 import asyncio
+import os
 from collections.abc import Callable, Iterator
 from uuid import UUID
 
@@ -65,3 +66,25 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     app.state.bound = bound
     yield TestClient(app)
     app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def pg_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    monkeypatch.setenv("PROJECT_SERVICE_TOKEN", "project-token")
+    bound = create_engine(postgres_url())
+    assert bound.dialect.name == "postgresql"
+    monkeypatch.setitem(app.dependency_overrides, engine, lambda: bound)
+    app.state.bound = bound
+    try:
+        yield TestClient(app, raise_server_exceptions=False)
+    finally:
+        bound.dispose()
+
+
+def postgres_url() -> str:
+    url = os.environ.get("PROJECTS_TEST_POSTGRES_URL")
+    if url:
+        return url
+    if os.environ.get("CI") == "true":
+        pytest.fail("CI must set PROJECTS_TEST_POSTGRES_URL to a PostgreSQL database migrated to head")
+    pytest.skip("Set PROJECTS_TEST_POSTGRES_URL to a disposable PostgreSQL database migrated to head")

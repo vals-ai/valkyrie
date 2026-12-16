@@ -9,9 +9,22 @@ INSTRUCTION_FILE = "instruction.md"
 ENVIRONMENT_DIR = "environment"
 WORKDIR = "workdir"
 TEST_SCRIPT = "tests/test.sh"
-REQUIRED_FILES = (CONFIG_FILE, INSTRUCTION_FILE, TEST_SCRIPT)
 DOCKERFILE = "Dockerfile"
 COMPOSE_FILE = "docker-compose.yaml"
+STEPS_DIR = "steps"
+STEP_TESTS = "tests"
+TASK_CONFIG_FILES = (
+    CONFIG_FILE,
+    INSTRUCTION_FILE,
+    f"{ENVIRONMENT_DIR}/{DOCKERFILE}",
+    f"{ENVIRONMENT_DIR}/{COMPOSE_FILE}",
+    f"{STEP_TESTS}/{DOCKERFILE}",
+    f"{STEP_TESTS}/{COMPOSE_FILE}",
+    f"{STEPS_DIR}/*/{INSTRUCTION_FILE}",
+    f"{STEPS_DIR}/*/{STEP_TESTS}/{DOCKERFILE}",
+    f"{STEPS_DIR}/*/{STEP_TESTS}/{COMPOSE_FILE}",
+)
+TASK_FILES = (*TASK_CONFIG_FILES, TEST_SCRIPT, f"{STEPS_DIR}/*/{TEST_SCRIPT}")
 CANARY_LINE = re.compile(r"^(<!--.*canary.*-->|#.*canary.*)$", re.IGNORECASE)
 
 

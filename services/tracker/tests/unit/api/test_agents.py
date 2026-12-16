@@ -6,9 +6,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 from unittest.mock import AsyncMock, MagicMock
+from typing import cast
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import Client
 from botocore.exceptions import ClientError
 from tracker import config
 import tracker.auth.identity as auth_identity
@@ -110,6 +112,15 @@ class TestAgentWrites:
 
         assert response.status_code == 413
         assert setting in response.json()["detail"]
+
+    @pytest.mark.description("An agent ZIP with an oversized directory returns 413.")
+    def test_upload_directory_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("tracker.archives._DIRECTORY_READ_BYTES", 512)
+        body = _agent_archive("demo/" + "deep/" * 100 + "file")
+
+        response = cast(Client, _client).put("/agents/demo", headers={"Content-Type": "application/zip"}, content=body)
+
+        assert response.status_code == 413
 
     @pytest.mark.description("The bytes actually uploaded are bounded, whatever the headers say.")
     def test_actual_upload_bytes_are_bounded(self, monkeypatch: pytest.MonkeyPatch) -> None:

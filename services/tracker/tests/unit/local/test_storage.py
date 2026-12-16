@@ -141,8 +141,8 @@ async def test_metadata_and_pagination(tmp_path: Path) -> None:
         await store.list_objects_page("other/", cursor="run/b", limit=2)
 
 
-@pytest.mark.description("Batch reads keep the bytes read at the time and skip missing objects.")
-async def test_batch_reads_keep_frozen_bytes_and_skip_missing_objects(tmp_path: Path) -> None:
+@pytest.mark.description("A frozen copy retains the original bytes when the source changes.")
+async def test_frozen_copy_retains_original_bytes(tmp_path: Path) -> None:
     store = FilesystemObjectStore(tmp_path / "objects", tmp_path / "staging")
     original = b"\x00original\xff"
     await store.put_bytes("agents/current.zip", original)
@@ -152,13 +152,9 @@ async def test_batch_reads_keep_frozen_bytes_and_skip_missing_objects(tmp_path: 
     await store.delete("runs/deleted.zip")
     await store.delete("runs/deleted.zip")
 
-    async def keys() -> AsyncIterator[str]:
-        for key in ("missing.zip", "runs/frozen.zip", "runs/deleted.zip", "agents/current.zip"):
-            yield key
-
-    objects = [entry async for entry in store.get_many(keys())]
-
-    assert objects == [("runs/frozen.zip", original), ("agents/current.zip", b"replacement")]
+    assert await store.get_bytes("runs/frozen.zip") == original
+    assert await store.get_bytes("agents/current.zip") == b"replacement"
+    assert not await store.exists("runs/deleted.zip")
     assert not list((tmp_path / "staging").iterdir())
 
 

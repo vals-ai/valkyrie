@@ -12,6 +12,7 @@ from typing import Any, Literal, cast
 
 from modal import App, Client, Image, Volume
 from modal import Sandbox as ModalSdkSandbox
+from modal.exception import AuthError as ModalAuthError
 from modal.exception import ConflictError as ModalConflictError
 from modal.exception import ConnectionError as ModalConnectionError
 from modal.exception import Error as ModalError
@@ -150,6 +151,11 @@ def _is_spend_limit(exc: ModalResourceExhaustedError) -> bool:
 
 
 def _sandbox_error(exc: Exception) -> SandboxError:
+    if isinstance(exc, ModalAuthError):
+        return SandboxAccountRejectedError(
+            f"Modal rejected the account credentials ({exc}). "
+            "Check MODAL_TOKEN_ID and MODAL_TOKEN_SECRET in your sandbox provider secret."
+        )
     if _is_transport_error(exc):
         return SandboxConnectionError(f"{type(exc).__name__}: {exc}")
     if isinstance(exc, ModalImageBuildError):

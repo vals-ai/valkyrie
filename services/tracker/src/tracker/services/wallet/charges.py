@@ -44,12 +44,14 @@ def _save_charges(bind: Engine, org: Org, now: datetime, bills: list[RunBill]) -
     return _save_charges(bind, org, now, bills[:middle]) | _save_charges(bind, org, now, bills[middle:])
 
 
-async def charge_runs(bind: Engine, org: Org, billed_from: datetime, now: datetime) -> dict[UUID, Exception]:
+async def charge_runs(
+    bind: Engine, org: Org, billed_from: datetime, now: datetime, *, skip_gateway: bool = False
+) -> dict[UUID, Exception]:
     with Session(bind, expire_on_commit=False) as session:
         costs = CostRepository(session)
         costs.limit_statement_time(STATEMENT_TIMEOUT_SECONDS)
         rows = read_billing_rows(costs, costs.runs_to_charge(org.id, billed_from, now - CHARGE_WINDOW))
-    bills = bill_runs(rows, org, await read_model_spend(rows))
+    bills = bill_runs(rows, org, None if skip_gateway else await read_model_spend(rows))
     current = [bill for bill in bills.priced if bill.model_calls is not ModelCalls.UNAVAILABLE]
     if current:
         bills.failed.update(_save_charges(bind, org, now, current))

@@ -85,13 +85,13 @@ def _normalize_access_key_claims(jwt_response: Mapping[str, object]) -> CachedAc
 
     tenants = jwt_response.get("tenants")
     tenant_names: list[object] = list(cast(Mapping[object, object], tenants)) if isinstance(tenants, Mapping) else []
-    if len(tenant_names) != 1:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Access key must be scoped to exactly one tenant, got {len(tenant_names)}",
-        )
+    descope.require_single_key_tenant(tenant_names)
 
-    access_key_id = descope.string_claim(claims, "keyId") or descope.string_claim(claims, "sub")
+    access_key_id = (
+        descope.string_claim(claims, "keyId")
+        or descope.string_claim(claims, "dsub")
+        or descope.string_claim(claims, "sub")
+    )
     if not access_key_id:
         raise HTTPException(status_code=400, detail="Descope JWT missing access key id")
 

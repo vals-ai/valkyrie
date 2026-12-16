@@ -12,7 +12,7 @@ from sqlmodel import Session, select
 from tests.utils import TEST_ORG_ID
 from tracker.database.models import Benchmark, Org, Task
 from tracker.domain import TaskStatus
-from tracker.exceptions import SandboxError, SandboxSetupError
+from tracker.exceptions import ExecutionAuthorityRevoked, SandboxError, SandboxSetupError
 from tracker.executor.control_protocol import DispatchRef, TaskRef
 from tracker.executor.control_tasks import TaskControl, TaskState
 from tracker.services.tasks.execute import ResizableLimiter, TaskMonitor, TrackedTask, TrackedTaskStatus
@@ -579,3 +579,34 @@ async def test_tracked_task_records_terminal_outcome_metric(
     else:
         assert await tracked.run(None, state) == {"task_0": None}
     assert [tags["outcome"] for tags in outcome_tags] == expected_outcomes
+
+
+@pytest.mark.description(
+    "A tracked task skips Sentry and error logging when the failure write is rejected or authority is revoked."
+)
+@pytest.mark.parametrize(
+    "write_result",
+    [False, ExecutionAuthorityRevoked("Dispatch authority expired")],
+)
+async def test_tracked_task_skips_sentry_when_failure_write_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+    write_result: bool | BaseException,
+) -> None:
+    async def fail() -> dict[str, dict[str, Any] | None]:
+        raise RuntimeError("boom")
+
+    state = _terminal_task_state()
+    control = Mock(spec=TaskControl)
+    control.ref = DispatchRef(benchmark_id=state.benchmark, dispatch_id=uuid4())
+    if isinstance(write_result, BaseException):
+        control.fail = AsyncMock(side_effect=write_result)
+    else:
+        control.fail = AsyncMock(return_value=write_result)
+    log_error = Mock()
+    capture = Mock()
+    monkeypatch.setattr(task_execution.logger, "error", log_error)
+    monkeypatch.setattr(task_execution, "capture_exception", capture)
+
+    assert await TrackedTask(fail(), control, state.started_at).run(None, state) == {"task_0": None}
+    capture.assert_not_called()
+    log_error.assert_not_called()

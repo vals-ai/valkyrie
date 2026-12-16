@@ -48,6 +48,7 @@ class SkippedArtifact:
     reason: str
     absent: bool
     name: str
+    user_error: bool = False
 
 
 def _last_number(output: str) -> int | None:
@@ -247,17 +248,34 @@ async def discard_staged(services: Mapping[str, Sandbox], staged: Sequence[Stage
             logger.warning("The staged artifacts in %s were not removed", directory, exc_info=True)
 
 
+def _size_limit_reason() -> str:
+    limit = (
+        f"{MAX_ARTIFACT_BYTES // (1024 * 1024)} MiB"
+        if MAX_ARTIFACT_BYTES >= 1024 * 1024
+        else f"{MAX_ARTIFACT_BYTES} bytes"
+    )
+    return (
+        f"exceeded the {limit} compressed size limit and could not be carried to the verifier. "
+        "Exclude large build outputs or caches with artifact exclude patterns in task.toml, "
+        "or reduce what the agent writes there."
+    )
+
+
 async def _archive(
     sandbox: Sandbox, artifact: ArtifactConfig, source: str, archive_path: str
 ) -> SkippedArtifact | None:
-    def skip(reason: str, *, absent: bool = False) -> SkippedArtifact:
-        return SkippedArtifact(artifact.source, reason, absent, artifact.name)
+    def skip(reason: str, *, absent: bool = False, user_error: bool = False) -> SkippedArtifact:
+        return SkippedArtifact(artifact.source, reason, absent, artifact.name, user_error=user_error)
 
     quoted = shlex.quote(source)
     if (await sandbox.exec(f"test -e {quoted} || test -L {quoted}")).exit_code != 0:
         return skip("nothing was written there", absent=True)
     if (await sandbox.exec(f"test -L {quoted}")).exit_code == 0:
-        return skip("it is a symbolic link, which isn't followed")
+        return skip(
+            "is a symbolic link, which Valkyrie does not follow when carrying artifacts to a separate verifier. "
+            f"Write a regular file or directory at {artifact.source} instead.",
+            user_error=True,
+        )
     archive = shlex.quote(archive_path)
     excluded = "".join(f" --exclude={shlex.quote(pattern)}" for pattern in artifact.exclude)
     parent, name = posixpath.split(source)
@@ -266,6 +284,18 @@ async def _archive(
         f"ulimit -f {blocks}; exec tar -czf {archive}{excluded} -C {shlex.quote(parent or '/')} -- {shlex.quote(name)}"
     )
     packed = await sandbox.exec(f"sh -c {shlex.quote(script)}", timeout=ARCHIVE_TIMEOUT_SEC)
+    if packed.exit_code != 0 and (
+        packed.exit_code == 153
+        or "Child returned status 153" in packed.output
+        or "File size limit exceeded" in packed.output
+        or (
+            packed.exit_code == 1
+            and "broken pipe" in packed.output.lower()
+            and (_last_number((await sandbox.exec(f"wc -c < {archive}")).output) or 0) >= MAX_ARTIFACT_BYTES
+        )
+    ):
+        await sandbox.exec(f"rm -f {archive}")
+        return skip(_size_limit_reason(), user_error=True)
     if packed.exit_code > 1:
         await sandbox.exec(f"rm -f {archive}")
         return skip(f"tar exited with code {packed.exit_code}: {packed.output.strip()[-200:]}")

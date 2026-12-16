@@ -118,9 +118,6 @@ async def _send_dataset_version_error(websocket: WebSocket, exc: _DatasetVersion
     await send_json_if_connected(websocket, chunk.model_dump())
 
 
-_PUBLIC_PATHS = frozenset({"/health", "/version"})
-
-
 def _request_sandbox_provider_config(
     request: SetupTaskRequest | EvaluateInstanceRequest,
     websocket: WebSocket,
@@ -238,7 +235,7 @@ class BenchmarkServiceApp(FastAPI):
                 self._bind_service_context(self._current_service_version())
                 self._sentry.bind_request_context(request.headers)
             try:
-                if request.url.path in _PUBLIC_PATHS:
+                if request.url.path == "/health":
                     return await call_next(request)  # type: ignore[reportUnknownVariableType]
                 tenant = UNAUTHENTICATED_TENANT_SENTINEL
                 if is_auth_required():
@@ -297,7 +294,9 @@ class BenchmarkServiceApp(FastAPI):
         service_override = self.service.get_service_version()
         return service_override or self._service_version
 
-    async def _version(self, dataset: str | None = None) -> VersionResponse:
+    async def _version(self, request: Request, dataset: str | None = None) -> VersionResponse:
+        if not await self.service.check_dataset_access(request.state.tenant, dataset):
+            raise HTTPException(status_code=403, detail="Dataset not allowed")
         return VersionResponse(
             framework_version=_framework_version,
             service_name=self._service_name,

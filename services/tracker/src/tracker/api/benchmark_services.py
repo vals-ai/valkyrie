@@ -48,7 +48,7 @@ async def _ping_service(client: httpx.AsyncClient, name: str, url: str) -> Bench
             latency_ms=latency_ms,
             error=None if resp.status_code == 200 else f"HTTP {resp.status_code}",
         )
-    except (httpx.TimeoutException, httpx.RequestError) as exc:
+    except (httpx.TimeoutException, httpx.RequestError, httpx.InvalidURL, UnicodeError) as exc:
         logger.warning("Benchmark service health check failed for %s: %s", name, exc)
         return BenchmarkServiceHealth(
             name=name,

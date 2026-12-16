@@ -26,6 +26,7 @@ from tracker.executor.control_store import (
     park_new_build_admission,
     require_dispatch_owner,
     require_task_phase_owner,
+    verify_invocation,
 )
 from tracker.executor.control_tasks import (
     BenchmarkState,
@@ -82,8 +83,7 @@ def _owned_dispatch(
     lock: bool = True,
     shared: bool = False,
 ) -> tuple[Benchmark, ExecutorAdmission, ExecutorDispatch]:
-    if invocation.dispatch_id != ref.dispatch_id:
-        raise HTTPException(status_code=403)
+    verify_invocation(session, invocation, ref)
     state = share_executor_admission(session)
     if admission and state.maintenance_target_sha is not None:
         raise MaintenanceModeError("Executor maintenance is in progress")

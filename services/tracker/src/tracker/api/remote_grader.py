@@ -74,7 +74,7 @@ def _worker_service(request: Request) -> str:
     supplied = request.headers.get("X-Remote-Grader-Worker-Key", "")
     for worker, setting in _WORKERS.items():
         configured = os.environ.get(setting, "")
-        if configured and hmac.compare_digest(supplied, configured):
+        if configured and hmac.compare_digest(supplied.encode("utf-8"), configured.encode("utf-8")):
             return worker
     raise HTTPException(status_code=401, detail="Invalid remote grader worker key")
 

@@ -6,7 +6,7 @@ from uuid import UUID
 
 from benchmark_service import SandboxCapacity, SandboxReservationDemand
 from fastapi import Depends
-from sqlalchemy import JSON, Subquery, and_, case, or_, text, tuple_, type_coerce, union
+from sqlalchemy import JSON, Numeric, Subquery, and_, case, or_, text, tuple_, type_coerce, union
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import aliased
@@ -34,6 +34,7 @@ from tracker.repositories.advisory_lock import (
     task_evaluation_lock_resource_id,
 )
 from tracker.repositories.remote_grader import RemoteGraderRepository
+from tracker.types import DEFAULT_RUN_CONCURRENCY, MAX_RUN_CONCURRENCY
 from tracker.scheduler.store import (
     GRANT_ACCEPTANCE_TIMEOUT,
     READINESS_CHECK_TIMEOUT,
@@ -51,7 +52,8 @@ _IS_QUEUED = col(Benchmark.queue_pool_id).is_not(None)
 
 
 def _open_runs(pool_id: str):
-    concurrency = _ARGUMENTS["concurrency"].as_integer()
+    stored = _ARGUMENTS["concurrency"].as_string().cast(Numeric)
+    concurrency = case((stored > MAX_RUN_CONCURRENCY, DEFAULT_RUN_CONCURRENCY), else_=stored)
     active_task = aliased(Task)
     active = func.count(col(active_task.id))
     return (
@@ -398,6 +400,39 @@ class SchedulerRepository:
                 select(SandboxBuildReservation.task_row_id)
                 .where(col(SandboxBuildReservation.task_row_id).in_(task_row_ids))
                 .where(col(SandboxBuildReservation.released_at).is_(None))
+            ).all()
+        )
+
+    def unqueued_pending_task_row_ids(
+        self, attempts: Collection[tuple[UUID, datetime]], dispatch_id: UUID
+    ) -> set[UUID]:
+        if not attempts:
+            return set()
+        queued = (
+            select(SandboxAdmissionCandidate.task_row_id)
+            .where(col(SandboxAdmissionCandidate.task_row_id) == col(Task.id))
+            .where(col(SandboxAdmissionCandidate.attempt_started_at) == col(Task.started_at))
+            .where(col(SandboxAdmissionCandidate.executor_dispatch_id) == dispatch_id)
+        )
+        return set(
+            self._session.exec(
+                select(col(Task.id))
+                .where(tuple_(col(Task.id), col(Task.started_at)).in_(list(attempts)))
+                .where(col(Task.status) == TaskStatus.PENDING)
+                .where(~queued.exists())
+            ).all()
+        )
+
+    def task_row_ids_queued_by_newer_dispatches(
+        self, task_row_ids: Collection[UUID], created_at: datetime
+    ) -> set[UUID]:
+        if not task_row_ids:
+            return set()
+        return set(
+            self._session.exec(
+                select(SandboxAdmissionCandidate.task_row_id)
+                .where(col(SandboxAdmissionCandidate.task_row_id).in_(task_row_ids))
+                .where(_current_candidate_attempt().where(col(ExecutorDispatch.created_at) > created_at).exists())
             ).all()
         )
 

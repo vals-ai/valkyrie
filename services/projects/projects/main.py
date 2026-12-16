@@ -5,7 +5,7 @@ import os
 import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from typing import Annotated
 from uuid import UUID, uuid4
@@ -14,9 +14,9 @@ import boto3
 import httpx
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, ConnectionError, HTTPClientError, SSLError
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import Engine, select, update
+from sqlalchemy import Engine, delete, select, text, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import InstrumentedAttribute, Session
@@ -41,7 +41,7 @@ from projects.gateway import (
     tracker_copy_name,
     verifier,
 )
-from projects.models import LIVE, LimitRequestStatus, Project, ProjectLimit, ProjectLimitRequest
+from projects.models import LIVE, LimitRequestStatus, Project, ProjectLimit, ProjectLimitRequest, RawKeyLink
 from projects.schemas import (
     Archive,
     CatalogProject,
@@ -63,15 +63,26 @@ from projects.schemas import (
     ProjectResponse,
     ProjectsResponse,
     QueuedLimitRequest,
+    RawKey,
+    RawKeyLinkInput,
+    RawKeyLinkRecord,
 )
 from projects.spend_upstreams import SpendUnavailable
 from projects.usage_spend import SETTINGS as USAGE_SETTINGS
 
 logger = logging.getLogger(__name__)
 PUSH_INTERVAL_SECONDS = 30
+MAX_LIMIT_REQUESTS_PER_ORG = 50
 BUDGET_SWEEP_INTERVAL_SECONDS = 300
 MODEL_CATALOG_TTL_SECONDS = 300.0
-_model_catalog_cache: dict[bool, tuple[float, tuple[str, ...]]] = {}
+_model_catalog_cache: dict[bool, tuple[float, tuple[tuple[str, str | None], ...]]] = {}
+
+
+def _models_response(entries: tuple[tuple[str, str | None], ...]) -> ModelsResponse:
+    return ModelsResponse(
+        models=[key for key, _ in entries],
+        labels={key: label for key, label in entries if label},
+    )
 
 
 def clear_model_catalog_cache() -> None:
@@ -214,13 +225,13 @@ def list_models(include_internal: bool = False) -> ModelsResponse:
     now = time.monotonic()
     cached = _model_catalog_cache.get(allow_internal)
     if cached is not None and cached[0] > now:
-        return ModelsResponse(models=list(cached[1]))
+        return _models_response(cached[1])
     try:
         models = registry_gateway().available_models(include_internal=allow_internal)
     except (KeyError, SpendUnavailable):
         raise HTTPException(status_code=503, detail="Model catalog is unavailable") from None
     _model_catalog_cache[allow_internal] = (now + MODEL_CATALOG_TTL_SECONDS, models)
-    return ModelsResponse(models=list(models))
+    return _models_response(models)
 
 
 @app.get(
@@ -478,18 +489,37 @@ def _save_limit(session: Session, project_id: UUID, body: LimitInput, *, raise_o
     status_code=201,
     dependencies=[Depends(machine_caller)],
     description="File a request to change a project's limit, pending until it is approved or denied. "
-    "Returns 404 when the project is not in this org.",
+    "Returns 404 for an unknown project and 409 when the organization reaches its request limit.",
 )
 def file_limit_request(
     org_id: UUID, project_id: UUID, body: LimitRequestInput, bound: Annotated[Engine, Depends(engine)]
 ) -> LimitRequestRecord:
     with Session(bound) as session:
         _ = _project(session, org_id, project_id)
+        if bound.dialect.name == "postgresql":
+            _ = session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": f"limit-requests:{org_id}"}
+            )
+        now = datetime.now(UTC)
+        at_capacity = (
+            select(ProjectLimitRequest.project_id)
+            .join(Project, Project.id == ProjectLimitRequest.project_id)
+            .where(Project.org_id == org_id)
+            .offset(MAX_LIMIT_REQUESTS_PER_ORG - 1)
+            .limit(1)
+        )
+        if session.scalar(at_capacity.where(ProjectLimitRequest.created_at > now - timedelta(days=1))) is not None:
+            raise HTTPException(status_code=409, detail="Daily limit request quota reached. Try again later.")
+        if (
+            session.scalar(at_capacity.where(LIVE, ProjectLimitRequest.status == LimitRequestStatus.PENDING))
+            is not None
+        ):
+            raise HTTPException(status_code=409, detail="Resolve a pending limit request before filing another")
         item = ProjectLimitRequest(
             id=uuid4(),
             project_id=project_id,
             status=LimitRequestStatus.PENDING,
-            created_at=datetime.now(UTC),
+            created_at=now,
             **body.model_dump(),
         )
         session.add(item)
@@ -587,6 +617,76 @@ def _decide(
         raise HTTPException(status_code=409, detail=f"Limit request '{request_id}' is already {item.status}")
     session.refresh(item)
     return item
+
+
+@app.get(
+    "/orgs/{org_id}/raw-key-links",
+    dependencies=[Depends(machine_caller)],
+    description="List the org's raw provider keys that are linked to a live project, each with the project's ID and handle.",
+)
+def list_raw_key_links(org_id: UUID, bound: Annotated[Engine, Depends(engine)]) -> list[RawKeyLinkRecord]:
+    linked = select(RawKeyLink, Project.handle).join(Project, Project.id == RawKeyLink.project_id)
+    ordered = linked.where(RawKeyLink.org_id == org_id, LIVE).order_by(
+        RawKeyLink.provider, RawKeyLink.account, RawKeyLink.key_id
+    )
+    with Session(bound) as session:
+        return [
+            RawKeyLinkRecord(
+                provider=link.provider,
+                account=link.account,
+                key_id=link.key_id,
+                project_id=link.project_id,
+                handle=handle,
+            )
+            for link, handle in session.execute(ordered)
+        ]
+
+
+@app.put(
+    "/orgs/{org_id}/raw-key-links",
+    dependencies=[Depends(machine_caller)],
+    description="Link a raw provider key to a live project by handle, replacing the key's earlier link.",
+)
+def set_raw_key_link(
+    org_id: UUID, body: RawKeyLinkInput, bound: Annotated[Engine, Depends(engine)]
+) -> RawKeyLinkRecord:
+    insert = postgresql.insert if bound.dialect.name == "postgresql" else sqlite.insert
+    key = [RawKeyLink.org_id, RawKeyLink.provider, RawKeyLink.account, RawKeyLink.key_id]
+    with Session(bound) as session:
+        project = session.scalar(
+            select(Project)
+            .where(Project.org_id == org_id, Project.handle == body.project_handle, LIVE)
+            .with_for_update()
+        )
+        if project is None:
+            raise HTTPException(status_code=404, detail=f"Project '{body.project_handle}' not found")
+        values = {"project_id": project.id}
+        fields = body.model_dump(exclude={"project_handle"})
+        upsert = insert(RawKeyLink).values(org_id=org_id, **fields, **values)
+        record = RawKeyLinkRecord(
+            provider=body.provider,
+            account=body.account,
+            key_id=body.key_id,
+            project_id=project.id,
+            handle=project.handle,
+        )
+        _ = session.execute(upsert.on_conflict_do_update(index_elements=key, set_=values))
+        session.commit()
+    return record
+
+
+@app.delete(
+    "/orgs/{org_id}/raw-key-links",
+    status_code=204,
+    dependencies=[Depends(machine_caller)],
+    description="Remove a raw provider key's project link in this org. Returns 204 whether or not the key was linked.",
+)
+def delete_raw_key_link(
+    org_id: UUID, key: Annotated[RawKey, Query()], bound: Annotated[Engine, Depends(engine)]
+) -> None:
+    with Session(bound) as session:
+        _ = session.execute(delete(RawKeyLink).where(RawKeyLink.org_id == org_id).filter_by(**key.model_dump()))
+        session.commit()
 
 
 app.include_router(cost_router, dependencies=[Depends(machine_caller)])

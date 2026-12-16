@@ -71,7 +71,7 @@ def _capacity_provider(
     monkeypatch.setattr(
         scheduler_overview_api,
         "deployment_aws_runtime",
-        Mock(return_value=SimpleNamespace(clients=Mock())),
+        Mock(return_value=SimpleNamespace(clients=Mock(), operator_approved_org=False)),
     )
     monkeypatch.setattr(scheduler_overview_api, "fetch_sandbox_provider_config", fetch_config)
     return provider, fetch_config
@@ -99,7 +99,7 @@ def _capacity_enrichment_case(
     monkeypatch.setattr(
         scheduler_overview_api,
         "deployment_aws_runtime",
-        Mock(return_value=SimpleNamespace(clients=Mock())),
+        Mock(return_value=SimpleNamespace(clients=Mock(), operator_approved_org=False)),
     )
     monkeypatch.setattr(scheduler_overview_api, "fetch_sandbox_provider_config", fetch_config)
     monkeypatch.setattr(scheduler_overview_api, "_CAPACITY_READ_TIMEOUT_SECONDS", 0.01)
@@ -623,7 +623,7 @@ async def test_capacity_enrichment_bounds_concurrent_provider_reads(monkeypatch:
     finished = 0
     reads_started = asyncio.Barrier(2)
 
-    async def blocking_provider_config(*_args: object) -> None:
+    async def blocking_provider_config(*_args: object, **_kwargs: object) -> None:
         nonlocal active, peak, finished
         active += 1
         peak = max(peak, active)
@@ -661,7 +661,7 @@ async def test_capacity_enrichment_bounds_concurrent_provider_reads(monkeypatch:
     monkeypatch.setattr(
         scheduler_overview_api,
         "deployment_aws_runtime",
-        Mock(return_value=SimpleNamespace(clients=Mock())),
+        Mock(return_value=SimpleNamespace(clients=Mock(), operator_approved_org=False)),
     )
     monkeypatch.setattr(
         scheduler_overview_api,
@@ -736,7 +736,7 @@ async def test_capacity_enrichment_request_deadline_cancels_secret_cleanup(
     secret_cleanup_started = asyncio.Event()
     secret_cleanup_finished = asyncio.Event()
 
-    async def fetch_config(*_args: object) -> None:
+    async def fetch_config(*_args: object, **_kwargs: object) -> None:
         secret_read_started.set()
         try:
             await asyncio.Event().wait()

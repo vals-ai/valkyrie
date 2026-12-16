@@ -7,14 +7,22 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from cachetools import TTLCache
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel
 
 from tracker import config
 from tracker.auth.identity import LoginIdentity, get_current_login
 from tracker.domain import BenchmarkStatus, TaskStatus
 from tracker.logging import get_logger
-from tracker.repositories.fleet import FleetCost, FleetRepository, FleetRepositoryDependency, FleetRun, FleetTask
+from tracker.repositories.fleet import (
+    Audience,
+    FleetCost,
+    FleetRepository,
+    FleetRepositoryDependency,
+    FleetRun,
+    FleetTask,
+)
+from tracker.repositories.organization import OrgDirectoryEntry, OrganizationRepositoryDependency
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -46,6 +54,24 @@ class AdminLive(BaseModel):
     tasks_queued: int
     tasks_running: int
     oldest_queued_at: datetime | None
+
+
+class AdminOrgSummary(BaseModel):
+    org_id: UUID
+    name: str
+    email: str | None
+    billing_started_at: datetime | None
+    has_payment_method: bool
+    runs_count: int
+    last_run_at: datetime | None
+    held: bool
+    hold_reason: str | None
+    held_at: datetime | None
+
+
+class AdminOrgDirectoryResponse(BaseModel):
+    total: int
+    orgs: list[AdminOrgSummary]
 
 
 class AdminTotals(BaseModel):
@@ -517,6 +543,128 @@ def admin_overview(
     return cached
 
 
+class AdminAllTimeTotals(BaseModel):
+    generated_at: datetime
+    audience: Audience
+    runs_total: int
+    tasks_total: int
+    tasks_finished: int
+    tasks_errored: int
+    active_organizations: int
+    active_users: int
+    spend_usd: float
+
+
+class AdminRunErroredTask(BaseModel):
+    task_id: str
+    category: str | None
+    phase: str | None
+    cause_code: str | None
+    error_message: str | None
+    duration_seconds: float | None
+
+
+class AdminRunDetail(BaseModel):
+    id: str
+    name: str
+    organization_id: str
+    organization: str
+    user: str | None
+    agent: str | None
+    model: str | None
+    dataset: str | None
+    status: BenchmarkStatus
+    started_at: datetime
+    finished_at: datetime | None
+    tasks_finished: int
+    tasks_errored: int
+    tasks_total: int
+    spend_usd: float
+    error_message: str | None
+    spend_by_type: dict[str, float]
+    errored_tasks: list[AdminRunErroredTask]
+
+
+totals_cache = TTLCache[Audience, AdminAllTimeTotals](maxsize=8, ttl=60)
+
+
+@router.get(
+    "/totals",
+    response_model=AdminAllTimeTotals,
+    responses={404: STAFF_ONLY},
+    description="Return all-time fleet run, task, user, organization, and spend totals for an audience.",
+)
+def admin_totals(
+    _login: StaffLogin,
+    repository: FleetRepositoryDependency,
+    audience: Annotated[
+        Audience,
+        Query(description="Limit totals to external users, internal Vals staff, or all users. Defaults to `all`."),
+    ] = "all",
+) -> AdminAllTimeTotals:
+    cached = totals_cache.get(audience)
+    if cached is None:
+        totals = repository.all_time_totals(audience)
+        cached = totals_cache[audience] = AdminAllTimeTotals(
+            generated_at=datetime.now(UTC),
+            audience=audience,
+            runs_total=totals.runs_total,
+            tasks_total=totals.tasks_total,
+            tasks_finished=totals.tasks_finished,
+            tasks_errored=totals.tasks_errored,
+            active_organizations=totals.active_organizations,
+            active_users=totals.active_users,
+            spend_usd=round(totals.spend_usd, 2),
+        )
+    return cached
+
+
+@router.get(
+    "/runs/{run_id}",
+    response_model=AdminRunDetail,
+    responses={404: STAFF_ONLY},
+    description="Return cross-tenant run metadata, cost breakdown, and recent errored tasks for one run ID.",
+)
+def admin_run_detail(
+    _login: StaffLogin,
+    repository: FleetRepositoryDependency,
+    run_id: Annotated[UUID, Path(description="ID of the run to inspect.")],
+) -> AdminRunDetail:
+    detail = repository.run_detail(run_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return AdminRunDetail(
+        id=str(detail.run.id),
+        name=detail.run.name,
+        organization_id=str(detail.run.org_id),
+        organization=detail.organization,
+        user=detail.run.email,
+        agent=detail.run.agent,
+        model=detail.run.model,
+        dataset=detail.run.dataset,
+        status=detail.run.status,
+        started_at=_utc(detail.run.started_at),
+        finished_at=_utc(detail.run.finished_at) if detail.run.finished_at else None,
+        tasks_finished=detail.run.tasks_finished,
+        tasks_errored=detail.run.tasks_errored,
+        tasks_total=detail.run.tasks_total,
+        spend_usd=round(detail.run.spend_usd, 4),
+        error_message=detail.error_message,
+        spend_by_type={kind: round(amount, 4) for kind, amount in sorted(detail.spend_by_type.items())},
+        errored_tasks=[
+            AdminRunErroredTask(
+                task_id=task.task_id,
+                category=task.category,
+                phase=task.phase,
+                cause_code=task.cause_code,
+                error_message=task.error_message,
+                duration_seconds=round(task.duration_seconds, 1) if task.duration_seconds is not None else None,
+            )
+            for task in detail.errored_tasks
+        ],
+    )
+
+
 @router.get(
     "/live",
     response_model=AdminLive,
@@ -525,6 +673,56 @@ def admin_overview(
 )
 def admin_live(_login: StaffLogin, repository: FleetRepositoryDependency) -> AdminLive:
     return _live(repository)
+
+
+def _org_summary(entry: OrgDirectoryEntry) -> AdminOrgSummary:
+    return AdminOrgSummary(
+        org_id=entry.org_id,
+        name=entry.name,
+        email=entry.email,
+        billing_started_at=_utc(entry.billing_started_at) if entry.billing_started_at else None,
+        has_payment_method=entry.has_payment_method,
+        runs_count=entry.runs_count,
+        last_run_at=_utc(entry.last_run_at) if entry.last_run_at else None,
+        held=entry.held,
+        hold_reason=entry.hold_reason,
+        held_at=_utc(entry.held_at) if entry.held_at else None,
+    )
+
+
+@router.get(
+    "/orgs",
+    response_model=AdminOrgDirectoryResponse,
+    responses={404: STAFF_ONLY},
+    description="List all organizations with billing contact, run counts, and hold state, including organizations with zero runs.",
+)
+def admin_org_directory(
+    _login: StaffLogin,
+    organizations: OrganizationRepositoryDependency,
+    q: Annotated[str | None, Query(description="Filter organizations by name, billing email, or ID.")] = None,
+    held_only: Annotated[bool, Query(description="Return only organizations currently on a run hold.")] = False,
+    limit: Annotated[int, Query(ge=1, le=200, description="Maximum number of organizations to return.")] = 50,
+    offset: Annotated[int, Query(ge=0, description="Number of organizations to skip for pagination.")] = 0,
+) -> AdminOrgDirectoryResponse:
+    entries, total = organizations.list_directory(q=q, held_only=held_only, limit=limit, offset=offset)
+    return AdminOrgDirectoryResponse(total=total, orgs=[_org_summary(entry) for entry in entries])
+
+
+@router.get(
+    "/orgs/{org_id}",
+    response_model=AdminOrgSummary,
+    responses={404: STAFF_ONLY},
+    description="Return one organization's billing contact, run counts, and run-hold state by ID.",
+)
+def admin_org_detail(
+    _login: StaffLogin,
+    organizations: OrganizationRepositoryDependency,
+    org_id: Annotated[UUID, Path(description="ID of the organization to inspect.")],
+) -> AdminOrgSummary:
+    entry = organizations.directory_entry(org_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    return _org_summary(entry)
 
 
 def _live(repository: FleetRepository) -> AdminLive:

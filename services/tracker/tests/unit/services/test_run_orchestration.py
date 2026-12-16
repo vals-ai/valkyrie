@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import anyio
+import httpx
 import pytest
 from benchmark_service import SandboxProvider
 from benchmark_service.sandbox.daytona import DaytonaProviderConfig
@@ -24,6 +25,8 @@ from tracker.database.models import (
     Task,
 )
 from tracker.domain import BenchmarkStatus, FailureCategory, TaskStatus
+from tracker.executor import control_client
+from tracker.executor.control_client import ControlClient
 from tracker.executor.control_queue import queue_pool_id, reserved_queue_pool_id
 from tracker.executor.control_tasks import TaskState
 from tracker.aws.runtime import AWSResources
@@ -171,6 +174,80 @@ async def test_queued_coordinator_retries_abandoned_reservation_recovery(
     control_postgres_session.refresh(benchmark)
     assert benchmark.status == BenchmarkStatus.FINISHED
     assert recoveries >= 2
+
+
+@pytest.mark.description(
+    "One failed Control write leaves the executor running. The failing task ends in error and the other finishes.\n"
+    "\n"
+    "Test cases:\n"
+    "- The connection times out before the task failure is sent.\n"
+    "- The response is lost after Control records the task failure.\n"
+    "- A gateway answers 503 to the task failure.\n"
+    "- The connection times out before a request that is never replayed."
+)
+@pytest.mark.usefixtures("process_benchmark_env")
+@pytest.mark.parametrize(
+    "operation, error, recorded",
+    [
+        ("fail_task", httpx.ConnectTimeout("timed out"), False),
+        ("fail_task", httpx.ReadTimeout("response lost"), True),
+        (
+            "fail_task",
+            httpx.HTTPStatusError(
+                "unavailable", request=httpx.Request("POST", "http://control"), response=httpx.Response(503)
+            ),
+            False,
+        ),
+        ("prepare_finalization", httpx.ConnectTimeout("timed out"), False),
+    ],
+    ids=["connect-timeout", "lost-response", "unavailable", "never-replayed"],
+)
+async def test_queued_run_survives_a_failed_control_write(
+    contract: AgentContractRequest,
+    control_postgres_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    bound_controls: Any,
+    operation: str,
+    error: Exception,
+    recorded: bool,
+) -> None:
+    task_ids = ["fails", "passes"]
+    request, benchmark = _queued_run(contract, control_postgres_session, task_ids, pool_id="flaky-control")
+    _add_tasks(control_postgres_session, benchmark, dict.fromkeys(task_ids, TaskStatus.PENDING))
+    errors = [error]
+    send = ControlClient.send
+
+    async def flaky_send(client: ControlClient, sent: str, *args: Any) -> Any:
+        if sent != operation or not errors:
+            return await send(client, sent, *args)
+        if recorded:
+            await send(client, sent, *args)
+        raise errors.pop()
+
+    async def process(task_row: TaskState, *_args: Any, **_kwargs: Any) -> dict[str, dict[str, Any]]:
+        if task_row.task_id == "fails":
+            raise RuntimeError("boom")
+        return {task_row.task_id: _finish_task(control_postgres_session, task_row)}
+
+    provider = Mock(spec=SandboxProvider, admission_pool_id="flaky-control")
+    monkeypatch.setattr(ControlClient, "send", flaky_send)
+    monkeypatch.setattr(control_client.random, "uniform", lambda _low, _high: 0)
+    monkeypatch.setattr("tracker.services.runs.start.process_task", process)
+    monkeypatch.setattr(DaytonaProviderConfig, "create_provider", Mock(return_value=provider))
+    authority_kwargs = bound_controls(benchmark, session=control_postgres_session)
+
+    await asyncio.wait_for(
+        process_benchmark(execution_context_json=_context(request, benchmark, task_ids), **authority_kwargs),
+        timeout=4,
+    )
+
+    control_postgres_session.refresh(benchmark)
+    tasks = control_postgres_session.exec(select(Task).where(Task.benchmark == benchmark.id)).all()
+    for task in tasks:
+        control_postgres_session.refresh(task)
+    assert errors == []
+    assert {task.task_id: task.status for task in tasks} == {"fails": TaskStatus.ERROR, "passes": TaskStatus.FINISHED}
+    assert benchmark.status == BenchmarkStatus.FINISHED
 
 
 @pytest.mark.usefixtures("process_benchmark_env")

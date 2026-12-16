@@ -146,6 +146,7 @@ async def _read_provider_capacity(
                     SecretsManagerStore(runtime.clients),
                     provider_type,
                     org.id,
+                    operator_approved=runtime.operator_approved_org,
                 )
                 provider = provider_config.create_provider()
                 provider_pool_id = provider.admission_pool_id
@@ -250,8 +251,8 @@ async def get_scheduler_overview(
     repository: SchedulerRepositoryDependency,
     waiting_limit: int = Query(default=100, ge=1, le=200),
     active_limit: int = Query(default=100, ge=1, le=200),
-    waiting_offset: int = Query(default=0, ge=0),
-    active_offset: int = Query(default=0, ge=0),
+    waiting_offset: int = Query(default=0, ge=0, le=2**63 - 1),
+    active_offset: int = Query(default=0, ge=0, le=2**63 - 1),
     include_capacity: bool = Query(default=False),
     org: Org = Depends(get_current_org),
 ) -> SchedulerOverviewResponse:

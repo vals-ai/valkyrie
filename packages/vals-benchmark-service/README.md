@@ -213,7 +213,7 @@ Returns the dataset's task list, behind the same tenant authentication and `chec
 - A benchmark that allows trials implements `project_trial_result(result)`, returning the audited per-task fields trial callers may see and resubmit to `/v1/score`. Include every field `calculate_final_score` needs.
 - For trial tenants, `/v1/evaluate` drops `evaluator_version` and error text (the error count survives as generic `"error"` entries). `/v1/score` empties `metadata` and keeps `final_score` and `tasks_evaluated`.
 - The sanitizer builds fresh responses from allowlisted fields, so fields added later don't leak to trial callers by default.
-- Trial tenants may use only `/v1/datasets`, `/resolve-dataset`, `/v1/evaluate`, `/v1/score`, and `GET /v1/datasets/{dataset}/tasks`. Everything else (other `/v1/*`, `/evaluate-response/`, `/final-score/`, and `/ws/*`) returns 403.
+- Trial tenants may use only `/v1/datasets`, `/version`, `/resolve-dataset`, `/v1/evaluate`, `/v1/score`, and `GET /v1/datasets/{dataset}/tasks`. Other protected routes return 403.
 - They can list and resolve the datasets they may access, and resolving consumes no evaluation quota.
 - Their dataset task list is cut to `id`, `question`, and `timeout`, even when the benchmark's `V1Task` has extras.
 - Unhandled server errors return a generic `{"detail": "Internal server error"}` 500 with no traceback, for every caller.

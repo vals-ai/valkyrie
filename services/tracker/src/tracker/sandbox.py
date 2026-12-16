@@ -64,7 +64,7 @@ from tracker.runtime.artifacts import benchmark_agent_bundle_key, task_artifact_
 from tracker.runtime.lifecycle import finish_cleanup
 from tracker.generation_plan import GenerationPlan
 from tracker.runtime.storage import ObjectStore
-from tracker.egress import EgressPolicy
+from tracker.egress import EgressPolicy, validate_egress_size
 from tracker.clients.model_gateway import GENERATION_MODEL_GATEWAY_URL, MODEL_GATEWAY_URL
 from tracker.external_service_gateway import (
     GenerationAccountingSummary,
@@ -477,6 +477,12 @@ def _record_announced(
     return sandbox_created_scope(announce)
 
 
+def format_image_build_error(sandbox_name: str, error: SandboxBuildError) -> SandboxImageBuildError:
+    tail = error.build_log[-BUILD_LOG_CHARS:]
+    detail = f"{error}\n{tail}" if tail and str(error) not in tail else (tail or str(error))
+    return SandboxImageBuildError(f"Failed to build the image for sandbox {sandbox_name}\n{detail}")
+
+
 @asynccontextmanager
 async def create_sandbox(
     provider: SandboxProvider,
@@ -541,9 +547,7 @@ async def create_sandbox(
                 raise
             except ProviderSandboxError as e:
                 if isinstance(e, SandboxBuildError) and isinstance(_provider_source(source), DockerfileSource):
-                    raise SandboxImageBuildError(
-                        f"Failed to build the image for sandbox {sandbox_name}\n{e.build_log[-BUILD_LOG_CHARS:] or e}"
-                    ) from e
+                    raise format_image_build_error(sandbox_name, e) from e
                 incr("valkyrie.sandbox.create.errors", tags={"error_class": type(e).__name__})
                 logger.warning(
                     "Sandbox %s creation failed: %s: %s",
@@ -851,6 +855,7 @@ async def apply_egress_policy(sandbox: Sandbox, policy: EgressPolicy) -> None:
         if policy == "*":
             await _run_egress_operation(sandbox.clear_egress_rules)
         elif policy:
+            validate_egress_size(policy)
             await _run_egress_operation(lambda: sandbox.modify_egress_rules(policy))
         else:
             await _run_egress_operation(sandbox.block_all_egress)

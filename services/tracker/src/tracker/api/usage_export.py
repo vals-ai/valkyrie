@@ -13,6 +13,7 @@ from sqlmodel import Session
 
 import tracker.config as config
 from tracker.database.session import engine
+from tracker.exceptions import GatewayUnavailableError
 from tracker.logging import get_logger
 from tracker.repositories.organization import OrganizationRepository, OrganizationRepositoryDependency
 from tracker.repositories.project import ProjectRepositoryDependency
@@ -119,16 +120,23 @@ def contact_orgs(organizations: OrganizationRepositoryDependency, holds: RunHold
     )
 
 
-async def _org_usage(bind: Engine, query: UsageQuery, now: datetime) -> OrgUsage | None:
+async def _org_usage(
+    bind: Engine, query: UsageQuery, now: datetime, *, skip_gateway: bool = False
+) -> tuple[OrgUsage | None, bool]:
     with Session(bind, expire_on_commit=False) as session:
         organizations = OrganizationRepository(session)
         org = organizations.get(query.org_id)
         contact = organizations.billing_contact(query.org_id) if org is not None else None
     if org is None or is_valsmith_org(org.name):
-        return None
+        return None, False
+    gateway_failed = False
     try:
-        for run_id, error in (await charge_runs(bind, org, query.since, now)).items():
+        for run_id, error in (await charge_runs(bind, org, query.since, now, skip_gateway=skip_gateway)).items():
             logger.error("Pricing a run failed", extra={"run_id": str(run_id)}, exc_info=error)
+    except GatewayUnavailableError as error:
+        gateway_failed = True
+        logger.error("Pricing an org's runs failed", extra={"org_id": str(org.id)}, exc_info=error)
+        sentry_sdk.capture_exception(error)
     except Exception as error:
         logger.error("Pricing an org's runs failed", extra={"org_id": str(org.id)}, exc_info=error)
         sentry_sdk.capture_exception(error)
@@ -136,17 +144,22 @@ async def _org_usage(bind: Engine, query: UsageQuery, now: datetime) -> OrgUsage
         usage = WalletRepository(session)
         total_usd = usage.charged_usd(org.id)
         runs = usage.recent_run_charges(org.id, RECENT_RUNS)
-    return OrgUsage(
-        org_id=org.id,
-        name=org.name,
-        email=contact.email if contact is not None else None,
-        internal=may_use_shared_secrets(org.name),
-        since=query.since,
-        total_usd=total_usd,
-        runs=[
-            RunUsage(run_id=run.run_id, run_name=run.run_name, usd=run.billed_usd, updated_at=as_utc(run.updated_at))
-            for run in runs
-        ],
+    return (
+        OrgUsage(
+            org_id=org.id,
+            name=org.name,
+            email=contact.email if contact is not None else None,
+            internal=may_use_shared_secrets(org.name),
+            since=query.since,
+            total_usd=total_usd,
+            runs=[
+                RunUsage(
+                    run_id=run.run_id, run_name=run.run_name, usd=run.billed_usd, updated_at=as_utc(run.updated_at)
+                )
+                for run in runs
+            ],
+        ),
+        gateway_failed,
     )
 
 
@@ -159,8 +172,10 @@ def org_usage(request: UsageRequest, bind: Annotated[Engine, Depends(usage_engin
     now = held_now()
     found: list[OrgUsage] = []
     unknown: list[UUID] = []
+    gateway_down = False
     for query in request.orgs:
-        usage = asyncio.run(_org_usage(bind, query, now))
+        usage, gateway_failed = asyncio.run(_org_usage(bind, query, now, skip_gateway=gateway_down))
+        gateway_down = gateway_down or gateway_failed
         if usage is None:
             unknown.append(query.org_id)
         else:

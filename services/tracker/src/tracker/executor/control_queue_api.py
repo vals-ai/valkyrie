@@ -39,6 +39,7 @@ from tracker.executor.control_store import (
     park_new_build_admission,
     require_dispatch_owner,
     require_task_phase_owner,
+    verify_invocation,
 )
 from tracker.exceptions import ExecutionAuthorityRevoked
 from tracker.executor.release_control import share_executor_admission
@@ -61,17 +62,16 @@ def _utc_naive(value: datetime) -> datetime:
 
 def _owner(session: Session, request: Request, ref, pool_id: str | None = None, *, lock: bool = True):
     invocation = authenticated_invocation(request)
-    if invocation.dispatch_id != ref.dispatch_id:
-        raise HTTPException(status_code=403)
+    verify_invocation(session, invocation, ref, pool_id=pool_id)
     admission = share_executor_admission(session)
     if pool_id is None:
-        found = BenchmarkRepository(session).get_by_id(ref.benchmark_id, for_update=lock)
-        if found is None:
-            raise HTTPException(status_code=403)
-        benchmark = found
+        benchmark = BenchmarkRepository(session).get_by_id(ref.benchmark_id, for_update=lock)
     else:
-        benchmarks = BenchmarkRepository(session).lock_pool(pool_id)
-        benchmark = next(row for row in benchmarks if row.id == ref.benchmark_id)
+        benchmark = next(
+            (row for row in BenchmarkRepository(session).lock_pool(pool_id) if row.id == ref.benchmark_id), None
+        )
+    if benchmark is None:
+        raise HTTPException(status_code=403)
     dispatch = require_dispatch_owner(
         session, invocation.dispatch_id, invocation.invocation_key, lock=lock, require_live=True
     )
@@ -82,8 +82,7 @@ def _owner(session: Session, request: Request, ref, pool_id: str | None = None, 
 
 def _cleanup_owner(session: Session, request: Request, ref: DispatchRef) -> Benchmark:
     invocation = authenticated_invocation(request)
-    if invocation.dispatch_id != ref.dispatch_id:
-        raise HTTPException(status_code=403)
+    verify_invocation(session, invocation, ref)
     share_executor_admission(session)
     benchmark = BenchmarkRepository(session).lock_by_id(ref.benchmark_id)
     dispatch = require_dispatch_owner(
@@ -260,9 +259,9 @@ def queue_states(
         if task.benchmark != benchmark.id or task.org_id != attempt.org_id or task.task_id != attempt.task_id:
             raise ValueError("Queue attempt identity differs")
         current.append((attempt, task if task.started_at == attempt.started_at else None))
-    readiness = SchedulerRepository(session).readiness_requests(
-        {(task.id, task.started_at) for _, task in current if task is not None}, body.ref.dispatch_id
-    )
+    attempts = {(task.id, task.started_at) for _, task in current if task is not None}
+    readiness = SchedulerRepository(session).readiness_requests(attempts, body.ref.dispatch_id)
+    unqueued = SchedulerRepository(session).unqueued_pending_task_row_ids(attempts, body.ref.dispatch_id)
     return complete_response(
         session,
         QueueStatesResponse(
@@ -270,7 +269,9 @@ def queue_states(
                 QueueStateResponse(status=None, readiness_requested_at=None)
                 if task is None
                 else QueueStateResponse(
-                    status=task.status.value, readiness_requested_at=readiness.get((task.id, task.started_at))
+                    status=task.status.value,
+                    readiness_requested_at=readiness.get((task.id, task.started_at)),
+                    queued=task.id not in unqueued,
                 )
                 for _, task in current
             ]
@@ -512,15 +513,7 @@ def release_grading(
     description="Hand off accepted build phases after a local executor exits.",
 )
 def queue_exit(body: DispatchRef, request: Request, session: Session = Depends(get_session)) -> QueueBuildResponse:
-    invocation = authenticated_invocation(request)
-    if invocation.dispatch_id != body.dispatch_id:
-        raise HTTPException(status_code=403)
-    share_executor_admission(session)
-    benchmark = BenchmarkRepository(session).lock_by_id(body.benchmark_id)
-    dispatch = ExecutorDispatchRepository(session).lock(body.dispatch_id)
-    if dispatch is None or dispatch.benchmark_id != benchmark.id:
-        raise HTTPException(status_code=403)
-    require_dispatch_owner(session, dispatch.id, invocation.invocation_key, lock=True, require_live=False)
+    _cleanup_owner(session, request, body)
     SchedulerRepository(session).handoff_dispatch_phases(body.dispatch_id)
     session.commit()
     return complete_response(session, QueueBuildResponse(started=False))

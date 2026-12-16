@@ -140,6 +140,18 @@ def test_unsupported_provider_mapping(provider: str, store: MagicMock, monkeypat
     assert _client.get("/sandbox-providers").json() == {"providers": {}}
 
 
+@pytest.mark.description(
+    "An organization on the shared-secret list maps a Vals Sandbox server but no other unapproved provider."
+)
+def test_operator_approved_organization_maps_vals_sandbox(store: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(config, "AWS_SHARED_SECRET_TENANTS", "default")
+
+    assert _client.put("/sandbox-providers/vals_sandbox", json={"secret_name": "mine"}).status_code == 200
+    assert _client.put("/sandbox-providers/docker", json={"secret_name": "mine"}).status_code == 400
+    assert _client.get("/sandbox-providers").json() == {"providers": {"vals_sandbox": "mine"}}
+
+
 @pytest.mark.description("A runner can map its existing Vals Sandbox key but cannot select a different credential.")
 async def test_managed_sandbox_mapping(store: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "AUTH_REQUIRED", True)

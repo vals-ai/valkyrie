@@ -95,6 +95,8 @@ class LockedDataset:
 def read_manifest(root: Path) -> DatasetToml | None:
     """Parse ROOT/dataset.toml when it exists, refusing a manifest Harbor would refuse and one that pins files."""
     path = root / MANIFEST_FILE
+    if path.is_symlink():
+        raise ManifestError(f"{path} is a symbolic link")
     if not path.is_file():
         return None
     try:

@@ -275,7 +275,13 @@ class TestStageAndUpload:
         ("setup", "source", "reason", "absent"),
         [
             ("nothing", "/no/such/path", "nothing was written there", True),
-            ("link", "link-to-out", "it is a symbolic link, which isn't followed", False),
+            (
+                "link",
+                "link-to-out",
+                "is a symbolic link, which Valkyrie does not follow when carrying artifacts to a separate verifier. "
+                "Write a regular file or directory at link-to-out instead.",
+                False,
+            ),
         ],
     )
     async def test_a_source_that_cannot_be_archived_is_skipped_with_its_reason(
@@ -327,7 +333,50 @@ class TestStageAndUpload:
 
         assert staged == []
         assert len(skipped) == 1
+        assert "exceeded the 2048 bytes compressed size limit" in skipped[0].reason
+        assert "task.toml" in skipped[0].reason
         assert staging_folders(tmp_path) == []
+
+    @pytest.mark.description(
+        "BusyBox tar broken pipe reports the size limit only when the archive reached the byte cap."
+    )
+    async def test_busybox_tar_broken_pipe_reports_size_limit(self) -> None:
+        class BusyBoxSandbox:
+            def __init__(self, archive_bytes: int) -> None:
+                self._archive_bytes = archive_bytes
+
+            async def exec(self, command: str, timeout: int | None = None) -> ExecResult:
+                if command.startswith("test -e "):
+                    return ExecResult(exit_code=0, output="")
+                if command.startswith("test -L "):
+                    return ExecResult(exit_code=1, output="")
+                if command.startswith("sh -c "):
+                    return ExecResult(exit_code=1, output="tar: write error: Broken pipe\n")
+                if command.startswith("wc -c < "):
+                    return ExecResult(exit_code=0, output=f"{self._archive_bytes}\n")
+                if command.startswith("tar -tzf "):
+                    return ExecResult(exit_code=1, output="gzip: unexpected end of file\n")
+                return ExecResult(exit_code=0, output="")
+
+        oversized = await artifacts._archive(  # pyright: ignore[reportPrivateUsage]
+            cast(Sandbox, BusyBoxSandbox(artifacts.MAX_ARTIFACT_BYTES)),
+            ArtifactConfig(source="/app/out"),
+            "/app/out",
+            "/tmp/out.tar.gz",
+        )
+        assert oversized is not None
+        assert "exceeded the 512 MiB compressed size limit" in oversized.reason
+        assert "task.toml" in oversized.reason
+
+        disk_full = await artifacts._archive(  # pyright: ignore[reportPrivateUsage]
+            cast(Sandbox, BusyBoxSandbox(1024)),
+            ArtifactConfig(source="/app/out"),
+            "/app/out",
+            "/tmp/out.tar.gz",
+        )
+        assert disk_full is not None
+        assert "exceeded the 512 MiB compressed size limit" not in disk_full.reason
+        assert "disk filled" in disk_full.reason
 
     @pytest.mark.description("A source spelled with dots or a trailing slash is archived as the folder.")
     @pytest.mark.parametrize("source", ["out/.", "out/", "./out"])

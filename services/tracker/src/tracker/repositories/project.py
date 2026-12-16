@@ -18,6 +18,7 @@ from tracker.exceptions import (
     ProjectLimitRequestNotFoundError,
     ProjectNameTakenError,
     ProjectNotFoundError,
+    ProjectServiceNotFoundError,
 )
 from tracker.repositories.advisory_lock import advisory_lock_key
 from tracker.types import ProjectLimit
@@ -158,6 +159,18 @@ class ProjectRepository:
             return self._service.limit(project.org_id, project.id)
         except httpx.HTTPError as error:
             raise ProjectServiceUnavailableError() from error
+
+    def raw_key_links(
+        self, org_id: UUID, method: str = "GET", body: object = None, params: dict[str, str] | None = None
+    ) -> Any:
+        try:
+            response = self._service.raw_key_links(org_id, method, body, params)
+            if response.status_code == 404:
+                raise ProjectServiceNotFoundError(response.json()["detail"])
+            response = response.raise_for_status()
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+        return None if response.status_code == 204 else response.json()
 
     def limit_requests(self, project: Project, method: str, path: str = "", body: object = None) -> Any:
         response = self._service.limit_requests(project, method, path, body)

@@ -14,6 +14,7 @@ from benchmark_service import (
     DockerfileSource,
     ImageSource,
     Sandbox,
+    SandboxBuildError,
     SandboxCreateRequest,
     SandboxError,
     UnsupportedSandboxConfigError,
@@ -25,16 +26,19 @@ from benchmark_service.sandbox.types import SandboxSource
 from tests.unit.datasets.support import FakeSandbox, OuterSandbox, ShellSandbox
 from tracker.services.datasets import artifacts, separate_verifier
 from tracker import egress
+from tracker.sandbox import SandboxImageBuildError
 from tracker.services.datasets.artifacts import ArtifactSink, SkippedArtifact, StagedArtifact, stage_artifacts
 from tracker.runtime.artifacts import task_artifact_key
 from tracker.services.datasets.compose import ComposeRuntime
 from tracker.services.datasets.config import ArtifactConfig, TaskConfig
 from tracker.services.datasets.grading import OPEN_LOG_DIRS, REWARD_TEXT_PATH, GradingSandbox, VerifierResultError
 from tracker.services.datasets.separate_verifier import (
+    ArtifactCarryError,
     SeparateVerifierError,
     VerifierEnvironment,
     _carry_artifacts,  # pyright: ignore[reportPrivateUsage]
     _clean_archive as clean_archive,  # pyright: ignore[reportPrivateUsage]
+    _create_sandbox,  # pyright: ignore[reportPrivateUsage]
     grade_separately,
     verifier_environment,
 )
@@ -724,10 +728,12 @@ class TestCarryArtifacts:
             source.lstrip("/"),
         )
 
-        with pytest.raises(SeparateVerifierError) as caught:
+        with pytest.raises(ArtifactCarryError) as caught:
             await _carry_artifacts(shell, [staged], [])
 
-        assert all(value in str(caught.value) for value in ["old-run", "task-1", source, "missing subtree"])
+        assert all(
+            value in str(caught.value) for value in ["old-run", "task-1", source, "missing subtree", "task.toml"]
+        )
 
     @pytest.mark.description("Legacy subtree selection preserves path escape and link checks.")
     @pytest.mark.parametrize(
@@ -830,8 +836,62 @@ class TestCarryArtifacts:
     async def test_an_artifact_that_could_not_be_staged_is_an_error_not_a_zero(self, shell: Sandbox) -> None:
         skipped = [SkippedArtifact("/app/big", "it is over 5 bytes", absent=False, name="app/big")]
 
-        with pytest.raises(SeparateVerifierError, match="/app/big can't be carried: it is over 5 bytes"):
+        with pytest.raises(SeparateVerifierError, match="/app/big can't be carried: it is over 5 bytes") as caught:
             await _carry_artifacts(shell, [], skipped)
+        assert not isinstance(caught.value, ArtifactCarryError)
+
+    @pytest.mark.description("Size-limit and symlink artifact skips raise ArtifactCarryError without redundant prefix.")
+    async def test_size_limit_and_symlink_skips_raise_clean_artifact_carry_error(self, shell: Sandbox) -> None:
+        oversized = [
+            SkippedArtifact(
+                "/.valsmith/submission",
+                "exceeded the 512 MiB compressed size limit and could not be carried to the verifier.",
+                absent=False,
+                name="valsmith/submission",
+                user_error=True,
+            )
+        ]
+        with pytest.raises(
+            ArtifactCarryError,
+            match=r"^Artifact /\.valsmith/submission exceeded the 512 MiB compressed size limit",
+        ):
+            await _carry_artifacts(shell, [], oversized)
+
+        symlink = [
+            SkippedArtifact(
+                "/workspace/output",
+                "is a symbolic link, which Valkyrie does not follow when carrying artifacts to a separate verifier.",
+                absent=False,
+                name="workspace/output",
+                user_error=True,
+            )
+        ]
+        with pytest.raises(
+            ArtifactCarryError,
+            match=r"^Artifact /workspace/output is a symbolic link, which Valkyrie does not follow",
+        ):
+            await _carry_artifacts(shell, [], symlink)
+
+    @pytest.mark.description("A Dockerfile SandboxBuildError in the separate verifier becomes SandboxImageBuildError.")
+    async def test_dockerfile_build_error_in_separate_verifier_becomes_image_build_error(self) -> None:
+        class FailingProvider:
+            async def create_sandbox(self, request: SandboxCreateRequest) -> Sandbox:
+                raise SandboxBuildError(
+                    "Daytona v2 cannot build this image because its filesystem exceeds the 524,288-entry limit.",
+                    "raw buildkit log tail",
+                )
+
+        with pytest.raises(SandboxImageBuildError) as caught:
+            await _create_sandbox(
+                cast(Any, FailingProvider()),
+                "task-1",
+                TaskConfig(),
+                DockerfileSource(dockerfile="/tasks/a/tests/Dockerfile"),
+                {},
+                {},
+            )
+        assert "524,288-entry limit" in str(caught.value)
+        assert "raw buildkit log tail" in str(caught.value)
 
     @pytest.mark.description("The artifacts folder that cannot be carried is reported and grading goes on.")
     async def test_the_artifacts_folder_that_cannot_be_carried_is_reported_and_grading_goes_on(self) -> None:

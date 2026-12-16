@@ -2,7 +2,7 @@ import asyncio
 import base64
 import re
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from functools import wraps
@@ -359,6 +359,16 @@ class _S3ObjectReadSession:
         async with response["Body"] as stream:
             return await stream.read()
 
+    async def get_stream(self, key: str) -> AsyncGenerator[bytes]:
+        try:
+            response = await self._client.get_object(Bucket=self._bucket, Key=key, **self._owner_arguments)
+            body = response["Body"]
+            async with body:
+                async for chunk in body.iter_chunks(STREAM_CHUNK_BYTES):
+                    yield chunk
+        except (ClientError, BotoCoreError) as error:
+            raise S3Error(f"Failed to download from S3: {error}") from error
+
     async def list_objects(self, prefix: str) -> AsyncIterator[StoredObject]:
         try:
             paginator = self._client.get_paginator("list_objects_v2")
@@ -485,33 +495,10 @@ class S3ObjectStore:
         size = int(content_range.rpartition("/")[2]) if content_range else response["ContentLength"]
         return ObjectStart(content, size, response.get("ETag"))
 
-    async def get_stream(self, key: str) -> AsyncIterator[bytes]:
-        try:
-            async with self._runtime.clients.s3_client() as client:
-                response = await client.get_object(
-                    Bucket=self._runtime.resources.s3_bucket, Key=key, **s3_owner_arguments(self._runtime)
-                )
-                body = response["Body"]
-                async with body:
-                    async for chunk in body.iter_chunks(STREAM_CHUNK_BYTES):
-                        yield chunk
-        except (ClientError, BotoCoreError) as error:
-            raise S3Error(f"Failed to download from S3: {error}") from error
-
-    async def get_many(self, keys: AsyncIterable[str]) -> AsyncIterator[tuple[str, bytes]]:
-        owner_arguments = s3_owner_arguments(self._runtime)
-        async with self._runtime.clients.s3_client() as client:
-            async for key in keys:
-                try:
-                    response = await client.get_object(
-                        Bucket=self._runtime.resources.s3_bucket,
-                        Key=key,
-                        **owner_arguments,
-                    )
-                    async with response["Body"] as stream:
-                        yield key, await stream.read()
-                except (ClientError, BotoCoreError) as error:
-                    logger.warning("Failed to download %s from S3: %s", key, error)
+    async def get_stream(self, key: str) -> AsyncGenerator[bytes]:
+        async with self.read_session() as reader, aclosing(reader.get_stream(key)) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def delete(self, key: str, *, deletion_token: str | None = None) -> None:
         await delete_from_s3(key, self._runtime, version_id=deletion_token)

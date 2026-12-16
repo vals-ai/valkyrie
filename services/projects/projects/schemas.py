@@ -155,5 +155,21 @@ class QueuedLimitRequest(LimitRequestRecord):
     org_id: UUID
 
 
+class RawKey(BaseModel):
+    provider: str = Field(min_length=1)
+    account: str = Field(min_length=1)
+    key_id: str = Field(min_length=1)
+
+
+class RawKeyLinkInput(RawKey):
+    project_handle: str = Field(min_length=1)
+
+
+class RawKeyLinkRecord(RawKey):
+    project_id: UUID
+    handle: str
+
+
 class ModelsResponse(BaseModel):
     models: list[str]
+    labels: dict[str, str] = Field(default_factory=dict)

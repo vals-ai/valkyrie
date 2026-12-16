@@ -5,6 +5,8 @@ import tempfile
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
+from hashlib import sha256
+from itertools import batched
 from pathlib import Path
 from typing import Any, NamedTuple, TypeVar
 
@@ -55,6 +57,8 @@ from tracker.services.datasets.env import SecretReader, resolve_env
 from tracker.services.datasets.folder import (
     ENVIRONMENT_DIR,
     INSTRUCTION_FILE,
+    STEP_TESTS,
+    STEPS_DIR,
     WORKDIR,
     SandboxKind,
     read_instruction,
@@ -70,7 +74,8 @@ from tracker.services.datasets.grading import (
     upload_dir,
 )
 from tracker.services.datasets.healthcheck import wait_until_healthy
-from tracker.services.datasets.dockerfile import final_stage
+from tracker.services.datasets.dockerfile import DockerfileLimitError, final_stage
+from tracker.services.datasets.extract import UnsafeArchiveError
 from tracker.services.datasets.image_config import ImageConfig, image_config
 from tracker.services.datasets.oracle import SOLUTION_DIR, SOLUTION_REMOTE, SOLVE_SCRIPT
 from tracker.services.datasets.ref import DatasetRef, LocalDataset
@@ -94,8 +99,6 @@ from tracker.services.datasets.separate_verifier import (
 )
 from tracker.services.datasets.source import ArchiveSource, LocalFolderSource, TaskSource
 from tracker.services.datasets.steps import (
-    STEP_TESTS,
-    STEPS_DIR,
     StepOutcome,
     below_min_reward,
     merged_tests,
@@ -121,6 +124,7 @@ logger = logging.getLogger(__name__)
 _Result = TypeVar("_Result")
 TESTS_PART = "tests"
 REGRADE_CHECK_CONCURRENCY = 32
+MAX_REGRADE_PROBLEMS = 100
 
 
 class TaskSelectionError(ValueError):
@@ -292,36 +296,54 @@ class DatasetTaskService:
             [*(env[name] for name in from_secrets), *(sandbox_env[name] for name in sandbox_secrets)],
         )
 
-    async def regrade_requirements(self, task_ids: list[str]) -> list[str]:
-        limit = asyncio.Semaphore(REGRADE_CHECK_CONCURRENCY)
+    async def regrade_requirements(self, task_ids: list[str]) -> bool:
+        incompatible: list[str] = []
+        checked: set[bytes] = set()
 
-        async def check(task_id: str) -> tuple[TaskConfig, str | None]:
-            async with limit, self.source.open_task(task_id) as task_dir:
+        async def check(task_id: str) -> VerifierConfig | str:
+            async with self.source.open_task(task_id) as task_dir:
                 config = self._config(task_id, task_dir)
                 try:
                     _check_regradable(task_id, config, lambda: retrieve_task_response(task_dir, config).cwd_from_image)
                 except InvalidTaskError as error:
-                    return config, str(error)
-                return config, None
+                    return str(error)
+                return config.verifier
 
-        try:
-            async with asyncio.TaskGroup() as group:
-                checks = [group.create_task(check(task_id)) for task_id in task_ids]
-        except ExceptionGroup as failed:
-            raise failed.exceptions[0] from None
-        configs = [(task_id, task.result()[0]) for task_id, task in zip(task_ids, checks, strict=True)]
-        incompatible = [problem for task in checks if (problem := task.result()[1]) is not None]
+        async def check_batch(batch: tuple[str, ...]) -> bool:
+            try:
+                async with asyncio.TaskGroup() as group:
+                    checks = [group.create_task(check(task_id)) for task_id in batch]
+            except ExceptionGroup as failed:
+                error = failed.exceptions[0]
+                if isinstance(error, (DockerfileLimitError, UnsafeArchiveError)):
+                    raise InvalidTaskError(str(error)) from error
+                raise error from None
+            verifiers: list[tuple[str, VerifierConfig]] = []
+            for task_id, task in zip(batch, checks, strict=True):
+                result = task.result()
+                if isinstance(result, str):
+                    incompatible.append(result)
+                else:
+                    verifiers.append((task_id, result))
+            if incompatible:
+                return False
+            needs_gateway = False
+            for task_id, verifier in verifiers:
+                needs_gateway |= bool(verifier.models)
+                settings = sha256(verifier.model_dump_json(include={"env", "environment"}).encode()).digest()
+                if settings not in checked:
+                    await self._resolve_grader(f"Task {task_id!r}", verifier)
+                    checked.add(settings)
+            return needs_gateway
+
+        needs_gateway = False
+        for batch in batched(task_ids, REGRADE_CHECK_CONCURRENCY):
+            needs_gateway |= await check_batch(batch)
+            if len(incompatible) > MAX_REGRADE_PROBLEMS:
+                raise InvalidTaskError("; ".join([*incompatible[:MAX_REGRADE_PROBLEMS], "Additional problems omitted"]))
         if incompatible:
             raise InvalidTaskError("; ".join(incompatible))
-        models: dict[str, None] = {}
-        checked: set[str] = set()
-        for task_id, config in configs:
-            models.update(dict.fromkeys(config.verifier.models))
-            settings = config.verifier.model_dump_json(include={"env", "environment"})
-            if settings not in checked:
-                await self._resolve_grader(f"Task {task_id!r}", config.verifier)
-                checked.add(settings)
-        return list(models)
+        return needs_gateway
 
     async def regrade(
         self,

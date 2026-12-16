@@ -757,8 +757,38 @@ async def test_projects_reject_normalized_path_segments_before_request(make_clie
             )
         with pytest.raises(ValueError, match="Invalid project handle"):
             await client.projects.delete(handle)
+        with pytest.raises(ValueError, match="Invalid project handle"):
+            await client.projects.create_gateway_session(handle, models=["anthropic/claude-sonnet-4-5"])
 
     assert requests == []
+
+
+@pytest.mark.description("Project gateway session method mints a scoped lease, and `repr` hides the token.")
+async def test_projects_gateway_session_mint(make_client) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "gateway_url": "https://gateway.example.test",
+                "token": "vgt_secret_token",
+                "lease_id": "lease-1",
+                "expires_at": 1_800_000_000.0,
+                "provider_models": {"anthropic/claude-sonnet-4-5": "claude-sonnet-4-5"},
+            },
+        )
+
+    async with make_client(handler) as client:
+        session = await client.projects.create_gateway_session("red-team", models=["anthropic/claude-sonnet-4-5"])
+
+    assert session.token == "vgt_secret_token"
+    assert "vgt_secret_token" not in repr(session)
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("POST", "/projects/red-team/gateway-session"),
+    ]
+    assert json.loads(requests[0].content) == {"models": ["anthropic/claude-sonnet-4-5"]}
 
 
 @pytest.mark.description(

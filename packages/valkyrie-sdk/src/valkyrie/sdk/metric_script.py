@@ -22,6 +22,8 @@ def metric_digest(content: bytes) -> str:
 def read_metric_script(root: Path) -> bytes | None:
     """The folder's metric.py, or None when it has none, after refusing a script the Tracker would refuse."""
     path = root / METRIC_FILE
+    if path.is_symlink():
+        raise MetricScriptError(f"{path} is a symbolic link")
     if not path.is_file():
         return None
     content = path.read_bytes()

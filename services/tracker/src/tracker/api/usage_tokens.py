@@ -99,7 +99,7 @@ NOT_ISSUING_RESPONSE: dict[int | str, dict[str, Any]] = {
     },
     description=(
         "Issue a 15-minute `usage:read` token for the current organization's usage data. "
-        "Org admins also get `usage:admin` when `project_ids` is omitted. Read-only access keys may call it."
+        "Org admins get `usage:admin` only without `project_ids` and with write access."
     ),
 )
 async def create_usage_token(
@@ -125,7 +125,10 @@ async def create_usage_token(
         org_id=org.id,
         project_ids=project_ids,
         now=datetime.now(UTC),
-        admin=project_ids is None and await org_console_open(identity) and await is_billing_admin(identity),
+        admin=not identity.read_only
+        and project_ids is None
+        and await org_console_open(identity)
+        and await is_billing_admin(identity),
     )
     logger.info(
         "Issued usage token for %s <%s>",

@@ -34,6 +34,7 @@ from tracker.clients.payments import grant_signup_credit
 from tracker.config import DESCOPE_ORG_ADMIN_ROLE
 from tracker.database.models import DEFAULT_ORG_NAME, Org, OrganizationInvite
 from tracker.database.session import get_session
+from tracker.repositories.access_key_revocation import AccessKeyRevocationRepositoryDependency
 from tracker.repositories.organization import OrganizationRepository, OrganizationRepositoryDependency
 from tracker.repositories.organization_invite import (
     OrganizationInviteRepository,
@@ -568,7 +569,10 @@ def update_member_role(
     ),
 )
 def remove_member(
-    email: str, invites: OrganizationInviteRepositoryDependency, login: LoginIdentity = Depends(get_current_login)
+    email: str,
+    invites: OrganizationInviteRepositoryDependency,
+    revocations: AccessKeyRevocationRepositoryDependency,
+    login: LoginIdentity = Depends(get_current_login),
 ) -> None:
     organization = _require_admin(login)
     email = email.strip().lower()
@@ -585,9 +589,19 @@ def remove_member(
             raise HTTPException(status_code=404, detail=f"{email} is not a member of this organization")
         return
     with descope_call("remove the member"):
-        for key in management.access_key.search_all_access_keys(tenant_ids=[organization]).get("keys") or []:
-            if (key.get("customClaims") or {}).get("user_id") == member["userId"]:
-                management.access_key.delete(key["id"])
+        keys: list[dict[str, Any]] = (
+            management.access_key.search_all_access_keys(tenant_ids=[organization]).get("keys") or []
+        )
+        key_ids: list[str] = []
+        for key in keys:
+            claims: dict[str, Any] = key.get("customClaims") or {}
+            tenants: list[dict[str, Any]] = key.get("keyTenants") or []
+            if claims.get("user_id") == member["userId"] and {t.get("tenantId") for t in tenants} == {organization}:
+                key_ids.append(key["id"])
+    revocations.revoke(key_ids)
+    with descope_call("remove the member"):
+        for key_id in key_ids:
+            management.access_key.delete(key_id)
         management.user.logout_user_by_user_id(member["userId"])
         try:
             management.user.remove_tenant(primary_login_id(member) or email, organization)

@@ -215,7 +215,7 @@ async def enter_queued_sandbox(
                         on_phase_released=on_phase_released,
                         on_phase_abandon=on_phase_abandon,
                     )
-                if state.status != "PENDING":
+                if state.status != "PENDING" or not state.queued:
                     return None
                 request = state.readiness_requested_at
                 if not admission_ready and request is not None and request != last_request:

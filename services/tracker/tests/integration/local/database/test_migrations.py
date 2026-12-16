@@ -17,8 +17,8 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import inspect, text
-from sqlalchemy.engine import Connection, Engine, make_url
+from sqlalchemy import event, inspect, text
+from sqlalchemy.engine import Connection, Engine, ExecutionContext, make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlmodel import Session, SQLModel, create_engine
 from testcontainers.postgres import PostgresContainer
@@ -102,8 +102,10 @@ def test_access_key_usage_migration_round_trip(migration_database_url: str) -> N
         engine.dispose()
 
 
-@pytest.mark.description("The access key listing table upgrades and reverses without changing the parent schema.")
-def test_access_key_listing_migration_round_trip(migration_database_url: str) -> None:
+@pytest.mark.description(
+    "The access key listing and revocation tables upgrade and reverse without changing the parent schema."
+)
+def test_access_key_listing_and_revocation_migrations_round_trip(migration_database_url: str) -> None:
     result = _run_alembic(migration_database_url, "upgrade", "b8d4f2a6c9e3")
     assert result.returncode == 0, result.stderr
     engine = create_engine(migration_database_url)
@@ -112,9 +114,35 @@ def test_access_key_listing_migration_round_trip(migration_database_url: str) ->
         result = _run_alembic(migration_database_url, "upgrade", "head")
         assert result.returncode == 0, result.stderr
         assert "access_key_listing" in inspect(engine).get_table_names()
+        assert inspect(engine).get_pk_constraint("accesskeyrevocation")["constrained_columns"] == ["key_id"]
         downgrade = _run_alembic(migration_database_url, "downgrade", "b8d4f2a6c9e3")
         assert downgrade.returncode == 0, downgrade.stderr
         assert _schema_snapshot(engine) == before
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.description("A downgrade refuses to discard either pending or committed access key revocations.")
+def test_access_key_revocations_survive_rollback(migration_database_url: str) -> None:
+    result = _run_alembic(migration_database_url, "upgrade", "d47b6c8e012f")
+    assert result.returncode == 0, result.stderr
+    engine = create_engine(migration_database_url)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor, engine.begin() as connection:
+            connection.execute(text("INSERT INTO accesskeyrevocation (key_id) VALUES ('revoked')"))
+
+            busy = executor.submit(_run_alembic, migration_database_url, "downgrade", "c3a1f7b8e2d4").result(timeout=10)
+
+            assert busy.returncode != 0
+            assert "could not obtain lock" in busy.stderr
+
+        downgrade = _run_alembic(migration_database_url, "downgrade", "c3a1f7b8e2d4")
+
+        assert downgrade.returncode != 0
+        assert "access key revocations" in downgrade.stderr
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "d47b6c8e012f"
+            assert connection.execute(text("SELECT key_id FROM accesskeyrevocation")).scalar_one() == "revoked"
     finally:
         engine.dispose()
 
@@ -129,13 +157,45 @@ def test_run_group_migration_resumes_after_partial_commit(
     result = _run_alembic(migration_database_url, "upgrade", "3b9e7c41d2a8")
     assert result.returncode == 0, result.stderr
     engine = create_engine(migration_database_url)
+    timeouts: dict[str, tuple[str, str]] = {}
+
+    def observe_migration_timeouts(
+        connection: Connection,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: ExecutionContext,
+        _executemany: bool,
+    ) -> None:
+        if statement.startswith("SELECT pg_advisory_lock("):
+            phase = "migration"
+        elif statement.startswith("CREATE INDEX CONCURRENTLY ix_benchmark_variant_id "):
+            phase = "index recovery"
+        else:
+            return
+        timeouts[phase] = (
+            connection.exec_driver_sql("SHOW statement_timeout").scalar_one(),
+            connection.exec_driver_sql("SHOW idle_in_transaction_session_timeout").scalar_one(),
+        )
+
     try:
         with engine.begin() as connection:
             connection.execute(text("UPDATE alembic_version SET version_num = 'b7e2c4a91f30'"))
             if dropped_index is not None:
                 connection.execute(text(f"DROP INDEX {dropped_index}"))
-        result = _run_alembic(migration_database_url, "upgrade", "head")
+            connection.execute(text(f"ALTER DATABASE {engine.url.database} SET statement_timeout = '5min'"))
+            connection.execute(
+                text(f"ALTER DATABASE {engine.url.database} SET idle_in_transaction_session_timeout = '10min'")
+            )
+        event.listen(Engine, "before_cursor_execute", observe_migration_timeouts)
+        try:
+            result = _run_alembic(migration_database_url, "upgrade", "head")
+        finally:
+            event.remove(Engine, "before_cursor_execute", observe_migration_timeouts)
         assert result.returncode == 0, result.stderr
+        assert timeouts["migration"] == ("0", "0")
+        if dropped_index is not None:
+            assert timeouts["index recovery"] == ("0", "0")
         indexes = {index["name"] for index in inspect(engine).get_indexes("benchmark")}
         assert {"ix_benchmark_group_id", "ix_benchmark_variant_id"} <= indexes
     finally:
@@ -964,6 +1024,7 @@ def test_maintenance_fence_and_control_boundary_migrations_are_additive(migratio
 def test_upgrade_waits_for_the_migration_advisory_lock(migration_database_url: str) -> None:
     engine = create_engine(migration_database_url)
     with engine.connect() as lock_holder, ThreadPoolExecutor(max_workers=1) as executor:
+        lock_holder.execute(text(f"ALTER DATABASE {engine.url.database} SET statement_timeout = '1s'"))
         lock_holder.execute(
             text("SELECT pg_advisory_lock(:lock_id)"),
             {"lock_id": _MIGRATION_ADVISORY_LOCK_ID},
@@ -985,6 +1046,7 @@ def test_upgrade_waits_for_the_migration_advisory_lock(migration_database_url: s
                 sleep(0.05)
             else:
                 pytest.fail("Alembic did not wait for the migration advisory lock")
+            sleep(1.1)
             assert not upgrade.done()
         finally:
             lock_holder.execute(

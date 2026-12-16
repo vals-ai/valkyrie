@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator, Generator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
@@ -8,14 +9,19 @@ from uuid import uuid4
 import pytest
 from descope.exceptions import AuthException
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 from main import app
 from tests.utils import TEST_ORG_ID, FakeAccessKeys
 from tests.factories import make_benchmark
+from tracker.auth.keys import exchange_and_normalize_access_key
 from tracker.types import AgentContractRequest
-from tracker.database.models import Org
+from tracker.database.models import AccessKeyRevocation, Org
+from tracker.database.session import get_session
 from tracker.repositories.access_key_listing import AccessKeyListingRepository
 from tracker.repositories.access_key_usage import AccessKeyUsageRepository
+from tracker.services.memberships import MembershipCache
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session
 
@@ -60,7 +66,9 @@ def access_keys(monkeypatch: pytest.MonkeyPatch) -> _LoadableAccessKeys:
     management.user.load_by_user_id.return_value = {"user": user}
     monkeypatch.setattr("tracker.auth.descope.user_client", MagicMock(mgmt=management))
     monkeypatch.setattr("tracker.auth.descope.descope_management", lambda: management)
-    monkeypatch.setattr("tracker.auth.descope.validate_bearer", MagicMock(return_value={"sub": "U-alice"}))
+    provider = MagicMock(mgmt=management)
+    provider.validate_session.return_value = {"sub": "U-alice"}
+    monkeypatch.setattr("tracker.auth.descope.client", provider)
     return fake
 
 
@@ -167,6 +175,97 @@ def test_key_changes_reach_the_next_list(access_keys: _LoadableAccessKeys) -> No
 
     _client.post("/access-keys", json={"name": "second"})
     assert _listed_ids() == ["K2"]
+
+
+@pytest.fixture
+async def key_caller(control_postgres_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[AsyncClient]:
+    def request_session() -> Generator[Session]:
+        with Session(control_postgres_engine, expire_on_commit=False) as session:
+            yield session
+
+    async def roles(user_id: str) -> dict[str, tuple[str, ...]]:
+        return {"acme": ()} if user_id == "U-alice" else {}
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, request_session)
+    monkeypatch.setattr("tracker.auth.identity.AUTH_REQUIRED", True)
+    monkeypatch.setattr("tracker.auth.descope._membership_cache", MembershipCache(control_postgres_engine, roles))
+    exchange_and_normalize_access_key.cache_clear()
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as caller:
+            yield caller
+    finally:
+        exchange_and_normalize_access_key.cache_clear()
+
+
+@pytest.mark.description(
+    "Revocation blocks a cached key and its exchanged tokens while the owner's login and other key still work."
+)
+@pytest.mark.parametrize("retry", [False, True], ids=["success", "retry-provider-delete"])
+async def test_revocation_denies_cached_and_exchanged_keys(
+    key_caller: AsyncClient,
+    access_keys: _LoadableAccessKeys,
+    control_postgres_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    retry: bool,
+) -> None:
+    login = {"Authorization": "Bearer session"}
+    issued = (await key_caller.post("/access-keys", json={"name": "first"}, headers=login)).json()
+    other = (await key_caller.post("/access-keys", json={"name": "second"}, headers=login)).json()
+    key_id = issued["key_id"]
+    claims = access_keys.stored[key_id]["customClaims"]
+    token: dict[str, Any] = {"sub": key_id, "tenants": {"acme": {}}, "exp": 4_102_444_800}
+    sessions: dict[str, dict[str, Any]] = {
+        "session": {"sub": "U-alice", "tenants": {"acme": {}}},
+        "nested": {**token, "customClaims": claims},
+        "flat": {**token, **claims},
+        "alias": {**token, "dsub": key_id, "sub": "alias", "customClaims": claims},
+        "explicit": {**token, "sub": "U-alice", "keyId": key_id, "customClaims": claims},
+        "markerless": {**token, "customClaims": {"user_id": "U-alice"}},
+        "subject": token,
+        "other": {**token, "sub": other["key_id"], "customClaims": claims},
+    }
+
+    def validate_session(token: str, **_kwargs: object) -> dict[str, Any]:
+        return sessions[token]
+
+    provider = MagicMock()
+    provider.exchange_access_key.return_value = {"tenants": token["tenants"], "sessionToken": sessions["nested"]}
+    provider.validate_session.side_effect = validate_session
+    monkeypatch.setattr("tracker.auth.descope.client", provider)
+    credentials = [
+        {"x-api-key": issued["key"]},
+        {"Authorization": "Bearer nested"},
+        {"Authorization": "Bearer flat"},
+        {"Authorization": "Bearer alias"},
+        {"Authorization": "Bearer explicit"},
+        {"Authorization": "Bearer markerless"},
+        {"Authorization": "Bearer subject"},
+    ]
+    for headers in credentials:
+        assert (await key_caller.get("/auth/me", headers=headers)).json()["credential"] == "access_key"
+    assert (await key_caller.get("/access-keys", headers={"Authorization": "Bearer explicit"})).status_code == 403
+    provider.exchange_access_key.side_effect = RuntimeError("Exchange unavailable")
+
+    if retry:
+        access_keys.failing.add(key_id)
+        assert (await key_caller.delete(f"/access-keys/{key_id}", headers=login)).status_code == 503
+        assert (await key_caller.get("/auth/me", headers=credentials[0])).status_code == 401
+        access_keys.failing.remove(key_id)
+
+    assert (await key_caller.delete(f"/access-keys/{key_id}", headers=login)).status_code == 204
+
+    for headers in credentials:
+        assert (await key_caller.get("/auth/me", headers=headers)).status_code == 401
+    other_headers = {"Authorization": "Bearer other"}
+    assert (await key_caller.get("/auth/me", headers=other_headers)).status_code == 200
+    assert (await key_caller.get("/auth/me", headers=login)).json()["credential"] == "login"
+
+    with Session(control_postgres_engine) as worker:
+        assert worker.get(AccessKeyRevocation, key_id) is not None
+        worker.add(AccessKeyRevocation(key_id=other["key_id"]))
+        worker.commit()
+
+    assert (await key_caller.get("/auth/me", headers=other_headers)).status_code == 401
 
 
 @pytest.mark.description(

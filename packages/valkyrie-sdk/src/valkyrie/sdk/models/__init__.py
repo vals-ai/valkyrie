@@ -98,6 +98,8 @@ if TYPE_CHECKING:
     from valkyrie.sdk.models.logs import LogEvent, LogPage
     from valkyrie.sdk.models.projects import (
         SPEND_SUBCATEGORIES,
+        GatewaySessionRequest,
+        GatewaySessionResponse,
         NewProjectRequest,
         ProjectBudget,
         ProjectCreateRequest,
@@ -243,6 +245,8 @@ _MODULES = {
     "LogEvent": "logs",
     "LogPage": "logs",
     "SPEND_SUBCATEGORIES": "projects",
+    "GatewaySessionRequest": "projects",
+    "GatewaySessionResponse": "projects",
     "NewProjectRequest": "projects",
     "ProjectBudget": "projects",
     "ProjectCreateRequest": "projects",
@@ -430,6 +434,8 @@ __all__ = [
     "Parameter",
     "RetrieveResultsResponse",
     "ResultsExistResponse",
+    "GatewaySessionRequest",
+    "GatewaySessionResponse",
     "NewProjectRequest",
     "ProjectCostRow",
     "ProjectCreateRequest",

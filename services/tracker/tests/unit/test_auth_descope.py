@@ -1092,6 +1092,36 @@ class TestCurrentRunnerResolution:
         mock_descope.exchange_access_key.assert_called_once_with("bound-key")
         assert mock_descope.mgmt.user.load_by_user_id.call_count == 2
 
+    @pytest.mark.description("An exchanged key scoped to several tenants cannot select one with a request header.")
+    async def test_shared_key_cannot_select_one_tenant(self, mock_descope: MagicMock) -> None:
+        mock_descope.validate_session.return_value = {
+            "sub": "K-shared",
+            "tenants": {"acme": {}, "beta": {}},
+            "customClaims": {"user_id": "U-carol"},
+        }
+        request = MagicMock(headers={"authorization": "Bearer shared-key", "x-valkyrie-tenant": "acme"})
+
+        with pytest.raises(HTTPException) as error:
+            await auth_identity._get_credentials(request)
+
+        assert error.value.status_code == 400
+
+    @pytest.mark.description("An unbound key cannot claim a user through `nsec` when sent directly or exchanged.")
+    @pytest.mark.parametrize("headers", [{"x-api-key": "console-key"}, {"authorization": "Bearer exchanged-key"}])
+    async def test_untrusted_key_owner(
+        self, mock_descope: MagicMock, empty_database_session: Session, test_org: Org, headers: dict[str, str]
+    ) -> None:
+        claims: dict[str, Any] = {"sub": "K2abc", "tenants": {test_org.name: {}}, "nsec": {"user_id": "U-alice"}}
+        mock_descope.validate_session.return_value = claims
+        mock_descope.exchange_access_key.return_value = {"tenants": claims["tenants"], "sessionToken": claims}
+
+        identity = await get_current_identity(
+            await auth_identity._get_credentials(MagicMock(headers=headers)), empty_database_session
+        )
+
+        assert identity.access_key_id == "K2abc"
+        assert identity.user_id is None
+
     @pytest.mark.asyncio
     @pytest.mark.description("A console key with no bound user keeps its access.")
     async def test_console_key_without_bound_user_is_not_newly_prohibited(
@@ -1134,7 +1164,7 @@ class TestCurrentRunnerResolution:
         mock_descope: MagicMock,
         empty_database_session: Session,
         test_org: Org,
-        key_lookup: object,
+        key_lookup: dict[str, dict[str, str]] | Exception,
         expected_status: int | None,
         headers: dict[str, str],
     ) -> None:
@@ -1157,7 +1187,7 @@ class TestCurrentRunnerResolution:
             runner = await get_current_runner(identity)
             assert (runner.org.id, runner.access_key_id, runner.user_id) == (test_org.id, "K2abc", None)
         looked_up_users = [call.args for call in mock_descope.mgmt.user.load_by_user_id.call_args_list]
-        assert looked_up_users == ([("K2abc",)] if "authorization" in headers else []) + (
+        assert looked_up_users == (
             [("U-alice",)] if isinstance(key_lookup, dict) and key_lookup["key"].get("boundUserId") else []
         )
         mock_descope.mgmt.access_key.load.assert_called_once_with("K2abc")
@@ -1186,15 +1216,7 @@ class TestCurrentRunnerResolution:
         mock_descope.validate_session.return_value = {"sub": "K2abc", "tenants": {test_org.name: {}}}
         denied_user = {"user": {"roleNames": ["valkyrie-no-start"], "userTenants": [{"tenantId": test_org.name}]}}
         allowed_user = {"user": {"roleNames": [], "userTenants": [{"tenantId": test_org.name}]}}
-        users: list[object] = [denied_user, allowed_user]
-        if "authorization" in headers:
-            users = [
-                AuthException(404, "E", "not found"),
-                denied_user,
-                AuthException(404, "E", "not found"),
-                allowed_user,
-            ]
-        mock_descope.mgmt.user.load_by_user_id.side_effect = users
+        mock_descope.mgmt.user.load_by_user_id.side_effect = [denied_user, allowed_user]
         mock_descope.mgmt.access_key.load.return_value = {"key": {"id": "K2abc", "boundUserId": "U-alice"}}
         identity = await get_current_identity(
             (await auth_identity._get_credentials(MagicMock(headers=headers))), empty_database_session
@@ -1203,20 +1225,15 @@ class TestCurrentRunnerResolution:
         with pytest.raises(HTTPException) as exc_info:
             (await get_current_runner(identity))
         assert exc_info.value.status_code == 403
-        if "authorization" in headers:
-            assert mock_descope.mgmt.user.load_by_user_id.call_args_list[0].args == ("K2abc",)
-            assert mock_descope.mgmt.user.load_by_user_id.call_args_list[1].args == ("U-alice",)
-        else:
-            assert mock_descope.mgmt.user.load_by_user_id.call_args_list[0].args == ("U-alice",)
+        mock_descope.mgmt.user.load_by_user_id.assert_called_once_with("U-alice")
 
         clock.monotonic.return_value = 5.0
         runner = await get_current_runner(identity)
         assert (runner.org.id, runner.access_key_id, runner.user_id) == (test_org.id, "K2abc", "U-alice")
-        assert [call.args for call in mock_descope.mgmt.user.load_by_user_id.call_args_list] == (
-            [("K2abc",), ("U-alice",), ("K2abc",), ("U-alice",)]
-            if "authorization" in headers
-            else [("U-alice",), ("U-alice",)]
-        )
+        assert [call.args for call in mock_descope.mgmt.user.load_by_user_id.call_args_list] == [
+            ("U-alice",),
+            ("U-alice",),
+        ]
         assert mock_descope.mgmt.access_key.load.call_count == 2
 
     @pytest.mark.asyncio
@@ -1382,6 +1399,7 @@ class TestReadOnlyAccessKeys:
 
         identity = await get_current_identity((await auth_identity._get_credentials(request)), empty_database_session)
 
+        assert identity.read_only
         assert identity.org.id == test_org.id
 
     @pytest.mark.asyncio

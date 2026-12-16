@@ -198,6 +198,15 @@ def test_trial_resolution_checks_dataset_access_without_grading(monkeypatch: pyt
     app = ValsBenchmarkServiceApp(VersionedBenchmark)
     with TestClient(app) as client:
         headers = {"X-Test-Tenant": "reader"}
+
+        assert client.get("/version", params={"dataset": "default"}).status_code == 401
+
+        allowed = client.get("/version", headers=headers, params={"dataset": "default"})
+        assert allowed.status_code == 200
+        assert allowed.json()["dataset_version"] == "Configured current release"
+        assert allowed.json()["dataset_version_selection"] is True
+        assert client.get("/version", headers=headers, params={"dataset": "held-out"}).status_code == 403
+
         assert (
             client.post("/resolve-dataset", headers=headers, json={"dataset": "default", "version": None}).status_code
             == 200

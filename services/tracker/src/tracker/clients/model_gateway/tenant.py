@@ -36,6 +36,7 @@ class _RegistryMetadata(BaseModel):
 class _RegistryEntry(BaseModel):
     provider_name: str
     full_key: str
+    provider_endpoint: str | None = None
     properties: dict[str, object] | None
     metadata: _RegistryMetadata
     default_parameters: dict[str, object] = {}
@@ -47,6 +48,12 @@ class GatewayRegistry(BaseModel):
     def default_parameter(self, model: str, name: str) -> object | None:
         entry = self.models.get(model)
         return None if entry is None else entry.default_parameters.get(name)
+
+    def provider_model(self, model: str) -> str | None:
+        entry = self.models.get(model)
+        if entry is None or not entry.provider_endpoint:
+            return None
+        return entry.provider_endpoint.removeprefix("models/")
 
     def serves(self, model: str) -> bool:
         if model in self.models:
@@ -138,7 +145,9 @@ async def mint_gateway_lease(
                 for credential in (api_key, fields.get("token")):
                     if isinstance(credential, str) and credential:
                         message = message.replace(credential, "[REDACTED]")
-        raise ModelGatewayConfigurationError(f"Model Gateway configuration error: {message}") from None
+        raise ModelGatewayConfigurationError(
+            f"Model Gateway configuration error: {message}", status_code=response.status_code
+        ) from None
     response.raise_for_status()
     body = response.json()
     lease = GatewayLease(body["token"], body["lease_id"], body["expires_at"])

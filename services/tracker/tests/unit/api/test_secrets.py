@@ -264,6 +264,7 @@ def test_local_secrets_manager_tracker_lists_its_secrets(
 
 
 @pytest.mark.description("Setting a secret keeps provider endpoints off internal hosts.")
+@pytest.mark.parametrize("url_field", ["DAYTONA_API_URL", "VALS_SANDBOX_API_URL"])
 @pytest.mark.parametrize(
     ("url", "shared_tenants", "status"),
     [
@@ -276,11 +277,11 @@ def test_local_secrets_manager_tracker_lists_its_secrets(
     ids=["ecs-credentials", "private", "internal-name", "public", "trusted-tenant"],
 )
 def test_set_keeps_provider_endpoints_off_internal_hosts(
-    store: MagicMock, monkeypatch: pytest.MonkeyPatch, url: str, shared_tenants: str, status: int
+    store: MagicMock, monkeypatch: pytest.MonkeyPatch, url: str, shared_tenants: str, status: int, url_field: str
 ) -> None:
     monkeypatch.setattr(secrets_api, "AUTH_REQUIRED", True)
     monkeypatch.setattr(config, "AWS_SHARED_SECRET_TENANTS", shared_tenants)
-    value = json.dumps({"DAYTONA_API_KEY": "k", "DAYTONA_API_URL": url, "DAYTONA_TARGET": "us"})
+    value = json.dumps({"DAYTONA_API_KEY": "k", url_field: url, "DAYTONA_TARGET": "us"})
 
     response = _client.put("/secrets/daytona", json={"value": value})
 

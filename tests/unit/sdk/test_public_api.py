@@ -86,6 +86,8 @@ EXPECTED_ALL = [
     "LoginSession",
     "Order",
     "Parameter",
+    "GatewaySessionRequest",
+    "GatewaySessionResponse",
     "NewProjectRequest",
     "ProjectCostRow",
     "ProjectCreateRequest",

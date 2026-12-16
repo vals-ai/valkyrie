@@ -1,10 +1,10 @@
 import asyncio
-import io
 import tarfile
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Buffer, Callable, Iterable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
 import json
+import math
 import os
 from pathlib import Path
 from datetime import UTC, datetime
@@ -32,6 +32,7 @@ from opentelemetry.propagate import inject
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
+from starlette.requests import ClientDisconnect
 
 from tracker._lambda import dry_run_lambda, invoke_lambda, is_allowed_lambda_function
 from tracker.api.admin import router as admin_router
@@ -91,6 +92,7 @@ from tracker.api.projects import (
     limit_requests_router,
     project_limits_router,
     preliminary_projects,
+    raw_key_links_router,
     reject_archived_project,
     reject_missing_project,
     router as projects_router,
@@ -145,7 +147,7 @@ from tracker.runtime.secrets import (
 from tracker.services.runs.providers import validate_provider_destination
 from tracker.services.gateway.tokens import validate_gateway_models
 from tracker.runtime.services import RuntimeServices
-from tracker.runtime.storage import ObjectStore, StoredObjectCopy
+from tracker.runtime.storage import ObjectReader, ObjectStore, StoredObject, StoredObjectCopy
 from tracker.agent.releases import resolve_agent_release
 from tracker.agent.schemas import AgentConfig, validate_agent_name
 from tracker.audit import audited
@@ -213,11 +215,14 @@ from tracker.docent_analysis import (
 )
 from tracker.exceptions import (
     AmbiguousDigestError,
+    BundlerError,
     InvalidSandboxConfigurationError,
     ModelGatewayConfigurationError,
     LambdaError,
     ProjectNotFoundError,
+    ProjectServiceNotFoundError,
     RunLimitExceededError,
+    S3Error,
     SecretAccessDeniedError,
     SecretConfigurationError,
     SecretDecryptionError,
@@ -245,12 +250,14 @@ from tracker.middleware import (
     LocalTrustedHostMiddleware,
     RequestConcurrencyLimitMiddleware,
     RequestContextMiddleware,
-    RunRequestSizeLimitMiddleware,
+    RequestInputValidationMiddleware,
+    RequestSizeLimitMiddleware,
 )
 from tracker.observability import configure_observability
 from tracker.secret_access import (
     OrgSecretStore,
     may_use_shared_secrets,
+    reject_managed_secret,
     resolve_secret_name,
     validate_contract_secrets,
     validate_secret_names,
@@ -267,6 +274,7 @@ from tracker.outbound_security import (
 )
 from tracker.executor.control_queue import queue_pool_id
 from tracker.types import (
+    RunConcurrency,
     RunArchiveResponse,
     AnalyzeBenchmarkRequest,
     AWSRuntimeResponse,
@@ -465,7 +473,8 @@ app = FastAPI(
 
 logfire.instrument_fastapi(app, excluded_urls="/health(/ready)?$")
 
-app.add_middleware(RunRequestSizeLimitMiddleware)
+app.add_middleware(RequestInputValidationMiddleware)
+app.add_middleware(RequestSizeLimitMiddleware)
 app.add_middleware(RequestConcurrencyLimitMiddleware)
 app.add_middleware(RequestContextMiddleware)
 app.add_middleware(LocalTrustedHostMiddleware)
@@ -510,6 +519,7 @@ app.include_router(remote_grader_router)
 app.include_router(projects_router)
 app.include_router(limit_requests_router)
 app.include_router(project_limits_router)
+app.include_router(raw_key_links_router)
 app.include_router(run_groups_router)
 app.include_router(usage_tokens_router)
 v1 = APIRouter(prefix="/v1")
@@ -778,9 +788,29 @@ async def secret_configuration_handler(_request: Request, exc: SecretConfigurati
     return JSONResponse(status_code=exc.status_code, content={"detail": str(exc.args[0])})
 
 
+@app.exception_handler(InvalidSandboxConfigurationError)
+async def invalid_sandbox_configuration_handler(_request: Request, exc: InvalidSandboxConfigurationError):
+    return JSONResponse(status_code=400, content={"detail": str(exc.args[0]) if exc.args else str(exc)})
+
+
+@app.exception_handler(BundlerError)
+async def bundler_error_handler(_request: Request, exc: BundlerError):
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(ClientDisconnect)
+async def client_disconnect_handler(_request: Request, _exc: ClientDisconnect):
+    return Response(status_code=499)
+
+
 @app.exception_handler(ProjectNotFoundError)
 async def project_not_found_handler(_request: Request, exc: ProjectNotFoundError):
     raise HTTPException(status_code=404, detail="Project not found") from exc
+
+
+@app.exception_handler(ProjectServiceNotFoundError)
+async def project_service_not_found_handler(_request: Request, exc: ProjectServiceNotFoundError):
+    raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.exception_handler(TrackerServiceError)
@@ -838,11 +868,28 @@ def _verify_task_ids_failure(benchmark_name: str, exc: Exception) -> HTTPExcepti
     return HTTPException(status_code=502, detail="Failed to verify task ids")
 
 
+def _sanitize_validation_value(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {_sanitize_validation_value(k): _sanitize_validation_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_validation_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_validation_value(item) for item in value)
+    return value
+
+
 @app.exception_handler(RequestValidationError)
 async def request_validation_error_handler(request: Request, exc: RequestValidationError):
+    errors = exc.errors()
     if request.url.path.startswith(f"{secrets_router.prefix}/"):
-        exc = RequestValidationError([{k: v for k, v in error.items() if k != "input"} for error in exc.errors()])
-    return await request_validation_exception_handler(request, exc)
+        errors = [{k: v for k, v in error.items() if k != "input"} for error in errors]
+    return await request_validation_exception_handler(
+        request, RequestValidationError(_sanitize_validation_value(errors))
+    )
 
 
 @app.get(
@@ -1002,9 +1049,10 @@ def _authorize_secret_names(
     names = [*secrets.values()]
     if request.sandbox_provider_secret_name and not uses_default_provider_secret:
         names.append(request.sandbox_provider_secret_name)
-    if request.service_auth_secret_name:
-        names.append(request.service_auth_secret_name)
     try:
+        if service_auth_secret_name:
+            reject_managed_secret(service_auth_secret_name)
+            names.append(service_auth_secret_name)
         validate_secret_names(names, org_id=org.id, org_name=org.name, auth_required=AUTH_REQUIRED)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1193,7 +1241,11 @@ async def _resolve_dataset_version(
         if dataset_version is not None:
             raise HTTPException(status_code=400, detail="This benchmark service cannot select a dataset version")
         return None
+    except BenchmarkServiceUnauthenticatedError:
+        raise
     except (BenchmarkServiceError, httpx.HTTPError, ValueError) as exc:
+        if isinstance(exc, BenchmarkServiceError) and exc.status_code == 403:
+            raise
         logger.exception("Failed to select dataset version for %s", benchmark_name)
         raise HTTPException(status_code=502, detail="Failed to select dataset version") from exc
 
@@ -1213,22 +1265,30 @@ async def _verify_through_benchmark_service(
                 benchmark_service,
             )
             await benchmark_service.health_check()
+        except BenchmarkServiceUnauthenticatedError:
+            raise
         except httpx.ConnectError as exc:
             raise HTTPException(
                 status_code=502,
                 detail=f"Benchmark service '{request.benchmark_name}' is not reachable",
             ) from exc
-
-        resolved_dataset = await _resolve_dataset_version(
-            benchmark_service, request.benchmark_name, request.dataset or "default", request.dataset_version
-        )
-        if resolved_dataset is not None:
-            execution_request.dataset = resolved_dataset.dataset
-            execution_request.resolved_dataset_version = resolved_dataset.version
-            await benchmark_service.close()
-            benchmark_service = execution_request.benchmark_service
+        except (BenchmarkServiceError, httpx.HTTPError, ValueError) as exc:
+            logger.warning("Benchmark service health check failed for %s: %s", request.benchmark_name, exc)
+            raise HTTPException(
+                status_code=502,
+                detail=f"Benchmark service '{request.benchmark_name}' failed health check",
+            ) from exc
 
         try:
+            resolved_dataset = await _resolve_dataset_version(
+                benchmark_service, request.benchmark_name, request.dataset or "default", request.dataset_version
+            )
+            if resolved_dataset is not None:
+                execution_request.dataset = resolved_dataset.dataset
+                execution_request.resolved_dataset_version = resolved_dataset.version
+                await benchmark_service.close()
+                benchmark_service = execution_request.benchmark_service
+
             verify_response = await benchmark_service.verify_task_ids(
                 task_ids=request.task_ids, slice_str=request.slice_str, dataset=execution_request.dataset
             )
@@ -1452,6 +1512,7 @@ async def _start_run(
             request.sandbox_provider,
             _resolve_secret_name(request.sandbox_provider_secret_name, run_starter.org),
             run_starter.org.id,
+            operator_approved=may_use_shared_secrets(run_starter.org.name),
         )
         assert not isinstance(request.properties, LocalResources)
         aws_runtime = resolve_start_aws_runtime(_org_context(run_starter.org), request.properties)
@@ -1542,6 +1603,7 @@ async def _start_run(
                 runtime.secrets,
                 request.sandbox_provider,
                 run_starter.org.id,
+                operator_approved=may_use_shared_secrets(run_starter.org.name),
             )
         provider = provider_config.create_provider()
         try:
@@ -1820,6 +1882,7 @@ async def fetch_benchmark_tasks(
         if is_vals_sandbox_credential(reference):
             raise HTTPException(status_code=404, detail="Service credential not found")
         try:
+            reject_managed_secret(reference)
             validate_secret_names([reference], org_id=org.id, org_name=org.name, auth_required=AUTH_REQUIRED)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1852,7 +1915,7 @@ async def fetch_benchmark_tasks(
             )
         finally:
             await benchmark_service.close()
-    except (BenchmarkServiceError, httpx.HTTPError) as exc:
+    except (BenchmarkServiceError, httpx.HTTPError, ValueError) as exc:
         logger.warning("Failed to fetch task ids from benchmark service %s: %s", request.benchmark_name, exc)
         raise HTTPException(status_code=502, detail="Failed to fetch task ids from benchmark service") from exc
 
@@ -2096,7 +2159,10 @@ async def _retrieve_results(
     task_ids: list[str] | None,
     session: Session,
     org: Org,
+    identity: RequestIdentity,
 ) -> RetrieveResultsResponse:
+    if s3 and identity.read_only:
+        raise HTTPException(status_code=403, detail="This access key is read-only")
     repository = BenchmarkRepository(session)
     benchmark_row = assert_org(repository.get(org.id, benchmark_id), org)
     if preview and s3:
@@ -2158,8 +2224,9 @@ async def retrieve_results(
     task_ids: list[str] | None = Query(default=None),
     session: Session = Depends(get_session),
     org: Org = Depends(get_current_org),
+    identity: RequestIdentity = Depends(get_current_identity),
 ) -> RetrieveResultsResponse:
-    return await _retrieve_results(benchmark_id, http_request, issued_keys, s3, False, task_ids, session, org)
+    return await _retrieve_results(benchmark_id, http_request, issued_keys, s3, False, task_ids, session, org, identity)
 
 
 @app.post(
@@ -2213,8 +2280,11 @@ async def preview_results(
     task_ids: list[str] | None = Query(default=None),
     session: Session = Depends(get_session),
     org: Org = Depends(get_current_org),
+    identity: RequestIdentity = Depends(get_current_identity),
 ) -> S3UploadResultsResponse:
-    response = await _retrieve_results(benchmark_id, http_request, issued_keys, True, True, task_ids, session, org)
+    response = await _retrieve_results(
+        benchmark_id, http_request, issued_keys, True, True, task_ids, session, org, identity
+    )
     return cast(S3UploadResultsResponse, response)
 
 
@@ -2669,7 +2739,13 @@ def _validate_run_sandbox_provider(arguments: BenchmarkArguments, org: Org) -> N
             arguments.sandbox_provider,
             arguments.sandbox_provider_secret_name,
             org.id if arguments.environment == "aws" else None,
+            operator_approved=arguments.environment == "aws" and may_use_shared_secrets(org.name),
         )
+
+
+def _require_recovery_concurrency(saved: int, override: int | None) -> None:
+    if saved < 1 and override is None:
+        raise HTTPException(status_code=400, detail="Set a positive concurrency to reuse this run.")
 
 
 def _prepare_recovery(
@@ -2688,6 +2764,7 @@ def _prepare_recovery(
         assert org is not None
         benchmark = assert_org(BenchmarkRepository(session).get(org.id, benchmark_id), org)
         _validate_run_sandbox_provider(benchmark.arguments, org)
+        _require_recovery_concurrency(benchmark.arguments.concurrency, concurrency)
         if benchmark.arguments.dataset_version is not None and benchmark_url is not None:
             raise HTTPException(status_code=400, detail="A pinned run cannot change its benchmark service URL")
         if benchmark.status == BenchmarkStatus.STOPPING:
@@ -2847,7 +2924,7 @@ async def retry_or_resume_benchmark(
     retry_mode: RetryMode = Query(default=RetryMode.AUTO),
     update_agent: bool = False,
     agent_release: Annotated[AgentReleaseSelection | None, Body()] = None,
-    concurrency: int | None = Query(default=None),
+    concurrency: Annotated[RunConcurrency | None, Query()] = None,
     task_ids: list[str] = Body(default=[]),
     service_headers: dict[str, str] = Body(default={}),
     secrets: dict[str, str] = Body(default={}),
@@ -2875,8 +2952,6 @@ async def retry_or_resume_benchmark(
             benchmark_url = validate_service_url_syntax(benchmark_url)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if concurrency is not None and concurrency < 1:
-        raise HTTPException(status_code=400, detail="Concurrency must be greater than 0.")
     preparation = await asyncio.to_thread(
         _prepare_recovery,
         bind,
@@ -3299,6 +3374,7 @@ async def regrade_benchmark(
     session.close()
     source = await asyncio.to_thread(_prepare_regrade, bind, org, benchmark_id)
     arguments = source.run.arguments
+    _require_recovery_concurrency(arguments.concurrency, request.concurrency)
     resolved_properties: AWSResources | None = None
     if isinstance(arguments.properties, LocalResources):
         if local_config.resources is None:
@@ -3576,6 +3652,7 @@ def _apply_recovery(
         if not reads_secrets_file(benchmark_row.arguments.properties):
             prospective_request = benchmark_row.managed_start_benchmark_request(
                 service_headers=service_headers,
+                concurrency=concurrency,
             )
             if preparation.replacement_contract is not None:
                 prospective_request = prospective_request.model_copy(
@@ -4105,7 +4182,7 @@ def fetch_benchmarks(
     order_by: Order = Query(default=Order.DESC),
     cursor: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
     session: Session = Depends(get_session),
     org: Org = Depends(get_current_org),
 ) -> FetchBenchmarksResponse:
@@ -4202,18 +4279,18 @@ def _safe_output_tar_member(s3_key: str, benchmark_prefix: str) -> str | None:
     return relative_path
 
 
-async def _output_keys(
+async def _output_objects(
     benchmark_prefix: str,
     task_ids: list[str] | None,
-    object_store: ObjectStore,
+    reader: ObjectReader,
     benchmark_id: TrackedBenchmarkId,
     include_zip_outputs: bool = True,
-) -> AsyncIterator[str]:
+) -> AsyncIterator[StoredObject]:
     prefixes = [f"{benchmark_prefix}{task_id}/" for task_id in task_ids] if task_ids else [benchmark_prefix]
     for prefix in prefixes:
         tarballs: set[str] = set()
-        zips_waiting_for_tarball: dict[str, str] = {}
-        async for stored_object in object_store.list_objects(prefix):
+        zips_waiting_for_tarball: dict[str, StoredObject] = {}
+        async for stored_object in reader.list_objects(prefix):
             key = stored_object.key
             if key.startswith(f"{benchmark_prefix}agent-attempts/"):
                 continue
@@ -4227,64 +4304,48 @@ async def _output_keys(
                 elif key.endswith(f"/{AGENT_OUTPUT_ZIP}"):
                     tarball = key.removesuffix(AGENT_OUTPUT_ZIP) + AGENT_OUTPUT
                     if tarball not in tarballs:
-                        zips_waiting_for_tarball[tarball] = key
+                        zips_waiting_for_tarball[tarball] = stored_object
                     continue
-            yield key
-        for key in zips_waiting_for_tarball.values():
-            yield key
+            yield stored_object
+        for stored_object in zips_waiting_for_tarball.values():
+            yield stored_object
 
 
-async def _output_keys_with_first(first_key: str, keys: AsyncIterator[str]) -> AsyncIterator[str]:
-    yield first_key
-    async for key in keys:
-        yield key
-
-
-class YieldingWriter(io.RawIOBase):
-    def __init__(self):
-        super().__init__()
-        self._buffer: bytearray = bytearray()
-
-    def writable(self) -> bool:
-        return True
-
-    def write(self, b: Buffer) -> int:
-        data = bytes(b)
-        self._buffer.extend(data)
-
-        return len(data)
-
-    def pop(self) -> bytes:
-        if not self._buffer:
-            return b""
-
-        chunk = bytes(self._buffer)
-        self._buffer.clear()
-
-        return chunk
+async def _output_reader(runtime: RunRuntimeDependency) -> AsyncGenerator[ObjectReader]:
+    async with runtime.objects.read_session() as reader:
+        yield reader
 
 
 async def _tar_output_stream(
-    keys: AsyncIterator[str],
-    benchmark_prefix: str,
-    object_store: ObjectStore,
-) -> AsyncIterator[bytes]:
-    writer: YieldingWriter = YieldingWriter()
+    first: StoredObject, remaining: AsyncIterator[StoredObject], prefix: str, reader: ObjectReader
+) -> AsyncGenerator[bytes]:
+    async def objects() -> AsyncIterator[StoredObject]:
+        yield first
+        async for item in remaining:
+            yield item
 
-    with tarfile.open(fileobj=writer, mode="w|") as tar:
-        async for s3_key, data in object_store.get_many(keys):
-            relative_path = s3_key.removeprefix(benchmark_prefix)
-            tarinfo = tarfile.TarInfo(name=relative_path)
-            tarinfo.size = len(data)
-            tar.addfile(tarinfo, fileobj=io.BytesIO(data))
-
-            chunk = writer.pop()
-            if chunk:
+    async for item in objects():
+        async with aclosing(reader.get_stream(item.key)) as stream:
+            try:
+                chunk = await anext(stream, None)
+            except (FileNotFoundError, S3Error) as error:
+                logger.warning("Failed to download %s: %s", item.key, error)
+                continue
+            member = tarfile.TarInfo(item.key.removeprefix(prefix))
+            member.size = item.size
+            yield member.tobuf()
+            left = item.size
+            while chunk is not None:
+                left -= len(chunk)
+                if left < 0:
+                    raise TrackerServiceError("Output grew during download")
                 yield chunk
-
-    final_chunk = writer.pop()
-    if final_chunk:
-        yield final_chunk
+                chunk = await anext(stream, None)
+            if left:
+                raise TrackerServiceError("Output shrank during download")
+            if padding := -item.size % tarfile.BLOCKSIZE:
+                yield bytes(padding)
+    yield bytes(2 * tarfile.BLOCKSIZE)
 
 
 @app.get(
@@ -4294,26 +4355,21 @@ async def _tar_output_stream(
 )
 async def fetch_run_outputs(
     benchmark_id: TrackedBenchmarkId,
-    runtime: RunRuntimeDependency,
-    session: Session = Depends(get_session),
-    org: Org = Depends(get_current_org),
+    reader: ObjectReader = Depends(_output_reader),
     task_ids: list[str] | None = Query(default=None),
     include_zip_outputs: bool = Query(
         default=True,
         description="Include each task's and step's `agent_output.zip`. Pass `false` to stream only the tarball copy.",
     ),
 ) -> StreamingResponse:
-    object_store = runtime.objects
-
     benchmark_prefix = benchmark_artifact_prefix(str(benchmark_id))
-
-    keys = _output_keys(benchmark_prefix, task_ids, object_store, benchmark_id, include_zip_outputs)
-    first_key = await anext(keys, None)
-    if first_key is None:
+    objects = _output_objects(benchmark_prefix, task_ids, reader, benchmark_id, include_zip_outputs)
+    first = await anext(objects, None)
+    if first is None:
         raise HTTPException(status_code=404, detail=f"No outputs found for run '{benchmark_id}'")
 
     return StreamingResponse(
-        _tar_output_stream(_output_keys_with_first(first_key, keys), benchmark_prefix, object_store),
+        _tar_output_stream(first, objects, benchmark_prefix, reader),
         media_type="application/x-tar",
         headers={"Content-Disposition": f"attachment; filename=benchmark_{benchmark_id}_outputs.tar"},
     )

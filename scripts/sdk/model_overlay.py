@@ -299,6 +299,17 @@ MODELS: dict[str, ModelOverlay] = {
         "doc": "A project's limit and its all-time spend in total and per cost type.",
         "fields": {"model_through": {**DATETIME}},
     },
+    "GatewaySessionRequest": {
+        "module": "projects",
+        "doc": "Models requested for an interactive pass-through Model Gateway session.",
+        "config": {"extra": "'forbid'"},
+        "base": REQUEST,
+    },
+    "GatewaySessionResponse": {
+        "module": "projects",
+        "doc": "A 12-hour pass-through Model Gateway session token backed by a project's key.",
+        "fields": {"token": {"x-repr": False}, "provider_models": {"default": {}}},
+    },
     "AWSBenchmarkArguments": {
         "module": "runs",
         "doc": "Stored arguments for an AWS run.",

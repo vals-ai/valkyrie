@@ -38,6 +38,7 @@ from tracker.executor.control_store import (
     dispatch_storage_time,
     require_dispatch_owner,
     require_publication_phase_owner,
+    verify_invocation,
 )
 from tracker.executor.dispatch_control import (
     awaits_relaunch,
@@ -52,6 +53,7 @@ from tracker.repositories.organization import OrganizationRepository
 from tracker.remote_grader import attempt_id_for
 from tracker.repositories.remote_grader import RemoteGraderRepository
 from tracker.repositories.sandbox_build_reservation import SandboxBuildReservationRepository
+from tracker.repositories.scheduler import SchedulerRepository
 from tracker.repositories.service_demand import wake_recorded
 from tracker.services.datasets.ref import HostedDataset
 from tracker.services.final_views import create_final_view
@@ -69,8 +71,7 @@ def _owned_run(
     session: Session, request: Request, ref, *, live: bool, lock: bool = True
 ) -> tuple[Benchmark, ExecutorDispatch]:
     invocation = authenticated_invocation(request)
-    if invocation.dispatch_id != ref.dispatch_id:
-        raise HTTPException(status_code=403)
+    verify_invocation(session, invocation, ref)
     share_executor_admission(session)
     benchmark = BenchmarkRepository(session).get_by_id(ref.benchmark_id, for_update=lock)
     if benchmark is None:
@@ -167,7 +168,12 @@ def read_run_state(body: ReadRunStateRequest, request: Request, session: Session
             )
             for row in rows
         ],
-        reserved_task_ids=list(reservations),
+        reserved_task_ids=[
+            *reservations,
+            *SchedulerRepository(session).task_row_ids_queued_by_newer_dispatches(
+                [row.id for row in rows if row.status == TaskStatus.PENDING], dispatch.created_at
+            ),
+        ],
         org_id=org.id,
         org_name=org.name,
         org_storage_key=org.storage_key,

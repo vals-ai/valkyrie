@@ -18,16 +18,14 @@ from tracker.services.datasets.config import (
     VerifierConfig,
     VerifierEnvironmentMode,
 )
-from tracker.services.datasets.folder import WORKDIR
+from tracker.services.datasets.folder import STEP_TESTS, STEPS_DIR, WORKDIR
 from tracker.services.datasets.grading import RESET_STEP_LOG_DIRS, copy_workdir
 from tracker.services.datasets.healthcheck import wait_until_healthy
 from tracker.services.datasets.rewards import RewardMap
 from tracker.services.datasets.user import run_as
 from tracker.sandbox import working_directory_command
 
-STEPS_DIR = "steps"
 STEP_SETUP_SCRIPT = "setup.sh"
-STEP_TESTS = "tests"
 SETUP_TIMEOUT_SEC = 600
 
 Model = TypeVar("Model", bound=BaseModel)

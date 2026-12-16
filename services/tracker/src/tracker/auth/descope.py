@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import copy_context
@@ -168,6 +168,13 @@ def has_claim(claims: Mapping[str, Any], name: str) -> bool:
         isinstance(nested, Mapping) and cast(Mapping[str, object], nested).get(name)
         for nested in (claims, claims.get("customClaims"), claims.get("nsec"))
     )
+
+
+def require_single_key_tenant(tenants: Collection[object]) -> None:
+    if len(tenants) != 1:
+        raise HTTPException(
+            status_code=400, detail=f"Access key must be scoped to exactly one tenant, got {len(tenants)}"
+        )
 
 
 def validate_bearer(jwt: str) -> dict[str, Any]:

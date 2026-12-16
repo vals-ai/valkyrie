@@ -12,7 +12,7 @@ help:
 	@echo "  make tool-install        Install valkyrie as a global executable"
 	@echo ""
 	@echo "Development:"
-	@echo "  make test                Run CLI, TUI, SDK, contract, docs, run-monitor and local integration tests with coverage"
+	@echo "  make test                Run CLI, SDK, contract, docs, local integration and Projects tests"
 	@echo "  make style               Format, apply ruff fixes, then lint"
 	@echo "  make lint                Lint without fixing (CI)"
 	@echo "  make typecheck           Typecheck"
@@ -71,7 +71,9 @@ test: venv_check
 	@uv run pytest -n auto tests/unit/cli tests/unit/tui tests/unit/sdk tests/unit/docs tests/contract \
 		$(wildcard tests/unit/egress_proxy) $(wildcard tests/unit/responses_gateway) tests/integration/local \
 		--cov=src/valkyrie --cov-report=xml --cov-report=term-missing --cov-fail-under=80
+ifneq ($(SKIP_PROJECTS_TESTS),1)
 	@cd services/projects && uv run --frozen pytest -q
+endif
 
 unit-test: test
 

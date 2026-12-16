@@ -11,6 +11,26 @@ CONTINUATION = re.compile(r"\\[ \t]*$")
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)(?:(:?[-+])((?:[^{}]|\$\{[^{}]*\})*))?\}|([A-Za-z_]\w*))")
 
 
+class DockerfileLimitError(ValueError):
+    pass
+
+
+@dataclass
+class _ExpansionBudget:
+    characters: int = 1024**2
+    bindings: int = 100_000
+
+    def consume(self, value: str) -> None:
+        self.characters -= len(value)
+        if self.characters < 0:
+            raise DockerfileLimitError("Dockerfile variable expansion exceeds the size limit")
+
+    def consume_bindings(self, size: int) -> None:
+        self.bindings -= size
+        if self.bindings < 0:
+            raise DockerfileLimitError("Dockerfile variable expansion exceeds the scope limit")
+
+
 class UnresolvedVariableError(ValueError):
     pass
 
@@ -24,8 +44,8 @@ class DockerfileStage:
     env: dict[str, str] = field(default_factory=dict[str, str])
     args: dict[str, str | None] = field(default_factory=dict[str, str | None])
 
-    @property
-    def scope(self) -> dict[str, str | None]:
+    def scope(self, budget: _ExpansionBudget) -> dict[str, str | None]:
+        budget.consume_bindings(len(self.args) + len(self.env))
         return {**self.args, **self.env}
 
 
@@ -39,12 +59,11 @@ def dockerfile_instructions(text: str) -> Iterator[tuple[str, str]]:
     for line in lines:
         if _skipped(line):
             continue
-        while CONTINUATION.search(line):
-            line = CONTINUATION.sub("", line)
-            following = next((candidate for candidate in lines if not _skipped(candidate)), None)
-            if following is None:
-                break
-            line += following
+        parts: list[str] = []
+        while match := CONTINUATION.search(line):
+            parts.append(line[: match.start()])
+            line = next((candidate for candidate in lines if not _skipped(candidate)), "")
+        line = "".join([*parts, line])
         if _skipped(line):
             continue
         keyword, *rest = line.split(None, 1)
@@ -78,7 +97,7 @@ def _words(text: str) -> list[str]:
     return [*words, current] if current else words
 
 
-def _expand(word: str, scope: Mapping[str, str | None]) -> str:
+def _expand(word: str, scope: Mapping[str, str | None], budget: _ExpansionBudget) -> str:
     parts: list[str] = []
     index, quoted = 0, False
     while index < len(word):
@@ -96,7 +115,9 @@ def _expand(word: str, scope: Mapping[str, str | None]) -> str:
             parts.append(following if not quoted or following in '"$\\' else char + following)
             index += 2
         elif match := VARIABLE.match(word, index):
-            parts.append(_substitute(match, scope))
+            value = _substitute(match, scope, budget)
+            budget.consume(value)
+            parts.append(value)
             index = match.end()
         elif word.startswith("${", index):
             raise UnresolvedVariableError(word)
@@ -106,7 +127,7 @@ def _expand(word: str, scope: Mapping[str, str | None]) -> str:
     return "".join(parts)
 
 
-def _substitute(match: re.Match[str], scope: Mapping[str, str | None]) -> str:
+def _substitute(match: re.Match[str], scope: Mapping[str, str | None], budget: _ExpansionBudget) -> str:
     name = match[1] or match[4]
     if name not in scope:
         raise UnresolvedVariableError(name)
@@ -115,8 +136,8 @@ def _substitute(match: re.Match[str], scope: Mapping[str, str | None]) -> str:
         return value or ""
     is_set = bool(value) if operator.startswith(":") else value is not None
     if operator.endswith("-"):
-        return (value or "") if is_set else _expand(match[3], scope)
-    return _expand(match[3], scope) if is_set else ""
+        return (value or "") if is_set else _expand(match[3], scope, budget)
+    return _expand(match[3], scope, budget) if is_set else ""
 
 
 def _declare_args(
@@ -124,85 +145,92 @@ def _declare_args(
     target: dict[str, str | None],
     scope: Mapping[str, str | None],
     global_args: Mapping[str, str | None],
+    budget: _ExpansionBudget,
 ) -> None:
-    for word in _words(arguments):
+    words = _words(arguments)
+    budget.consume_bindings(len(words))
+    for word in words:
         name, has_default, default = word.partition("=")
         try:
-            target[name] = _expand(default, scope) if has_default else global_args.get(name)
+            target[name] = _expand(default, scope, budget) if has_default else global_args.get(name)
         except UnresolvedVariableError:
             target.pop(name, None)
 
 
-def _set_env(stage: DockerfileStage, arguments: str) -> None:
+def _set_env(stage: DockerfileStage, arguments: str, budget: _ExpansionBudget) -> None:
     words = _words(arguments)
+    budget.consume_bindings(len(words))
     if words and "=" not in words[0]:
         pairs = [(words[0], arguments[len(words[0]) :].strip())]
     else:
         pairs = [(word.partition("=")[0], word.partition("=")[2]) for word in words]
-    scope = stage.scope
+    scope = stage.scope(budget)
     for name, value in pairs:
         try:
-            stage.env[name] = _expand(value, scope)
+            stage.env[name] = _expand(value, scope, budget)
         except UnresolvedVariableError:
             stage.env.pop(name, None)
             stage.args.pop(name, None)
 
 
-def _set_workdir(stage: DockerfileStage, arguments: str) -> None:
+def _set_workdir(stage: DockerfileStage, arguments: str, budget: _ExpansionBudget) -> None:
     try:
-        path = _expand(arguments, stage.scope)
+        path = _expand(arguments, stage.scope(budget), budget)
     except UnresolvedVariableError:
         stage.workdir, stage.workdir_known = None, False
         return
     if path and (stage.workdir_known or path.startswith("/")):
+        if stage.workdir and not path.startswith("/"):
+            budget.consume(stage.workdir)
         stage.workdir = posixpath.normpath(posixpath.join(stage.workdir or "/", path))
         stage.workdir_known = True
 
 
-def _set_user(stage: DockerfileStage, arguments: str) -> None:
+def _set_user(stage: DockerfileStage, arguments: str, budget: _ExpansionBudget) -> None:
     try:
-        stage.user = _expand(arguments.strip(), stage.scope) or None
+        stage.user = _expand(arguments.strip(), stage.scope(budget), budget) or None
     except UnresolvedVariableError:
         stage.user = None
 
 
 def _from_stage(
-    arguments: str, global_args: Mapping[str, str | None], stages: dict[str, DockerfileStage]
+    arguments: str, global_args: Mapping[str, str | None], stages: dict[str, DockerfileStage], budget: _ExpansionBudget
 ) -> DockerfileStage:
     words = [word for word in _words(arguments) if not word.startswith("--")]
     try:
-        image = _expand(words[0], global_args) if words else ""
+        image = _expand(words[0], global_args, budget) if words else ""
     except UnresolvedVariableError:
         image = ""
     parent = stages.get(image.lower())
-    stage = (
-        DockerfileStage(
+    if parent:
+        budget.consume_bindings(len(parent.args) + len(parent.env))
+        stage = DockerfileStage(
             parent.base, parent.workdir, parent.workdir_known, parent.user, dict(parent.env), dict(parent.args)
         )
-        if parent
-        else DockerfileStage(image or None, workdir_known=False)
-    )
+    else:
+        stage = DockerfileStage(image or None, workdir_known=False)
     if len(words) >= 3 and words[1].upper() == "AS":
         stages[words[2].lower()] = stage
     return stage
 
 
-@lru_cache
+@lru_cache(maxsize=4)
 def _final_stage(text: str) -> DockerfileStage:
+    budget = _ExpansionBudget()
     global_args: dict[str, str | None] = {}
     stages: dict[str, DockerfileStage] = {}
     stage = DockerfileStage(None, args=global_args)
     for keyword, arguments in dockerfile_instructions(text):
         if keyword == "FROM":
-            stage = _from_stage(arguments, global_args, stages)
+            stage = _from_stage(arguments, global_args, stages, budget)
         elif keyword == "ARG":
-            _declare_args(arguments, stage.args, stage.scope, global_args)
+            _declare_args(arguments, stage.args, stage.scope(budget), global_args, budget)
         elif keyword == "ENV":
-            _set_env(stage, arguments)
+            _set_env(stage, arguments, budget)
         elif keyword == "WORKDIR":
-            _set_workdir(stage, arguments)
+            _set_workdir(stage, arguments, budget)
         elif keyword == "USER":
-            _set_user(stage, arguments)
+            _set_user(stage, arguments, budget)
     return stage
 
 

@@ -25,7 +25,7 @@ import tracker.clients.payments as payments_client
 from tracker.api import organizations
 from tracker.api.usage_tokens import optional_usage_token_issuer
 from tracker.auth.identity import NO_ORGANIZATION, NOT_A_MEMBER, SEVERAL_ORGANIZATIONS, LoginIdentity, get_current_login
-from tracker.database.models import Org, OrganizationInvite, OrgBillingContact, OrgRunHold
+from tracker.database.models import AccessKeyRevocation, Org, OrganizationInvite, OrgBillingContact, OrgRunHold
 from tracker.repositories.organization_invite import OrganizationInviteRepository
 from tracker.services.usage_tokens import UsageTokenIssuer
 
@@ -703,7 +703,7 @@ def test_only_admins_of_the_chosen_organization_manage_members(
     assert _client.get("/orgs").status_code == 200
 
 
-@pytest.mark.description("Members and invitations can be listed and removed.")
+@pytest.mark.description("Removing a member revokes only their keys in that organization.")
 def test_members_and_invitations_are_listed_and_removed(
     monkeypatch: pytest.MonkeyPatch, descope: SimpleNamespace, database_session: Session
 ) -> None:
@@ -715,9 +715,15 @@ def test_members_and_invitations_are_listed_and_removed(
         key_id: {"id": key_id, "keyTenants": [{"tenantId": tenant}], "customClaims": {"user_id": user_id}}
         for key_id, tenant, user_id in [
             ("K-carol-acme", "acme", "U-carol"),
+            ("K-carol-ci", "acme", "U-carol"),
             ("K-carol-beta", "beta", "U-carol"),
             ("K-alice-acme", "acme", "U-alice"),
         ]
+    }
+    descope.access_key.keys["K-carol-shared"] = {
+        "id": "K-carol-shared",
+        "keyTenants": [{"tenantId": "acme"}, {"tenantId": "beta"}],
+        "customClaims": {"user_id": "U-carol"},
     }
     _invite(database_session, BOB)
     _as(monkeypatch, {"acme": (ADMIN,)}, "acme")
@@ -741,7 +747,8 @@ def test_members_and_invitations_are_listed_and_removed(
     assert "already a member" in reinvited.json()["detail"]
     assert [r.status_code for r in (removed, cancelled, yourself, stranger)] == [204, 204, 400, 404]
     assert descope.user.users["carol-sso"]["userTenants"] == []
-    assert set(descope.access_key.keys) == {"K-carol-beta", "K-alice-acme"}
+    assert set(descope.access_key.keys) == {"K-carol-beta", "K-alice-acme", "K-carol-shared"}
+    assert set(database_session.exec(select(AccessKeyRevocation.key_id))) == {"K-carol-acme", "K-carol-ci"}
     assert descope.user.logged_out == ["U-carol"]
     assert database_session.exec(select(OrganizationInvite)).all() == []
 

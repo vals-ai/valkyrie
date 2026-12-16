@@ -68,3 +68,22 @@ class ProjectBudget(ResponseModel):
     model_spend_available: bool
     model_grading_usd: float | None = None
     model_through: UTCDateTime | None
+
+
+class GatewaySessionRequest(BaseModel):
+    """Models requested for an interactive pass-through Model Gateway session."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    models: Annotated[list[str], Field(min_length=1)]
+
+
+class GatewaySessionResponse(ResponseModel):
+    """A 12-hour pass-through Model Gateway session token backed by a project's key."""
+
+    gateway_url: str
+    token: Annotated[str, Field(repr=False)]
+    lease_id: str
+    expires_at: float
+    provider_models: dict[str, str] = {}

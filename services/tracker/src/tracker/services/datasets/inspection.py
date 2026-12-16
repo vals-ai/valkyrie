@@ -22,7 +22,7 @@ async def inspect_archive(objects: ObjectStore, key: str, size: int, operation: 
 
     def inspect() -> _T:
         with reader, zipfile.ZipFile(reader) as archive:
-            check_archive(archive)
+            check_archive(archive, for_preview=True)
             names = [entry.filename for entry in archive.infolist() if not entry.is_dir()]
             if len(names) != len(set(names)):
                 raise UnsafeArchiveError("The archive contains duplicate file paths")

@@ -129,6 +129,11 @@ def _upgrade_resumes_run_groups(connection: Connection) -> bool:
         return False
 
 
+def _disable_migration_timeouts(connection: Connection) -> None:
+    connection.execute(text("SET statement_timeout = 0"))
+    connection.execute(text("SET idle_in_transaction_session_timeout = 0"))
+
+
 def _resume_committed_run_groups(connection: Connection) -> None:
     inspector = inspect(connection)
     missing = [table for table in _RUN_GROUPS_TABLES if not inspector.has_table(table)] + [
@@ -146,6 +151,7 @@ def _resume_committed_run_groups(connection: Connection) -> None:
     }
     connection.commit()
     with connection.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as autocommit:
+        _disable_migration_timeouts(autocommit)
         for name, column in _RUN_GROUPS_INDEXES:
             if valid[name] is False:
                 autocommit.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {name}"))
@@ -172,6 +178,7 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
+        _disable_migration_timeouts(connection)
         connection.execute(
             text("SELECT pg_advisory_lock(:lock_id)"),
             {"lock_id": _MIGRATION_ADVISORY_LOCK_ID},

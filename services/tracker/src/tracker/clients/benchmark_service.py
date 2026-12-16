@@ -161,12 +161,12 @@ async def wait_for_benchmark_service(
             await asyncio.sleep(min(poll_seconds, remaining))
 
 
-async def require_provider_support(client: BenchmarkServiceClient, provider_type: str) -> None:
+async def require_provider_support(client: BenchmarkServiceClient, provider_type: str, dataset: str | None) -> None:
     minimum = _PROVIDER_FRAMEWORK_MINIMUM.get(provider_type)
     if minimum is None:
         return
     try:
-        framework = Version((await client.version()).framework_version)
+        framework = Version((await client.version(dataset=dataset)).framework_version)
     except BenchmarkServiceError as error:
         if error.status_code in {404, 405, 501}:
             return

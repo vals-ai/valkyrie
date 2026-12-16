@@ -22,6 +22,8 @@ _KEY_PUBLICATION_POLL_SECONDS = 1
 _RUN_SUMS_BATCH = 1000
 _RUN_SUMS_TIMEOUT_SECONDS = 20
 _RUN_SUMS_CONCURRENCY = 8
+_RUN_SUMS_ATTEMPTS = 3
+_RUN_SUMS_RETRY_BASE_SECONDS = 0.5
 
 logger = logging.getLogger(__name__)
 
@@ -130,18 +132,29 @@ async def run_sums(run_ids: list[UUID], project_id: UUID | None) -> RunSums:
     slots = asyncio.Semaphore(_RUN_SUMS_CONCURRENCY)
 
     async def fetch(client: httpx.AsyncClient, index: int, batch: tuple[UUID, ...]) -> RunSums:
-        async with slots:
-            response = await client.post(
-                f"{_GATEWAY_PATH}/usage/run-sums",
-                json={
-                    "run_ids": [str(run_id) for run_id in batch],
-                    "project_id": str(project_id) if index == 0 and project_id else None,
-                    "project_environment": VALKYRIE_STAGE,
-                },
-                timeout=_RUN_SUMS_TIMEOUT_SECONDS,
-            )
-        _ = response.raise_for_status()
-        return RunSums.model_validate_json(response.content)
+        payload = {
+            "run_ids": [str(run_id) for run_id in batch],
+            "project_id": str(project_id) if index == 0 and project_id else None,
+            "project_environment": VALKYRIE_STAGE,
+        }
+        for attempt in range(_RUN_SUMS_ATTEMPTS):
+            try:
+                async with slots:
+                    response = await client.post(
+                        f"{_GATEWAY_PATH}/usage/run-sums",
+                        json=payload,
+                        timeout=_RUN_SUMS_TIMEOUT_SECONDS,
+                    )
+                if response.status_code >= 500 and attempt + 1 < _RUN_SUMS_ATTEMPTS:
+                    await asyncio.sleep(_RUN_SUMS_RETRY_BASE_SECONDS * (2**attempt))
+                    continue
+                _ = response.raise_for_status()
+                return RunSums.model_validate_json(response.content)
+            except httpx.TransportError as error:
+                if isinstance(error, httpx.TimeoutException) or attempt + 1 >= _RUN_SUMS_ATTEMPTS:
+                    raise
+                await asyncio.sleep(_RUN_SUMS_RETRY_BASE_SECONDS * (2**attempt))
+        raise AssertionError("unreachable")
 
     try:
         async with gateway_client() as client:

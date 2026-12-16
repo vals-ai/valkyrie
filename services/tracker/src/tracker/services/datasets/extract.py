@@ -5,7 +5,10 @@ from collections.abc import Collection
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from tracker.services.datasets.folder import TASK_CONFIG_FILES
+
 _COPY_CHUNK_BYTES = 1024**2
+MAX_CONFIG_BYTES = 1024**2
 MAX_ENTRIES = 100_000
 MAX_EXTRACTED_BYTES = 5 * 1024**3
 ALLOWED_COMPRESSION = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
@@ -25,14 +28,20 @@ def _check_size(size: int) -> None:
         raise ArchiveTooLargeError(f"The files extracted exceed {MAX_EXTRACTED_BYTES} bytes")
 
 
-def check_archive(archive: zipfile.ZipFile) -> None:
+def check_archive(archive: zipfile.ZipFile, *, for_preview: bool = False) -> None:
     entries = archive.infolist()
     if len(entries) > MAX_ENTRIES:
         raise UnsafeArchiveError(f"The archive holds {len(entries)} entries, over the {MAX_ENTRIES} allowed")
     for entry in entries:
         name = entry.filename
-        parts = PurePosixPath(name).parts
-        if name.startswith("/") or "\\" in name or ":" in name or ".." in parts:
+        path = PurePosixPath(name)
+        if (
+            not for_preview
+            and entry.file_size > MAX_CONFIG_BYTES
+            and any(len(path.parts) == pattern.count("/") + 1 and path.match(pattern) for pattern in TASK_CONFIG_FILES)
+        ):
+            raise ArchiveTooLargeError(f"{name} exceeds {MAX_CONFIG_BYTES} bytes")
+        if name.startswith("/") or "\\" in name or ":" in name or ".." in path.parts:
             raise UnsafeArchiveError(f"The archive holds an unsafe path: {name!r}")
         if stat.S_IFMT(entry.external_attr >> 16) not in ALLOWED_FILE_TYPES:
             raise UnsafeArchiveError(f"The archive holds a link or special file: {name!r}")

@@ -9,9 +9,9 @@ from tests.conftest import TOKEN
 
 REGISTRY_PAYLOAD: dict[str, object] = {
     "models": {
-        "provider/public-b": {"metadata": {}},
-        "provider/public-a": {"metadata": {}},
-        "provider/internal-only": {"metadata": {"internal_only": True}},
+        "provider/public-b": {"label": "Public B", "metadata": {}},
+        "provider/public-a": {"label": "Public A", "metadata": {}},
+        "provider/internal-only": {"label": "Internal Only", "metadata": {"internal_only": True}},
         "provider/approved-only": {"metadata": {"approved_identities_only": True}},
         "provider/deprecated": {"metadata": {"deprecated": True}},
         "provider/realtime": {"metadata": {"realtime": True}},
@@ -63,7 +63,10 @@ class TestListModels:
         response = client.get("/models", headers=TOKEN)
 
         assert response.status_code == 200
-        assert response.json() == {"models": ["provider/public-a", "provider/public-b"]}
+        assert response.json() == {
+            "models": ["provider/public-a", "provider/public-b"],
+            "labels": {"provider/public-a": "Public A", "provider/public-b": "Public B"},
+        }
 
     @pytest.mark.description(
         "`GET /models` ignores `include_internal=true` outside `dev` so production never exposes internal models."
@@ -82,7 +85,10 @@ class TestListModels:
         response = client.get("/models", params={"include_internal": True}, headers=TOKEN)
 
         assert response.status_code == 200
-        assert response.json() == {"models": ["provider/public-a", "provider/public-b"]}
+        assert response.json() == {
+            "models": ["provider/public-a", "provider/public-b"],
+            "labels": {"provider/public-a": "Public A", "provider/public-b": "Public B"},
+        }
 
     @pytest.mark.description(
         "`GET /models` includes internal and approved-identity models in `dev` when `include_internal=true`."
@@ -107,7 +113,12 @@ class TestListModels:
                 "provider/internal-only",
                 "provider/public-a",
                 "provider/public-b",
-            ]
+            ],
+            "labels": {
+                "provider/internal-only": "Internal Only",
+                "provider/public-a": "Public A",
+                "provider/public-b": "Public B",
+            },
         }
 
     @pytest.mark.description("`GET /models` caches the gateway response across requests within the TTL window.")

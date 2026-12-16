@@ -20,6 +20,7 @@ from benchmark_service import (
     ImageSource,
     Resources,
     Sandbox,
+    SandboxBuildError,
     SandboxCreateRequest,
     SandboxError,
     SandboxProvider,
@@ -50,7 +51,7 @@ from tracker.services.datasets.grading import (
 )
 from tracker.services.datasets.retrieve_task import sandbox_resources, stage_egress, with_gateway
 from tracker.services.datasets.steps import step_config, step_layers
-from tracker.sandbox import apply_egress_policy, runtime_sandbox
+from tracker.sandbox import apply_egress_policy, format_image_build_error, runtime_sandbox
 from tracker.egress import select_policy
 
 logger = logging.getLogger(__name__)
@@ -72,6 +73,10 @@ _VERIFIER_UID_FIXES = {
 
 
 class SeparateVerifierError(RuntimeError):
+    pass
+
+
+class ArtifactCarryError(SeparateVerifierError):
     pass
 
 
@@ -212,6 +217,10 @@ async def _create_sandbox(
             return await provider.create_sandbox(verifier_request(task_id, config, source, env_vars, labels))
         except UnsupportedSandboxConfigError:
             raise
+        except SandboxBuildError as error:
+            if isinstance(source, DockerfileSource):
+                raise format_image_build_error(f"verifier for {task_id}", error) from error
+            raise
         except SandboxError as error:
             if attempt == CREATE_ATTEMPTS or not any(
                 message in str(error).lower() for message in RETRYABLE_CREATE_MESSAGES
@@ -277,7 +286,10 @@ def _clean_archive(
             with tarfile.open(fileobj=reader, mode="r|") as archive:
                 archive.extractall(unpacked, filter=keep_inside)
         if archive_root is not None and not (unpacked / name).exists():
-            raise SeparateVerifierError(f"Artifact {source} is missing subtree {archive_root!r}")
+            raise ArtifactCarryError(
+                f"Artifact {source} is missing subtree {archive_root!r}. "
+                "Re-run generation or align the artifact paths in task.toml with the saved run."
+            )
         clean = scratch / "clean.tar.gz"
         with tarfile.open(clean, "w:gz") as repacked:
             repacked.add(unpacked / name, arcname=name, filter=_plain)
@@ -314,6 +326,10 @@ async def _carry(verifier: Sandbox, artifact: StagedArtifact) -> None:
             clean, folder = await asyncio.to_thread(
                 _clean_archive, archive_path, name, artifact.source, scratch, artifact.archive_root
             )
+        except ArtifactCarryError as error:
+            if artifact.archive_root is None:
+                raise
+            raise ArtifactCarryError(f"Saved agent output {artifact.archive_path}: {error}") from error
         except SeparateVerifierError as error:
             if artifact.archive_root is None:
                 raise
@@ -342,6 +358,8 @@ async def _carry_artifacts(
         if artifact.absent:
             continue
         if artifact.source != ARTIFACTS_DIR:
+            if artifact.user_error:
+                raise ArtifactCarryError(f"Artifact {artifact.source} {artifact.reason}")
             raise SeparateVerifierError(f"Artifact {artifact.source} can't be carried: {artifact.reason}")
         say(f"The folder {ARTIFACTS_DIR} could not be carried to the verifier: {artifact.reason}")
     for artifact in staged:

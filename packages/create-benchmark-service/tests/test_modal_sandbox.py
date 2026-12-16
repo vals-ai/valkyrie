@@ -15,6 +15,7 @@ import pytest
 from grpclib import GRPCError, Status
 from grpclib.exceptions import ProtocolError, StreamTerminatedError
 from modal import Sandbox as ModalSdkSandbox
+from modal.exception import AuthError as ModalAuthError
 from modal.exception import ConflictError as ModalConflictError
 from modal.exception import ConnectionError as ModalConnectionError
 from modal.exception import Error as ModalError
@@ -979,6 +980,20 @@ async def test_create_sandbox_reports_a_spent_workspace_limit_as_an_account_reje
         await provider.create_sandbox(_request())
     assert create.await_count == 1
     sleep.assert_not_awaited()
+
+
+async def test_create_sandbox_reports_auth_error_as_an_account_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = ModalSandboxProvider(ModalProviderConfig(MODAL_TOKEN_ID="bad-token", MODAL_TOKEN_SECRET="secret"))
+    monkeypatch.setattr(
+        modal_module.Client,
+        "from_credentials",
+        _aio(AsyncMock(side_effect=ModalAuthError("Token ID is malformed"))),
+    )
+
+    with pytest.raises(SandboxAccountRejectedError, match="Token ID is malformed"):
+        await provider.create_sandbox(_request())
 
 
 async def test_create_sandbox_maps_a_failed_registry_image_build_to_a_build_error(

@@ -151,7 +151,7 @@ class TestPrepareDataset:
     )
     def test_unlisted_task_configuration_limit(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         task = {**TASK, "task.toml": TASK["task.toml"] + b"\n[task]\nname = 'example/task-a'\n"}
-        monkeypatch.setattr("tracker.services.datasets.uploads._MAX_CONFIG_BYTES", len(task["task.toml"]))
+        monkeypatch.setattr("tracker.services.datasets.uploads.MAX_CONFIG_BYTES", len(task["task.toml"]))
         content = zip_bytes(
             {
                 "dataset.toml": "[dataset]\nname = 'example/validation'\n[[tasks]]\nname = 'example/task-a'\n"
@@ -221,12 +221,46 @@ class TestPrepareDataset:
             _prepare(tmp_path, data.getvalue())
         assert not (tmp_path / "prepared").exists()
 
+    @pytest.mark.description(
+        "Wrapped dataset uploads refuse steps whose verifier Dockerfile exceeds the expansion limit."
+    )
+    def test_verifier_expansion_budget(self, tmp_path: Path) -> None:
+        files = {
+            **TASK,
+            "task.toml": b"[[steps]]\nname = 'one'\n[steps.verifier]\nenvironment_mode = 'separate'",
+            "steps/one/instruction.md": b"Run it",
+            "steps/one/tests/Dockerfile": b"FROM x\nENV A=x\n" + b"ENV A=$A$A\n" * 20,
+        }
+        content = zip_bytes({f"bundle/task-a/{name}": data for name, data in files.items()})
+
+        with pytest.raises(RejectedUploadError, match="steps/one/tests/Dockerfile"):
+            _prepare(tmp_path, content)
+
+    @pytest.mark.description("Wrapped tasks reject oversized instructions and build files before packing.")
+    @pytest.mark.parametrize(
+        "path", ["instruction.md", "environment/Dockerfile", "steps/one/tests/docker-compose.yaml"]
+    )
+    def test_wrapped_configuration_limit(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+        monkeypatch.setattr(uploads, "MAX_CONFIG_BYTES", 100)
+        files = {**TASK, path: b"x" * 101}
+        content = zip_bytes({f"bundle/task-a/{name}": data for name, data in files.items()})
+
+        with pytest.raises(UploadTooLargeError, match=Path(path).name):
+            _prepare(tmp_path, content)
+
+        assert not (tmp_path / "prepared").exists()
+
     @pytest.mark.description("Archive inspection and extraction stop at their configured byte limits.")
     @pytest.mark.parametrize(
-        "limit", ["uploads._DIRECTORY_READ_BYTES", "extract.MAX_EXTRACTED_BYTES", "uploads._MAX_CONFIG_BYTES"]
+        "limit",
+        [
+            "archives._DIRECTORY_READ_BYTES",
+            "services.datasets.extract.MAX_EXTRACTED_BYTES",
+            "services.datasets.uploads.MAX_CONFIG_BYTES",
+        ],
     )
     def test_processing_limits(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
-        monkeypatch.setattr(f"tracker.services.datasets.{limit}", 10)
+        monkeypatch.setattr(f"tracker.{limit}", 10)
         content = zip_bytes({f"task-a/{name}": value for name, value in TASK.items()})
         with pytest.raises(UploadTooLargeError):
             _prepare(tmp_path, content)

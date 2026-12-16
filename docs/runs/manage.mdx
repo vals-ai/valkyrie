@@ -87,6 +87,9 @@ valkyrie run retry RUN_ID
   stopped tasks. A dataset task the run never had is added to it.
 - On a run in progress, `retry` reruns failed and stopped tasks, and `resume` only applies a
   new `--concurrency`.
+- On a run in progress that queues tasks in a shared sandbox pool, `resume` without
+  `--concurrency` restarts work on the tasks that are waiting. It fails while an agent is
+  running.
 - A run that is `STOPPING` can't be resumed or retried until it stops.
 
 These options change what the rerun uses:

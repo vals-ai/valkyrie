@@ -17,6 +17,7 @@ from tracker.api import usage_export
 from tracker.clients.model_gateway.machine import RunSums
 from tracker.database.models import Benchmark, BenchmarkStatus, Org, RunCharge, RunCost
 from tracker.database.session import get_session
+from tracker.exceptions import GatewayUnavailableError
 from tracker.repositories.fleet import FleetRepository
 from tracker.repositories.organization import OrganizationRepository
 from tracker.repositories.run_hold import RunHoldRepository
@@ -94,9 +95,12 @@ def _run(
     status: BenchmarkStatus = BenchmarkStatus.IN_PROGRESS,
     gateway: bool = False,
     own_sandbox: bool = False,
+    org_id: UUID | None = None,
 ) -> UUID:
     with Session(engine, expire_on_commit=False) as session:
         run = make_benchmark(status=status, started_at=NOW - timedelta(hours=1), session=session)
+        if org_id is not None:
+            run.org_id = org_id
         if own_sandbox:
             run.arguments = run.arguments.model_copy(update={"sandbox_provider_secret_name": OWN_SANDBOX_SECRET})
         if gateway:
@@ -351,3 +355,36 @@ class TestRunHolds:
 
         assert len(stopped) == 1
         assert stopped[0] in runs
+
+    @pytest.mark.description(
+        "A Gateway outage is reported to Sentry once per export request while BYOK orgs still get priced."
+    )
+    def test_gateway_outage_is_captured_once_per_export_request(
+        self, client: TestClient, contact_org: Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        other_org = uuid4()
+        with Session(contact_org) as session:
+            session.add(Org(id=other_org, name="other"))
+            session.commit()
+        _run(contact_org, gateway=True)
+        byok_run = _run(contact_org, org_id=other_org, gateway=False)
+        _cost(contact_org, byok_run, 4.0)
+        gateway_calls = 0
+        captured: list[BaseException] = []
+
+        async def failing_spend(*_args: object, **_kwargs: object) -> object:
+            nonlocal gateway_calls
+            gateway_calls += 1
+            raise GatewayUnavailableError("503 Service Unavailable")
+
+        monkeypatch.setattr("tracker.services.wallet.charges.read_model_spend", failing_spend)
+        monkeypatch.setattr(usage_export.sentry_sdk, "capture_exception", captured.append)
+
+        result = _usage(client, TEST_ORG_ID, other_org)
+
+        by_id = {org.org_id: org for org in result.orgs}
+        assert len(result.orgs) == 2
+        assert gateway_calls == 1
+        assert len(captured) == 1
+        assert isinstance(captured[0], GatewayUnavailableError)
+        assert by_id[other_org].total_usd == Decimal("4.0")

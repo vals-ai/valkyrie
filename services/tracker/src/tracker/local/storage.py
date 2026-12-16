@@ -141,7 +141,7 @@ class FilesystemObjectStore:
 
         return await asyncio.to_thread(read)
 
-    async def get_stream(self, key: str) -> AsyncIterator[bytes]:
+    async def get_stream(self, key: str) -> AsyncGenerator[bytes]:
         stream = await asyncio.to_thread(local_path(self.root, key).open, "rb")
         try:
             while chunk := await asyncio.to_thread(stream.read, STREAM_CHUNK_BYTES):
@@ -149,13 +149,9 @@ class FilesystemObjectStore:
         finally:
             await asyncio.to_thread(stream.close)
 
-    async def get_many(self, keys: AsyncIterable[str]) -> AsyncIterator[tuple[str, bytes]]:
-        async for key in keys:
-            try:
-                content = await self.get_bytes(key)
-            except FileNotFoundError:
-                continue
-            yield key, content
+    @asynccontextmanager
+    async def read_session(self) -> AsyncGenerator["FilesystemObjectStore"]:
+        yield self
 
     async def delete(self, key: str, *, deletion_token: str | None = None) -> None:
         await _io(lambda: local_path(self.root, key).unlink(missing_ok=True))

@@ -360,16 +360,11 @@ class TestRunRecovery:
         monkeypatch.setattr("tracker.services.tasks.execute.create_sandbox", unique_sandbox)
         controls = bound_controls(benchmark_row, session=database_session)
 
-        process_future = asyncio.create_task(
-            process_benchmark(
-                execution_context_json=self._context(
-                    RunExecutionRequest.model_validate(request.model_dump(mode="python")),
-                    benchmark_row.id,
-                    task_ids,
-                ),
-                **controls,
-            )
+        context = self._context(
+            RunExecutionRequest.model_validate(request.model_dump(mode="python")), benchmark_row.id, task_ids
         )
+        context["start_benchmark_request"]["concurrency"] = 2**63
+        process_future = asyncio.create_task(process_benchmark(execution_context_json=context, **controls))
 
         def set_concurrency() -> None:
             with Session(bind=database_session.bind) as session:
@@ -4194,6 +4189,46 @@ def managed_recovery_run(
         AsyncMock(return_value=VerifyTaskIdsResponse(task_ids=["task-1"])),
     )
     return benchmark
+
+
+@pytest.mark.description(
+    "Resuming a legacy run uses the requested concurrency or the normal default for an oversized saved limit."
+)
+@pytest.mark.parametrize(("params", "expected"), [({"concurrency": 3}, 3), ({}, 5)])
+def test_resume_legacy_concurrency(
+    managed_recovery_run: Benchmark,
+    database_session: Session,
+    mock_launcher: MockLauncher,
+    params: dict[str, int],
+    expected: int,
+) -> None:
+    run = managed_recovery_run
+    run.arguments = run.arguments.model_copy(update={"concurrency": 2**63})
+    database_session.commit()
+
+    response = client.post(f"/retry-or-resume-benchmark/{run.id}", params=params)
+
+    assert response.status_code == 200, response.text
+    assert mock_launcher.queued_calls[0]["execution_context_json"]["start_benchmark_request"]["concurrency"] == expected
+    database_session.refresh(run)
+    assert run.arguments.concurrency == expected
+
+
+@pytest.mark.description("A saved zero limit keeps work stopped until the user supplies a positive override.")
+def test_resume_zero_concurrency(
+    managed_recovery_run: Benchmark,
+    database_session: Session,
+    mock_launcher: MockLauncher,
+) -> None:
+    run = managed_recovery_run
+    run.arguments = run.arguments.model_copy(update={"concurrency": 0})
+    database_session.commit()
+    path = f"/retry-or-resume-benchmark/{run.id}"
+
+    assert client.post(path).status_code == 400
+    assert not mock_launcher.queued_calls
+    assert client.post(path, params={"concurrency": 2}).status_code == 200
+    assert mock_launcher.queued_calls[0]["execution_context_json"]["start_benchmark_request"]["concurrency"] == 2
 
 
 @pytest.mark.description("A resume records a new run access key and does not delete the earlier one.")

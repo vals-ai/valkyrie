@@ -21,6 +21,7 @@ from tracker.executor.dispatch_control import (
     DISPATCH_CLAIM_WINDOW,
     REQUEUED_AWAITING_LAUNCH,
     DispatchStop,
+    fail_unlisted_pending_tasks,
     record_dispatch_failure,
     requeue_stopped_dispatch,
     unowned_pending_task_ids,
@@ -253,25 +254,31 @@ def _reconcile_expired_dispatches(session: Session) -> int:
     )
 
 
-def report_unowned_pending_tasks() -> None:
+def recover_unowned_pending_tasks() -> None:
     with Session(engine) as session:
-        report_unowned_pending_tasks_in(session)
+        recover_unowned_pending_tasks_in(session)
 
 
-def report_unowned_pending_tasks_in(session: Session) -> None:
-    unowned = {
-        benchmark.id: task_ids
-        for benchmark in BenchmarkRepository(session).list_in_progress_with_pending_tasks()
-        if (task_ids := unowned_pending_task_ids(session, benchmark))
-    }
-    for benchmark_id, task_ids in unowned.items():
-        _logger.warning(
-            "Run %s has %d PENDING task(s) that no active executor dispatch will run: %s",
-            benchmark_id,
-            len(task_ids),
-            ", ".join(task_ids),
-            extra={"event": "pending_tasks_without_executor", "benchmark_id": str(benchmark_id)},
-        )
+def recover_unowned_pending_tasks_in(session: Session) -> None:
+    for benchmark in BenchmarkRepository(session).list_in_progress_with_pending_tasks():
+        failed = fail_unlisted_pending_tasks(session, benchmark)
+        session.commit()
+        if failed:
+            _logger.warning(
+                "Run %s had %d PENDING task(s) that no active executor dispatch lists, now ERROR: %s",
+                benchmark.id,
+                len(failed),
+                ", ".join(failed),
+                extra={"event": "pending_tasks_without_executor_failed", "benchmark_id": str(benchmark.id)},
+            )
+        if task_ids := unowned_pending_task_ids(session, benchmark):
+            _logger.warning(
+                "Run %s has %d PENDING task(s) that no active executor dispatch will run: %s",
+                benchmark.id,
+                len(task_ids),
+                ", ".join(task_ids),
+                extra={"event": "pending_tasks_without_executor", "benchmark_id": str(benchmark.id)},
+            )
 
 
 def recover_interrupted_local_dispatches() -> int:
@@ -337,7 +344,7 @@ def run_dispatch_recovery_loop(
                 extra={"event": "automatic_dispatch_recovery_failed"},
             )
         try:
-            report_unowned_pending_tasks()
+            recover_unowned_pending_tasks()
         except Exception:
             _logger.exception("pending_tasks_without_executor_report_failed")
         try:

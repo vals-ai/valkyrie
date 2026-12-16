@@ -32,9 +32,16 @@ class MemoryS3:
 
     async def get_object(self, **arguments: Any) -> dict[str, Any]:
         self.record("get", arguments)
+        content = self.objects[arguments["Bucket"], arguments["Key"]]
+
+        async def chunks(size: int) -> AsyncIterator[bytes]:
+            for start in range(0, len(content), size):
+                yield content[start : start + size]
+
         stream = AsyncMock()
         stream.__aenter__.return_value = stream
-        stream.read.return_value = self.objects[arguments["Bucket"], arguments["Key"]]
+        stream.read.return_value = content
+        stream.iter_chunks = chunks
         return {"Body": stream}
 
     async def put_object(self, **arguments: Any) -> dict[str, str]:

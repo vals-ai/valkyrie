@@ -310,6 +310,23 @@ class TestDatasetRunRequest:
 
 @pytest.mark.description("A Valkyrie regrade validates task compatibility and grading credentials before admission.")
 class TestRegradeSecrets:
+    @pytest.mark.description("A regrade cannot inherit a nonpositive limit from an older run.")
+    @pytest.mark.usefixtures("hosted_tasks")
+    def test_nonpositive_regrade_concurrency(self, contract: AgentContractRequest, database_session: Session) -> None:
+        response = _client.post("/start-benchmark", json=_start(contract, _HOSTED, task_ids=["task-a"]))
+        assert response.status_code == 200, response.text
+        source = database_session.get(Benchmark, UUID(response.json()["benchmark_id"]))
+        assert source is not None
+        source.status = BenchmarkStatus.FINISHED
+        source.arguments = source.arguments.model_copy(update={"concurrency": 0})
+        task = database_session.exec(select(Task).where(Task.benchmark == source.id)).one()
+        task.status = TaskStatus.FINISHED
+        database_session.add_all([source, task])
+        database_session.commit()
+        response = _client.post(f"/regrade-benchmark/{source.id}", json={"dataset": "swe-bench/verified"})
+        assert response.status_code == 400
+        assert "positive concurrency" in response.json()["detail"]
+
     @pytest.mark.description("Relative artifacts require a known working directory before regrade admission.")
     @pytest.mark.parametrize("workdir", [None, "/app"])
     @pytest.mark.parametrize("artifact", ["out", "/out"])

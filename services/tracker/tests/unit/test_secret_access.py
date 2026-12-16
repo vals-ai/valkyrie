@@ -15,6 +15,7 @@ from tracker.exceptions import (
 )
 from tracker.runtime.secrets import SecretValue, secret_display_name
 from tracker.runtime.services import RuntimeServices
+from tracker.services.datasets.env import resolve_env
 from tracker.services.runs.start import task_secret_reader
 from tracker.database.models import Org
 from tracker.secret_access import (
@@ -124,6 +125,68 @@ async def test_dataset_fallback_preserves_overlapping_contract_secret(
         with pytest.raises(SecretConfigurationError, match="has no JSON field 'FIELD'"):
             await reader("dataset-config#FIELD")
     assert [call.args[0] for call in source.get.await_args_list] == [f"{prefix}dataset-config", "dataset-config"]
+
+
+@pytest.mark.description("Dataset templates cannot export managed credentials, even through explicit JSON fields.")
+@pytest.mark.parametrize(
+    ("org_name", "reference"),
+    [
+        ("acme.example", "projects/gateway-keys/00000000-0000-0000-0000-0000000000aa#MODEL_GATEWAY_API_KEY"),
+        ("internal.example", f"valkyrie/tenants/{_ORG_ID}/model-gateway-{_ORG_ID}#MODEL_GATEWAY_API_KEY"),
+        ("internal.example", f"valkyrie/tenants/{_ORG_ID}/sandbox-key#DAYTONA_V2_API_KEY"),
+    ],
+)
+async def test_dataset_cannot_export_managed_credentials(
+    org_name: str,
+    reference: str,
+    runtime_services: RuntimeServices,
+    contract: AgentContractRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tracker.services.runs.start.AUTH_REQUIRED", True)
+    monkeypatch.setattr(config, "DEFAULT_SANDBOX_PROVIDER", "daytona_v2")
+    monkeypatch.setattr(config, "DEFAULT_SANDBOX_PROVIDER_SECRET_NAME", f"valkyrie/tenants/{_ORG_ID}/sandbox-key")
+    source = AsyncMock()
+    runtime_services.secrets = source
+    reader = task_secret_reader(
+        RunExecutionRequest(benchmark_name="swebench", contract=contract),
+        runtime_services,
+        OrgContext(id=_ORG_ID, name=org_name, storage_key="test-bucket"),
+    )
+    env = {"KEY": f"${{{reference}}}"}
+
+    with pytest.raises(SecretConfigurationError, match="may not reference"):
+        await resolve_env(env, reader, "[verifier].env")
+
+    source.get.assert_not_awaited()
+
+
+@pytest.mark.description("A dataset can read its tenant secret but never falls back to a managed provider credential.")
+@pytest.mark.parametrize("exists", [True, False], ids=["tenant-copy", "missing"])
+async def test_dataset_skips_managed_fallback(
+    exists: bool,
+    runtime_services: RuntimeServices,
+    contract: AgentContractRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tracker.services.runs.start.AUTH_REQUIRED", True)
+    monkeypatch.setattr(config, "DEFAULT_SANDBOX_PROVIDER", "daytona_v2")
+    monkeypatch.setattr(config, "DEFAULT_SANDBOX_PROVIDER_SECRET_NAME", "sandbox-key")
+    source = AsyncMock()
+    source.get.side_effect = [{"KEY": "tenant"} if exists else SecretNotFoundError("missing"), {"KEY": "platform"}]
+    runtime_services.secrets = source
+    reader = task_secret_reader(
+        RunExecutionRequest(benchmark_name="swebench", contract=contract),
+        runtime_services,
+        OrgContext(id=_ORG_ID, name="internal.example", storage_key="test-bucket"),
+    )
+
+    if exists:
+        assert await reader("sandbox-key#KEY") == "tenant"
+    else:
+        with pytest.raises(SecretNotFoundError, match="missing"):
+            await reader("sandbox-key#KEY")
+    source.get.assert_awaited_once_with(f"{tenant_secret_prefix(_ORG_ID)}sandbox-key")
 
 
 @pytest.fixture(autouse=True)

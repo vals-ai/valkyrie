@@ -13,7 +13,9 @@ from pydantic import BaseModel, Field
 from tracker.auth.identity import LoginIdentity, RequestIdentity, get_current_login, get_current_starter
 from tracker.auth.descope import KeyClaim, descope_access_keys, descope_call
 from tracker.config import AUTH_REQUIRED, DESCOPE_BASE_URL, DESCOPE_CLI_CLIENT_ID, DESCOPE_PROJECT_ID
+from tracker.database.session import database_call
 from tracker.repositories.access_key_listing import AccessKeyListingRepositoryDependency
+from tracker.repositories.access_key_revocation import AccessKeyRevocationRepositoryDependency
 from tracker.repositories.access_key_usage import AccessKeyUsageRepositoryDependency
 from tracker.services.access_keys import (
     invalidate_access_key_listing,
@@ -192,7 +194,10 @@ async def create_access_key(
     description="Delete an access key the logged-in user created for this organization.",
 )
 async def revoke_access_key(
-    key_id: str, listings: AccessKeyListingRepositoryDependency, login: LoginIdentity = Depends(get_current_login)
+    key_id: str,
+    listings: AccessKeyListingRepositoryDependency,
+    revocations: AccessKeyRevocationRepositoryDependency,
+    login: LoginIdentity = Depends(get_current_login),
 ) -> None:
     organization = login.current_organization
     access_keys: Any = descope_access_keys()
@@ -211,6 +216,7 @@ async def revoke_access_key(
         or tenants != {organization}
     ):
         raise HTTPException(status_code=404, detail="Access key does not exist")
+    await database_call(lambda: revocations.revoke([key_id]))
     with descope_call("delete the access key"):
         await asyncio.to_thread(access_keys.delete, key_id)
     await asyncio.to_thread(invalidate_access_key_listing, listings, organization)

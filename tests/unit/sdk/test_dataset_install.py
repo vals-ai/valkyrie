@@ -154,6 +154,19 @@ class TestHarbor:
         assert folder == Path(output) / "terminal-bench"
         assert entries == ["metric.py", "task-a"]
 
+    @pytest.mark.description("A linked Harbor export cannot select a dataset outside the download folder.")
+    async def test_refuses_linked_export(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        _write_task(tmp_path / "task-a")
+
+        async def run(*command: str, **_options: object) -> MockProcess:
+            (Path(command[-1]) / "verified").symlink_to(tmp_path, target_is_directory=True)
+            return MockProcess(0, b"")
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", run)
+        with pytest.raises(ValkyrieInputError, match="symbolic link"):
+            async with download_dataset("harbor", "acme/verified"):
+                pytest.fail("linked export accepted")
+
     @pytest.mark.description("A failed Harbor download is an input error that carries Harbor's output.")
     async def test_failed_download_reports_harbor_output(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async def run(*_command: str, **_options: object) -> MockProcess:
@@ -228,6 +241,35 @@ async def test_install_clones_github_shorthand_and_publishes(
     assert clones == ["https://github.com/acme/tasks"]
     assert [list(body["tasks"]) for body in published] == [["task-a"]]
     assert version.revision == 1
+
+
+@pytest.mark.description("GitHub installs refuse linked dataset inputs before contacting the Tracker.")
+@pytest.mark.parametrize("link", ["metric.py", "dataset.toml", "task-a/task.toml", "task-a/environment"])
+async def test_install_refuses_linked_inputs(
+    make_client: Callable[..., ValkyrieClient], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, link: str
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "operator.txt"
+    marker.write_text("private = 1\n")
+
+    async def git(_repository: Path | None, *arguments: str) -> str:
+        if arguments[0] == "clone":
+            root = Path(arguments[-1]) / "dataset"
+            task = root / "task-a"
+            _write_task(task)
+            (task / ".gitignore").write_text("/task.toml\n/environment/\n!/environment/operator.txt\n")
+            if link == "task-a/environment":
+                (root / link).symlink_to(outside, target_is_directory=True)
+            else:
+                (root / link).unlink(missing_ok=True)
+                (root / link).symlink_to(marker)
+        return ""
+
+    monkeypatch.setattr(github_download, "_run_git_command", git)
+    async with make_client(lambda _request: pytest.fail("linked input reached the Tracker")) as client:
+        with pytest.raises(ValueError, match=r"is a (symbolic )?link"):
+            await client.datasets.install("swe-bench", "verified", "acme/tasks/tree/main/dataset", location="github")
 
 
 @pytest.mark.description("A failed Hugging Face file cancels the other downloads before the error is raised.")

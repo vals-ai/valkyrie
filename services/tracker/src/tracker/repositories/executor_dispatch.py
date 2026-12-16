@@ -7,7 +7,7 @@ from fastapi import Depends
 from sqlalchemy import and_, case, delete, func, or_, text, update
 from sqlmodel import Session, SQLModel, col, select
 
-from tracker.database.models import ExecutorDispatch, ExecutorDispatchPayload, ExecutorDispatchStatus
+from tracker.database.models import Benchmark, ExecutorDispatch, ExecutorDispatchPayload, ExecutorDispatchStatus
 from tracker.database.session import get_session
 
 _ACTIVE_DISPATCH_STATUSES = (ExecutorDispatchStatus.QUEUED, ExecutorDispatchStatus.RUNNING)
@@ -27,6 +27,16 @@ class ExecutorDispatchRepository:
         return self._session.exec(
             select(ExecutorDispatch.benchmark_id).where(col(ExecutorDispatch.id) == dispatch_id)
         ).one_or_none()
+
+    def invocation_key_digest(self, dispatch_id: UUID, benchmark_id: UUID, pool_id: str | None = None) -> bytes | None:
+        query = select(ExecutorDispatch.invocation_key_digest).where(
+            col(ExecutorDispatch.id) == dispatch_id, ExecutorDispatch.benchmark_id == benchmark_id
+        )
+        if pool_id is not None:
+            query = query.join(Benchmark, col(Benchmark.id) == ExecutorDispatch.benchmark_id).where(
+                col(Benchmark.queue_pool_id) == pool_id
+            )
+        return self._session.exec(query).one_or_none()
 
     def get(self, dispatch_id: UUID) -> ExecutorDispatch | None:
         return self._session.get(ExecutorDispatch, dispatch_id)

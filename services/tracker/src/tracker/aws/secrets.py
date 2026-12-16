@@ -131,6 +131,10 @@ class SecretsManagerStore:
                         f"Secret '{display}' is being deleted. Wait for the deletion to finish, then "
                         f"{set_instruction[0].lower()}{set_instruction[1:]}"
                     ) from error
+                if error_code == "ValidationException":
+                    raise SecretConfigurationError(
+                        f"Secret name '{display}' is not valid. Use only letters, numbers, and /_+=.@-."
+                    ) from error
                 raise SecretsError(f"Failed to retrieve secret '{secret_display_name(name)}' ({error_code})") from error
 
         secret_string = str(response["SecretString"])  # pyright: ignore[reportUnknownArgumentType]

@@ -34,6 +34,7 @@ from tracker.domain import FailureCategory, TaskStatus
 from tracker.executor.control_tasks import TaskState
 from tracker.executor.control_protocol import DispatchRef
 from tracker.exceptions import (
+    InvalidSandboxConfigurationError,
     SandboxError,
     SandboxSetupError,
     ModelGatewayConfigurationError,
@@ -63,6 +64,7 @@ BeforeSendLog = Callable[[Log, Hint], Log | None]
         SecretNotFoundError("missing"),
         SecretConfigurationError("bad config"),
         ModelGatewayConfigurationError("Unknown model(s): invalid-model"),
+        InvalidSandboxConfigurationError("Expected sandbox provider secret to be a JSON object"),
         SecretsError("fault"),
         SecretAccessDeniedError("denied"),
         SecretDecryptionError("decrypt"),
@@ -73,7 +75,7 @@ def test_secret_error_sentry_policy(error: Exception, monkeypatch: pytest.Monkey
     monkeypatch.setattr(sentry_sdk, "capture_exception", capture)
     sentry_module.capture_exception(error)
     event = _before_send()({}, {"exc_info": (type(error), error, None)})
-    if isinstance(error, (SecretConfigurationError, ModelGatewayConfigurationError)):
+    if isinstance(error, (SecretConfigurationError, ModelGatewayConfigurationError, InvalidSandboxConfigurationError)):
         capture.assert_not_called()
         assert event is None
     else:

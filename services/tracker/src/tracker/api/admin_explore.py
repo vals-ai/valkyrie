@@ -11,6 +11,7 @@ from tracker.api.admin import REPORTING_ZONE, STAFF_ONLY, StaffLogin
 from tracker.domain import BenchmarkStatus
 from tracker.repositories.fleet import (
     DURATION_BINS,
+    Audience,
     Dimension,
     FleetFilters,
     FleetRepository,
@@ -156,6 +157,7 @@ class ExploreQuery:
     end: datetime
     filters: FleetFilters
     key: tuple[Any, ...]
+    audience: Audience = "all"
 
 
 def _values(values: list[str] | None, lower: bool = False) -> tuple[str, ...]:
@@ -174,6 +176,10 @@ def explore_query(
     agent: Annotated[list[str] | None, Query(description="Only count runs of these agents.")] = None,
     model: Annotated[list[str] | None, Query(description="Only count runs of these agent models.")] = None,
     dataset: Annotated[list[str] | None, Query(description="Only count runs of these datasets.")] = None,
+    audience: Annotated[
+        Audience,
+        Query(description="Limit runs to external users, internal Vals staff, or all users. Defaults to `all`."),
+    ] = "all",
 ) -> ExploreQuery:
     now = datetime.now(UTC)
     window_end = (end or now).astimezone(UTC) if start else now
@@ -189,7 +195,13 @@ def explore_query(
     }
     filters = {dimension: values for dimension, values in filters.items() if values}
     window = ("last", last or int(DEFAULT_SPAN.total_seconds())) if not start else ("fixed", window_start, window_end)
-    return ExploreQuery(window_start, window_end, filters, (window, tuple(sorted(filters.items()))))
+    return ExploreQuery(
+        window_start,
+        window_end,
+        filters,
+        (window, tuple(sorted(filters.items())), audience),
+        audience,
+    )
 
 
 ExploreQueryDependency = Annotated[ExploreQuery, Depends(explore_query)]
@@ -287,8 +299,10 @@ def _totals(repository: FleetRepository, span: FleetSpan) -> ExploreTotals:
 
 def build_explore(repository: FleetRepository, query: ExploreQuery, now: datetime) -> AdminExploreResponse:
     step = step_for(query.end - query.start)
-    span = FleetSpan(query.start, query.end, step, query.filters)
-    previous = FleetSpan(query.start - (query.end - query.start), query.start, step, query.filters)
+    span = FleetSpan(query.start, query.end, step, query.filters, audience=query.audience)
+    previous = FleetSpan(
+        query.start - (query.end - query.start), query.start, step, query.filters, audience=query.audience
+    )
     axis = bucket_axis(span.start, span.end, step)
     slots = _slots(axis)
     errors: defaultdict[str, list[int]] = defaultdict(lambda: [0] * len(axis))
@@ -330,7 +344,7 @@ def build_breakdown(
     limit: int | None = TOP_BREAKDOWN,
 ) -> AdminBreakdownResponse:
     step = step_for(query.end - query.start)
-    span = FleetSpan(query.start, query.end, None, query.filters, dimension)
+    span = FleetSpan(query.start, query.end, None, query.filters, dimension, audience=query.audience)
     previous = replace(span, start=query.start - (query.end - query.start), end=query.start)
     runs = {row.key: row for row in repository.run_counts(span) if row.key}
     tasks = {row.key: row for row in repository.task_counts(span) if row.key}
@@ -351,7 +365,9 @@ def build_breakdown(
     slots = _slots(axis)
     sparks: defaultdict[str, list[int]] = defaultdict(lambda: [0] * len(axis))
     if keys:
-        spark_span = FleetSpan(query.start, query.end, step, {**query.filters, dimension: keys}, dimension)
+        spark_span = FleetSpan(
+            query.start, query.end, step, {**query.filters, dimension: keys}, dimension, audience=query.audience
+        )
         for row in repository.run_counts(spark_span):
             if row.key and (index := _slot(slots, row.bucket)) is not None:
                 sparks[row.key][index] = row.runs
@@ -412,13 +428,15 @@ def build_runs(
     offset: int,
     now: datetime,
 ) -> AdminRunsResponse:
-    rows, total = repository.run_list(FleetSpan(query.start, query.end, None, query.filters), status, limit, offset)
+    rows, total = repository.run_list(
+        FleetSpan(query.start, query.end, None, query.filters, audience=query.audience), status, limit, offset
+    )
     names = {str(org_id): name for org_id, name in repository.organization_names().items()}
     return AdminRunsResponse(generated_at=now, total=total, rows=[_run(row, names) for row in rows])
 
 
 def build_options(repository: FleetRepository, query: ExploreQuery) -> AdminExploreOptionsResponse:
-    span = FleetSpan(query.start, query.end, None, query.filters)
+    span = FleetSpan(query.start, query.end, None, query.filters, audience=query.audience)
 
     def options(dimension: Dimension) -> list[ExploreOption]:
         values = repository.dimension_values(span, dimension)
@@ -485,7 +503,7 @@ def admin_runs(
     query: ExploreQueryDependency,
     status: Annotated[BenchmarkStatus | None, Query(description="Only list runs in this status.")] = None,
     limit: Annotated[int, Query(ge=1, le=MAX_RUN_PAGE, description="How many runs to return.")] = RUN_PAGE,
-    offset: Annotated[int, Query(ge=0, description="How many runs to skip.")] = 0,
+    offset: Annotated[int, Query(ge=0, le=2**63 - 1, description="How many runs to skip.")] = 0,
 ) -> AdminRunsResponse:
     key = ("runs", status, limit, offset, *query.key)
     cached = explore_cache.get(key)

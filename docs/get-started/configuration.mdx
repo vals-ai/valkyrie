@@ -117,8 +117,7 @@ valkyrie token revoke KEY_ID
 
 Replace *`KEY_ID`* with the key ID that `valkyrie token create` printed.
 
-- A revoked key can keep working for up to a minute.
-- Sessions already created with that key remain valid until they expire.
+- Once revocation succeeds, the Tracker rejects new requests that use the key or a session created with it.
 - Creating and revoking keys requires you to sign in.
 
 CI runs use your

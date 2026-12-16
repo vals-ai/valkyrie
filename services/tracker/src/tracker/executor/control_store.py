@@ -17,7 +17,7 @@ from tracker.database.models import (
     Task,
 )
 from tracker.exceptions import ExecutionAuthorityRevoked
-from tracker.executor.control_protocol import MAINTENANCE_ADMISSION_PAUSED, PhaseRef
+from tracker.executor.control_protocol import MAINTENANCE_ADMISSION_PAUSED, DispatchRef, PhaseRef
 from tracker.repositories.executor_dispatch import ExecutorDispatchRepository
 
 ResponseT = TypeVar("ResponseT", bound=BaseModel)
@@ -61,6 +61,22 @@ def authenticated_invocation(request: Request) -> Invocation:
         raise HTTPException(status_code=401) from error
 
 
+def require_invocation_key(digest: bytes | None, invocation_key: str) -> None:
+    if digest is None or not compare_digest(digest, invocation_digest(invocation_key)):
+        raise HTTPException(status_code=403)
+
+
+def verify_invocation(
+    session: Session, invocation: Invocation, ref: DispatchRef, *, pool_id: str | None = None
+) -> None:
+    if invocation.dispatch_id != ref.dispatch_id:
+        raise HTTPException(status_code=403)
+    require_invocation_key(
+        ExecutorDispatchRepository(session).invocation_key_digest(ref.dispatch_id, ref.benchmark_id, pool_id),
+        invocation.invocation_key,
+    )
+
+
 def require_dispatch_owner(
     session: Session,
     dispatch_id: UUID,
@@ -72,12 +88,9 @@ def require_dispatch_owner(
 ) -> ExecutorDispatch:
     repository = ExecutorDispatchRepository(session)
     dispatch = repository.lock(dispatch_id, shared=shared) if lock else repository.get(dispatch_id)
-    if (
-        dispatch is None
-        or dispatch.invocation_key_digest is None
-        or not compare_digest(dispatch.invocation_key_digest, invocation_digest(invocation_key))
-    ):
+    if dispatch is None:
         raise HTTPException(status_code=403)
+    require_invocation_key(dispatch.invocation_key_digest, invocation_key)
     if require_live and (
         dispatch.status != ExecutorDispatchStatus.RUNNING
         or (

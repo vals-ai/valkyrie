@@ -26,6 +26,7 @@ from tracker.repositories.benchmark import BenchmarkRepositoryDependency
 from tracker.secret_access import (
     is_generated_project_gateway_secret_name,
     may_use_shared_secrets,
+    reject_managed_secret,
     resolve_secret_name,
     tenant_secret_prefix,
 )
@@ -36,7 +37,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/secrets")
 SecretName = Annotated[str, Path(pattern=r"^[A-Za-z0-9_+=.@-]{1,128}$")]
 _MAX_VALUE_BYTES = 65536
-_PROVIDER_URL_FIELDS = ("DAYTONA_API_URL", "MODEL_GATEWAY_URL")
+_PROVIDER_URL_FIELDS = ("DAYTONA_API_URL", "MODEL_GATEWAY_URL", "VALS_SANDBOX_API_URL")
 ADMINS_ONLY = {"description": "Only organization admins can change secrets"}
 
 
@@ -124,9 +125,13 @@ def secret_store(org: Org) -> SecretsManagerStore:
 
 
 async def require_own_secret(name: str, org: Org) -> None:
+    reference = resolve_secret_name(name, org_id=org.id, org_name=org.name, auth_required=AUTH_REQUIRED)
+    try:
+        reject_managed_secret(reference)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
     if not AUTH_REQUIRED or may_use_shared_secrets(org.name):
         return
-    reference = resolve_secret_name(name, org_id=org.id, org_name=org.name, auth_required=True)
     try:
         if not reference.startswith(tenant_secret_prefix(org.id)):
             raise SecretNotFoundError(reference)

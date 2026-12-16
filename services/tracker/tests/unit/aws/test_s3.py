@@ -205,26 +205,6 @@ async def test_streaming_a_missing_object_raises_the_storage_error(
         _ = [chunk async for chunk in S3ObjectStore(aws_runtime).get_stream("gone")]
 
 
-@pytest.mark.description("`get_many` opens one S3 client and returns only the keys that downloaded.")
-async def test_object_store_get_many_reuses_one_client_and_skips_provider_failures(
-    monkeypatch: pytest.MonkeyPatch, aws_runtime: AWSRuntime
-) -> None:
-    missing = ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
-    client = DownloadClient({"first": b"one", "missing": missing, "last": b"three"})
-    monkeypatch.setattr(type(aws_runtime.clients), "s3_client", lambda _provider: client)
-
-    async def keys() -> AsyncIterator[str]:
-        yield "first"
-        yield "missing"
-        yield "last"
-
-    downloaded = [item async for item in S3ObjectStore(aws_runtime).get_many(keys())]
-
-    assert downloaded == [("first", b"one"), ("last", b"three")]
-    assert client.keys == ["first", "missing", "last"]
-    assert client.entries == 1
-
-
 class ObjectListPaginator:
     def __init__(self, pages: list[dict[str, list[dict[str, object]]]]) -> None:
         self._pages = pages
@@ -273,8 +253,8 @@ async def test_object_store_read_session_and_listing_preserve_object_metadata(
     assert client.entries == 1
 
 
-@pytest.mark.description("Managed reads and `get_many` apply the bucket owner guard.")
-async def test_managed_read_session_and_get_many_apply_owner_guard(
+@pytest.mark.description("Managed reads and streamed downloads apply the bucket owner guard.")
+async def test_managed_read_session_and_streams_apply_owner_guard(
     monkeypatch: pytest.MonkeyPatch,
     aws_runtime: AWSRuntime,
 ) -> None:
@@ -294,11 +274,9 @@ async def test_managed_read_session_and_get_many_apply_owner_guard(
     async with S3ObjectStore(runtime).read_session() as reader:
         assert await reader.get_bytes("agents/alpha.zip") == b"alpha"
         assert [item.key async for item in reader.list_objects("agents/")] == ["agents/alpha.zip"]
+        assert [chunk async for chunk in reader.get_stream("agents/alpha.zip")] == [b"alpha"]
 
-    async def keys() -> AsyncIterator[str]:
-        yield "agents/alpha.zip"
-
-    assert [item async for item in S3ObjectStore(runtime).get_many(keys())] == [("agents/alpha.zip", b"alpha")]
+    assert client.entries == 1
     assert client.requests == [
         {"Bucket": "test-bucket", "Key": "agents/alpha.zip", "ExpectedBucketOwner": "123456789012"},
         {"Bucket": "test-bucket", "Key": "agents/alpha.zip", "ExpectedBucketOwner": "123456789012"},

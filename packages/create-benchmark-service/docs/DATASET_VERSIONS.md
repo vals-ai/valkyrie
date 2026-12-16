@@ -125,7 +125,7 @@ async def open_dataset_version(self, dataset, version):
 
 | Operation | Contract |
 | --- | --- |
-| `GET /version?dataset=validation` | `dataset_version_selection: true` declares support for that dataset. Existing services report false. |
+| `GET /version?dataset=validation` | Returns `dataset_version_selection: true` for a supported dataset, otherwise false. The caller needs access to the requested dataset or to `default` if omitted. |
 | `POST /resolve-dataset` | Body: `{"dataset":"validation","version":null}`. Returns `{"dataset":"validation","version":{"id":"v1.0","label":"v1.0"}}`. When authentication is enabled, the caller must be authorized for the dataset. |
 | Dataset HTTP requests | Send `X-Benchmark-Dataset-Version: v1.0`. Successful responses echo it. The client rejects a missing or different echo. |
 | Dataset WebSocket requests | Send the same header. Before benchmark task or grading work, the server emits `{"type":"dataset_version","data":{"id":"v1.0","label":"v1.0"}}`. The client consumes it before exposing progress, checkpoints, or results. |

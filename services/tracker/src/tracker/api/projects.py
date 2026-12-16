@@ -4,6 +4,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlmodel import Session
 
 from tracker.audit import audited
 from tracker.auth.credentials import read_credential
@@ -17,6 +18,7 @@ from tracker.auth.identity import (
 )
 from tracker.config import DESCOPE_ORG_ADMIN_ROLE, PLATFORM_ADMIN_PERMISSION
 from tracker.database.models import Org, Project
+from tracker.database.session import get_session
 from tracker.domain import SpendType
 from tracker.exceptions import (
     ProjectHandleTakenError,
@@ -33,10 +35,13 @@ from tracker.clients.model_gateway.machine import request_project_gateway_key
 from tracker.clients.projects import ProjectServiceUnavailableError
 from tracker.services.costs import project_budget
 from tracker.services.gateway.keys import hand_over_gateway_keys, requests_project_gateway_key
+from tracker.services.gateway.sessions import create_gateway_session
 from tracker.types import (
     ErrorMessage,
     GatewayKeyEligibilityResponse,
     GatewayKeyHandOverResponse,
+    GatewaySessionRequest,
+    GatewaySessionResponse,
     LimitDecision,
     LimitRequest,
     LimitRequestInput,
@@ -51,6 +56,8 @@ from tracker.types import (
     ProjectResponse,
     ProjectsResponse,
     QueuedLimitRequest,
+    RawKey,
+    RawKeyLink,
     SPEND_SUBCATEGORIES,
 )
 
@@ -60,6 +67,7 @@ STRICT_SPEND_TAXONOMY_ORGS = frozenset({"vals.ai"})
 router = APIRouter(prefix="/projects")
 limit_requests_router = APIRouter(prefix="/limit-requests")
 project_limits_router = APIRouter(prefix="/project-limits")
+raw_key_links_router = APIRouter(prefix="/raw-key-links")
 
 
 PROJECT_NOT_FOUND: dict[int | str, dict[str, Any]] = {
@@ -399,6 +407,31 @@ async def get_project_budget(
     return await project_budget(costs, repository, org.id, handle)
 
 
+@router.post(
+    "/{handle}/gateway-session",
+    dependencies=[audited("gateway.session")],
+    response_model=GatewaySessionResponse,
+    responses={
+        400: {"model": ErrorMessage, "description": "The Model Gateway rejected the requested model list."},
+        403: {"model": ErrorMessage, "description": "The caller lacks a passkey login or Model Gateway approval."},
+        **PROJECT_NOT_FOUND,
+        409: {"model": ErrorMessage, "description": "The project is archived or has no automatic Gateway key."},
+        503: {"model": ErrorMessage, "description": "The project service or Model Gateway is unavailable."},
+    },
+    description=(
+        "Mint a 12-hour pass-through Model Gateway session token backed by a project's key for the caller's passkey "
+        "login."
+    ),
+)
+async def create_project_gateway_session(
+    handle: str,
+    request: GatewaySessionRequest,
+    runner: RequestIdentity = Depends(get_current_runner),
+    session: Session = Depends(get_session),
+) -> GatewaySessionResponse:
+    return await create_gateway_session(handle, request.models, runner, session)
+
+
 @router.get(
     "/by-id/{project_id}",
     response_model=ProjectIdResponse,
@@ -451,6 +484,13 @@ def limit_admin_org(
     org = _requested_org(request, organizations, login, allow_platform_admin=True)
     _require_limit_admin(login, org)
     return org
+
+
+def platform_admin_org(
+    request: Request, organizations: OrganizationRepositoryDependency, login: LoginIdentity = Depends(get_current_login)
+) -> Org:
+    _require_platform_admin(login)
+    return _requested_org(request, organizations, login, allow_platform_admin=True)
 
 
 def member_or_platform_admin_org(
@@ -524,6 +564,50 @@ def file_limit_request(
 def _require_platform_admin(login: LoginIdentity) -> None:
     if PLATFORM_ADMIN_PERMISSION not in login.permissions:
         raise HTTPException(status_code=403, detail="Platform administrator required")
+
+
+@raw_key_links_router.get(
+    "",
+    response_model=list[RawKeyLink],
+    responses={403: {"description": "Platform administrator required"}},
+    description="List the org's raw provider keys linked to a live project, each with the project's handle, "
+    "for platform admins.",
+)
+def list_raw_key_links(
+    repository: ProjectRepositoryDependency, org: Org = Depends(platform_admin_org)
+) -> list[RawKeyLink]:
+    rows = repository.raw_key_links(org.id)
+    return [RawKeyLink.model_validate(row | {"project_handle": row["handle"]}) for row in rows]
+
+
+@raw_key_links_router.put(
+    "",
+    response_model=RawKeyLink,
+    dependencies=[audited("raw_key_link.set")],
+    responses={
+        403: {"description": "Platform administrator required"},
+        404: {"model": ErrorMessage, "description": "The org has no live project with that handle."},
+    },
+    description="Link a raw provider key to one of the org's live projects by handle, replacing its earlier link.",
+)
+def set_raw_key_link(
+    link: RawKeyLink, repository: ProjectRepositoryDependency, org: Org = Depends(platform_admin_org)
+) -> RawKeyLink:
+    _ = repository.raw_key_links(org.id, "PUT", body=link.model_dump(mode="json"))
+    return link
+
+
+@raw_key_links_router.delete(
+    "",
+    status_code=204,
+    dependencies=[audited("raw_key_link.delete")],
+    responses={403: {"description": "Platform administrator required"}},
+    description="Remove a raw provider key's project link in the org. Returns 204 whether or not it was linked.",
+)
+def delete_raw_key_link(
+    key: Annotated[RawKey, Query()], repository: ProjectRepositoryDependency, org: Org = Depends(platform_admin_org)
+) -> None:
+    _ = repository.raw_key_links(org.id, "DELETE", params=key.model_dump())
 
 
 @router.get(

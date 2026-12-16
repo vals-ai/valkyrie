@@ -204,12 +204,23 @@ class AgentExecutionAttempt(BaseModel):
     final_evaluation: dict[str, Any] | None = None
 
 
+MAX_RUN_CONCURRENCY = 2**31 - 1
+DEFAULT_RUN_CONCURRENCY = 5
+
+
+def _stored_concurrency(value: int) -> int:
+    return value if value <= MAX_RUN_CONCURRENCY else DEFAULT_RUN_CONCURRENCY
+
+
+StoredRunConcurrency = Annotated[int, AfterValidator(_stored_concurrency)]
+
+
 class _BenchmarkArguments(BaseModel):
     model_config = {"extra": "forbid"}
 
     contract: AgentContractRequest
     agent_attempts: list[AgentExecutionAttempt] = Field(default_factory=list, exclude_if=lambda attempts: not attempts)
-    concurrency: int
+    concurrency: StoredRunConcurrency
     priority: int | None = Field(default=None, exclude=True, strict=True, ge=0, le=4)
     queue_pool_id: str | None = Field(default=None, exclude=True)
     selected_project_gateway_secret_ref: str | None = Field(default=None, exclude=True)
@@ -454,6 +465,26 @@ class GatewayKeyEligibilityResponse(BaseModel):
     subject: str
 
 
+class GatewaySessionRequest(BaseModel):
+    models: list[str] = Field(min_length=1)
+
+    @field_validator("models")
+    @classmethod
+    def _normalize_models(cls, value: list[str]) -> list[str]:
+        cleaned = list(dict.fromkeys(model.strip() for model in value))
+        if any(not model for model in cleaned):
+            raise ValueError("models must not contain blank entries")
+        return cleaned
+
+
+class GatewaySessionResponse(BaseModel):
+    gateway_url: str
+    token: str = Field(repr=False)
+    lease_id: str
+    expires_at: float
+    provider_models: dict[str, str] = Field(default_factory=dict)
+
+
 class ProjectLimit(BaseModel):
     limit_dollars: Decimal = Field(gt=0)
     reason: str | None = None
@@ -469,6 +500,16 @@ class ProjectLimitSummary(BaseModel):
 
 class ProjectLimitsResponse(BaseModel):
     limits: list[ProjectLimitSummary]
+
+
+class RawKey(BaseModel):
+    provider: str = Field(min_length=1)
+    account: str = Field(min_length=1)
+    key_id: str = Field(min_length=1)
+
+
+class RawKeyLink(RawKey):
+    project_handle: str = Field(min_length=1)
 
 
 class ProjectBudget(BaseModel):
@@ -786,6 +827,16 @@ def split_provider(benchmark_name: str, provider_secrets: dict[str, str]) -> str
     return random.choice(providers) if benchmark_name in PROVIDER_SPLIT_BENCHMARKS and providers else None
 
 
+def _validate_concurrency(value: int) -> int:
+    if not 1 <= value <= MAX_RUN_CONCURRENCY:
+        raise ValueError(f"Concurrency must be between 1 and {MAX_RUN_CONCURRENCY}")
+    return value
+
+
+RunConcurrency = Annotated[int, AfterValidator(_validate_concurrency)]
+StrictRunConcurrency = Annotated[int, Field(ge=1, strict=True), AfterValidator(_validate_concurrency)]
+
+
 class StartBenchmarkRequest(FetchBenchmarkTasksRequest):
     model_config = ConfigDict(hide_input_in_errors=True)
 
@@ -793,7 +844,7 @@ class StartBenchmarkRequest(FetchBenchmarkTasksRequest):
     environment: Literal["aws", "local"] = "aws"
     properties: AWSResources | LocalResources | None = None
     contract: AgentContractRequest
-    concurrency: int = 5
+    concurrency: RunConcurrency = DEFAULT_RUN_CONCURRENCY
     priority: int | None = Field(default=None, strict=True, ge=0, le=4)
     label: str | None = None
     task_ids: list[str] | None = None
@@ -880,6 +931,7 @@ class StartBenchmarkRequest(FetchBenchmarkTasksRequest):
 
 
 class RunExecutionRequest(StartBenchmarkRequest):
+    concurrency: StoredRunConcurrency = DEFAULT_RUN_CONCURRENCY
     resolved_dataset_version: DatasetVersion | None = None
     monitoring_rules: RunMonitoringRules | None = None
     restrict_custom_destination: bool = True
@@ -1114,7 +1166,7 @@ class RegradeBenchmarkRequest(BaseModel):
     )
     dataset: str = Field(min_length=1, max_length=1024)
     dataset_version: str | None = Field(default=None, min_length=1, max_length=1024)
-    concurrency: int | None = Field(default=None, ge=1, strict=True)
+    concurrency: StrictRunConcurrency | None = None
     service_headers: dict[str, str] = Field(default_factory=dict)
 
 
@@ -1129,7 +1181,7 @@ class RegradeBenchmarkResponse(BaseModel):
 
 
 class UpdateBenchmarkConcurrencyRequest(BaseModel):
-    concurrency: int = Field(ge=1, strict=True)
+    concurrency: StrictRunConcurrency
 
 
 class UpdateBenchmarkConcurrencyResponse(BaseModel):
@@ -1139,7 +1191,7 @@ class UpdateBenchmarkConcurrencyResponse(BaseModel):
 
 
 class ShedBenchmarkRequest(BaseModel):
-    concurrency: int = Field(ge=1, strict=True)
+    concurrency: StrictRunConcurrency
     dry_run: bool = False
 
 

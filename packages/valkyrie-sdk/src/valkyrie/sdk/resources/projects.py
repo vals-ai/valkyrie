@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from valkyrie.sdk.models import (
+    GatewaySessionRequest,
+    GatewaySessionResponse,
     NewProjectRequest,
     ProjectBudget,
     ProjectCreateRequest,
@@ -102,4 +104,13 @@ class ProjectsResource:
             "DELETE",
             _project_path(handle),
             ProjectResponse,
+        )
+
+    async def create_gateway_session(self, handle: str, *, models: Sequence[str]) -> GatewaySessionResponse:
+        """Mint a 12-hour pass-through Model Gateway session token backed by a project's key."""
+        return await self._sdk.request_model(
+            "POST",
+            f"{_project_path(handle)}/gateway-session",
+            GatewaySessionResponse,
+            json=GatewaySessionRequest(models=list(models)).model_dump(mode="json"),
         )

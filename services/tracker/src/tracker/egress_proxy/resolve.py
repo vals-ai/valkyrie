@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from benchmark_service import ChildPolicy
 
-from tracker.egress import EgressPolicy
+from tracker.egress import EgressPolicy, validate_egress_size
 from tracker.exceptions import InvalidSandboxConfigurationError
 
 
@@ -32,9 +32,15 @@ def _policy_domain(entry: str) -> str:
     return entry
 
 
+def _policy_domains(entries: Sequence[str]) -> frozenset[str]:
+    validate_egress_size(entries)
+    return frozenset(_policy_domain(entry) for entry in entries)
+
+
 def validate_proxy_entries(policy: EgressPolicy, inspect: Sequence[str]) -> None:
-    for entry in [*([] if policy == "*" else policy), *inspect]:
-        _policy_domain(entry)
+    if policy != "*":
+        _policy_domains(policy)
+    _policy_domains(inspect)
 
 
 @dataclass(frozen=True)
@@ -75,8 +81,8 @@ def resolve_child_egress_proxy(
 def _egress_proxy(
     policy: EgressPolicy, key_id: str, gateway_url: str | None, inspect: Sequence[str], *, strict: bool
 ) -> RunEgressProxy:
-    domains = None if policy == "*" else frozenset(_policy_domain(entry) for entry in policy)
-    inspected = frozenset(_policy_domain(entry) for entry in inspect)
+    domains = None if policy == "*" else _policy_domains(policy)
+    inspected = _policy_domains(inspect)
     if policy == "*":
         methods = _OPEN_METHODS
     else:

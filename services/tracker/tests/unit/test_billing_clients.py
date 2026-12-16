@@ -89,6 +89,7 @@ class TestRunSums:
                 raise
             return httpx.Response(200)
 
+        monkeypatch.setattr(machine, "_RUN_SUMS_ATTEMPTS", 1)
         monkeypatch.setattr(
             machine,
             "gateway_client",
@@ -99,3 +100,54 @@ class TestRunSums:
             await machine.run_sums([uuid4() for _ in range(12000)], PROJECT)
 
         assert (cancelled, sent < 12) == (sent - 1, True)
+
+    @pytest.mark.description("Transient 503 responses from run-sums are retried before failing.")
+    async def test_retries_transient_503(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        attempts = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                return httpx.Response(503)
+            return httpx.Response(
+                200,
+                json={
+                    "runs": [{"run_id": str(RUN), "amount_usd": "2.0"}],
+                    "project_key": [],
+                    "through": "2026-11-19T17:45:00+00:00",
+                },
+            )
+
+        monkeypatch.setattr(machine, "_RUN_SUMS_RETRY_BASE_SECONDS", 0)
+        monkeypatch.setattr(
+            machine,
+            "gateway_client",
+            lambda: httpx.AsyncClient(base_url="https://gateway.test", transport=httpx.MockTransport(handler)),
+        )
+
+        sums = await machine.run_sums([RUN], None)
+
+        assert attempts == 3
+        assert sums.runs[0].amount_usd == Decimal("2.0")
+
+    @pytest.mark.description("Read timeouts from run-sums are not retried past the caller deadline.")
+    async def test_read_timeout_is_not_retried(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        attempts = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            raise httpx.ReadTimeout("timed out")
+
+        monkeypatch.setattr(machine, "_RUN_SUMS_RETRY_BASE_SECONDS", 0)
+        monkeypatch.setattr(
+            machine,
+            "gateway_client",
+            lambda: httpx.AsyncClient(base_url="https://gateway.test", transport=httpx.MockTransport(handler)),
+        )
+
+        with pytest.raises(machine.GatewayUnavailableError):
+            await machine.run_sums([RUN], None)
+
+        assert attempts == 1

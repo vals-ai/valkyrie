@@ -45,7 +45,7 @@ class AccountResource:
         )
 
     async def revoke_access_key(self, key_id: str) -> None:
-        """Delete an access key you created; Tracker may accept it for up to one more minute, and tokens exchanged from it until they expire."""
+        """Delete an access key you created. Older Trackers can accept cached keys for up to a minute and exchanged sessions until expiry."""
         await self._sdk.request_no_content("DELETE", f"/access-keys/{_segment(key_id, label='key ID')}")
 
     async def organizations(self) -> OrganizationsResponse:

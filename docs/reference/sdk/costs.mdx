@@ -40,7 +40,7 @@ For examples, see the [Python SDK guide](/sdk/resources).
 
 Return one project's model spend per UTC month for its runs placed in the `[start, end)` window.
 
-A run counts in the month it finished, or started if it has not finished. `unattributed_usd` is the project key's all-time spend outside any run or on runs in no project, and `through` is when the usage data ends.
+A run counts in the month it finished, or started if it has not finished. `unattributed_usd` is the project key's all-time spend on calls with no run ID or with a run ID that has no link to this project. `through` is when the usage data ends.
 
 ```python Signature
 async def project_model(

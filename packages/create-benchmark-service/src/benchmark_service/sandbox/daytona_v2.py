@@ -9,7 +9,9 @@ import asyncio
 import json
 import math
 import os
+import re
 import signal
+import tempfile
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
 from functools import partial
@@ -172,6 +174,42 @@ def _error_code(response: httpx.Response) -> str | None:
     return None
 
 
+_CONCURRENT_VM_LIMIT_RE = re.compile(r"(\d+\s+of\s+\d+)\s*\(max_concurrent_vms\)", re.IGNORECASE)
+_DELTA_ENTRY_LIMIT_RE = re.compile(
+    r"filesystem delta entry limit exceeded[^:]*:\s*(\d+)\s+entries,\s+limit\s+(\d+)",
+    re.IGNORECASE,
+)
+
+
+def _limit_exceeded_error(detail: str) -> SandboxConnectionError:
+    if match := _CONCURRENT_VM_LIMIT_RE.search(detail):
+        message = (
+            f"Daytona v2 concurrent VM limit reached ({match.group(1)} max_concurrent_vms) after retrying. "
+            "Lower run concurrency or wait for active sandboxes to finish."
+        )
+    else:
+        summary = detail.strip()[:300] or "LIMIT_EXCEEDED"
+        message = (
+            f"Daytona v2 organization limit reached ({summary}) after retrying. "
+            "Lower run concurrency or wait for active sandboxes to finish."
+        )
+    error = SandboxConnectionError(message)
+    error.cause_code = "capacity_limit"
+    return error
+
+
+def _build_error(fallback: str, build_log: str) -> SandboxBuildError:
+    if match := _DELTA_ENTRY_LIMIT_RE.search(build_log):
+        entries, limit = int(match.group(1)), int(match.group(2))
+        return SandboxBuildError(
+            f"Daytona v2 cannot build this image because its filesystem exceeds the {limit:,}-entry limit "
+            f"({entries:,} entries). Trim files from the base image or Dockerfile (such as caches or "
+            "node_modules), or use a prebuilt docker_image instead of a Dockerfile.",
+            build_log,
+        )
+    return SandboxBuildError(fallback, build_log)
+
+
 def _error(exc: DaytonaError | httpx.HTTPError, what: str) -> SandboxError:
     if isinstance(exc, DaytonaError):
         if isinstance(exc, DaytonaConnectionError | ClientTimeoutError):
@@ -187,6 +225,8 @@ def _error(exc: DaytonaError | httpx.HTTPError, what: str) -> SandboxError:
         return SandboxRejectedError(f"{what}: Daytona v2 rejected the request: {code}")
     if status == 404:
         return SandboxNotFoundError(f"{what}: not found")
+    if status == 429 and code == "LIMIT_EXCEEDED":
+        return _limit_exceeded_error(detail)
     if status is not None and (status in (408, 429) or status >= 500):
         return SandboxConnectionError(f"{what}: Daytona v2 returned HTTP {status}" + (f" {code}" if code else ""))
     return SandboxError(f"{what}: Daytona v2 returned {status or 'an error'}: {detail[:500]}")
@@ -630,9 +670,13 @@ class DaytonaV2Sandbox(Sandbox):
 
     async def upload_file(self, remote_path: str, content: bytes) -> None:
         async with self._sandbox_errors(f"upload {remote_path} to {self.id}", remote_path):
-            await _patient(
-                lambda: self._sandbox.fs.write_bytes(remote_path, content), retry_on=_rate_limited_or_proxy_forbidden
-            )
+            with tempfile.TemporaryDirectory() as directory:
+                staged = Path(directory) / "upload"
+                await asyncio.to_thread(staged.write_bytes, content)
+                await _patient(
+                    lambda: self._sandbox.fs.upload_file(staged, remote_path),
+                    retry_on=_rate_limited_or_proxy_forbidden,
+                )
 
     async def download_file(self, remote_path: str) -> bytes:
         async with self._sandbox_errors(f"download {remote_path} from {self.id}", remote_path):
@@ -745,13 +789,13 @@ class DaytonaV2SandboxProvider(SandboxProvider):
                 retry_on=_rate_limited_or_dropped,
             )
         except ImageBuildFailedError as exc:
-            raise SandboxBuildError(f"Daytona v2 image failed: {exc}", exc.build_error or str(exc)) from exc
+            raise _build_error(f"Daytona v2 image failed: {exc}", exc.build_error or str(exc)) from exc
         except RequestTimeoutError as exc:
             raise SandboxBuildError("Daytona v2 image was not ready in time") from exc
         except DaytonaError as exc:
             raise _error(exc, "register image") from exc
         if built.status != "ready":
-            raise SandboxBuildError(f"Daytona v2 image {built.id} failed: {built.error}", built.error or "")
+            raise _build_error(f"Daytona v2 image {built.id} failed: {built.error}", built.error or "")
         return built.id
 
     def _reject_unsupported(self, request: SandboxCreateRequest) -> None:

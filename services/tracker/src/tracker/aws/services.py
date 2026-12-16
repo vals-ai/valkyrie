@@ -107,6 +107,7 @@ class CloudRuntimeFactory:
             artifacts=S3ArtifactLocations(resources),
             sandbox_provider=sandbox_provider,
             sandbox_provider_secret_name=sandbox_provider_secret_name,
+            operator_approved_org=runtime.operator_approved_org,
         )
 
     @classmethod

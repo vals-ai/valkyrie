@@ -143,12 +143,37 @@ def test_a_saved_service_names_a_secret_the_organization_has(
         "/settings/benchmark-services/b",
         json={"url": url, "auth_secret_name": "key", "auth_header_name": "X-Descope-Api-Key"},
     )
+    managed = user.put(
+        "/settings/benchmark-services/d",
+        json={"url": url, "auth_secret_name": "model-gateway-00000000-0000-0000-0000-0000000000aa"},
+    )
     missing = user.put("/settings/benchmark-services/c", json={"url": url, "auth_secret_name": "nope"})
 
     assert default.json()["benchmark_services"]["a"] == _service(url, "Authorization", "key")
     assert named.json()["benchmark_services"]["b"] == _service(url, "X-Descope-Api-Key", "key")
-    assert missing.status_code == 404
-    assert "c" not in user.get("/settings").json()["benchmark_services"]
+    assert managed.status_code == missing.status_code == 404
+    assert set(user.get("/settings").json()["benchmark_services"]) == {"a", "b"}
+
+
+@pytest.mark.description(
+    "With authentication off, a saved service accepts ordinary secrets and refuses managed credentials."
+)
+@pytest.mark.usefixtures("client_as")
+def test_local_service_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run_settings_api, "AUTH_REQUIRED", False)
+    monkeypatch.setattr(secrets_api, "AUTH_REQUIRED", False)
+    monkeypatch.setattr(run_settings_api.config, "DEFAULT_SANDBOX_PROVIDER", "daytona_v2")
+    monkeypatch.setattr(run_settings_api.config, "DEFAULT_SANDBOX_PROVIDER_SECRET_NAME", "sandbox-key")
+    user = TestClient(app)
+    path = "/settings/benchmark-services/swebench"
+    url = "https://swe.example.com"
+
+    accepted = user.put(path, json={"url": url, "auth_secret_name": "key"})
+    rejected = user.put(path, json={"url": url, "auth_secret_name": "sandbox-key"})
+
+    assert accepted.status_code == 200
+    assert rejected.status_code == 404
+    assert user.get("/settings").json()["benchmark_services"] == {"swebench": _service(url, "Authorization", "key")}
 
 
 @pytest.mark.description("Only organization admins can bind a secret to a saved benchmark service.")

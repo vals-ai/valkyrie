@@ -67,6 +67,16 @@ class ProjectLimitRequest(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class RawKeyLink(Base):
+    __tablename__ = "raw_key_link"
+
+    org_id: Mapped[UUID] = mapped_column(primary_key=True)
+    provider: Mapped[str] = mapped_column(primary_key=True)
+    account: Mapped[str] = mapped_column(primary_key=True)
+    key_id: Mapped[str] = mapped_column(primary_key=True)
+    project_id: Mapped[UUID]
+
+
 LIVE = Project.deleted_at.is_(None)
 _ = Index(
     "unique_project_handle_per_org",
@@ -84,3 +94,6 @@ _ = Index(
     postgresql_where=LIVE,
     sqlite_where=LIVE,
 )
+_ = Index("ix_project_org_id", Project.org_id, Project.id)
+_ = Index("ix_limit_request_project_created", ProjectLimitRequest.project_id, ProjectLimitRequest.created_at)
+_ = Index("ix_limit_request_project_status", ProjectLimitRequest.project_id, ProjectLimitRequest.status)

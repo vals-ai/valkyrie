@@ -1,4 +1,5 @@
-from collections.abc import AsyncIterable, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
@@ -34,7 +35,15 @@ class UploadForm:
     expires_in: int
 
 
-class ObjectStore(Protocol):
+class ObjectReader(Protocol):
+    def list_objects(self, prefix: str) -> AsyncIterator[StoredObject]: ...
+
+    def get_stream(self, key: str) -> AsyncGenerator[bytes]: ...
+
+
+class ObjectStore(ObjectReader, Protocol):
+    def read_session(self) -> AbstractAsyncContextManager[ObjectReader]: ...
+
     async def put_bytes(self, key: str, content: bytes) -> None:
         raise NotImplementedError  # pragma: no cover
 
@@ -60,12 +69,6 @@ class ObjectStore(Protocol):
     async def get_starts(self, keys: list[str], length: int) -> dict[str, ObjectStart]:
         raise NotImplementedError  # pragma: no cover
 
-    def get_stream(self, key: str) -> AsyncIterator[bytes]:
-        raise NotImplementedError  # pragma: no cover
-
-    def get_many(self, keys: AsyncIterable[str]) -> AsyncIterator[tuple[str, bytes]]:
-        raise NotImplementedError  # pragma: no cover
-
     async def delete(self, key: str, *, deletion_token: str | None = None) -> None:
         raise NotImplementedError  # pragma: no cover
 
@@ -73,9 +76,6 @@ class ObjectStore(Protocol):
         raise NotImplementedError  # pragma: no cover
 
     async def exists(self, key: str) -> bool:
-        raise NotImplementedError  # pragma: no cover
-
-    def list_objects(self, prefix: str) -> AsyncIterator[StoredObject]:
         raise NotImplementedError  # pragma: no cover
 
     async def stat(self, key: str) -> StoredObject:

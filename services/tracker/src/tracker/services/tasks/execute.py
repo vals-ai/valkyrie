@@ -142,6 +142,7 @@ from tracker.sandbox import (
     MODAL_ATTEMPT_TAG,
     DependencySetupMode,
     SandboxCreationState,
+    SandboxImageBuildError,
     SandboxSourceRejectedError,
     apply_egress_policy,
     create_agent_error_redactor,
@@ -159,6 +160,7 @@ from tracker.scheduler.admission import SandboxQueueContext, enter_queued_sandbo
 from tracker.executor.control_queue import is_reserved_queue_pool_id
 from tracker.services.tasks.attempts import keep_replaced_attempts
 from tracker.services.datasets.grading import VerifierResultError
+from tracker.services.datasets.separate_verifier import ArtifactCarryError
 from tracker.types import ActiveNativeOutput, AgentContractRequest, OrgContext, StartBenchmarkRequest
 
 from tracker.services.failures import (
@@ -484,34 +486,39 @@ class TrackedTask:
             except Exception as e:
                 failure = describe_failure(e, _exception_message(e), phase=getattr(e, "phase", None))
                 error_message = f"Task error was not handled: {failure.message}\n{traceback.format_exc()}"
-                logger.error(
-                    error_message,
-                    extra={"event": LogEvent.TASK_UNHANDLED_ERROR, "failure_category": failure.category.value},
-                )
-                logfire.exception("tracked_task_run failed")
-                with sentry_sdk.new_scope() as scope:
-                    scope.set_tag("failure_category", failure.category.value)
-                    capture_exception(e)
-                if await self._control.fail(
-                    TaskFailureRequest(
-                        ref=self._control.ref,
-                        attempt=task_row.ref,
-                        failure=TaskFailure(
-                            message=error_message,
-                            producer=failure.producer,
-                            operation=failure.operation,
-                            error_type=failure.error_type,
-                            category=failure.category,
-                            cause_code=failure.cause_code,
-                            phase=failure.phase,
-                            transient=failure.transient,
-                            sandbox_provider=sandbox_provider_var.get() or None,
+                try:
+                    accepted = await self._control.fail(
+                        TaskFailureRequest(
+                            ref=self._control.ref,
+                            attempt=task_row.ref,
+                            failure=TaskFailure(
+                                message=error_message,
+                                producer=failure.producer,
+                                operation=failure.operation,
+                                error_type=failure.error_type,
+                                category=failure.category,
+                                cause_code=failure.cause_code,
+                                phase=failure.phase,
+                                transient=failure.transient,
+                                sandbox_provider=sandbox_provider_var.get() or None,
+                            ),
+                            expected_status=None,
+                            retry_scheduled=False,
+                            failed_attempt_number=None,
                         ),
-                        expected_status=None,
-                        retry_scheduled=False,
-                        failed_attempt_number=None,
+                        replayable=True,
                     )
-                ):
+                except ExecutionAuthorityRevoked:
+                    return {task_row.task_id: None}
+                if accepted:
+                    logger.error(
+                        error_message,
+                        extra={"event": LogEvent.TASK_UNHANDLED_ERROR, "failure_category": failure.category.value},
+                    )
+                    logfire.exception("tracked_task_run failed")
+                    with sentry_sdk.new_scope() as scope:
+                        scope.set_tag("failure_category", failure.category.value)
+                        capture_exception(e)
                     record_task_outcome(TaskOutcome.UNHANDLED_ERROR, {"failure_category": failure.category.value})
                 return {task_row.task_id: None}
             finally:
@@ -1183,42 +1190,6 @@ async def _process_task_attempt(
 
     async def commit_terminal_error(failure: Failure) -> dict[str, dict[str, Any] | None]:
         exc = failure.exc
-        with error_span(
-            "task.error",
-            exc,
-            benchmark_id=str(benchmark_id),
-            task_id=task_id,
-            producer=failure.producer,
-            operation=failure.operation,
-            error_type=failure.error_type,
-            cause_code=failure.cause_code or "",
-            failure_category=failure.category.value,
-            failure_phase=phase.value,
-            transient="" if failure.transient is None else failure.transient,
-        ):
-            logger.error(
-                "Task execution failed",
-                exc_info=(type(exc), exc, exc.__traceback__),
-                extra={
-                    "event": LogEvent.TASK_FAILED,
-                    "benchmark_id": str(benchmark_id),
-                    "task_id": task_id,
-                    "producer": failure.producer,
-                    "operation": failure.operation,
-                    "error_type": failure.error_type,
-                    "cause_code": failure.cause_code or "",
-                    "failure_category": failure.category.value,
-                    "failure_phase": phase.value,
-                    "transient": failure.transient,
-                },
-            )
-            if not is_agent_outcome(exc) and not isinstance(
-                exc, (VerifierResultError, UnsupportedSandboxConfigError, SandboxSourceRejectedError)
-            ):
-                with sentry_sdk.new_scope() as scope:
-                    scope.set_tag("failure_category", failure.category.value)
-                    scope.set_tag("failure_phase", phase.value)
-                    capture_exception(exc)
         failure_request = TaskFailureRequest(
             ref=control.ref,
             attempt=task_row.ref,
@@ -1248,6 +1219,50 @@ async def _process_task_attempt(
                 authority_revoked = True
                 raise
             if accepted:
+                with error_span(
+                    "task.error",
+                    exc,
+                    benchmark_id=str(benchmark_id),
+                    task_id=task_id,
+                    producer=failure.producer,
+                    operation=failure.operation,
+                    error_type=failure.error_type,
+                    cause_code=failure.cause_code or "",
+                    failure_category=failure.category.value,
+                    failure_phase=phase.value,
+                    transient="" if failure.transient is None else failure.transient,
+                ):
+                    logger.error(
+                        "Task execution failed",
+                        exc_info=(type(exc), exc, exc.__traceback__),
+                        extra={
+                            "event": LogEvent.TASK_FAILED,
+                            "benchmark_id": str(benchmark_id),
+                            "task_id": task_id,
+                            "producer": failure.producer,
+                            "operation": failure.operation,
+                            "error_type": failure.error_type,
+                            "cause_code": failure.cause_code or "",
+                            "failure_category": failure.category.value,
+                            "failure_phase": phase.value,
+                            "transient": failure.transient,
+                        },
+                    )
+                    if not is_agent_outcome(exc) and not isinstance(
+                        exc,
+                        (
+                            VerifierResultError,
+                            UnsupportedSandboxConfigError,
+                            SandboxAccountRejectedError,
+                            SandboxSourceRejectedError,
+                            SandboxImageBuildError,
+                            ArtifactCarryError,
+                        ),
+                    ):
+                        with sentry_sdk.new_scope() as scope:
+                            scope.set_tag("failure_category", failure.category.value)
+                            scope.set_tag("failure_phase", phase.value)
+                            capture_exception(exc)
                 record_task_outcome(
                     TaskOutcome.FAILED,
                     {

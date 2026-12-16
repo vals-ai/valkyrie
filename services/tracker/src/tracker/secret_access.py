@@ -112,6 +112,15 @@ def validate_secret_names(names: Iterable[str], *, org_id: UUID, org_name: str, 
             raise ValueError(f"Secret '{secret_display_name(name)}' does not exist")
 
 
+def is_managed_secret(name: str) -> bool:
+    return is_generated_project_gateway_secret_name(name) or config.is_default_sandbox_provider_secret(name)
+
+
+def reject_managed_secret(name: str) -> None:
+    if is_managed_secret(name):
+        raise ValueError(f"Secret '{secret_display_name(name)}' does not exist")
+
+
 def validate_contract_secrets(
     secrets: Mapping[str, str],
     *,

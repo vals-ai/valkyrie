@@ -1204,6 +1204,20 @@ async def test_revocation_during_creation_cleans_up_without_starting(
     assert events == ["capacity", "create", "cleanup"]
 
 
+@pytest.mark.description(
+    "A legacy run beyond the integer range yields the queue after reaching the normal default concurrency."
+)
+def test_oversized_concurrency_does_not_block_the_pool(postgres_session: Session) -> None:
+    pool_id = f"pool_{uuid4().hex[:24]}"
+    active = [(f"active-{index}", TaskStatus.IN_PROGRESS, _ATTEMPT) for index in range(5)]
+    _, legacy, _ = _run(postgres_session, pool_id, [*active, ("large", TaskStatus.PENDING, _ATTEMPT)], priority=0)
+    legacy.arguments = legacy.arguments.model_copy(update={"concurrency": 2**63})
+    postgres_session.commit()
+    _, _, (task,) = _run(postgres_session, pool_id, [("normal", TaskStatus.PENDING, _ATTEMPT)])
+
+    assert SchedulerRepository(postgres_session).eligible_task_is(pool_id, task.id, task.started_at, 1)
+
+
 @pytest.mark.description("An unclaimed higher-priority executor cannot hold the queue head.")
 def test_unclaimed_executor_does_not_block_the_pool_head(postgres_session: Session, postgres_engine: Engine) -> None:
     pool_id = f"pool_{uuid4().hex[:24]}"
@@ -2362,6 +2376,59 @@ async def test_recovery_removes_candidates_without_current_execution_authority(
 
     assert _candidate_count(postgres_engine, pool_id) == 0
     assert _reservation_count(postgres_engine, pool_id) == 0
+
+
+@pytest.mark.description(
+    "Two dispatches that queue one attempt leave the newer one waiting on it.\n"
+    "\n"
+    "Test cases:\n"
+    "- The run state reserves the attempt from the older dispatch only.\n"
+    "- A dispatch whose candidate the other dispatch replaced stops waiting, in both directions.\n"
+    "- The newer dispatch queues the attempt again and gets its sandbox while the older one is still running."
+)
+async def test_newer_dispatch_keeps_an_attempt_two_dispatches_queued(
+    postgres_engine: Engine,
+    postgres_session: Session,
+    bound_controls: Callable[..., dict[str, object]],
+) -> None:
+    events: list[str] = []
+    provider_pool_id = f"daytona:{uuid4()}"
+    pool_id = reserved_queue_pool_id(queue_pool_id(provider_pool_id))
+    _, benchmark, (task,) = _run(postgres_session, pool_id, [("shared", TaskStatus.PENDING, _ATTEMPT)])
+    start = bound_controls(benchmark, session=postgres_session, dispatch_id=uuid4())
+    retry = bound_controls(benchmark, session=postgres_session, dispatch_id=uuid4())
+    start_queue = cast(QueueControl, start["queue_control"])
+    retry_queue = cast(QueueControl, retry["queue_control"])
+    attempt = AttemptRef(org_id=task.org_id, task_row_id=task.id, task_id=task.task_id, started_at=task.started_at)
+    demand = admission.QueueDemand(**_DEMAND.model_dump())
+    full = _CAPACITY.model_copy(update={"cpu": ResourceCapacity(total=8, used=8)})
+
+    async def reserved(bound: dict[str, object]) -> list[UUID]:
+        return (await cast(RunControl, bound["run_control"]).read_run_state([task.task_id])).reserved_task_ids
+
+    async with AsyncExitStack() as stack, asyncio.timeout(10):
+        context = _context(retry_queue, provider_pool_id, events, reserved=True, snapshot=full)
+        waiting = asyncio.create_task(_enter(stack, context, task, events, postgres_engine))
+        while await reserved(start) != [task.id]:
+            await asyncio.sleep(0.01)
+        assert await reserved(retry) == []
+        await start_queue.prepare(pool_id, attempt, demand, True, None)
+        assert await waiting is None
+        assert await reserved(retry) == []
+        await start_queue.clear(pool_id, attempt)
+
+        context = _context(start_queue, provider_pool_id, events, reserved=True, snapshot=full)
+        waiting = asyncio.create_task(_enter(stack, context, task, events, postgres_engine))
+        while not (await start_queue.state(pool_id, attempt)).queued:
+            await asyncio.sleep(0.01)
+        await retry_queue.prepare(pool_id, attempt, demand, True, None)
+        assert await waiting is None
+        assert await reserved(start) == [task.id]
+        assert events.count("create") == 0
+
+        context = _context(retry_queue, provider_pool_id, events, reserved=True)
+        assert await _enter(stack, context, task, events, postgres_engine) is not None
+        assert _task(postgres_engine, task).status == TaskStatus.IN_PROGRESS
 
 
 @pytest.mark.description("A capacity snapshot with headroom grants only one of two parallel builds.")

@@ -10,7 +10,7 @@ from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
-from httpx import Response
+from httpx import Client, Response
 from sqlalchemy import event
 from sqlmodel import Session
 
@@ -88,6 +88,23 @@ class TestInspection:
             response = _client.get(f"{_BASE}/versions/{version['digest']}/tasks/task-a/{endpoint}")
 
         assert response.status_code == 200
+
+    @pytest.mark.description("Legacy tasks with large configurations still allow listings and bounded file previews.")
+    def test_legacy_configuration_previews(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with monkeypatch.context() as old:
+            old.setattr("tracker.services.datasets.extract.MAX_CONFIG_BYTES", 2 * 1024**2)
+            version = publish_version(
+                _client,
+                _BASE,
+                {"task-a": _archive(toml="# " + "x" * 1024**2 + "\n[environment]\ndocker_image = 'ubuntu'")},
+            )
+        task = f"{_BASE}/versions/{version['digest']}/tasks/task-a"
+        client = cast(Client, _client)
+
+        assert client.get(f"{task}/files").status_code == 200
+        assert client.get(f"{task}/preview", params={"path": "instruction.md"}).json()["content"] == "task"
+        preview = client.get(f"{task}/preview", params={"path": "task.toml"}).json()
+        assert preview["truncated"] and len(preview["content"]) == MAX_PREVIEW_BYTES
 
     @pytest.mark.description("File pages and previews retain the selected digest after latest moves.")
     def test_files_and_previews_use_exact_versions(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -220,6 +237,22 @@ class TestBlobs:
         assert "tests/test.sh is missing" in refused.json()["detail"]
         assert _blob_files(datasets_root) == []
 
+    @pytest.mark.description("Tasks that exceed Dockerfile expansion limits are rejected before publication.")
+    @pytest.mark.parametrize("path", ["environment/Dockerfile", "tests/Dockerfile"])
+    def test_dockerfile_expansion_limit(self, datasets_root: Path, path: str) -> None:
+        files = {
+            **TASK,
+            "task.toml": b"[verifier]\nenvironment_mode = 'separate'",
+            path: b"FROM x\nENV A=x\n" + b"ENV A=$A$A\n" * 20,
+        }
+        body = zip_bytes(files)
+
+        refused = cast(Client, _client).put(f"{_BASE}/blobs/{archive_digest_of(body)}", content=body, headers=_ZIP)
+
+        assert refused.status_code == 422
+        assert path in refused.json()["detail"]
+        assert _blob_files(datasets_root) == []
+
     @pytest.mark.description("A stored task comes back with its warnings.")
     def test_a_stored_task_comes_back_with_its_warnings(self) -> None:
         body = _archive(toml="[environment]\ndocker_image = 'ubuntu:24.04'\nmystery = 1")
@@ -230,6 +263,62 @@ class TestBlobs:
         assert stored.json()["warnings"] == [
             "[environment].mystery is not a field this version knows, so it is ignored"
         ]
+
+    @pytest.mark.description("Compressed task inputs are limited by expanded size before storage.")
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "task.toml",
+            "instruction.md",
+            "environment/Dockerfile",
+            "environment/./docker-compose.yaml",
+            "tests/Dockerfile",
+            "tests/docker-compose.yaml",
+            "steps/one/instruction.md",
+            "steps/one/tests/Dockerfile",
+            "steps/one/tests/docker-compose.yaml",
+        ],
+    )
+    def test_compressed_task_configuration_limit(self, datasets_root: Path, name: str) -> None:
+        content = zip_bytes({**TASK, name: b"x" * (1024**2 + 1)})
+
+        refused = cast(Client, _client).put(
+            f"{_BASE}/blobs/{archive_digest_of(_archive())}", content=content, headers=_ZIP
+        )
+
+        assert refused.status_code == 413
+        assert name in refused.json()["detail"]
+        assert _blob_files(datasets_root) == []
+
+    @pytest.mark.description("A task at the configuration limit can include larger work files.")
+    def test_configuration_limit_excludes_work_files(self) -> None:
+        content = zip_bytes(
+            {
+                **TASK,
+                "task.toml": TASK["task.toml"].ljust(1024**2),
+                "workdir/tests/Dockerfile": b"x" * (1024**2 + 1),
+            }
+        )
+        digest = archive_digest_of(content)
+
+        response = cast(Client, _client).put(f"{_BASE}/blobs/{digest}", content=content, headers=_ZIP)
+
+        assert response.status_code == 201
+
+    @pytest.mark.description("The ZIP inspection budget caps directory reads and allows larger task files.")
+    def test_task_directory_budget(self, datasets_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("tracker.archives._DIRECTORY_READ_BYTES", 1024)
+        body = zip_bytes({**TASK, **{f"workdir/file-{index}": b"" for index in range(20)}})
+
+        refused = cast(Client, _client).put(f"{_BASE}/blobs/{archive_digest_of(body)}", content=body, headers=_ZIP)
+
+        assert refused.status_code == 413
+        assert _blob_files(datasets_root) == []
+
+        body = zip_bytes({**TASK, "workdir/file": b"x" * 2048}, zipfile.ZIP_STORED)
+        stored = cast(Client, _client).put(f"{_BASE}/blobs/{archive_digest_of(body)}", content=body, headers=_ZIP)
+
+        assert stored.status_code == 201
 
     @pytest.mark.description("Uploads must be zip archives under the size limit.")
     def test_uploads_must_be_zip_archives_under_the_size_limit(

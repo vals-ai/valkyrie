@@ -5,10 +5,12 @@ from collections.abc import Iterable, Mapping
 from ipaddress import IPv4Address, IPv6Address, ip_address
 import re
 import socket
+import ssl
 from urllib.parse import urlsplit
 
 import httpcore
 import httpx
+import idna
 
 _BENCHMARK_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _HEADER_NAME_RE = re.compile(r"[-!#$%&'*+.^_`|~0-9A-Za-z]+")
@@ -159,7 +161,7 @@ def resolve_public_host_ips(
         return (str(parsed_ip),)
     try:
         resolved = _resolve_host_ips(host, port or 0)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise DestinationResolutionError(_CUSTOM_DESTINATION_DENIED) from exc
     if not resolved:
         raise DestinationResolutionError(_CUSTOM_DESTINATION_DENIED)
@@ -227,8 +229,9 @@ def create_public_http_transport(
     *,
     restrict_vals_hosts: bool = True,
     limits: httpx.Limits | None = None,
+    verify: bool | ssl.SSLContext = True,
 ) -> httpx.AsyncHTTPTransport:
-    transport = httpx.AsyncHTTPTransport(trust_env=False, limits=limits or httpx.Limits())
+    transport = httpx.AsyncHTTPTransport(trust_env=False, limits=limits or httpx.Limits(), verify=verify)
     pool: object = getattr(transport, "_pool", None)
     if not isinstance(pool, httpcore.AsyncConnectionPool):
         raise RuntimeError("Public IP pinning requires an httpcore.AsyncConnectionPool transport")
@@ -254,5 +257,12 @@ def validate_service_url_syntax(value: str) -> str:
         or parsed.fragment
     ):
         raise ValueError(_INVALID_SERVICE_URL)
+
+    try:
+        httpx.URL(value)
+        if _parse_ip_literal(parsed.hostname) is None:
+            idna.encode(parsed.hostname, uts46=True)
+    except (httpx.InvalidURL, UnicodeError, ValueError) as exc:
+        raise ValueError(_INVALID_SERVICE_URL) from exc
 
     return value.rstrip("/")

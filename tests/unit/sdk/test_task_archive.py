@@ -140,9 +140,14 @@ class TestTaskProblems:
     @pytest.mark.description("Links are refused.")
     def test_links_are_refused(self, tmp_path: Path) -> None:
         task = write_task(tmp_path, "task")
-        (task / "tests" / "link").symlink_to("/etc/passwd")
+        outside = tmp_path / "outside"
+        outside.write_text("private")
+        (task / "tests" / "link").symlink_to(outside)
 
         assert task_problems(task) == ["tests/link is a link or special file"]
+
+        with pytest.raises(ValueError, match="symbolic link"):
+            pack_task(task, tmp_path / "task.zip")
 
 
 @pytest.mark.description("The zip a task is stored as.")

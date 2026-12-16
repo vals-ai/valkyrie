@@ -24,6 +24,7 @@ from tracker.services.datasets.config import (
     VerifierConfig,
     is_table,
 )
+from tracker.services.datasets.dockerfile import DockerfileLimitError, final_stage
 from tracker.services.datasets.env import TEMPLATE
 from tracker.services.datasets.extract import extract
 from tracker.services.datasets.folder import (
@@ -32,14 +33,15 @@ from tracker.services.datasets.folder import (
     DOCKERFILE,
     ENVIRONMENT_DIR,
     INSTRUCTION_FILE,
+    STEPS_DIR,
+    TASK_FILES,
     TEST_SCRIPT,
     WORKDIR,
     SandboxKind,
     sandbox_kind,
 )
 from tracker.services.datasets.separate_verifier import VerifierKind, verifier_kind
-from tracker.services.datasets.source import TASK_FILES
-from tracker.services.datasets.steps import STEPS_DIR, step_layers, step_verifier
+from tracker.services.datasets.steps import step_layers, step_verifier
 from tracker.runtime.artifacts import TASK_ID_PATTERN
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
 
@@ -145,15 +147,24 @@ def _snapshot_problems(config: TaskConfig, task_dir: Path) -> list[str]:
     return problems
 
 
-def _compose_verifier_problems(config: TaskConfig, task_dir: Path, kind: SandboxKind | None) -> list[str]:
+def _sandbox_problems(config: TaskConfig, task_dir: Path, kind: SandboxKind | None) -> list[str]:
     graders = (
         [(None, config.verifier, [(config.verifier.environment, task_dir / "tests")])]
         if not config.steps
         else [(step.name, step_verifier(config, step), step_layers(config, step, task_dir)) for step in config.steps]
     )
     problems: list[str] = []
+    dockerfiles: set[Path] = set()
+    if kind == SandboxKind.DOCKERFILE or not config.environment.workdir:
+        dockerfiles.add(task_dir / ENVIRONMENT_DIR / DOCKERFILE)
     for step_name, verifier, layers in graders:
         layer = verifier_kind(layers)
+        if (
+            verifier.is_separate
+            and layer == VerifierKind.DOCKERFILE
+            and not (verifier.environment or config.environment).workdir
+        ):
+            dockerfiles.add(next(folder / DOCKERFILE for _, folder in layers if (folder / DOCKERFILE).is_file()))
         runs_compose = layer == VerifierKind.COMPOSE or (layer == VerifierKind.AGENT and kind == SandboxKind.COMPOSE)
         subject = "a compose verifier" if step_name is None else f"the compose verifier of step {step_name!r}"
         if verifier.is_separate and runs_compose and (verifier.environment or config.environment).gpus:
@@ -167,6 +178,11 @@ def _compose_verifier_problems(config: TaskConfig, task_dir: Path, kind: Sandbox
             and any(environment.network_mode == NetworkMode.NO_NETWORK for environment in environments)
         ):
             problems.append(f"{subject} can't list models while its main service has no network")
+    for dockerfile in sorted(dockerfiles):
+        try:
+            final_stage(dockerfile)
+        except (DockerfileLimitError, UnicodeDecodeError) as error:
+            problems.append(f"{dockerfile.relative_to(task_dir)}: {error}")
     return problems
 
 
@@ -336,7 +352,7 @@ def validate_task(task_dir: Path) -> TaskReport:
                 )
             errors.extend(_snapshot_problems(config, task_dir))
             errors.extend(_unsupported(config, raw, kind))
-            errors.extend(_compose_verifier_problems(config, task_dir, kind))
+            errors.extend(_sandbox_problems(config, task_dir, kind))
             errors.extend(_env_problems(config))
             warnings.extend(_unknown_keys(raw))
             warnings.extend(_unset_header_references(config))

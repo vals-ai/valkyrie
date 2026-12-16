@@ -14,16 +14,22 @@ from tracker.database.models import Org
 
 
 class _StubProjectService:
-    def __init__(self, models: list[str] | None = None, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        models: list[str] | None = None,
+        labels: dict[str, str] | None = None,
+        error: Exception | None = None,
+    ) -> None:
         self._models = models or []
+        self._labels = labels or {}
         self._error = error
         self.calls: list[bool] = []
 
-    def models(self, *, include_internal: bool = False) -> list[str]:
+    def models(self, *, include_internal: bool = False) -> tuple[list[str], dict[str, str]]:
         self.calls.append(include_internal)
         if self._error is not None:
             raise self._error
-        return list(self._models)
+        return list(self._models), dict(self._labels)
 
 
 def _org(name: str) -> Org:
@@ -46,7 +52,10 @@ class TestModelsEndpoint:
         models_client: TestClient,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        stub = _StubProjectService(["provider/public-a", "provider/public-b"])
+        stub = _StubProjectService(
+            ["provider/public-a", "provider/public-b"],
+            {"provider/public-a": "Public A", "provider/public-b": "Public B"},
+        )
         monkeypatch.setattr(config, "VALKYRIE_STAGE", "prod")
         monkeypatch.setattr(models_api, "project_service", lambda: stub)
         app.dependency_overrides[get_current_org] = lambda: _org("vals.ai")
@@ -54,7 +63,10 @@ class TestModelsEndpoint:
         response = models_client.get("/models")
 
         assert response.status_code == 200
-        assert response.json() == {"models": ["provider/public-a", "provider/public-b"]}
+        assert response.json() == {
+            "models": ["provider/public-a", "provider/public-b"],
+            "labels": {"provider/public-a": "Public A", "provider/public-b": "Public B"},
+        }
         assert stub.calls == [False]
 
     @pytest.mark.description(

@@ -8,13 +8,14 @@ from typing import IO
 from uuid import UUID
 
 from tracker import config
+from tracker.archives import open_archive
 from tracker.database.models import DatasetVersion
 from tracker.exceptions import S3Error
 from tracker.repositories.dataset_version import DatasetVersionRepository
 from tracker.runtime.artifacts import dataset_blob_key, dataset_file_key
 from tracker.runtime.storage import STREAM_CHUNK_BYTES, ObjectStore
 from tracker.services.datasets.digest import archive_digest
-from tracker.services.datasets.extract import UnsafeArchiveError
+from tracker.services.datasets.extract import ArchiveTooLargeError, UnsafeArchiveError
 from tracker.services.datasets.manifest import check_manifest
 from tracker.services.datasets.metric_script import (
     MAX_METRIC_BYTES,
@@ -89,10 +90,12 @@ async def _spool(body: AsyncIterator[bytes], spool: IO[bytes]) -> None:
 
 def _inspect(spool: IO[bytes]) -> tuple[str, TaskReport]:
     try:
-        with zipfile.ZipFile(spool) as archive:
+        with open_archive(spool, limit_error=UploadTooLargeError) as archive:
             return archive_digest(archive), validate_archive(archive)
     except zipfile.BadZipFile as error:
         raise InvalidUploadError("Expected a readable zip archive") from error
+    except ArchiveTooLargeError as error:
+        raise UploadTooLargeError(str(error)) from error
     except UnsafeArchiveError as error:
         raise InvalidUploadError(str(error)) from error
 

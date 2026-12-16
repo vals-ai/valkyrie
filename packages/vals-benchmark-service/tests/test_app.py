@@ -288,13 +288,11 @@ def auth_client(auth_env: None) -> Generator[TestClient, None, None]:
         yield c
 
 
-def test_verify_task_ids_403_for_disallowed_dataset(auth_client: TestClient) -> None:
+@pytest.mark.parametrize("path", ["/verify-task-ids?dataset=alt", "/version?dataset=alt", "/version"])
+def test_disallowed_dataset_returns_403(auth_client: TestClient, path: str) -> None:
     with _patch_descope(["acme-corp"]):
-        response = auth_client.get(
-            "/verify-task-ids",
-            headers={"x-descope-api-key": "key-acme"},
-            params={"dataset": "alt"},
-        )
+        response = auth_client.get(path, headers={"x-descope-api-key": "key-acme"})
+
     assert response.status_code == 403
     assert response.json() == {"detail": "Dataset not allowed"}
 

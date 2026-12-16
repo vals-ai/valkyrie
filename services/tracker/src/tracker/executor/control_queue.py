@@ -61,6 +61,7 @@ class QueuePrepareRequest(QueueAttemptRequest):
 class QueueStateResponse(BaseModel):
     status: str | None
     readiness_requested_at: datetime | None
+    queued: bool = True
 
 
 class QueueStatesRequest(QueueRequest):

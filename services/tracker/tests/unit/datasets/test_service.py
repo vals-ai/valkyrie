@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
 from unittest.mock import AsyncMock, Mock
+from weakref import WeakValueDictionary
 
 import pytest
 from benchmark_service import DockerfileSource, ImageSource, Resources, Sandbox, UnsupportedSandboxConfigError
@@ -26,7 +27,7 @@ from benchmark_service.remote_grading import RemoteGradingAuthorization
 
 from tests.unit.datasets.support import CommandSandbox, FakeSandbox, OuterSandbox, store_archive, zip_bytes
 from tracker.services.datasets import artifacts
-from tracker.runtime.artifacts import task_artifact_key
+from tracker.runtime.artifacts import dataset_blob_key, task_artifact_key
 from tracker.services.datasets.artifacts import (
     SAVED_ARTIFACTS_RUN,
     STAGING_ROOT,
@@ -41,7 +42,8 @@ from tracker.services.datasets.grading import (
     VERIFIER_OUTPUT_PATH,
     VerifierResultError,
 )
-from tracker.services.datasets.config import HealthcheckConfig, MultiStepRewardStrategy
+from tracker.services.datasets.config import HealthcheckConfig, MultiStepRewardStrategy, VerifierConfig
+from tracker.services.datasets.validate import TaskReport, validate_task
 from tracker.services.datasets.steps import combine_steps
 from tracker.services.datasets.image_config import ImageConfig
 from tracker.services.datasets.retrieve_task import TaskFolderResponse
@@ -1354,7 +1356,7 @@ class TestRegrade:
 
         assert isinstance(response, TaskFolderResponse)
         assert response.env == {} and response.secret_env == []
-        assert await service.regrade_requirements(["task-a"]) == []
+        assert not await service.regrade_requirements(["task-a"])
         await service.close()
 
     @pytest.fixture
@@ -1543,6 +1545,70 @@ class TestRegrade:
 
         assert most_open == 8
         assert str(refused.value).index("task-005") < str(refused.value).index("task-030")
+
+    @pytest.mark.description("Regrade releases earlier verifiers while checking later tasks for grading models.")
+    async def test_regrade_releases_verifiers(
+        self, store: FilesystemObjectStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dataset_id = uuid4()
+        files = {"task.toml": SEPARATE_TOML, "instruction.md": "Do it.", "tests/test.sh": "exit 0"}
+        digest = await store_archive(store, dataset_id, zip_bytes(files))
+        tasks = {f"task-{index}": digest for index in range(12)}
+        files["task.toml"] = SEPARATE_TOML.replace("[verifier]\n", "[verifier]\nmodels = ['openai/gpt-4o']\n")
+        tasks["last"] = await store_archive(store, dataset_id, zip_bytes(files))
+        live: WeakValueDictionary[str, VerifierConfig] = WeakValueDictionary()
+        peak = 0
+
+        def track_verifiers(path: Path) -> TaskReport:
+            nonlocal peak
+            report = validate_task(path)
+            assert report.config is not None
+            live[path.name] = report.config.verifier
+            peak = max(peak, len(live))
+
+            return report
+
+        monkeypatch.setattr(dataset_tasks, "REGRADE_CHECK_CONCURRENCY", 3)
+        monkeypatch.setattr(dataset_tasks, "validate_task", track_verifiers)
+        async with DatasetTaskService(ArchiveSource(store, dataset_id, tasks), regrade_only=True) as service:
+            needs_gateway = await service.regrade_requirements(list(tasks))
+
+        assert 0 < peak <= 3
+        assert needs_gateway
+
+    @pytest.mark.description("Regrade refuses stored Dockerfiles that exceed the file or expansion limits.")
+    @pytest.mark.parametrize(
+        "dockerfile",
+        [
+            pytest.param("FROM x\n".ljust(1024**2 + 1), id="raw size"),
+            pytest.param(
+                "FROM x AS base\nENV "
+                + " ".join(f"V{i}=y" for i in range(1000))
+                + "\n"
+                + "".join(f"FROM base AS child{i}\n" for i in range(101)),
+                id="inherited variables",
+            ),
+            pytest.param("FROM x\nENV A=x\n" + "ENV A=$A$A\n" * 20, id="environment"),
+            pytest.param("ARG A=x\n" + "ARG A=$A$A\n" * 20 + "FROM $A\n", id="build arguments"),
+        ],
+    )
+    async def test_regrade_dockerfile_limit(self, store: FilesystemObjectStore, dockerfile: str) -> None:
+        dataset_id = uuid4()
+        digest = "sha256:" + "a" * 64
+        archive = zip_bytes(
+            {
+                "task.toml": SEPARATE_TOML.replace('workdir = "/app"', "").replace('docker_image = "ubuntu:24.04"', ""),
+                "environment/Dockerfile": dockerfile,
+                "instruction.md": "Do it.",
+                "tests/test.sh": "exit 0",
+            }
+        )
+        await store.put_bytes(dataset_blob_key(str(dataset_id), digest), archive)
+        source = ArchiveSource(store, dataset_id, {"task-a": digest})
+
+        async with DatasetTaskService(source, regrade_only=True) as service:
+            with pytest.raises(InvalidTaskError, match="Dockerfile"):
+                await service.regrade_requirements(["task-a"])
 
     @pytest.mark.description("A regrade task whose config is invalid is refused with its own error.")
     async def test_an_invalid_regrade_task_config_is_refused_with_its_error(self, dataset: Path) -> None:

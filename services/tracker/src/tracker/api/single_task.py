@@ -45,7 +45,12 @@ from tracker.runtime.artifacts import (
     latest_step_output,
     zip_output_key,
 )
-from tracker.runtime.native_output import discover_native_files, valid_native_path
+from tracker.runtime.native_output import (
+    NativeListingTooLarge,
+    discover_native_files,
+    read_native_file,
+    valid_native_path,
+)
 from tracker.sandbox import runtime_sandbox
 
 router = APIRouter(prefix="/benchmarks")
@@ -216,6 +221,7 @@ def _recheck_native_generation(session: Session, task: Task, generation: str) ->
         204: {"description": "No active native output target"},
         404: {"description": "Task not found"},
         409: {"description": "Native output generation changed"},
+        413: {"model": ErrorMessage, "description": "The native file listing is too large to return."},
     },
     description="List current native files directly from the exact execution sandbox.",
 )
@@ -240,6 +246,8 @@ async def get_native_output_files(
         async with config.create_provider() as provider:
             sandbox = runtime_sandbox(await provider.get_sandbox(descriptor.sandbox_id), descriptor.runtime_source)
             files = await discover_native_files(sandbox, descriptor.output_path)
+    except NativeListingTooLarge:
+        raise HTTPException(status_code=413, detail="Native file listing is too large to return") from None
     except SandboxNotFoundError:
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
     await database_call(lambda: _recheck_native_generation(session, task, descriptor.generation))
@@ -265,6 +273,7 @@ async def get_native_output_files(
         400: {"description": "Malformed relative path"},
         404: {"description": "Task or native file not found"},
         409: {"description": "Native output generation changed"},
+        413: {"model": ErrorMessage, "description": "The native file or listing is too large to return."},
     },
     description="Read one allowed file and discard bytes if its execution generation changes.",
 )
@@ -299,11 +308,15 @@ async def get_native_output_file(
                 return Response(status_code=204, headers={"Cache-Control": "no-store"})
             if path not in files:
                 raise HTTPException(status_code=404, detail="Native file not found")
-            content = await sandbox.download_file(files[path].remote_path)
+            content = await read_native_file(sandbox, files[path])
+    except NativeListingTooLarge:
+        raise HTTPException(status_code=413, detail="Native file listing is too large to return") from None
     except SandboxNotFoundError:
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
     await database_call(lambda: _recheck_native_generation(session, task, generation))
 
+    if content is None:
+        raise HTTPException(status_code=413, detail="Native file is too large to return")
     return Response(
         content=content,
         media_type="application/octet-stream",

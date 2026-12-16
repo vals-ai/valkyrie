@@ -167,7 +167,7 @@ def token_create(name: str, expires_in_days: int, output_format: str) -> None:
 
 @token.command(
     "revoke",
-    help="Delete an access key you created. The Tracker may accept it for up to one more minute, and tokens exchanged from it until they expire.",
+    help="Delete an access key you created. Older Trackers can accept cached keys for up to a minute and exchanged sessions until expiry.",
 )
 @click.argument("key_id")
 @json_option()

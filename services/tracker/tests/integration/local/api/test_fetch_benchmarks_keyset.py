@@ -124,7 +124,7 @@ class TestFetchBenchmarks:
         response = access_key_client.get(f"/fetch-benchmarks?{query}", headers={"x-api-key": "fake-key"})
 
         assert response.status_code == 400, response.text
-        assert response.json() == {"detail": "Filters must not contain NUL characters"}
+        assert response.json() == {"detail": "Request parameters cannot contain NUL characters"}
 
     @pytest.mark.description(
         (

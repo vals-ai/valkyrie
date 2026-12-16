@@ -103,6 +103,11 @@ class ProjectServiceClient:
         response = self._client.get(f"/orgs/{org_id}/projects/{project_id}/limit")
         return response.raise_for_status().json()
 
+    def raw_key_links(
+        self, org_id: UUID, method: str, body: object = None, params: dict[str, str] | None = None
+    ) -> httpx.Response:
+        return self._client.request(method, f"/orgs/{org_id}/raw-key-links", json=body, params=params)
+
     def limit_requests(self, project: Project, method: str, path: str = "", body: object = None) -> httpx.Response:
         return self._client.request(
             method, f"/orgs/{project.org_id}/projects/{project.id}/limit-requests{path}", json=body
@@ -158,7 +163,7 @@ class ProjectServiceClient:
     def catalog(self) -> list[dict[str, Any]]:
         return self._client.get("/projects").raise_for_status().json()["projects"]
 
-    def models(self, *, include_internal: bool = False) -> list[str]:
+    def models(self, *, include_internal: bool = False) -> tuple[list[str], dict[str, str]]:
         try:
             response = self._client.get("/models", params={"include_internal": include_internal})
         except httpx.HTTPError as error:
@@ -167,10 +172,16 @@ class ProjectServiceClient:
             raise ProjectServiceUnavailableError(f"Project service rejected GET /models with {response.status_code}")
         _ = response.raise_for_status()
         try:
-            models = response.json()["models"]
+            body = response.json()
+            models = body["models"]
+            labels = body.get("labels", {})
             if not isinstance(models, list) or not all(isinstance(item, str) for item in models):
                 raise ValueError("Expected a list of model IDs")
-            return list(models)
+            if not isinstance(labels, dict) or not all(
+                isinstance(key, str) and isinstance(value, str) for key, value in labels.items()
+            ):
+                raise ValueError("Expected a map of model labels")
+            return list(models), dict(labels)
         except (KeyError, TypeError, ValueError) as error:
             raise ProjectServiceUnavailableError("Project service returned an invalid model catalog") from error
 

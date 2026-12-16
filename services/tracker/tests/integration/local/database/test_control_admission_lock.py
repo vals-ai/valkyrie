@@ -51,7 +51,7 @@ def control_client(postgres_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> 
         yield client
 
 
-def _running_dispatches(session: Session, count: int) -> list[tuple[str, str, str]]:
+def _running_dispatches(session: Session, count: int, *, pool_id: str | None = None) -> list[tuple[str, str, str]]:
     org = Org(id=uuid4(), name=f"admission-lock-{uuid4()}")
     release = ExecutorRelease(
         id=f"admission-lock-{uuid4()}",
@@ -69,6 +69,7 @@ def _running_dispatches(session: Session, count: int) -> list[tuple[str, str, st
             org_id=org.id,
             contract=AgentContractRequest(name="agent", install_cmd="true", run_cmd="true"),
         )
+        benchmark.arguments.queue_pool_id = pool_id
         pin_benchmark_to_release(benchmark, release)
         dispatch = create_executor_dispatch(
             benchmark.id, release, ExecutorDispatchKind.START, dispatch_id=uuid4(), task_ids=["task-1"]
@@ -84,17 +85,111 @@ def _running_dispatches(session: Session, count: int) -> list[tuple[str, str, st
 
 def _call(client: TestClient, ref: tuple[str, str, str], operation: str) -> int:
     benchmark_id, dispatch_id, key = ref
-    body: dict[str, object] = {"ref": {"benchmark_id": benchmark_id, "dispatch_id": dispatch_id}}
+    identity = {"benchmark_id": benchmark_id, "dispatch_id": dispatch_id}
+    body: dict[str, object] = {"ref": identity}
     if operation == "read_run_state":
         body |= {"tracked_task_ids": [], "create_missing_tasks": False}
-    else:
+    elif operation == "monitor_tasks":
         body |= {"task_ids": ["task-1"]}
+    elif operation == "finish_dispatch":
+        body |= {"succeeded": True}
     response = client.post(
         f"/executor-control/v1/{operation}",
         headers={"X-Executor-Dispatch-ID": dispatch_id, "Authorization": f"Bearer {key}"},
-        json=body,
+        json=identity if operation == "queue-exit" else body,
     )
     return response.status_code
+
+
+@pytest.mark.parametrize(
+    "operation", ["ack_dispatch", "renew_dispatch", "finish_dispatch", "read_run_state", "monitor_tasks", "queue-exit"]
+)
+@pytest.mark.description("A wrong key or another run ID is rejected while maintenance and dispatch locks are held.")
+def test_invalid_invocations_do_not_wait_on_control_locks(
+    postgres_engine: Engine, postgres_session: Session, control_client: TestClient, operation: str
+) -> None:
+    (run_id, dispatch_id, key), (other_run_id, _, _) = _running_dispatches(postgres_session, 2)
+    with Session(postgres_engine) as writer, ThreadPoolExecutor(max_workers=1) as pool:
+        get_executor_admission(writer, for_update=True)
+        BenchmarkRepository(writer).lock_by_id(UUID(other_run_id))
+        ExecutorDispatchRepository(writer).lock(UUID(dispatch_id))
+        try:
+            for ref in [(run_id, dispatch_id, "wrong"), (other_run_id, dispatch_id, key)]:
+                assert pool.submit(_call, control_client, ref, operation).result(timeout=5) == 403
+        finally:
+            writer.rollback()
+
+
+@pytest.mark.description("An executor can claim orphans only in its own pool and never waits on another pool's locks.")
+def test_queue_owner_is_checked_before_pool_locks(
+    postgres_engine: Engine, postgres_session: Session, control_client: TestClient
+) -> None:
+    [(run_id, dispatch_id, key)] = _running_dispatches(postgres_session, 1, pool_id="a")
+    [(other_run_id, _, _)] = _running_dispatches(postgres_session, 1, pool_id="b")
+
+    def claim(pool_id: str) -> int:
+        return control_client.post(
+            "/executor-control/v1/queue-orphans",
+            headers={"X-Executor-Dispatch-ID": dispatch_id, "Authorization": f"Bearer {key}"},
+            json={"ref": {"benchmark_id": run_id, "dispatch_id": dispatch_id}, "pool_id": pool_id},
+        ).status_code
+
+    with Session(postgres_engine) as writer, ThreadPoolExecutor(max_workers=1) as pool:
+        BenchmarkRepository(writer).lock_by_id(UUID(other_run_id))
+        try:
+            assert pool.submit(claim, "b").result(timeout=5) == 403
+            assert claim("a") == 200
+        finally:
+            writer.rollback()
+
+
+@pytest.mark.parametrize("operation", ["read_run_state", "renew_dispatch", "finish_dispatch"])
+@pytest.mark.description("A dispatch key revoked while a control request waits for maintenance loses access.")
+def test_dispatch_key_is_rechecked_after_admission(
+    postgres_engine: Engine,
+    postgres_session: Session,
+    control_client: TestClient,
+    wait_for_database_lock: Callable[[], None],
+    operation: str,
+) -> None:
+    (ref,) = _running_dispatches(postgres_session, 1)
+    with Session(postgres_engine) as writer, ThreadPoolExecutor(max_workers=1) as pool:
+        get_executor_admission(writer, for_update=True)
+        call = pool.submit(_call, control_client, ref, operation)
+        try:
+            wait_for_database_lock()
+            dispatch = ExecutorDispatchRepository(writer).lock(UUID(ref[1]))
+            assert dispatch is not None
+            dispatch.invocation_key_digest = None
+        finally:
+            writer.commit()
+        assert call.result(timeout=5) == 403
+
+
+@pytest.mark.description("A busy dispatch reveals no status to a key replaced while renewal waits for admission.")
+def test_renewal_rechecks_replaced_key_when_dispatch_is_locked(
+    postgres_engine: Engine,
+    postgres_session: Session,
+    control_client: TestClient,
+    wait_for_database_lock: Callable[[], None],
+) -> None:
+    (ref,) = _running_dispatches(postgres_session, 1)
+    with Session(postgres_engine) as writer, ThreadPoolExecutor(max_workers=1) as pool:
+        get_executor_admission(writer, for_update=True)
+        call = pool.submit(_call, control_client, ref, "renew_dispatch")
+        try:
+            wait_for_database_lock()
+            repository = ExecutorDispatchRepository(postgres_session)
+            dispatch = repository.lock(UUID(ref[1]))
+            assert dispatch is not None
+            dispatch.invocation_key_digest = invocation_digest("replacement")
+            postgres_session.commit()
+            repository.lock(dispatch.id)
+            writer.commit()
+            assert call.result(timeout=5) == 403
+        finally:
+            writer.rollback()
+            postgres_session.rollback()
 
 
 @pytest.mark.description(

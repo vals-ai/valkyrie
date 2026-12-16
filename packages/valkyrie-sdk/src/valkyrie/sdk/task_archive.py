@@ -43,6 +43,8 @@ def find_task_folders(root: Path) -> dict[str, Path]:
         path = Path(directory)
         if CONFIG_FILE not in files:
             continue
+        if (path / CONFIG_FILE).is_symlink():
+            raise TaskFolderError(f"{path / CONFIG_FILE} is a symbolic link")
         if path == root:
             raise TaskFolderError(f"{root} is a task folder; pass the folder that holds the tasks")
         subdirectories.clear()

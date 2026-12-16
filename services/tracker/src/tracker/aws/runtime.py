@@ -24,3 +24,4 @@ class AWSRuntime:
     clients: AWSClientProvider
     expected_bucket_owner: str | None = None
     org_id: UUID | None = None
+    operator_approved_org: bool = False

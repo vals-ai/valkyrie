@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
 from fastapi import Depends
-from sqlalchemy import ColumnElement, Float, String, and_, case, literal_column, or_
+from sqlalchemy import ColumnElement, Float, String, and_, case, literal_column, not_, or_, text
 from sqlalchemy import cast as sql_cast
 from sqlalchemy import select as sa_select
 from sqlmodel import Session, col, func, select
@@ -28,7 +28,9 @@ OPTION_LIMIT = 200
 
 Step = Literal["5m", "1h", "1d", "1w"]
 Dimension = Literal["organization", "user", "agent", "model", "dataset"]
+Audience = Literal["all", "external", "internal"]
 FleetFilters = Mapping[Dimension, Sequence[str]]
+STAFF_EMAIL_SUFFIX = "@vals.ai"
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,28 @@ class FleetSpan:
     step: Step | None = None
     filters: FleetFilters = field(default_factory=dict)
     by: Dimension | None = None
+    audience: Audience = "all"
+
+
+@dataclass(frozen=True)
+class FleetAllTimeTotals:
+    runs_total: int
+    tasks_total: int
+    tasks_finished: int
+    tasks_errored: int
+    active_organizations: int
+    active_users: int
+    spend_usd: float
+
+
+@dataclass(frozen=True)
+class FleetRunErroredTask:
+    task_id: str
+    category: str | None
+    phase: str | None
+    cause_code: str | None
+    error_message: str | None
+    duration_seconds: float | None
 
 
 @dataclass(frozen=True)
@@ -144,6 +168,15 @@ class FleetRunRow:
     spend_usd: float
 
 
+@dataclass(frozen=True)
+class FleetRunDetail:
+    run: FleetRunRow
+    organization: str
+    error_message: str | None
+    spend_by_type: dict[str, float]
+    errored_tasks: list[FleetRunErroredTask]
+
+
 def _bucket(moment: Any, step: Step, naive: bool) -> ColumnElement[Any]:
     if naive:
         moment = func.timezone("UTC", moment)
@@ -185,8 +218,16 @@ def _grouping(
     return columns, [expression for expression in (bucket, key) if expression is not None]
 
 
+def _audience_clause(audience: Audience) -> list[ColumnElement[bool]]:
+    if audience == "internal":
+        return [func.lower(func.coalesce(col(Benchmark.started_by_email), "")).like(f"%{STAFF_EMAIL_SUFFIX}")]
+    if audience == "external":
+        return [not_(func.lower(func.coalesce(col(Benchmark.started_by_email), "")).like(f"%{STAFF_EMAIL_SUFFIX}"))]
+    return []
+
+
 def _scope(span: FleetSpan) -> list[ColumnElement[bool]]:
-    clauses = _filters(span.filters)
+    clauses = [*_filters(span.filters), *_audience_clause(span.audience)]
     if span.by:
         clauses.append(_dimension(span.by).is_not(None))
     return clauses
@@ -197,7 +238,7 @@ def _task_seconds() -> ColumnElement[Any]:
 
 
 def _with_runs(statement: Any, span: FleetSpan) -> Any:
-    if span.filters or span.by:
+    if span.filters or span.by or span.audience != "all":
         return statement.join(Benchmark, col(Benchmark.id) == col(Task.benchmark))
     return statement
 
@@ -215,6 +256,14 @@ def _spend_category() -> ColumnElement[str]:
 class FleetRepository:
     def __init__(self, session: Session = Depends(get_session)) -> None:
         self._session = session
+
+    def limit_explore_statement_time(self) -> None:
+        self._session.exec(
+            text(
+                "SELECT set_config('statement_timeout', least(nullif(setting::int, 0), 15000)::text, true) "
+                "FROM pg_settings WHERE name = 'statement_timeout'"
+            )
+        )
 
     def organization_names(self) -> dict[UUID, str]:
         return {org_id: name for org_id, name in self._session.exec(select(Org.id, Org.name)).all()}
@@ -475,6 +524,7 @@ class FleetRepository:
                 col(Benchmark.started_at) >= span.start,
                 col(Benchmark.started_at) < span.end,
                 value.is_not(None),
+                *_audience_clause(span.audience),
                 *_filters({name: values for name, values in span.filters.items() if name != dimension}),
             )
             .group_by(value)
@@ -560,6 +610,121 @@ class FleetRepository:
             )
         ]
         return rows, int(total)
+
+    def all_time_totals(self, audience: Audience = "all") -> FleetAllTimeTotals:
+        audience_clauses = _audience_clause(audience)
+        runs_total, active_orgs, active_users = self._session.exec(
+            select(
+                func.count(col(Benchmark.id)),
+                func.count(func.distinct(col(Benchmark.org_id))),
+                func.count(func.distinct(func.lower(col(Benchmark.started_by_email)))),
+            ).where(*audience_clauses)
+        ).one()
+        task_statement = select(
+            func.count(col(Task.id)),
+            func.count().filter(col(Task.status) == TaskStatus.FINISHED),
+            func.count().filter(col(Task.status) == TaskStatus.ERROR),
+        )
+        if audience_clauses:
+            task_statement = task_statement.join(Benchmark, col(Benchmark.id) == col(Task.benchmark)).where(
+                *audience_clauses
+            )
+        tasks_total, tasks_finished, tasks_errored = self._session.exec(task_statement).one()
+        spend_statement = select(func.coalesce(func.sum(col(RunCost.amount_usd)), 0.0))
+        if audience_clauses:
+            spend_statement = spend_statement.join(Benchmark, col(Benchmark.id) == col(RunCost.benchmark_id)).where(
+                *audience_clauses
+            )
+        spend_usd = self._session.exec(spend_statement).one()
+        return FleetAllTimeTotals(
+            runs_total=int(runs_total or 0),
+            tasks_total=int(tasks_total or 0),
+            tasks_finished=int(tasks_finished or 0),
+            tasks_errored=int(tasks_errored or 0),
+            active_organizations=int(active_orgs or 0),
+            active_users=int(active_users or 0),
+            spend_usd=float(spend_usd or 0.0),
+        )
+
+    def run_detail(self, run_id: UUID, error_limit: int = 25) -> FleetRunDetail | None:
+        row = self._session.exec(
+            select(Benchmark, col(Org.name))
+            .outerjoin(Org, col(Org.id) == col(Benchmark.org_id))
+            .where(col(Benchmark.id) == run_id)
+        ).first()
+        if row is None:
+            return None
+        benchmark, org_name = row
+        finished, errored, task_total = self._session.exec(
+            select(
+                func.count().filter(col(Task.status) == TaskStatus.FINISHED),
+                func.count().filter(col(Task.status) == TaskStatus.ERROR),
+                func.count(col(Task.id)),
+            ).where(col(Task.benchmark) == run_id)
+        ).one()
+        category = _spend_category()
+        spend_by_type = {
+            str(group): float(amount or 0.0)
+            for group, amount in self._rows(
+                sa_select(category, func.sum(col(RunCost.amount_usd)))
+                .where(col(RunCost.benchmark_id) == run_id)
+                .group_by(category)
+            )
+        }
+        errored_rows = self._session.exec(
+            select(Task)
+            .where(col(Task.benchmark) == run_id, col(Task.status) == TaskStatus.ERROR)
+            .order_by(col(Task.finished_at).desc(), col(Task.task_id))
+            .limit(error_limit)
+        ).all()
+        latest_errors: dict[UUID, ErrorResult] = {}
+        if errored_rows:
+            for err in self._session.exec(
+                select(ErrorResult)
+                .where(col(ErrorResult.task).in_([task.id for task in errored_rows]))
+                .order_by(col(ErrorResult.created_at).desc())
+            ).all():
+                latest_errors.setdefault(err.task, err)
+        errored_tasks: list[FleetRunErroredTask] = []
+        for task in errored_rows:
+            err = latest_errors.get(task.id)
+            duration_seconds = (
+                max(0.0, (task.finished_at - task.started_at).total_seconds())
+                if task.finished_at is not None and task.started_at is not None
+                else None
+            )
+            errored_tasks.append(
+                FleetRunErroredTask(
+                    task_id=task.task_id,
+                    category=FailureCategory(err.category).value if err and err.category else None,
+                    phase=FailurePhase(err.phase).value if err and err.phase else None,
+                    cause_code=err.cause_code if err else None,
+                    error_message=err.error_message[:300] if err and err.error_message else None,
+                    duration_seconds=duration_seconds,
+                )
+            )
+        return FleetRunDetail(
+            run=FleetRunRow(
+                benchmark.id,
+                benchmark.name,
+                benchmark.org_id,
+                benchmark.started_by_email.lower() if benchmark.started_by_email else None,
+                benchmark.agent_name,
+                benchmark.agent_model,
+                benchmark.shown_dataset,
+                BenchmarkStatus(benchmark.status),
+                benchmark.started_at,
+                benchmark.finished_at,
+                int(finished or 0),
+                int(errored or 0),
+                int(task_total or 0),
+                sum(spend_by_type.values()),
+            ),
+            organization=org_name or str(benchmark.org_id),
+            error_message=benchmark.error_message,
+            spend_by_type=spend_by_type,
+            errored_tasks=errored_tasks,
+        )
 
     def _settled(self, span: FleetSpan) -> list[ColumnElement[bool]]:
         return [col(Task.finished_at) >= span.start, col(Task.finished_at) < span.end, *_scope(span)]

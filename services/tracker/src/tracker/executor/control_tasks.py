@@ -369,10 +369,10 @@ class TaskControl:
         request = SourceRejectionRequest(ref=self.ref, source=source)
         return (await self.client.call("read_source_rejection", request, SourceRejectionResponse)).message
 
-    async def fail(self, request: TaskFailureRequest) -> bool:
+    async def fail(self, request: TaskFailureRequest, *, replayable: bool = False) -> bool:
         if not request.retry_scheduled:
             await self.flush_attempt(request.attempt)
-        return (await self.client.call("fail_task", request, TaskDecision)).accepted
+        return (await self.client.call("fail_task", request, TaskDecision, replayable=replayable)).accepted
 
     async def breakdown(self, request: TaskBreakdownRequest) -> bool:
         return (await self.client.call("write_task_breakdown", request, TaskDecision)).accepted
@@ -456,21 +456,21 @@ class TaskControl:
         async with self._checkpoint_locks.setdefault(task_id, asyncio.Lock()):
             pending = self._checkpoints.get(task_id)
             if pending is not None:
-                await self.client.send("save_task_resume", pending, TaskDecision)
+                await self.client.call("save_task_resume", pending, TaskDecision)
                 if self._checkpoints.get(task_id) is pending:
                     del self._checkpoints[task_id]
 
     async def accounting(self, request: TaskAccountingRequest) -> None:
         task_id = request.attempt.task_row_id
         self._accounting[task_id] = request
-        await self.client.send("write_task_accounting", request, TaskDecision)
+        await self.client.call("write_task_accounting", request, TaskDecision)
         if self._accounting.get(task_id) is request:
             del self._accounting[task_id]
 
     async def search_costs(self, request: TaskSearchCostsRequest) -> None:
         key = (request.attempt.task_row_id, request.step_name, request.rollout)
         self._search_costs[key] = request
-        await self.client.send("write_task_search_costs", request, TaskDecision)
+        await self.client.call("write_task_search_costs", request, TaskDecision)
         if self._search_costs.get(key) is request:
             del self._search_costs[key]
 

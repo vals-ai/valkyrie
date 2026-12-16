@@ -34,6 +34,8 @@ from tracker.executor.control_store import (
     dispatch_storage_time,
     invocation_digest,
     require_dispatch_owner,
+    require_invocation_key,
+    verify_invocation,
 )
 from tracker.executor.dispatch_control import record_dispatch_failure
 from tracker.executor.dispatch_payload import SealedPayload, open_payload
@@ -121,7 +123,9 @@ def claim_dispatch(
     session: Session = Depends(get_session),
 ) -> ClaimDispatchResponse:
     bootstrap = http_request.headers.get("X-Executor-Bootstrap")
-    if bootstrap is None or not compare_digest(bootstrap, os.environ["EXECUTOR_BOOTSTRAP_KEY"]):
+    if bootstrap is None or not compare_digest(
+        bootstrap.encode("utf-8"), os.environ["EXECUTOR_BOOTSTRAP_KEY"].encode("utf-8")
+    ):
         raise HTTPException(status_code=401)
     if request.dispatch_id != invocation.dispatch_id:
         raise HTTPException(status_code=403)
@@ -191,8 +195,7 @@ def ack_dispatch(
     invocation: Invocation = Depends(authenticated_invocation),
     session: Session = Depends(get_session),
 ) -> AckDispatchResponse:
-    if request.ref.dispatch_id != invocation.dispatch_id:
-        raise HTTPException(status_code=403)
+    verify_invocation(session, invocation, request.ref)
     dispatch = require_dispatch_owner(
         session, invocation.dispatch_id, invocation.invocation_key, lock=True, require_live=True
     )
@@ -212,17 +215,14 @@ def renew_dispatch(
     invocation: Invocation = Depends(authenticated_invocation),
     session: Session = Depends(get_session),
 ) -> RenewDispatchResponse:
-    if request.ref.dispatch_id != invocation.dispatch_id:
-        raise HTTPException(status_code=403)
+    verify_invocation(session, invocation, request.ref)
     share_executor_admission(session)
-    dispatch = require_dispatch_owner(
-        session, invocation.dispatch_id, invocation.invocation_key, lock=False, require_live=False
-    )
-    if dispatch.benchmark_id != request.ref.benchmark_id:
-        raise HTTPException(status_code=403)
-    dispatch = ExecutorDispatchRepository(session).lock_skip_locked(dispatch.id)
+    dispatch = ExecutorDispatchRepository(session).lock_skip_locked(invocation.dispatch_id)
     renewed = False
     if dispatch is not None:
+        require_invocation_key(dispatch.invocation_key_digest, invocation.invocation_key)
+        if dispatch.benchmark_id != request.ref.benchmark_id:
+            raise HTTPException(status_code=403)
         storage_now = dispatch_storage_time(_now(session))
         renewed = (
             dispatch.status == ExecutorDispatchStatus.RUNNING
@@ -243,6 +243,8 @@ def renew_dispatch(
             ExecutorDispatchRepository(session).set_short_lock_timeout()
         share_executor_admission(session)
         live = ExecutorDispatchRepository(session).get_current(request.ref.dispatch_id)
+        if live is not None:
+            require_invocation_key(live.invocation_key_digest, invocation.invocation_key)
         benchmark_status = BenchmarkRepository(session).status_by_id(request.ref.benchmark_id)
         return complete_response(
             session,
@@ -275,8 +277,7 @@ def finish_dispatch(
     invocation: Invocation = Depends(authenticated_invocation),
     session: Session = Depends(get_session),
 ) -> FinishDispatchResponse:
-    if request.ref.dispatch_id != invocation.dispatch_id:
-        raise HTTPException(status_code=403)
+    verify_invocation(session, invocation, request.ref)
     share_executor_admission(session)
     benchmark = BenchmarkRepository(session).get_by_id(request.ref.benchmark_id, for_update=True)
     if benchmark is None:

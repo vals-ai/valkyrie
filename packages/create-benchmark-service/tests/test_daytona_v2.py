@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import ANY
@@ -88,8 +89,8 @@ class FakeFs:
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
 
-    async def write_bytes(self, path: str, content: bytes) -> None:
-        self.files[path] = content
+    async def upload_file(self, local_path: Path, remote_path: str) -> None:
+        self.files[remote_path] = local_path.read_bytes()
 
     async def read_bytes(self, path: str) -> bytes:
         if path not in self.files:
@@ -144,8 +145,9 @@ class FakeSandbox:
 
 
 class FakeArtifacts:
-    def __init__(self, status: str = "ready") -> None:
+    def __init__(self, status: str = "ready", build_error: str | None = None) -> None:
         self.status = status
+        self.build_error = build_error
         self.deleted: list[str] = []
         self.delete_errors: list[DaytonaError] = []
         self.pulled: list[tuple[str, dict[str, Any]]] = []
@@ -156,8 +158,11 @@ class FakeArtifacts:
 
     async def get(self, artifact_id: str, **kwargs: Any) -> SimpleNamespace:
         if self.status == "raise":
-            raise ImageBuildFailedError("build failed", status_code=409, build_error="no space left")
-        return SimpleNamespace(id=artifact_id, status=self.status, error="broken" if self.status != "ready" else None)
+            raise ImageBuildFailedError(
+                "build failed", status_code=409, build_error=self.build_error or "no space left"
+            )
+        error = (self.build_error or "broken") if self.status != "ready" else None
+        return SimpleNamespace(id=artifact_id, status=self.status, error=error)
 
     async def delete(self, artifact_id: str) -> None:
         if self.delete_errors:
@@ -418,6 +423,24 @@ async def test_failed_image_is_a_build_error(
     assert client.calls == []
 
 
+@pytest.mark.description(
+    "An image build over the Daytona v2 filesystem entry limit reports the limit and how to fix it."
+)
+@pytest.mark.parametrize("status", ["failed", "raise"])
+async def test_filesystem_entry_limit_build_error_explains_how_to_fix(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    raw = "error: failed to solve: filesystem delta entry limit exceeded for image: 524289 entries, limit 524288"
+    client = FakeClient()
+    client.images.status = status
+    client.images.build_error = raw
+    with pytest.raises(SandboxBuildError) as caught:
+        await _provider(monkeypatch, client).create_sandbox(_request())
+    assert "524,288-entry limit (524,289 entries)" in str(caught.value)
+    assert "docker_image" in str(caught.value)
+    assert caught.value.build_log == raw
+
+
 @pytest.mark.description("A dropped connection while Daytona v2 registers or polls an image is retried.")
 async def test_dropped_image_registration_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
     client = FakeClient()
@@ -493,6 +516,25 @@ async def test_rate_limited_calls_are_retried(monkeypatch: pytest.MonkeyPatch) -
 
 
 @pytest.mark.description(
+    "An exhausted Daytona v2 concurrent VM limit names the quota and sets the capacity cause code."
+)
+async def test_concurrent_vm_limit_exceeded_explains_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = FakeClient()
+    monkeypatch.setattr(daytona_v2, "_RATE_LIMIT_SECONDS", 0.05)
+    client.create_error = DaytonaError(
+        "organization limit reached: 100 of 100 (max_concurrent_vms)",
+        status_code=429,
+        code="LIMIT_EXCEEDED",
+        retry_after_seconds=0,
+    )
+    with pytest.raises(SandboxConnectionError) as caught:
+        await _provider(monkeypatch, client).create_sandbox(_request())
+    assert "Daytona v2 concurrent VM limit reached (100 of 100 max_concurrent_vms)" in str(caught.value)
+    assert "Lower run concurrency" in str(caught.value)
+    assert caught.value.cause_code == "capacity_limit"
+
+
+@pytest.mark.description(
     "A file transfer that gets the toolbox proxy's bare HTML 403 is retried, and a 403 with an error code is not."
 )
 async def test_proxy_forbidden_file_transfers_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -501,14 +543,14 @@ async def test_proxy_forbidden_file_transfers_are_retried(monkeypatch: pytest.Mo
     sandbox = await _provider(monkeypatch, client).get_sandbox("sbx-1")
     proxy = error_from_response(403, b"<html><title>403 Forbidden</title></html>", content_type="text/html")
     errors = [proxy, proxy]
-    write = client.sandbox.fs.write_bytes
+    upload = client.sandbox.fs.upload_file
 
-    async def flaky_write(path: str, content: bytes) -> None:
+    async def flaky_upload(local_path: Path, remote_path: str) -> None:
         if errors:
             raise errors.pop()
-        await write(path, content)
+        await upload(local_path, remote_path)
 
-    monkeypatch.setattr(client.sandbox.fs, "write_bytes", flaky_write)
+    monkeypatch.setattr(client.sandbox.fs, "upload_file", flaky_upload)
     await sandbox.upload_file("/x", b"1")
     assert client.sandbox.fs.files["/x"] == b"1"
 
@@ -524,10 +566,10 @@ async def test_requests_refused_before_sending_are_retried(monkeypatch: pytest.M
     client = FakeClient()
     monkeypatch.setattr(daytona_v2, "_backoff", wait_fixed(0))
     sandbox = await _provider(monkeypatch, client).get_sandbox("sbx-1")
-    write = client.sandbox.fs.write_bytes
+    upload = client.sandbox.fs.upload_file
     refusals = 2
 
-    async def crowded_write(path: str, content: bytes) -> None:
+    async def crowded_upload(local_path: Path, remote_path: str) -> None:
         nonlocal refusals
         if refusals:
             refusals -= 1
@@ -535,9 +577,9 @@ async def test_requests_refused_before_sending_are_retried(monkeypatch: pytest.M
                 raise httpx.LocalProtocolError("Max outbound streams is 128, 128 open")
             except httpx.LocalProtocolError as exc:
                 raise daytona_v2.DaytonaConnectionError("x") from exc
-        await write(path, content)
+        await upload(local_path, remote_path)
 
-    monkeypatch.setattr(client.sandbox.fs, "write_bytes", crowded_write)
+    monkeypatch.setattr(client.sandbox.fs, "upload_file", crowded_upload)
     await sandbox.upload_file("/x", b"1")
     assert client.sandbox.fs.files["/x"] == b"1" and refusals == 0
 

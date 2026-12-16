@@ -108,7 +108,7 @@ async def list_run_groups(
     include_archived: bool = Query(default=False),
     archived: bool = Query(default=False, description="List only archived groups."),
     limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
     order_by: Order = Query(default=Order.DESC, description="Sort direction by creation time."),
     include_model_spend: bool = Query(
         default=True,

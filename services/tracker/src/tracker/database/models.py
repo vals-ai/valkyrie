@@ -215,6 +215,10 @@ class OrganizationInviteEvent(SQLModel, table=True):
     )
 
 
+class AccessKeyRevocation(SQLModel, table=True):
+    key_id: str = Field(primary_key=True)
+
+
 class AccessKeyUsage(SQLModel, table=True):
     __tablename__ = "access_key_usage"
 
@@ -712,6 +716,7 @@ class Benchmark(SQLModel, table=True):
         service_headers: dict[str, str] | None = None,
         *,
         restrict_custom_destination: bool = True,
+        concurrency: int | None = None,
     ) -> "RunExecutionRequest":
         from tracker.types import RunExecutionRequest
 
@@ -723,7 +728,7 @@ class Benchmark(SQLModel, table=True):
             properties=self.arguments.properties,
             contract=self.arguments.contract,
             benchmark_name=self.name,
-            concurrency=self.arguments.concurrency,
+            concurrency=self.arguments.concurrency if concurrency is None else concurrency,
             label=self.label,
             task_ids=self.arguments.task_ids,
             slice_str=self.arguments.slice_str,

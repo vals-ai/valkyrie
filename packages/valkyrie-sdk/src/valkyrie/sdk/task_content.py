@@ -71,12 +71,15 @@ def _root_ignore(folder: Path) -> PathSpec[Pattern]:
 
 
 def retained_entries(folder: Path) -> list[Path]:
-    """Every file, folder and link in the places a task keeps its content, minus what the ignore rules drop."""
+    """Task entries after ignore rules, always retaining linked task folders for rejection."""
     ignore = _IgnoreFiles(folder)
     found = [folder / name for name in TASK_FILES if (folder / name).exists()]
+    links: list[Path] = []
     for name in TASK_FOLDERS:
         top = folder / name
-        if top.exists() and not ignore.excludes(top):
+        if top.is_symlink():
+            links.append(top)
+        elif top.exists() and not ignore.excludes(top):
             found.append(top)
             found.extend(_walk(top, ignore))
     root_ignore = _root_ignore(folder)
@@ -85,7 +88,7 @@ def retained_entries(folder: Path) -> list[Path]:
         for path in found
         if not root_ignore.match_file(path.relative_to(folder).as_posix() + ("/" if path.is_dir() else ""))
     ]
-    return sorted(kept, key=lambda path: path.relative_to(folder).as_posix())
+    return sorted(links + kept, key=lambda path: path.relative_to(folder).as_posix())
 
 
 def left_out(folder: Path) -> list[str]:
@@ -101,7 +104,13 @@ def left_out(folder: Path) -> list[str]:
 
 def task_files(folder: Path) -> list[Path]:
     """The files a task is made of, sorted by their path inside the folder."""
-    return [path for path in retained_entries(folder) if path.is_file()]
+    files: list[Path] = []
+    for path in retained_entries(folder):
+        if path.is_symlink():
+            raise ValueError(f"{path} is a symbolic link")
+        if path.is_file():
+            files.append(path)
+    return files
 
 
 def content_digest(files: Iterable[tuple[str, str]]) -> str:

@@ -9,8 +9,10 @@ from tracker.executor import (
     control_task_api,
 )
 from tracker.executor.control_protocol import AUTHORITY_REVOKED_CODE
+from tracker.middleware.request_size import MAX_BATCH_BYTES, RequestSizeLimitMiddleware
 
 app = FastAPI()
+app.add_middleware(RequestSizeLimitMiddleware, limit=MAX_BATCH_BYTES)
 app.include_router(control_dispatch.router)
 app.include_router(control_task_api.router)
 app.include_router(control_run_api.router)

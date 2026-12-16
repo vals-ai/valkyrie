@@ -5,7 +5,7 @@ import re
 import tarfile
 import time
 import zipfile
-from collections.abc import AsyncIterator, Generator
+from collections.abc import Generator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -152,6 +152,14 @@ def _managed_test_runtime(bucket: str) -> AWSRuntime:
 
 _SAVED_URL = "https://swe.example.com"
 _TENANT_SECRETS = f"valkyrie/tenants/{TEST_ORG_ID}/"
+
+
+@pytest.fixture
+def output_storage(monkeypatch: MonkeyPatch) -> MemoryS3:
+    storage = MemoryS3()
+    monkeypatch.setattr(AWSClientProvider, "s3_client", lambda _provider: storage)
+
+    return storage
 
 
 @pytest.fixture
@@ -716,30 +724,63 @@ class TestTrackerAPI:
         assert response.status_code == 400
         assert database_session.exec(select(Benchmark)).all() == []
 
-    @pytest.mark.description("A dataset that fails to resolve rejects the run before it is created.")
-    @pytest.mark.parametrize("failure_mode", ["version_error", "wrong_dataset"])
+    @pytest.mark.description(
+        "A failed dataset lookup stops the run before creation.\n"
+        "\n"
+        "Test cases:\n"
+        "- The service rejects the caller's credentials with an authentication error.\n"
+        "- The service denies the named dataset and the caller receives the reason.\n"
+        "- Service failures and inconsistent resolutions return a generic gateway error."
+    )
+    @pytest.mark.parametrize(
+        ("version_error", "status_code", "detail"),
+        [
+            (
+                BenchmarkServiceUnauthenticatedError("Invalid key", status_code=401),
+                502,
+                "Benchmark service authentication failed",
+            ),
+            (
+                BenchmarkServiceError("Forbidden", status_code=403, detail="Dataset not allowed"),
+                400,
+                "Dataset not allowed",
+            ),
+            (
+                BenchmarkServiceError("Internal service host: benchmark.internal:8080", status_code=500),
+                502,
+                "Failed to select dataset version",
+            ),
+            (None, 502, "Failed to select dataset version"),
+        ],
+        ids=["invalid-key", "denied-dataset", "version-error", "wrong-dataset"],
+    )
     async def test_invalid_dataset_resolution_rejects_run_before_creation(
         self,
         contract: AgentContractRequest,
         database_session: Session,
         monkeypatch: MonkeyPatch,
-        failure_mode: str,
+        fake_access_keys: FakeAccessKeys,
+        version_error: BenchmarkServiceError | None,
+        status_code: int,
+        detail: str,
     ) -> None:
-        async def version(_client: BenchmarkServiceClient, dataset: str | None = None) -> SimpleNamespace:
-            assert dataset == "default"
-            if failure_mode == "version_error":
-                raise BenchmarkServiceError("Internal service host: benchmark.internal:8080", status_code=500)
+        async def version(service: BenchmarkServiceClient, dataset: str | None = None) -> SimpleNamespace:
+            assert dataset == "validation"
+            assert getattr(service, "_headers")["X-Descope-Api-Key"] == "run-secret-K1"
+            if version_error is not None:
+                raise version_error
 
             return SimpleNamespace(dataset_version_selection=True)
 
         async def resolve_dataset(
             _client: BenchmarkServiceClient, dataset: str, version: str | None = None
         ) -> SimpleNamespace:
-            assert dataset == "default"
+            assert dataset == "validation"
             assert version == "release-a"
 
             raise BenchmarkServiceError("The service resolved a different dataset")
 
+        monkeypatch.setattr("tracker.config._BENCHMARK_SERVICE_BASE_URL", "benchmarks.vals.ai")
         monkeypatch.setattr(BenchmarkServiceClient, "version", version)
         monkeypatch.setattr(BenchmarkServiceClient, "resolve_dataset", resolve_dataset)
         request = StartBenchmarkRequest(
@@ -747,13 +788,17 @@ class TestTrackerAPI:
             benchmark_name="swebench",
             sandbox_provider="daytona",
             sandbox_provider_secret_name="provider-secret",
-            dataset_version="release-a",
+            dataset="validation",
+            dataset_version="release-a" if version_error is None else None,
         )
 
-        response = client.post("/start-benchmark", json=request.model_dump(mode="json"))
+        response = client.post(
+            "/start-benchmark", json=request.model_dump(mode="json"), headers={"X-Api-Key": "caller-key"}
+        )
 
-        assert response.status_code == 502
-        assert response.json()["detail"] == "Failed to select dataset version"
+        assert response.status_code == status_code
+        assert response.json()["detail"] == detail
+        assert fake_access_keys.deleted == ["K1"]
         assert database_session.exec(select(Benchmark)).all() == []
 
     @pytest.mark.description("A dataset version that is too long is rejected.")
@@ -799,9 +844,25 @@ class TestTrackerAPI:
 
         assert response.status_code == 404
 
+    @pytest.mark.description("Start, retry, regrade and shed reject concurrency outside the scheduler range.")
+    def test_oversized_concurrency(self, contract: AgentContractRequest) -> None:
+        run_id = uuid4()
+        oversized = 2**31
+
+        responses = [
+            client.post("/start-benchmark", json=_start_body(contract, concurrency=oversized)),
+            client.post(f"/retry-or-resume-benchmark/{run_id}", params={"concurrency": oversized}),
+            client.post(f"/regrade-benchmark/{run_id}", json={"dataset": "sample", "concurrency": oversized}),
+            client.post(f"/benchmarks/{run_id}/shed", json={"concurrency": oversized}),
+        ]
+
+        for response in responses:
+            assert response.status_code == 422, response.text
+            assert response.json()["detail"][0]["loc"][-1] == "concurrency"
+
     @pytest.mark.description("Run concurrency must be a positive integer.")
-    @pytest.mark.parametrize("concurrency", [0, -1, 1.5, "2", True])
-    def test_update_benchmark_concurrency_rejects_non_positive_or_non_integer_values(
+    @pytest.mark.parametrize("concurrency", [0, -1, 1.5, "2", True, 2**31])
+    def test_update_benchmark_concurrency_rejects_invalid_limits(
         self,
         concurrency: object,
         database_session: Session,
@@ -2934,6 +2995,21 @@ class TestTrackerAPI:
         assert len(copied) == 1
         assert len(lambda_payloads) == 1
 
+    @pytest.mark.description("A read-only credential can read results but cannot export them to S3.")
+    def test_read_only_results(
+        self, monkeypatch: MonkeyPatch, database_session: Session, example_benchmark_object: Benchmark
+    ) -> None:
+        database_session.add(example_benchmark_object)
+        database_session.commit()
+        identity = RequestIdentity(org=Org(id=TEST_ORG_ID, name="default"), read_only=True)
+        monkeypatch.setitem(app.dependency_overrides, get_current_identity, lambda: identity)
+        params = {"benchmark_id": str(example_benchmark_object.id)}
+
+        assert client.get("/retrieve-results", params=params).status_code == 200
+        for value in ("true", "1", "yes"):
+            assert client.get("/retrieve-results", params={**params, "s3": value}).status_code == 403
+        assert client.get("/preview-results", params={**params, "task_ids": "task_0"}).status_code == 403
+
     @pytest.mark.description(
         "S3 retrieval releases its database connection before uploading and presigning the final view."
     )
@@ -3504,6 +3580,33 @@ class TestTrackerAPI:
         assert "Sandbox provider secrets" in response.json()["detail"]
         assert not database_session.exec(select(Benchmark)).all()
 
+    @pytest.mark.description(
+        "A shared-secret organization starts a Vals Sandbox run with either a hosted or custom benchmark service."
+    )
+    @pytest.mark.parametrize("custom", [False, True], ids=["hosted", "custom"])
+    def test_operator_approved_organization_starts_on_vals_sandbox(
+        self,
+        contract: AgentContractRequest,
+        monkeypatch: MonkeyPatch,
+        database_session: Session,
+        mock_launcher: Any,
+        custom: bool,
+    ) -> None:
+        _as_user(monkeypatch, "U-alice")
+        monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+        monkeypatch.setattr(config, "AWS_SHARED_SECRET_TENANTS", "acme.example")
+        database_session.add(OrgProviderSecret(org_id=TEST_ORG_ID, provider="vals_sandbox", secret_name="mine"))
+        database_session.commit()
+        if custom:
+            _save_service(database_session, _SAVED_URL, user_id="U-alice")
+
+        response = client.post("/start-benchmark", json=_start_body(contract, sandbox_provider="vals_sandbox"))
+
+        assert response.status_code == 200, response.text
+        queued = mock_launcher.queued_calls[0]["execution_context_json"]["start_benchmark_request"]
+        assert queued["sandbox_provider"] == "vals_sandbox"
+        assert queued["custom_benchmark_service"] == (_SAVED_URL if custom else None)
+
     @pytest.mark.description("A run start without a provider secret returns 400.")
     async def test_start_without_a_provider_secret_is_a_400(
         self, contract: AgentContractRequest, monkeypatch: MonkeyPatch, database_session: Session
@@ -3633,6 +3736,32 @@ class TestTrackerAPI:
 
         hosted = client.post(route, json={**body, "ignore_custom_services": True})
         assert hosted.status_code == 200, hosted.text
+
+    @pytest.mark.description("A saved benchmark service cannot send a managed Gateway credential as a header.")
+    @pytest.mark.parametrize("route", ["/start-benchmark", "/fetch-benchmark-tasks"])
+    def test_a_saved_service_cannot_send_the_project_key(
+        self,
+        contract: AgentContractRequest,
+        monkeypatch: MonkeyPatch,
+        database_session: Session,
+        saved_settings: None,
+        route: str,
+    ) -> None:
+        _as_user(monkeypatch, "U-alice")
+        monkeypatch.setattr("tracker.api.run_settings.is_org_admin", AsyncMock(return_value=True))
+        _save_service(
+            database_session,
+            _SAVED_URL,
+            "U-alice",
+            auth_header_name="MODEL_GATEWAY_API_KEY",
+            auth_secret_name="projects/gateway-keys/00000000-0000-0000-0000-0000000000aa",
+        )
+        body = _start_body(contract) if route == "/start-benchmark" else {"benchmark_name": "swebench"}
+
+        refused = client.post(route, json=body)
+
+        assert refused.status_code == 404
+        assert "gateway-keys" in refused.json()["detail"]
 
     @pytest.mark.description(
         "An org that may use shared secrets sends its own copy of a saved service secret before the shared one."
@@ -4171,25 +4300,17 @@ class TestTrackerAPI:
     @pytest.mark.description("Run outputs stream as a tar archive.")
     async def test_fetch_run_outputs_streams_tar(
         self,
-        monkeypatch: MonkeyPatch,
+        output_storage: MemoryS3,
         database_session: Session,
         example_benchmark_object: Benchmark,
     ) -> None:
         database_session.add(example_benchmark_object)
         database_session.commit()
 
-        observed_prefixes: list[str] = []
-
-        async def _mock_list_objects(_store: object, prefix: str) -> AsyncIterator[StoredObject]:
-            observed_prefixes.append(prefix)
-            yield StoredObject(key=f"{prefix}output.txt", size=0)
-
-        async def _mock_get_many(_store: object, keys: AsyncIterator[str]) -> AsyncIterator[tuple[str, bytes]]:
-            async for key in keys:
-                yield key, b"output contents"
-
-        monkeypatch.setattr(main_module.S3ObjectStore, "list_objects", _mock_list_objects)
-        monkeypatch.setattr(main_module.S3ObjectStore, "get_many", _mock_get_many)
+        root = f"benchmarks/{example_benchmark_object.id}/"
+        content = b"output contents" * 100_000
+        output_storage.objects["test-bucket", f"{root}task_1/output.txt"] = content
+        output_storage.objects["test-bucket", f"{root}task_2/output.txt"] = b""
 
         response = client.get(
             f"/fetch-run-outputs/{example_benchmark_object.id}",
@@ -4201,7 +4322,7 @@ class TestTrackerAPI:
         assert response.headers.get("content-disposition") == (
             f"attachment; filename=benchmark_{example_benchmark_object.id}_outputs.tar"
         )
-        assert observed_prefixes == [
+        assert [args["Prefix"] for operation, args in output_storage.calls if operation == "list"] == [
             f"benchmarks/{example_benchmark_object.id}/task_1/",
             f"benchmarks/{example_benchmark_object.id}/task_2/",
         ]
@@ -4210,7 +4331,8 @@ class TestTrackerAPI:
             assert tar.getnames() == ["task_1/output.txt", "task_2/output.txt"]
             task_file = tar.extractfile("task_1/output.txt")
             assert task_file is not None
-            assert task_file.read() == b"output contents"
+            assert task_file.read() == content
+            assert tar.getmember("task_2/output.txt").size == 0
 
     @pytest.mark.description(
         "Run output downloads leave out each `agent_output.zip` that has its tarball beside it, including under "
@@ -4220,7 +4342,7 @@ class TestTrackerAPI:
     async def test_fetch_run_outputs_can_leave_out_zip_copies(
         self,
         include: str | None,
-        monkeypatch: MonkeyPatch,
+        output_storage: MemoryS3,
         database_session: Session,
         example_benchmark_object: Benchmark,
     ) -> None:
@@ -4239,18 +4361,8 @@ class TestTrackerAPI:
             "group/task/steps/one/agent_output.zip",
         ]
 
-        async def _mock_list_objects(_store: object, prefix: str) -> AsyncIterator[StoredObject]:
-            for name in names:
-                key = f"benchmarks/{example_benchmark_object.id}/{name}"
-                if key.startswith(prefix):
-                    yield StoredObject(key=key, size=0)
-
-        async def _mock_get_many(_store: object, keys: AsyncIterator[str]) -> AsyncIterator[tuple[str, bytes]]:
-            async for key in keys:
-                yield key, b"x"
-
-        monkeypatch.setattr(main_module.S3ObjectStore, "list_objects", _mock_list_objects)
-        monkeypatch.setattr(main_module.S3ObjectStore, "get_many", _mock_get_many)
+        for name in names:
+            output_storage.objects["test-bucket", f"benchmarks/{example_benchmark_object.id}/{name}"] = b"x"
 
         params: dict[str, str | list[str]] = {"task_ids": ["task_1", "group/task"]}
         if include is not None:
@@ -4272,29 +4384,15 @@ class TestTrackerAPI:
     @pytest.mark.description("Current output downloads exclude saved outputs from earlier attempts.")
     async def test_fetch_run_outputs_excludes_retained_attempts(
         self,
-        monkeypatch: MonkeyPatch,
+        output_storage: MemoryS3,
         database_session: Session,
         example_benchmark_object: Benchmark,
     ) -> None:
         database_session.add(example_benchmark_object)
         database_session.commit()
         root = f"benchmarks/{example_benchmark_object.id}/"
-        objects = {
-            f"{root}task-1/output.txt": b"A2",
-            f"{root}agent-attempts/previous/task-1/output.txt": b"A1",
-        }
-
-        async def list_objects(_store: object, prefix: str) -> AsyncIterator[StoredObject]:
-            for key, content in objects.items():
-                if key.startswith(prefix):
-                    yield StoredObject(key=key, size=len(content))
-
-        async def get_many(_store: object, keys: AsyncIterator[str]) -> AsyncIterator[tuple[str, bytes]]:
-            async for key in keys:
-                yield key, objects[key]
-
-        monkeypatch.setattr(main_module.S3ObjectStore, "list_objects", list_objects)
-        monkeypatch.setattr(main_module.S3ObjectStore, "get_many", get_many)
+        output_storage.objects["test-bucket", f"{root}task-1/output.txt"] = b"A2"
+        output_storage.objects["test-bucket", f"{root}agent-attempts/previous/task-1/output.txt"] = b"A1"
 
         response = client.get(f"/fetch-run-outputs/{example_benchmark_object.id}")
 
@@ -4304,32 +4402,27 @@ class TestTrackerAPI:
             output = tar.extractfile("task-1/output.txt")
             assert output is not None
             assert output.read() == b"A2"
-        assert objects[f"{root}agent-attempts/previous/task-1/output.txt"] == b"A1"
+        assert output_storage.objects["test-bucket", f"{root}agent-attempts/previous/task-1/output.txt"] == b"A1"
 
     @pytest.mark.description("Never copy unsafe S3 key suffixes into a downloaded tar.")
     async def test_fetch_run_outputs_omits_unsafe_tar_members(
         self,
-        monkeypatch: MonkeyPatch,
+        output_storage: MemoryS3,
         database_session: Session,
         example_benchmark_object: Benchmark,
     ) -> None:
         database_session.add(example_benchmark_object)
         database_session.commit()
 
-        async def _mock_list_objects(_store: object, prefix: str) -> AsyncIterator[StoredObject]:
-            yield StoredObject(key=f"{prefix}task/../../outside.txt", size=0)
-            yield StoredObject(key=f"{prefix}task/..\\outside.txt", size=0)
-            yield StoredObject(key=f"{prefix}C:/outside.txt", size=0)
-            yield StoredObject(key=f"{prefix}task//outside.txt", size=0)
-            yield StoredObject(key=f"{prefix}task/hidden\x00.txt", size=0)
-            yield StoredObject(key=f"{prefix}task/output.txt", size=0)
-
-        async def _mock_get_many(_store: object, keys: AsyncIterator[str]) -> AsyncIterator[tuple[str, bytes]]:
-            async for key in keys:
-                yield key, b"output contents"
-
-        monkeypatch.setattr(main_module.S3ObjectStore, "list_objects", _mock_list_objects)
-        monkeypatch.setattr(main_module.S3ObjectStore, "get_many", _mock_get_many)
+        for name in (
+            "task/../../outside.txt",
+            "task/..\\outside.txt",
+            "C:/outside.txt",
+            "task//outside.txt",
+            "task/hidden\x00.txt",
+            "task/output.txt",
+        ):
+            output_storage.objects["test-bucket", f"benchmarks/{example_benchmark_object.id}/{name}"] = b"x"
 
         response = client.get(
             f"/fetch-run-outputs/{example_benchmark_object.id}",
@@ -4342,20 +4435,15 @@ class TestTrackerAPI:
     @pytest.mark.description("Do not download outputs when every listed tar member name is unsafe.")
     async def test_fetch_run_outputs_returns_404_when_all_members_are_unsafe(
         self,
-        monkeypatch: MonkeyPatch,
+        output_storage: MemoryS3,
         database_session: Session,
         example_benchmark_object: Benchmark,
     ) -> None:
         database_session.add(example_benchmark_object)
         database_session.commit()
 
-        async def _mock_list_objects(_store: object, prefix: str) -> AsyncIterator[StoredObject]:
-            yield StoredObject(key=f"{prefix}task/../../outside.txt", size=0)
-            yield StoredObject(key=f"{prefix}task/hidden\x00.txt", size=0)
-
-        get_many = MagicMock()
-        monkeypatch.setattr(main_module.S3ObjectStore, "list_objects", _mock_list_objects)
-        monkeypatch.setattr(main_module.S3ObjectStore, "get_many", get_many)
+        for name in ("task/../../outside.txt", "task/hidden\x00.txt"):
+            output_storage.objects["test-bucket", f"benchmarks/{example_benchmark_object.id}/{name}"] = b"x"
 
         response = client.get(
             f"/fetch-run-outputs/{example_benchmark_object.id}",
@@ -4363,22 +4451,17 @@ class TestTrackerAPI:
 
         assert response.status_code == 404
         assert response.json() == {"detail": f"No outputs found for run '{example_benchmark_object.id}'"}
-        get_many.assert_not_called()
+        assert not any(operation == "get" for operation, _ in output_storage.calls)
 
     @pytest.mark.description("Run outputs return 404 when there are none.")
+    @pytest.mark.usefixtures("output_storage")
     async def test_fetch_run_outputs_returns_404_when_empty(
         self,
-        monkeypatch: MonkeyPatch,
         database_session: Session,
         example_benchmark_object: Benchmark,
     ) -> None:
         database_session.add(example_benchmark_object)
         database_session.commit()
-
-        def _mock_list_objects(_store: object, _prefix: str) -> AsyncIterator[StoredObject]:
-            return async_iterator(())
-
-        monkeypatch.setattr(main_module.S3ObjectStore, "list_objects", _mock_list_objects)
 
         response = client.get(
             f"/fetch-run-outputs/{example_benchmark_object.id}",
@@ -4485,7 +4568,7 @@ class TestTrackerAPI:
     )
     def test_run_outputs_are_readable_only_from_the_org_bucket(
         self,
-        monkeypatch: MonkeyPatch,
+        output_storage: MemoryS3,
         database_session: Session,
         example_benchmark_object: Benchmark,
         saved_bucket: str,
@@ -4501,15 +4584,8 @@ class TestTrackerAPI:
         database_session.add(example_benchmark_object)
         database_session.commit()
 
-        async def _mock_list_objects(_store: object, prefix: str) -> AsyncIterator[StoredObject]:
-            yield StoredObject(key=f"{prefix}task_1/output.txt", size=0)
-
-        async def _mock_get_many(_store: object, keys: AsyncIterator[str]) -> AsyncIterator[tuple[str, bytes]]:
-            async for key in keys:
-                yield key, b"output contents"
-
-        monkeypatch.setattr(main_module.S3ObjectStore, "list_objects", _mock_list_objects)
-        monkeypatch.setattr(main_module.S3ObjectStore, "get_many", _mock_get_many)
+        key = f"benchmarks/{example_benchmark_object.id}/task_1/output.txt"
+        output_storage.objects["test-bucket", key] = b"output contents"
 
         response = client.get(f"/fetch-run-outputs/{example_benchmark_object.id}")
 
@@ -4517,6 +4593,36 @@ class TestTrackerAPI:
         if expected_status == 200:
             with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:") as tar:
                 assert tar.getnames() == ["task_1/output.txt"]
+
+
+@pytest.mark.description("A run archive streams large entries in chunks and skips files deleted after listing.")
+async def test_output_tar_stream_handles_deleted_files_and_large_entries(tmp_path: Path) -> None:
+    store = FilesystemObjectStore(tmp_path / "objects", tmp_path / "staging")
+    content = b"a" * 2_500_000
+    key = "run/" + ("a" * 140)
+    await store.put_bytes(key, content)
+    await store.put_bytes("run/empty", b"")
+    remaining = async_iterator([StoredObject("run/deleted", size=1), await store.stat("run/empty")])
+
+    chunks = [chunk async for chunk in main_module._tar_output_stream(await store.stat(key), remaining, "run/", store)]
+
+    assert max(map(len, chunks)) < len(content)
+    with tarfile.open(fileobj=io.BytesIO(b"".join(chunks)), mode="r:") as archive:
+        assert archive.getnames() == [key.removeprefix("run/"), "empty"]
+        member = archive.extractfile(archive.getmembers()[0])
+        assert member is not None
+        assert member.read() == content
+
+
+@pytest.mark.description("A change in a file's listed size aborts the run archive.")
+@pytest.mark.parametrize("listed_size", [2, 4])
+async def test_output_tar_stream_rejects_changed_sizes(tmp_path: Path, listed_size: int) -> None:
+    store = FilesystemObjectStore(tmp_path / "objects", tmp_path / "staging")
+    await store.put_bytes("run/entry", b"abc")
+    first = StoredObject("run/entry", size=listed_size)
+
+    with pytest.raises(TrackerServiceError, match="during download"):
+        _ = [chunk async for chunk in main_module._tar_output_stream(first, async_iterator(()), "run/", store)]
 
 
 @pytest.mark.description("A run's storage keeps its saved bucket and logs through its lifecycle.")

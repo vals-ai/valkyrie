@@ -1,12 +1,17 @@
 import json
+from dataclasses import replace
+import ssl
 from typing import cast
 from uuid import uuid4
 from unittest.mock import AsyncMock, MagicMock
 
+import httpcore
+import httpx
 import pytest
 from botocore.exceptions import ClientError
 from benchmark_service.sandbox.modal import ModalProviderConfig
-from benchmark_service.sandbox.vals_sandbox import ValsSandboxProviderConfig
+from benchmark_service.sandbox import SandboxConnectionError
+from benchmark_service.sandbox.vals_sandbox import ValsSandboxProvider, ValsSandboxProviderConfig
 
 from tests.utils import TEST_ORG_ID
 from tracker import config as tracker_config
@@ -67,6 +72,44 @@ async def test_runtime_refuses_a_tenant_sandbox_server(
     resolve.assert_not_awaited()
 
 
+@pytest.mark.description("An operator-approved organization keeps its Vals Sandbox server on authenticated Trackers.")
+async def test_runtime_opens_an_operator_approved_sandbox_server(
+    monkeypatch: pytest.MonkeyPatch, aws_runtime: AWSRuntime
+) -> None:
+    monkeypatch.setattr("tracker.config.AUTH_REQUIRED", True)
+    monkeypatch.setattr(
+        SecretsManagerStore,
+        "get",
+        AsyncMock(return_value={"VALS_SANDBOX_API_URL": "http://internal", "VALS_SANDBOX_API_KEY": "key"}),
+    )
+    runtime = CloudRuntimeFactory.create_runtime(
+        replace(aws_runtime, operator_approved_org=True),
+        sandbox_provider="vals_sandbox",
+        sandbox_provider_secret_name="operator-secret",
+    )
+
+    assert (await runtime.get_sandbox_provider_config()).type == "vals_sandbox"
+
+
+@pytest.mark.description("Only organizations on the shared-secret list get an operator-approved AWS runtime.")
+@pytest.mark.parametrize(
+    ("org_name", "approved"),
+    [("internal.example", True), ("customer.example", False), ("vals-smith-prod-gh-1", False)],
+)
+def test_deployment_runtime_marks_operator_approved_organizations(
+    monkeypatch: pytest.MonkeyPatch, org_name: str, approved: bool
+) -> None:
+    monkeypatch.setattr("tracker.config.AWS_SHARED_SECRET_TENANTS", "internal.example,vals-smith-*")
+    monkeypatch.setattr("tracker.config.AWS_DEPLOYMENT_REGION", "us-east-1")
+    monkeypatch.setattr("tracker.config.AWS_DEPLOYMENT_LOG_GROUP", "logs")
+    monkeypatch.setattr("tracker.config.AWS_DEPLOYMENT_LOG_RETENTION_DAYS", 30)
+    monkeypatch.setattr("tracker.config.AWS_DEPLOYMENT_ACCOUNT_ID", "123456789012")
+
+    runtime = deployment_aws_runtime(OrgContext(id=uuid4(), name=org_name, storage_key="bucket"))
+
+    assert runtime.operator_approved_org is approved
+
+
 @pytest.mark.description("Only the selected managed tenant can open its credential and rotations cannot redirect it.")
 async def test_managed_sandbox_credential(monkeypatch: pytest.MonkeyPatch) -> None:
     stage = "dev"
@@ -105,6 +148,73 @@ async def test_managed_sandbox_credential(monkeypatch: pytest.MonkeyPatch) -> No
     secret["VALS_SANDBOX_API_URL"] = "https://sandbox.example.com@169.254.169.254"
     with pytest.raises(SecretConfigurationError, match="API URL"):
         await runtime.get_sandbox_provider_config()
+
+
+@pytest.mark.description("Hosted Vals Sandbox API and relay clients reject private DNS answers before dialing.")
+@pytest.mark.parametrize("managed", [True, False], ids=["deployment-managed", "operator-approved"])
+@pytest.mark.parametrize("channel", ["api", "relay", "tls-relay"])
+async def test_hosted_vals_sandbox_connections_reject_private_addresses(
+    monkeypatch: pytest.MonkeyPatch, channel: str, managed: bool
+) -> None:
+    monkeypatch.setattr(tracker_config, "AUTH_REQUIRED", True)
+    api_url = "https://sandbox.example.com"
+    secret = {"VALS_SANDBOX_API_KEY": "key"}
+    if managed:
+        reference = f"valkyrie/tenants/{TEST_ORG_ID}/vals-sandbox-valsmith-dev"
+        monkeypatch.setattr(tracker_config, "MANAGED_VALS_SANDBOX_SECRETS", {reference})
+        monkeypatch.setattr(tracker_config, "MANAGED_VALS_SANDBOX_URL", api_url)
+    else:
+        reference = "internal-sandbox"
+        monkeypatch.setattr(tracker_config, "AWS_SHARED_SECRET_TENANTS", "runner")
+        secret["VALS_SANDBOX_API_URL"] = api_url
+    monkeypatch.setattr(SecretsManagerStore, "get", AsyncMock(return_value=secret))
+    monkeypatch.setattr("tracker.outbound_security._resolve_host_ips", MagicMock(return_value=("127.0.0.1",)))
+    dial = AsyncMock(side_effect=AssertionError("A private address must not reach the socket"))
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", dial)
+    runtime = CloudRuntimeFactory.create_runtime(
+        deployment_aws_runtime(OrgContext(id=TEST_ORG_ID, name="runner", storage_key="bucket")),
+        sandbox_provider="vals_sandbox",
+        sandbox_provider_secret_name=reference,
+    )
+    async with (await runtime.get_sandbox_provider_config()).create_provider() as provider:
+        assert isinstance(provider, ValsSandboxProvider)
+        if channel == "api":
+            with pytest.raises(httpx.ConnectError, match="Custom benchmark destination is not allowed"):
+                await provider.api.get("/v1/capacity")
+        else:
+            monkeypatch.setattr(ssl.SSLContext, "load_verify_locations", MagicMock())
+            sandbox_id = "sbx-" + "a" * 32
+            view: dict[str, object] = {
+                "id": sandbox_id,
+                "state": "running",
+                "labels": {},
+                "hourly_cost_usd": None,
+                "error": None,
+                "retryable": False,
+                "created_at": "2026-01-01T00:00:00Z",
+                "started_at": None,
+            }
+            api_request = AsyncMock(
+                side_effect=[
+                    httpx.Response(200, json=view),
+                    httpx.Response(
+                        200,
+                        json={
+                            "url": "https://relay.example.com",
+                            "headers": {},
+                            "tls_cert": "certificate" if channel == "tls-relay" else None,
+                        },
+                    ),
+                    httpx.Response(200, json=view),
+                ]
+            )
+            monkeypatch.setattr(provider.api, "request", api_request)
+            sandbox = await provider.get_sandbox(sandbox_id)
+
+            with pytest.raises(SandboxConnectionError, match="Custom benchmark destination is not allowed"):
+                await sandbox.upload_file("/tmp/test", b"data")
+
+    dial.assert_not_awaited()
 
 
 @pytest.mark.description("Artifact locations work without touching AWS or sandbox credentials.")

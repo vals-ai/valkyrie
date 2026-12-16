@@ -1,5 +1,42 @@
 # Changelog
 
+## v2026.12.15
+
+### CLI
+
+- Reject symbolic links in dataset inputs before uploading a dataset.
+
+### SDK 0.53.0
+
+- Reject linked task files and folders during packaging.
+- Add `client.projects.create_gateway_session`.
+
+### Tracker
+
+- Prevent read-only credentials from exporting or replacing stored results.
+- Limit read-only keys to read access when issuing usage tokens.
+- Check sandbox provider support using the dataset selected for the run.
+- Stream run output archives and limit individual native output downloads to 25 MiB.
+- Limit native output listings to 10,000 files and 1 MiB of metadata.
+- Limit project increase requests to 50 pending and 50 per day per organization.
+- Limit agent contracts, task configuration and instruction files to 1 MiB each.
+- Use stored or deflated ZIP files and remove YAML aliases from agent contracts.
+- Bound Dockerfile expansion and report up to 100 incompatible tasks per regrade.
+- Apply promo redemption limits across workers and restarts.
+- Reject revoked CLI keys and their exchanged sessions on new requests.
+- Reject exchanged access keys with more than one tenant.
+- Limit request sizes and egress lists, and reject out-of-range run concurrency.
+- Apply a statement timeout to uncached usage exploration queries.
+- Reject managed credentials in dataset environments and service authentication.
+- Add a project gateway-session route for passkey logins.
+- Return 4xx validation errors for malformed request inputs and invalid sandbox configs.
+- Include human-readable model labels in `GET /models` responses.
+- Surface clearer errors for Daytona v2 limits and oversized or symlink artifacts.
+- Fix runs that stayed in progress with pending tasks no executor would start.
+- Retry failed connections from the executor instead of failing its tasks.
+- Fix slow or stalled uploads of large task files to Daytona v2 sandboxes.
+- Surface actionable errors for invalid Modal credentials and missing regrade artifacts.
+
 ## v2026.12.11.8
 
 ### Tracker

@@ -5972,6 +5972,11 @@ class TestUploadAgentArtifacts:
 
 @pytest.mark.description("Tracker-side replacement of the sandbox egress policy.")
 class TestEgressPolicy:
+    @pytest.mark.description("Oversized direct allowlists fail before reaching the sandbox provider.")
+    async def test_large_egress_policy(self) -> None:
+        with pytest.raises(InvalidSandboxConfigurationError, match="entries"):
+            await _apply_egress_policy(Mock(), ["example.org"] * 1025)
+
     @pytest.mark.description("Applying an egress policy replaces the provider policy.")
     @pytest.mark.parametrize(
         ("policy", "expected_event"),

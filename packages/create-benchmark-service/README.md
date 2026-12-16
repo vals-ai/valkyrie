@@ -87,9 +87,9 @@ The Valkyrie guide to [converting a benchmark](https://docs.valkyrie.vals.ai/ben
 
 ## Authentication
 
-Authentication is off unless the service runs with `AUTH_REQUIRED=true`, which hosted deployments set. With it on, the framework authenticates every HTTP request except `/health` and `/version`, and every WebSocket route.
+Authentication is off unless the service runs with `AUTH_REQUIRED=true`, which hosted deployments set. With it on, only `/health` is public.
 
-- With `AUTH_REQUIRED=true`, the default app rejects every request until you implement one of the hooks below.
+- The default app rejects protected HTTP and WebSocket requests until you implement one of the hooks below.
 - Header names arrive lowercase, and a request that fails auth gets `401 Unauthorized`.
 
 For a single shared credential, override `check_auth()`:

@@ -1,12 +1,11 @@
 import io
-import tempfile
-import zipfile
 from pathlib import Path
 from typing import Any, cast
 
-import yaml
 from pydantic import ValidationError as PydanticValidationError
 
+from tracker.archives import open_archive
+from tracker.agent.archive import load_contract_yaml, read_contract_member
 from tracker.agent.schemas import AgentConfig, AgentContract
 from tracker.exceptions import BundlerError, ContractValidationError
 from tracker.types import AgentContractRequest
@@ -16,7 +15,7 @@ def read_agent_name(agent_dir: Path) -> str:
     for ext in (".yaml", ".yml"):
         contract_file = agent_dir / f"contract{ext}"
         if contract_file.exists():
-            data = yaml.safe_load(contract_file.read_text())
+            data = load_contract_yaml(contract_file.read_bytes())
             if not isinstance(data, dict):
                 raise BundlerError(f"Invalid contract file '{contract_file}': expected a mapping")
             try:
@@ -29,17 +28,13 @@ def read_agent_name(agent_dir: Path) -> str:
 
 def get_contract_from_zip_bytes(agent_name: str, zip_bytes: bytes, agent_config: AgentConfig) -> AgentContractRequest:
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-                names = zf.namelist()
-                for ext in (".yaml", ".yml"):
-                    contract_member = f"{agent_name}/contract{ext}"
-                    if contract_member in names:
-                        zf.extract(contract_member, tmp_path)
-                        return get_contract(tmp_path / contract_member, agent_config).model_copy(
-                            update={"name": agent_name}
-                        )
+        with open_archive(io.BytesIO(zip_bytes), limit_error=BundlerError) as archive:
+            names = archive.namelist()
+            for ext in (".yaml", ".yml"):
+                path = f"{agent_name}/contract{ext}"
+                if path in names:
+                    content = read_contract_member(archive, path)
+                    return _parse_contract(content, path, agent_config).model_copy(update={"name": agent_name})
 
             raise BundlerError(f"No contract file found in zip for agent '{agent_name}'")
     except BundlerError:
@@ -49,16 +44,17 @@ def get_contract_from_zip_bytes(agent_name: str, zip_bytes: bytes, agent_config:
 
 
 def _parse_yaml_contract(contract_path: Path, agent_config: AgentConfig) -> AgentContractRequest:
-    try:
-        with open(contract_path, "r") as f:
-            contract_dict = yaml.safe_load(f)
+    return _parse_contract(contract_path.read_bytes(), "/".join(contract_path.parts[-2:]), agent_config)
 
+
+def _parse_contract(content: bytes, contract_name: str, agent_config: AgentConfig) -> AgentContractRequest:
+    try:
+        contract_dict = load_contract_yaml(content)
         contract_dict.pop("provided", None)
 
         try:
             agent_contract = AgentContract(**contract_dict)
         except PydanticValidationError as e:
-            contract_name = "/".join(contract_path.parts[-2:])
             raise ContractValidationError(e, context=f"Invalid contract `{contract_name}`") from e
 
         all_schema = {**agent_contract.defaults, **agent_contract.kwargs}
@@ -91,7 +87,7 @@ def _parse_yaml_contract(contract_path: Path, agent_config: AgentConfig) -> Agen
     except ContractValidationError:
         raise
     except Exception as e:
-        raise ValueError(f"Failed to parse YAML contract from `{'/'.join(contract_path.parts[-2:])}`:\n{e}") from e
+        raise ValueError(f"Failed to parse YAML contract from `{contract_name}`:\n{e}") from e
 
 
 def get_contract(contract_path: Path, agent_config: AgentConfig) -> AgentContractRequest:

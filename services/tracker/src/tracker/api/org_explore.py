@@ -129,6 +129,7 @@ async def org_explore(
     cached = explore_cache.get(key)
     if isinstance(cached, AdminExploreResponse):
         return cached
+    await database_call(fleet.limit_explore_statement_time)
     response = await database_call(lambda: build_explore(fleet, query, datetime.now(UTC)))
     current = FleetSpan(query.start, query.end, response.step, query.filters)
     previous = FleetSpan(response.previous_start, query.start, response.step, query.filters)
@@ -162,6 +163,7 @@ async def org_breakdown(
     cached = explore_cache.get(key)
     if isinstance(cached, AdminBreakdownResponse):
         return cached
+    await database_call(fleet.limit_explore_statement_time)
     by: Dimension = dimension
     response = await database_call(lambda: build_breakdown(fleet, query, by, datetime.now(UTC), None))
     current = FleetSpan(query.start, query.end, None, query.filters, by)
@@ -190,12 +192,13 @@ async def org_runs(
     query: OrgQuery,
     status: Annotated[BenchmarkStatus | None, Query(description="Only list runs in this status.")] = None,
     limit: Annotated[int, Query(ge=1, le=MAX_RUN_PAGE, description="How many runs to return.")] = RUN_PAGE,
-    offset: Annotated[int, Query(ge=0, description="How many runs to skip.")] = 0,
+    offset: Annotated[int, Query(ge=0, le=2**63 - 1, description="How many runs to skip.")] = 0,
 ) -> AdminRunsResponse:
     key = ("runs", status, limit, offset, *query.key)
     cached = explore_cache.get(key)
     if isinstance(cached, AdminRunsResponse):
         return cached
+    await database_call(fleet.limit_explore_statement_time)
 
     def read() -> Any:
         page = build_runs(fleet, query, status, limit, offset, datetime.now(UTC))
@@ -226,6 +229,7 @@ async def org_explore_options(
     cached = explore_cache.get(key)
     if isinstance(cached, AdminExploreOptionsResponse):
         return cached
+    await database_call(fleet.limit_explore_statement_time)
     options = await database_call(lambda: build_options(fleet, query))
     options.organization = [option for option in options.organization if option.value == str(org.id)]
     explore_cache[key] = options

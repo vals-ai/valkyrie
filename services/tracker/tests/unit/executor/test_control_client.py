@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import httpx
@@ -6,7 +7,14 @@ from pydantic import BaseModel
 
 from tracker.executor import control_client
 from tracker.executor.control_client import ControlClient
-from tracker.executor.control_tasks import RemoteGraderGrantResponse
+from tracker.executor.control_protocol import AttemptRef, DispatchRef, PhaseRef
+from tracker.executor.control_tasks import (
+    RemoteGraderGrantResponse,
+    TaskAccountingRequest,
+    TaskControl,
+    TaskResumeRequest,
+    TaskSearchCostsRequest,
+)
 
 
 class _Body(BaseModel):
@@ -78,6 +86,59 @@ async def test_compare_and_set_operation_raises_on_first_read_timeout(monkeypatc
         await client.call("transition_task", _Body(ok=True), _Body)
 
     assert len(attempts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx.ConnectTimeout("timed out"), httpx.ConnectError("refused")])
+@pytest.mark.description("A request that never connected is sent again, even for a compare-and-set operation.")
+async def test_compare_and_set_operation_retries_a_failed_connection(
+    monkeypatch: pytest.MonkeyPatch, error: httpx.TransportError
+) -> None:
+    monkeypatch.setattr(control_client.random, "uniform", lambda _low, _high: 0)
+    attempts: list[str] = []
+    client = _client([error, httpx.Response(200, json={"ok": True})], attempts)
+
+    result = await client.call("fail_task", _Body(ok=True), _Body)
+
+    assert result.ok
+    assert attempts == ["/executor-control/v1/fail_task"] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.description(
+    "A compare-and-set operation called as replayable survives a lost response and a gateway error."
+)
+async def test_replayable_call_survives_transient_control_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(control_client.random, "uniform", lambda _low, _high: 0)
+    attempts: list[str] = []
+    client = _client(
+        [httpx.ReadTimeout("stalled"), httpx.Response(503), httpx.Response(200, json={"ok": True})], attempts
+    )
+
+    result = await client.call("fail_task", _Body(ok=True), _Body, replayable=True)
+
+    assert result.ok
+    assert attempts == ["/executor-control/v1/fail_task"] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", ["accounting", "checkpoint", "search_costs"])
+@pytest.mark.description("A task's accounting, checkpoint and search cost writes survive a failed connection.")
+async def test_task_writes_survive_a_failed_connection(monkeypatch: pytest.MonkeyPatch, write: str) -> None:
+    monkeypatch.setattr(control_client.random, "uniform", lambda _low, _high: 0)
+    attempts: list[str] = []
+    client = _client([httpx.ConnectError("refused"), httpx.Response(200, json={"accepted": True})], attempts)
+    ref = DispatchRef(benchmark_id=uuid4(), dispatch_id=client.dispatch_id)
+    attempt = AttemptRef(org_id=uuid4(), task_row_id=uuid4(), task_id="task", started_at=datetime.now(UTC))
+    requests = {
+        "accounting": TaskAccountingRequest(ref=ref, attempt=attempt, summary={}),
+        "checkpoint": TaskResumeRequest(ref=ref, attempt=attempt, phase=PhaseRef(token=uuid4()), state={}),
+        "search_costs": TaskSearchCostsRequest(ref=ref, attempt=attempt, charges=[]),
+    }
+
+    await getattr(TaskControl(client, ref), write)(requests[write])
+
+    assert len(attempts) == 2
 
 
 @pytest.mark.asyncio

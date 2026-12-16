@@ -21,6 +21,8 @@ The project service will own each project, its limit, its key secret and its tot
 - The Usage API path returns HTTP 503 when the Usage API, its export watermark, or AWS credentials are unavailable, and HTTP 409 when `environment` does not match `VALKYRIE_STAGE`.
 - `GET /orgs/{org_id}/projects/{project_id}/budget?environment=` returns `limit_usd` from `project_limit`, `spend_usd` as the cost route's `total_usd`, and `remaining_usd` floored at 0. `limit_usd` and `remaining_usd` are null when no limit is saved.
 - Key spend counts when its run is not linked to any project. The body includes `tracker_by_type_usd`, `run_model_usd`, `key_model_usd` and `grading_model_usd` beside `total_usd`.
+- `PUT /orgs/{org_id}/raw-key-links` takes `provider`, `account`, `key_id`, and `project_handle`. It replaces the earlier link with the named live project in that org.
+- `GET` on the same path lists the org's links with each project's handle, and `DELETE` with the key as query parameters removes one.
 - Alembic owns the schema: `alembic upgrade head` creates or updates it before the service starts.
 - Run it with its own database: `docker compose up --build`, then open http://localhost:8010/health.
 - Test it: `uv run pytest`.

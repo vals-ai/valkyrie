@@ -152,6 +152,8 @@ async def download_dataset(location: DatasetLocation, source: str) -> AsyncGener
             return
         await _download_harbor(source, destination)
         downloaded = list(destination.iterdir())
+        if len(downloaded) == 1 and downloaded[0].is_symlink():
+            raise ValkyrieInputError(f"{downloaded[0]} is a symbolic link")
         if len(downloaded) == 1 and downloaded[0].is_dir() and not (downloaded[0] / CONFIG_FILE).is_file():
             yield downloaded[0]
         else:

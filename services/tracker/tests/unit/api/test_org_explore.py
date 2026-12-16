@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import Session
+from sqlmodel import Session, text
 
 from main import app
 from tests.factories import make_benchmark, make_task
@@ -70,6 +70,20 @@ def acme(monkeypatch: pytest.MonkeyPatch, control_postgres_session: Session) -> 
 
 
 class TestOrgExplore:
+    @pytest.mark.description("Usage queries get a transaction-local timeout without relaxing shorter limits.")
+    @pytest.mark.parametrize("existing_ms", [0, 500])
+    def test_statement_timeout(self, acme: Org, control_postgres_session: Session, existing_ms: int) -> None:
+        session = control_postgres_session
+        session.exec(text(f"SET LOCAL statement_timeout = {existing_ms}"))
+        timeout = text("SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'")
+
+        response = _client.get("/org/explore/options", params={"last": 86400})
+
+        assert response.status_code == 200
+        assert 0 < session.exec(timeout).scalar_one() <= (existing_ms or 15000)
+        session.rollback()
+        assert session.exec(timeout).scalar_one() == 0
+
     @pytest.mark.description("A member who is not an organization admin is refused with 403.")
     def test_members_are_refused(self, acme: Org, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(org_explore, "is_billing_admin", AsyncMock(return_value=False))

@@ -32,13 +32,15 @@ def build_openapi() -> dict[str, Any]:
     }
 
     schema["security"] = BEARER_OR_API_KEY
+    for operation in schema["paths"]["/raw-key-links"].values():
+        operation["security"] = BEARER_ONLY
     schema["paths"]["/health"]["get"]["security"] = []
     schema["paths"]["/health/ready"]["get"]["security"] = []
     schema["paths"]["/auth/cli"]["get"]["security"] = []
     schema["paths"]["/.well-known/openid-configuration"]["get"]["security"] = []
     schema["paths"]["/.well-known/jwks.json"]["get"]["security"] = []
     for path, methods in schema["paths"].items():
-        if path.startswith(("/orgs", "/access-keys", "/admin")):
+        if path.startswith(("/orgs", "/access-keys", "/admin")) or path == "/projects/{handle}/gateway-session":
             for operation in methods.values():
                 operation["security"] = BEARER_ONLY
     for path in (

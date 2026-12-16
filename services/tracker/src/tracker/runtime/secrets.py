@@ -6,6 +6,7 @@ from benchmark_service import SandboxProviderConfig, sandbox_provider_config_fro
 from pydantic import ValidationError
 
 from tracker import config
+from tracker.clients.vals_sandbox import PublicValsSandboxProviderConfig
 from tracker.exceptions import InvalidSandboxConfigurationError, SecretConfigurationError
 
 
@@ -36,7 +37,9 @@ def is_vals_sandbox_credential(name: str, org_id: UUID | None = None) -> bool:
     return name in config.MANAGED_VALS_SANDBOX_SECRETS
 
 
-def validate_provider_secret_type(provider_type: str, secret_name: str, managed_org_id: UUID | None) -> None:
+def validate_provider_secret_type(
+    provider_type: str, secret_name: str, managed_org_id: UUID | None, *, operator_approved: bool = False
+) -> None:
     if not config.AUTH_REQUIRED:
         return
     if is_vals_sandbox_credential(secret_name):
@@ -47,16 +50,21 @@ def validate_provider_secret_type(provider_type: str, secret_name: str, managed_
             and config.MANAGED_VALS_SANDBOX_URL
         ):
             return
-    elif provider_type in {"daytona", "daytona_v2", "modal"}:
+    elif provider_type in {"daytona", "daytona_v2", "modal"} or (provider_type == "vals_sandbox" and operator_approved):
         return
     raise SecretConfigurationError("Sandbox provider secrets do not support this provider for this organization.")
 
 
-def sandbox_provider_config_from_secret(secret: SecretValue, provider_type: str) -> SandboxProviderConfig:
+def sandbox_provider_config_from_secret(
+    secret: SecretValue, provider_type: str, *, pin_public_ips: bool = False
+) -> SandboxProviderConfig:
     if not isinstance(secret, dict):
         raise InvalidSandboxConfigurationError("Expected sandbox provider secret to be a JSON object")
+    mapping = {**secret, "type": provider_type}
     try:
-        return sandbox_provider_config_from_mapping({**secret, "type": provider_type})
+        if provider_type == "vals_sandbox" and pin_public_ips:
+            return PublicValsSandboxProviderConfig.model_validate(mapping)
+        return sandbox_provider_config_from_mapping(mapping)
     except ValidationError as error:
         details = "; ".join(
             f"{'.'.join(map(str, detail['loc']))}: {detail['msg']}" for detail in error.errors(include_input=False)
@@ -74,15 +82,17 @@ async def fetch_sandbox_provider_config(
     secret_store: SecretStore,
     provider_type: str,
     managed_org_id: UUID | None = None,
+    *,
+    operator_approved: bool = False,
 ) -> SandboxProviderConfig:
-    validate_provider_secret_type(provider_type, secret_name, managed_org_id)
+    validate_provider_secret_type(provider_type, secret_name, managed_org_id, operator_approved=operator_approved)
     secret = await secret_store.get(secret_name)
-    if config.AUTH_REQUIRED and provider_type == "vals_sandbox":
+    if config.AUTH_REQUIRED and is_vals_sandbox_credential(secret_name):
         url = config.MANAGED_VALS_SANDBOX_URL
         if not url or not isinstance(secret, dict) or secret.get("VALS_SANDBOX_API_URL", url) != url:
             raise SecretConfigurationError("Vals Sandbox requires the deployment's configured API URL.")
         secret = {**secret, "VALS_SANDBOX_API_URL": url}
-    return sandbox_provider_config_from_secret(secret, provider_type)
+    return sandbox_provider_config_from_secret(secret, provider_type, pin_public_ips=config.AUTH_REQUIRED)
 
 
 async def resolve_secrets(secrets: dict[str, str], secret_store: SecretStore) -> dict[str, str]:

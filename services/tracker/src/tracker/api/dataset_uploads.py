@@ -73,8 +73,10 @@ def _owner(response: Response, identity: RequestIdentity = Depends(get_current_i
     response.headers["Cache-Control"] = "private, no-store"
     if identity.user_id:
         return f"user:{identity.user_id}"
-    if identity.access_key_id:
-        return f"key:{identity.access_key_id}"
+    if key_id := identity.access_key_id:
+        if key_id.startswith("K") and identity.descope_session_subject == key_id:
+            return f"user:{key_id}"
+        return f"key:{key_id}"
     if not config.AUTH_REQUIRED:
         return "local"
     raise HTTPException(status_code=403, detail="Archive uploads require an identifiable user or access key")

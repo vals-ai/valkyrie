@@ -62,6 +62,8 @@ def test_openapi_declares_authentication() -> None:
     assert "security" not in schema["paths"]["/start-benchmark"]["post"]
     assert schema["paths"]["/auth/cli"]["get"]["security"] == []
     assert schema["paths"]["/access-keys"]["post"]["security"] == [{"BearerAuth": []}]
+    for method in ("get", "put", "delete"):
+        assert schema["paths"]["/raw-key-links"][method].get("security", schema["security"]) == [{"BearerAuth": []}]
 
 
 @pytest.mark.description("The schema has no storage override route and no `managed_s3_bucket` start field.")
@@ -107,8 +109,20 @@ def test_openapi_includes_scheduler_overview_contract() -> None:
             "default": 100,
             "title": "Active Limit",
         },
-        "waiting_offset": {"type": "integer", "minimum": 0, "default": 0, "title": "Waiting Offset"},
-        "active_offset": {"type": "integer", "minimum": 0, "default": 0, "title": "Active Offset"},
+        "waiting_offset": {
+            "type": "integer",
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "default": 0,
+            "title": "Waiting Offset",
+        },
+        "active_offset": {
+            "type": "integer",
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "default": 0,
+            "title": "Active Offset",
+        },
         "include_capacity": {
             "type": "boolean",
             "default": False,

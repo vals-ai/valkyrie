@@ -38,13 +38,16 @@ def test_new_revision_renders_from_template(tmp_path: Path) -> None:
 
 
 @pytest.mark.description(
-    "Upgrading an empty database to head builds the schema the models declare, and refuses a second name that differs only in case or spaces."
+    "A fresh database or either prior head upgrades to the model schema and rejects duplicate project names."
 )
-def test_upgrade_matches_models(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prior", [None, "0005", "0007"])
+def test_upgrade_matches_models(tmp_path: Path, prior: str | None) -> None:
     bound = create_engine(f"sqlite:///{tmp_path / 'projects.db'}")
     config = Config(ALEMBIC_INI)
     with bound.begin() as connection:
         config.attributes["connection"] = connection
+        if prior is not None:
+            command.upgrade(config, prior)
         command.upgrade(config, "head")
 
     with bound.connect() as connection:

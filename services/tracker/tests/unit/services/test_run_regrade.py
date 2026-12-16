@@ -3,10 +3,11 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from sqlmodel import Session
 
 from tests.factories import make_benchmark
 from tracker.auth.identity import RequestIdentity
-from tracker.database.models import Task
+from tracker.database.models import Org, Task
 from tracker.domain import BenchmarkStatus, TaskStatus
 from tracker.services.datasets.artifacts import SAVED_ARTIFACTS_RUN
 from tracker.services.datasets.ref import HostedDataset
@@ -66,6 +67,24 @@ class TestDatasetRegrade:
         tasks = regrade_tasks([task("graded", TaskStatus.FINISHED)])
 
         assert (tasks.eval_resume_states, tasks.skipped_task_ids) == ({}, ["graded"])
+
+    @pytest.mark.description("Regrading a run with an out-of-range saved concurrency uses the normal run default.")
+    def test_legacy_concurrency(self, database_session: Session) -> None:
+        source = make_benchmark(status=BenchmarkStatus.FINISHED)
+        source.arguments = source.arguments.model_copy(update={"concurrency": 2**63})
+        database_session.add(source)
+        database_session.commit()
+        database_session.refresh(source)
+        org = database_session.get(Org, source.org_id)
+        assert org is not None
+
+        run = regrade_run(
+            source,
+            regrade_tasks([task("graded", TaskStatus.FINISHED)], source.id),
+            RequestIdentity(org=org),
+        )
+
+        assert run.arguments.concurrency == run.managed_start_benchmark_request().concurrency == 5
 
     @pytest.mark.description("The new run takes its benchmark, dataset and version from the pinned dataset.")
     def test_the_new_run_takes_the_pinned_dataset(self) -> None:
