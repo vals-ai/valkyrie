@@ -765,7 +765,7 @@ class TestCarryArtifacts:
         scratch = tmp_path / "scratch"
         scratch.mkdir()
 
-        with pytest.raises(SeparateVerifierError):
+        with pytest.raises(ArtifactCarryError):
             clean_archive(archive, "output", "/workspace/output", scratch, "workspace/output")
 
     @pytest.mark.description(
@@ -975,7 +975,7 @@ class TestCarryArtifacts:
         scratch = tmp_path / "scratch"
         scratch.mkdir()
 
-        with pytest.raises(SeparateVerifierError, match="more than this run will carry"):
+        with pytest.raises(ArtifactCarryError, match="more than this run will carry"):
             clean_archive(archive, "out", "/work/out", scratch)
 
     @pytest.mark.description("A truncated archive is an error and not a crash.")
@@ -1001,5 +1001,5 @@ class TestCarryArtifacts:
             StagedArtifact("out.tar.gz", f"{tmp_path}/work/out", path, "main", partial(shell.stream_download, path))
         ]
 
-        with pytest.raises(SeparateVerifierError, match="is over 100 bytes"):
+        with pytest.raises(ArtifactCarryError, match="is over 100 bytes"):
             await _carry_artifacts(shell, staged, [])

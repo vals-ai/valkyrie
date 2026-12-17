@@ -192,6 +192,10 @@ class RunMonitoringRules(ResponseModel):
     watcher_policy_pack: str | None = None
     allowed_cidrs: list[str] = []
     allowed_hosts: list[str] = []
+    engagement: Annotated[
+        dict[str, Any] | None,
+        Field(description="Warden engagement document. The run monitor validates it and fails closed."),
+    ] = None
 
 
 class S3UploadResultsResponse(ResponseModel):

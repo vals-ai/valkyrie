@@ -3491,6 +3491,111 @@ class TestRunRecovery:
         assert dispatches[0].executor_release_id == "test-release"
         assert mock_launcher.queued_calls[0]["execution_context_json"]["verified_task_ids"] == ["task_error"]
 
+    @pytest.mark.description("Force retry resets a selected finished task mid-run while still rejecting active tasks.")
+    async def test_force_retry_mid_run_resets_selected_finished_task(
+        self,
+        example_benchmark_object: Benchmark,
+        database_session: Session,
+        monkeypatch: MonkeyPatch,
+        mock_launcher: Any,
+    ) -> None:
+        benchmark_row = example_benchmark_object
+        benchmark_row.status = BenchmarkStatus.IN_PROGRESS
+        finished_task = Task(
+            org_id=TEST_ORG_ID,
+            task_id="task_finished",
+            benchmark=benchmark_row.id,
+            status=TaskStatus.FINISHED,
+            eval_resume_state={"checkpoint": "saved"},
+            evaluation_result={"score": 1.0},
+            final_output="done",
+        )
+        active_task = Task(
+            org_id=TEST_ORG_ID,
+            task_id="task_active",
+            benchmark=benchmark_row.id,
+            status=TaskStatus.IN_PROGRESS,
+        )
+        database_session.add_all([benchmark_row, finished_task, active_task])
+        database_session.commit()
+
+        async def _verify_task_ids(*_args: Any, **kwargs: Any) -> VerifyTaskIdsResponse:
+            return VerifyTaskIdsResponse(task_ids=list(kwargs.get("task_ids", [])))
+
+        monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_task_ids)
+        monkeypatch.setattr(
+            main_module.SchedulerRepository, "try_task_evaluation_transaction_lock", lambda *_args: True
+        )
+
+        without_force = client.post(
+            f"/retry-or-resume-benchmark/{benchmark_row.id}?retry=true",
+            json={"task_ids": ["task_finished"]},
+        )
+        assert without_force.status_code == 400
+        assert "ERROR or STOPPED status" in without_force.json()["detail"]
+
+        active_force = client.post(
+            f"/retry-or-resume-benchmark/{benchmark_row.id}?retry=true&force=true",
+            json={"task_ids": ["task_active"]},
+        )
+        assert active_force.status_code == 400
+        assert "ERROR, STOPPED, or FINISHED status" in active_force.json()["detail"]
+
+        forced_auto = client.post(
+            f"/retry-or-resume-benchmark/{benchmark_row.id}?retry=true&force=true",
+            json={"task_ids": ["task_finished"]},
+        )
+        assert forced_auto.status_code == 200
+        database_session.expire_all()
+        refreshed_finished = database_session.get(Task, finished_task.id)
+        refreshed_active = database_session.get(Task, active_task.id)
+        assert refreshed_finished is not None
+        assert refreshed_finished.status == TaskStatus.EVALUATING
+        assert refreshed_finished.eval_resume_state == {"checkpoint": "saved"}
+        assert refreshed_active is not None
+        assert refreshed_active.status == TaskStatus.IN_PROGRESS
+        assert mock_launcher.queued_calls[0]["execution_context_json"]["verified_task_ids"] == ["task_finished"]
+
+        refreshed_finished.status = TaskStatus.FINISHED
+        database_session.add(refreshed_finished)
+        database_session.commit()
+
+        forced_scratch = client.post(
+            f"/retry-or-resume-benchmark/{benchmark_row.id}?retry=true&force=true&retry_mode=from_scratch",
+            json={"task_ids": ["task_finished"]},
+        )
+        assert forced_scratch.status_code == 200
+        database_session.expire_all()
+        refreshed_finished = database_session.get(Task, finished_task.id)
+        assert refreshed_finished is not None
+        assert refreshed_finished.status == TaskStatus.PENDING
+        assert refreshed_finished.eval_resume_state is None
+
+    @pytest.mark.description("Force retry rejects resume calls and requests without explicit task IDs.")
+    async def test_force_retry_rejects_missing_retry_or_task_ids(
+        self,
+        example_benchmark_object: Benchmark,
+        database_session: Session,
+    ) -> None:
+        benchmark_row = example_benchmark_object
+        benchmark_row.status = BenchmarkStatus.IN_PROGRESS
+        database_session.add(benchmark_row)
+        database_session.commit()
+
+        resume_force = client.post(
+            f"/retry-or-resume-benchmark/{benchmark_row.id}?retry=false&force=true",
+            json={"task_ids": ["task_finished"]},
+        )
+        assert resume_force.status_code == 400
+        assert resume_force.json()["detail"] == "Force retry requires retry=true."
+
+        missing_ids = client.post(
+            f"/retry-or-resume-benchmark/{benchmark_row.id}?retry=true&force=true",
+            json={"task_ids": []},
+        )
+        assert missing_ids.status_code == 400
+        assert missing_ids.json()["detail"] == "Force retry requires explicit task_ids."
+
     @pytest.mark.usefixtures("process_benchmark_env")
     async def test_running_retry_repairs_error_and_later_finalizes_same_run(
         self,

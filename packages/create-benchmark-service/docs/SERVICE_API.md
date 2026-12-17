@@ -30,7 +30,7 @@ This page lists what your `BenchmarkService` subclass implements, what `Benchmar
 - `get_service_version()` lets the benchmark report its own service version. When it returns `None`, `/version` falls back to the installed benchmark package version.
 - `get_dataset_version(dataset)` returns the dataset's version label, and `supports_dataset_version_selection(dataset)` and `open_dataset_version(dataset, version)` pin one version per request. Both are covered in [Dataset versions](DATASET_VERSIONS.md).
 - `grading_requirements(task_id, dataset)` lists the Gateway model keys a task's grading needs. See [Grading](GRADING.md#grading-requirements).
-- `monitoring_requirements(task_ids, dataset)` returns the policy text, Watcher policy pack, and allowed CIDRs and hosts that an external run monitor applies to a run of those tasks. It returns an empty `MonitoringRequirementsResponse` by default.
+- `monitoring_requirements(task_ids, dataset)` returns the policy text, Watcher policy pack, allowed CIDRs and hosts, and an optional Warden engagement document that an external run monitor applies to a run of those tasks. It returns an empty `MonitoringRequirementsResponse` by default.
 
 ### Dispatch order
 
@@ -165,7 +165,7 @@ These Pydantic models (in `schemas.py`) make up the requests and responses.
 - **`EvaluateResponseRequest`**: `task_id`, `response` or `eval_resume_state`, `dataset`, an optional `sandbox_provider`, and an optional caller-owned `instance_id` for resume. A `grading_token` is accepted on WebSocket requests only.
 - **`GradingSubmission`**: a typed `TextGradingSubmission` or `ArtifactGradingSubmission`, passed only to the sandbox-grading hook.
 - **`GradingRequirementsRequest`** and **`GradingRequirementsResponse`**: a task ID and nullable dataset in, the complete list of Gateway model keys for that task out.
-- **`MonitoringRequirementsResponse`**: `policy`, `watcher_policy_pack`, `allowed_cidrs`, and `allowed_hosts` for an external run monitor.
+- **`MonitoringRequirementsResponse`**: `policy`, `watcher_policy_pack`, `allowed_cidrs`, `allowed_hosts`, and `engagement` for an external run monitor. The monitor validates `engagement` and refuses a run with an invalid one.
 - **`FinalScoreResult`** and **`FinalScoreResponse`**: `score` (a float), `metadata`, and `tasks_evaluated`.
 
 ## Utilities

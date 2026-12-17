@@ -654,6 +654,7 @@ def test_monitored_runs_list_only_opted_in_in_progress_runs_of_the_org(
         watcher_policy_pack="core+web",
         allowed_cidrs=["10.0.0.0/8"],
         allowed_hosts=["range.test"],
+        engagement={"kind": "generic"},
     )
     monitored.arguments = monitored.arguments.model_copy(update={"monitoring": monitoring, "monitoring_rules": rules})
     unmonitored = Benchmark(org_id=monitored.org_id, name=monitored.name, arguments=example_benchmark_object.arguments)
@@ -682,6 +683,7 @@ def test_monitored_runs_list_only_opted_in_in_progress_runs_of_the_org(
                 "watcher_policy_pack": "core+web",
                 "allowed_cidrs": ["10.0.0.0/8"],
                 "allowed_hosts": ["range.test"],
+                "engagement": {"kind": "generic"},
             }
         ]
     }

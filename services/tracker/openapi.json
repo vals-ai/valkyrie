@@ -12027,6 +12027,16 @@
             }
           },
           {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Force"
+            }
+          },
+          {
             "name": "update_agent",
             "in": "query",
             "required": false,
@@ -19672,6 +19682,18 @@
             "type": "array",
             "title": "Allowed Hosts",
             "default": []
+          },
+          "engagement": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Engagement"
           }
         },
         "type": "object",
@@ -22362,6 +22384,19 @@
             "type": "array",
             "title": "Allowed Hosts",
             "default": []
+          },
+          "engagement": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Engagement",
+            "description": "Warden engagement document. The run monitor validates it and fails closed."
           }
         },
         "additionalProperties": false,

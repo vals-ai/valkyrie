@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import os
+import re
 import shlex
 import uuid
 from collections import deque
@@ -172,7 +173,22 @@ _REJECTED_REQUEST_MESSAGES = ("did you add it through the daytona dashboard",)
 _ACCOUNT_REJECTED_MESSAGES = ("organization is suspended",)
 _REJECTED_PULL_MESSAGES = ("401 unauthorized", "403 forbidden", "404 not found", "manifest unknown")
 # The org-wide quota frees up as other sandboxes end, so creating again later can succeed.
-_QUOTA_EXHAUSTED_MESSAGES = ("total cpu limit exceeded",)
+_QUOTA_EXHAUSTED_MESSAGES = (
+    "total cpu limit exceeded",
+    "total memory limit exceeded",
+    "total disk limit exceeded",
+    "total gpu limit exceeded",
+)
+_ORG_QUOTA_LIMIT_RE = re.compile(
+    r"total\s+(cpu|memory|disk|gpu)\s+limit\s+exceeded(?:\.\s*maximum\s+allowed:\s*([^\n.]+))?",
+    re.IGNORECASE,
+)
+_QUOTA_RESOURCE_LABELS: Mapping[str, str] = {
+    "cpu": "CPU",
+    "memory": "memory",
+    "disk": "disk",
+    "gpu": "GPU",
+}
 _TRANSIENT_ERROR_MESSAGES = (*_TRANSPORT_ERROR_MESSAGES, *_THROTTLED_ERROR_MESSAGES, *_QUOTA_EXHAUSTED_MESSAGES)
 _PROVIDER_ERROR_PREFIXES: Mapping[type[SandboxError], str] = {
     SandboxAccountRejectedError: "Daytona rejected the sandbox request",
@@ -464,6 +480,24 @@ def _is_transient_error(exc: BaseException) -> bool:
 
 def _is_rejected_pull(exc: DaytonaError | ClientResponseError) -> bool:
     return _message_contains(exc, ("sandboxstate.build_failed",)) and _message_contains(exc, _REJECTED_PULL_MESSAGES)
+
+
+def _quota_exceeded_error(exc: DaytonaError | ClientResponseError) -> SandboxConnectionError | None:
+    match = _ORG_QUOTA_LIMIT_RE.search(str(exc))
+    if match is None:
+        return None
+    resource = match.group(1).lower()
+    limit = f" (maximum allowed: {match.group(2).strip()})" if match.group(2) else ""
+    guidance = (
+        "Lower run concurrency, archive unused sandboxes, or wait for active sandboxes to finish."
+        if resource == "disk"
+        else "Lower run concurrency or wait for active sandboxes to finish."
+    )
+    error = SandboxConnectionError(
+        f"Daytona organization {_QUOTA_RESOURCE_LABELS[resource]} limit reached{limit} after retrying. {guidance}"
+    )
+    error.cause_code = "capacity_limit"
+    return error
 
 
 def _error_kind(exc: DaytonaError | ClientResponseError) -> type[SandboxError]:
@@ -1372,6 +1406,8 @@ class DaytonaSandboxProvider(SandboxProvider):
         )
 
     def _sandbox_error(self, exc: DaytonaError) -> SandboxError:
+        if (quota_error := _quota_exceeded_error(exc)) is not None:
+            return quota_error
         kind = _error_kind(exc)
         return kind(f"{_PROVIDER_ERROR_PREFIXES[kind]}: {exc}")
 

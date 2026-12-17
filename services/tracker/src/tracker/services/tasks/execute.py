@@ -113,6 +113,7 @@ from tracker.exceptions import (
     ExecutionAuthorityRevoked,
     GenerationTerminationUnconfirmedError,
     InvalidSandboxConfigurationError,
+    OutputArtifactError,
     SandboxDNSResolutionError,
     SandboxSetupError,
     TrackerServiceError,
@@ -279,6 +280,24 @@ async def _child_egress_grants(
 
 def _rejected_source(exc: BaseException, source: str | None) -> str | None:
     return ACCOUNT_REJECTION_SOURCE if isinstance(exc, SandboxAccountRejectedError) else source
+
+
+def _should_capture_task_failure(exc: BaseException) -> bool:
+    if is_agent_outcome(exc):
+        return False
+    if isinstance(exc, OutputArtifactError) and exc.missing:
+        return False
+    return not isinstance(
+        exc,
+        (
+            VerifierResultError,
+            UnsupportedSandboxConfigError,
+            SandboxAccountRejectedError,
+            SandboxSourceRejectedError,
+            SandboxImageBuildError,
+            ArtifactCarryError,
+        ),
+    )
 
 
 def _exception_message(exc: BaseException) -> str:
@@ -1248,17 +1267,7 @@ async def _process_task_attempt(
                             "transient": failure.transient,
                         },
                     )
-                    if not is_agent_outcome(exc) and not isinstance(
-                        exc,
-                        (
-                            VerifierResultError,
-                            UnsupportedSandboxConfigError,
-                            SandboxAccountRejectedError,
-                            SandboxSourceRejectedError,
-                            SandboxImageBuildError,
-                            ArtifactCarryError,
-                        ),
-                    ):
+                    if _should_capture_task_failure(exc):
                         with sentry_sdk.new_scope() as scope:
                             scope.set_tag("failure_category", failure.category.value)
                             scope.set_tag("failure_phase", phase.value)

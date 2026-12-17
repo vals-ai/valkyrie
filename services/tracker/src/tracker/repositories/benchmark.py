@@ -517,11 +517,12 @@ class BenchmarkRepository:
         ).first()
 
     def final_score_stderr(self, benchmark: Benchmark) -> float | None:
-        stderr = self._session.exec(
-            select(col(FinalEvaluation.properties)["score_stderr"])
+        properties = self._session.exec(
+            select(col(FinalEvaluation.properties))
             .where(col(FinalEvaluation.benchmark) == benchmark.id)
             .where(col(FinalEvaluation.org_id) == benchmark.org_id)
         ).first()
+        stderr = properties.get("score_stderr") if isinstance(properties, Mapping) else None
         if isinstance(stderr, bool) or not isinstance(stderr, int | float) or not math.isfinite(stderr):
             return None
         return float(stderr)
@@ -637,11 +638,23 @@ class BenchmarkRepository:
         return list(self._session.exec(query).all())
 
     def retry_candidates(
-        self, benchmark: Benchmark, retry: bool, rerun_task_ids: Sequence[str], *, for_update: bool = False
+        self,
+        benchmark: Benchmark,
+        retry: bool,
+        rerun_task_ids: Sequence[str],
+        *,
+        force: bool = False,
+        for_update: bool = False,
     ) -> list[Task]:
         query = select(Task).where(col(Task.benchmark) == benchmark.id, col(Task.org_id) == benchmark.org_id)
         if benchmark.status == BenchmarkStatus.IN_PROGRESS:
-            query = query.where(col(Task.status).in_([TaskStatus.ERROR, TaskStatus.STOPPED]))
+            query = query.where(
+                col(Task.status).in_(
+                    [TaskStatus.ERROR, TaskStatus.STOPPED, TaskStatus.FINISHED]
+                    if force and retry and rerun_task_ids
+                    else [TaskStatus.ERROR, TaskStatus.STOPPED]
+                )
+            )
             if rerun_task_ids:
                 query = query.where(col(Task.task_id).in_(rerun_task_ids))
         elif retry and rerun_task_ids:
@@ -1069,7 +1082,7 @@ class BenchmarkRepository:
 
     def task_rewards(self, org_id: UUID, benchmark_id: UUID) -> dict[str, object]:
         rows = self._session.exec(
-            select(Task.task_id, col(EvaluationResult.result)["rewards"])
+            select(Task.task_id, col(EvaluationResult.result))
             .select_from(EvaluationResult)
             .join(Task, col(EvaluationResult.task) == col(Task.id))
             .where(col(Task.benchmark) == benchmark_id)
@@ -1079,8 +1092,8 @@ class BenchmarkRepository:
             .order_by(col(EvaluationResult.task), desc(EvaluationResult.created_at), desc(EvaluationResult.id))
         ).all()
         rewards: dict[str, object] = {}
-        for task_id, task_rewards in rows:
-            rewards.setdefault(task_id, task_rewards)
+        for task_id, result in rows:
+            rewards.setdefault(task_id, result.get("rewards") if isinstance(result, Mapping) else None)
         return rewards
 
     def list_in_progress_with_pending_tasks(self) -> Sequence[Benchmark]:

@@ -12,13 +12,15 @@ from sqlmodel import Session, select
 from tests.utils import TEST_ORG_ID
 from tracker.database.models import Benchmark, Org, Task
 from tracker.domain import TaskStatus
-from tracker.exceptions import ExecutionAuthorityRevoked, SandboxError, SandboxSetupError
+from tracker.exceptions import ExecutionAuthorityRevoked, OutputArtifactError, SandboxError, SandboxSetupError
 from tracker.executor.control_protocol import DispatchRef, TaskRef
 from tracker.executor.control_tasks import TaskControl, TaskState
+from tracker.services.datasets.separate_verifier import ArtifactCarryError
 from tracker.services.tasks.execute import ResizableLimiter, TaskMonitor, TrackedTask, TrackedTaskStatus
 import tracker.services.tasks.execute as task_execution
 from tracker.services.runs.stop import apply_shed_benchmark
 from tracker.services.tasks.execute import _exception_message as exception_message
+from tracker.services.tasks.execute import _should_capture_task_failure as should_capture_task_failure
 
 
 @pytest.mark.description("Persisted task error text keeps the original error behind tracker wrappers.")
@@ -610,3 +612,19 @@ async def test_tracked_task_skips_sentry_when_failure_write_is_rejected(
     assert await TrackedTask(fail(), control, state.started_at).run(None, state) == {"task_0": None}
     capture.assert_not_called()
     log_error.assert_not_called()
+
+
+@pytest.mark.description(
+    "Missing required output artifacts and carried-artifact limit errors stay out of Sentry while upload failures report."
+)
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (OutputArtifactError("Required output artifact missing: /logs/trajectory.json", missing=True), False),
+        (OutputArtifactError("Failed to stat output artifact: /logs/trajectory.json", missing=False), True),
+        (ArtifactCarryError("An artifact unpacks to more than this run will carry"), False),
+        (SandboxSetupError("Failed to create sandbox"), True),
+    ],
+)
+def test_should_capture_task_failure_filters_missing_output_artifacts(exc: Exception, expected: bool) -> None:
+    assert should_capture_task_failure(exc) is expected

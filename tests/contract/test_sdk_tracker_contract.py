@@ -273,7 +273,11 @@ ROUTES = (
     ("/retrieve-results", "get", "benchmark_id s3 task_ids"),
     ("/preview-results", "get", "benchmark_id task_ids"),
     ("/stop-benchmark/{benchmark_id}", "post", "benchmark_id force"),
-    ("/retry-or-resume-benchmark/{benchmark_id}", "post", "benchmark_id retry retry_mode concurrency update_agent"),
+    (
+        "/retry-or-resume-benchmark/{benchmark_id}",
+        "post",
+        "benchmark_id retry retry_mode force concurrency update_agent",
+    ),
     ("/rescore-benchmark/{benchmark_id}", "post", "benchmark_id"),
     ("/regrade-benchmark/{benchmark_id}", "post", "benchmark_id"),
     ("/benchmarks/status", "get", "ids"),
@@ -896,6 +900,7 @@ def test_tracker_routes_match_the_sdk_http_contract() -> None:
     retry_parameters = {parameter["name"]: parameter for parameter in retry["parameters"]}
     assert retry_parameters["retry"]["schema"]["default"] == retry_fixture["query"]["retry"]
     assert retry_parameters["retry_mode"]["schema"]["default"] == retry_fixture["query"]["retry_mode"]
+    assert retry_parameters["force"]["schema"] == {"type": "boolean", "default": False, "title": "Force"}
     assert {option.get("type") for option in retry_parameters["concurrency"]["schema"]["anyOf"]} == {
         "integer",
         "null",

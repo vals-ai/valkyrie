@@ -28,6 +28,10 @@ class BundlerError(Exception):
     pass
 
 
+class InvalidRetryRequestError(ValueError):
+    pass
+
+
 class MembershipUnavailableError(Exception):
     pass
 

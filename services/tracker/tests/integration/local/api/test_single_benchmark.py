@@ -23,6 +23,7 @@ from tracker.database.models import (
     DEFAULT_ORG_NAME,
     Benchmark,
     ErrorResult,
+    EvaluationResult,
     ExecutorRelease,
     FinalEvaluation,
     Org,
@@ -842,3 +843,60 @@ class TestBenchmarkTaskSearch:
         response_body = response.json()
         assert response_body["total_count"] == 1
         assert response_body["tasks"][0]["task_id"] == "astropy__13033"
+
+    @pytest.mark.description(
+        "Listing run tasks on Postgres returns rewards and stderr when stored JSON contains null bytes."
+    )
+    def test_get_benchmark_tasks_handles_null_bytes_in_postgres_json(
+        self, client: TestClient, local_app: FastAPI
+    ) -> None:
+        with PostgresContainer("postgres:16-alpine") as postgres:
+            engine = create_engine(postgres.get_connection_url())
+            SQLModel.metadata.create_all(engine)
+            with Session(engine, expire_on_commit=False) as seed_session:
+                seed_session.add(Org(id=TEST_ORG_ID, name=DEFAULT_ORG_NAME, storage_key="test-bucket"))
+                seed_session.commit()
+                benchmark = make_benchmark(name="null-byte-run", status=BenchmarkStatus.FINISHED, session=seed_session)
+                task = make_task(benchmark, "task-null", status=TaskStatus.FINISHED)
+                seed_session.add(task)
+                seed_session.flush()
+                seed_session.add(
+                    EvaluationResult(
+                        org_id=benchmark.org_id,
+                        task=task.id,
+                        result={"rewards": {"reward": 1.0}, "rationale": "face amount \x00 tail"},
+                    )
+                )
+                seed_session.add(
+                    FinalEvaluation(
+                        org_id=benchmark.org_id,
+                        benchmark=benchmark.id,
+                        final_score=100.0,
+                        properties={"score_stderr": 0.0, "note": "null \x00 byte"},
+                    )
+                )
+                seed_session.commit()
+
+            def postgres_request_session() -> Generator[Session, None, None]:
+                with Session(engine, expire_on_commit=False) as request_session:
+                    yield request_session
+
+            previous_override = local_app.dependency_overrides.get(get_session)
+            local_app.dependency_overrides[get_session] = postgres_request_session
+            try:
+                response = client.get(
+                    f"/benchmarks/{benchmark.id}/tasks",
+                    headers={"X-Api-Key": "fake"},
+                )
+            finally:
+                if previous_override is None:
+                    local_app.dependency_overrides.pop(get_session, None)
+                else:
+                    local_app.dependency_overrides[get_session] = previous_override
+                engine.dispose()
+
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["solved_count"] == 1
+            assert body["score_stderr"] == 0.0
+            assert body["tasks"][0]["reward"] == 1.0

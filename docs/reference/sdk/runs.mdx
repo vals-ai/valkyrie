@@ -841,7 +841,7 @@ For examples, see the [Python SDK guide](/sdk/runs).
 
 ## `client.runs.retry` {#retry}
 
-Retry failed or selected work for a run; `lambda_function` replaces its post-run Lambda.
+Retry failed or selected work for a run. Set `force=True` with `task_ids` to retry finished tasks mid-run.
 
 ```python Signature
 async def retry(
@@ -852,6 +852,7 @@ async def retry(
     secrets: Mapping[str, str] | None = None,
     service_headers: Mapping[str, str] | None = None,
     from_scratch: bool = False,
+    force: bool = False,
     update_agent: bool = False,
     agent_release: AgentReleaseSelection | None = None,
     benchmark_url: str | None = None,
@@ -883,6 +884,10 @@ async def retry(
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"from_scratch"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · bool · default: <code>{"False"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"force"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · bool · default: <code>{"False"}</code></span></div>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">

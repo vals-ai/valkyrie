@@ -92,7 +92,7 @@ class _BoundedReader(io.RawIOBase):
         data = self._source.read(len(buffer))
         self._left -= len(data)
         if self._left < 0:
-            raise SeparateVerifierError("An artifact unpacks to more than this run will carry")
+            raise ArtifactCarryError("An artifact unpacks to more than this run will carry")
         buffer[: len(data)] = data
         return len(data)
 
@@ -252,7 +252,7 @@ def _clean_archive(
         nonlocal files
         files += 1
         if files > MAX_ARTIFACT_FILES:
-            raise SeparateVerifierError(f"Artifact {source} holds more than {MAX_ARTIFACT_FILES} entries")
+            raise ArtifactCarryError(f"Artifact {source} holds more than {MAX_ARTIFACT_FILES} entries")
         if archive_root is not None:
             path = posixpath.normpath(member.name.lstrip("/"))
             if archive_root and not _inside(path, archive_root):
@@ -305,7 +305,7 @@ async def _download(artifact: StagedArtifact, destination: Path) -> None:
         async for chunk in artifact.read():
             total += len(chunk)
             if total > MAX_ARTIFACT_BYTES:
-                raise SeparateVerifierError(f"Artifact {artifact.source} is over {MAX_ARTIFACT_BYTES} bytes")
+                raise ArtifactCarryError(f"Artifact {artifact.source} is over {MAX_ARTIFACT_BYTES} bytes")
             await asyncio.to_thread(sink.write, chunk)
     finally:
         await asyncio.to_thread(sink.close)

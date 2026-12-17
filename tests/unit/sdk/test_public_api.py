@@ -179,7 +179,7 @@ EXPECTED_SIGNATURES = {
     ),
     RunsResource.retry: (
         "self, run_id, *, concurrency=None, task_ids=None, secrets=None, service_headers=None, from_scratch=False, "
-        "update_agent=False, agent_release=None, benchmark_url=None, lambda_function=None"
+        "force=False, update_agent=False, agent_release=None, benchmark_url=None, lambda_function=None"
     ),
     RunsResource.regrade: "self, run_id, *, dataset, dataset_version=None, concurrency=None, service_headers=None",
     RunsResource.events: "self, run_id",

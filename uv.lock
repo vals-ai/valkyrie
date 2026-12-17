@@ -723,7 +723,7 @@ wheels = [
 
 [[package]]
 name = "create-benchmark-service"
-version = "0.84.2"
+version = "0.85.1"
 source = { editable = "packages/create-benchmark-service" }
 dependencies = [
     { name = "aiodocker" },
@@ -3625,7 +3625,7 @@ dev = [
 
 [[package]]
 name = "valkyrie-sdk"
-version = "0.53.0"
+version = "0.54.0"
 source = { editable = "packages/valkyrie-sdk" }
 dependencies = [
     { name = "filelock" },

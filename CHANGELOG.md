@@ -1,5 +1,22 @@
 # Changelog
 
+## v2026.12.16
+
+### CLI
+
+- Add --force to valkyrie run retry to retry finished tasks mid-run with --task-ids.
+
+### SDK 0.54.0
+
+- Add an optional `engagement` field to `RunMonitoringRules`.
+- Add force=True to client.runs.retry to retry finished tasks mid-run with task_ids.
+
+### Tracker
+
+- Fix 500 errors when listing run tasks with null bytes in evaluation JSON.
+- Allow force=true on run retry to reset selected finished tasks while a run is active.
+- Retry and surface actionable messages for Daytona disk, memory, and GPU quota limits.
+
 ## v2026.12.15
 
 ### CLI

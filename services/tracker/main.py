@@ -216,6 +216,7 @@ from tracker.docent_analysis import (
 from tracker.exceptions import (
     AmbiguousDigestError,
     BundlerError,
+    InvalidRetryRequestError,
     InvalidSandboxConfigurationError,
     ModelGatewayConfigurationError,
     LambdaError,
@@ -795,6 +796,11 @@ async def invalid_sandbox_configuration_handler(_request: Request, exc: InvalidS
 
 @app.exception_handler(BundlerError)
 async def bundler_error_handler(_request: Request, exc: BundlerError):
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(InvalidRetryRequestError)
+async def invalid_retry_request_handler(_request: Request, exc: InvalidRetryRequestError):
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
@@ -2758,6 +2764,8 @@ def _prepare_recovery(
     task_ids: list[str],
     benchmark_url: str | None,
     secrets: dict[str, str],
+    *,
+    force: bool = False,
 ) -> RecoveryPreparation:
     with Session(bind) as session:
         org = OrganizationRepository(session).get(org_id)
@@ -2787,8 +2795,10 @@ def _prepare_recovery(
         )
         state = None
         if benchmark.status != BenchmarkStatus.IN_PROGRESS or retry or queued:
-            state = prepare_retry_state(benchmark, session, retry, task_ids, org, queued_recovery=queued)
-        if not queued and (error := regrade_rerun_error(benchmark, session, retry, task_ids, org, retry_mode)):
+            state = prepare_retry_state(benchmark, session, retry, task_ids, org, force=force, queued_recovery=queued)
+        if not queued and (
+            error := regrade_rerun_error(benchmark, session, retry, task_ids, org, retry_mode, force=force)
+        ):
             raise HTTPException(status_code=400, detail=error)
         return RecoveryPreparation(
             state,
@@ -2832,6 +2842,7 @@ def _commit_recovery(
     preparation: RecoveryPreparation,
     verified_task_ids: list[str],
     telemetry_context: ExecutorTelemetryContext,
+    force: bool = False,
     update_agent: bool = False,
 ) -> AdmissionResult | None:
     with Session(bind, expire_on_commit=False) as session:
@@ -2853,6 +2864,7 @@ def _commit_recovery(
             preparation,
             verified_task_ids,
             telemetry_context,
+            force=force,
             update_agent=update_agent,
         )
 
@@ -2922,6 +2934,7 @@ async def retry_or_resume_benchmark(
     issued_keys: IssuedKeys,
     retry: bool = Query(default=False),
     retry_mode: RetryMode = Query(default=RetryMode.AUTO),
+    force: bool = False,
     update_agent: bool = False,
     agent_release: Annotated[AgentReleaseSelection | None, Body()] = None,
     concurrency: Annotated[RunConcurrency | None, Query()] = None,
@@ -2934,6 +2947,10 @@ async def retry_or_resume_benchmark(
     org: Org = Depends(get_current_org),
 ) -> RetryOrResumeBenchmarkResponse:
     org_id, bind = org.id, session.get_bind()
+    if force and not retry:
+        raise HTTPException(status_code=400, detail="Force retry requires retry=true.")
+    if force and not task_ids:
+        raise HTTPException(status_code=400, detail="Force retry requires explicit task_ids.")
     try:
         validate_service_headers(service_headers)
     except ValueError as exc:
@@ -2963,6 +2980,7 @@ async def retry_or_resume_benchmark(
         task_ids,
         benchmark_url,
         secrets,
+        force=force,
     )
     if preparation.gateway_project is not None:
         preparation = replace(
@@ -3106,6 +3124,7 @@ async def retry_or_resume_benchmark(
             preparation=preparation,
             verified_task_ids=verified_task_ids,
             telemetry_context=telemetry_context,
+            force=force,
             update_agent=update_agent,
         )
     )
@@ -3500,6 +3519,7 @@ def _apply_recovery(
     verified_task_ids: list[str],
     telemetry_context: ExecutorTelemetryContext,
     *,
+    force: bool = False,
     update_agent: bool = False,
 ) -> AdmissionResult | None:
     projects = ProjectRepository(session)
@@ -3619,6 +3639,7 @@ def _apply_recovery(
                 retry,
                 task_ids,
                 org,
+                force=force,
                 queued_recovery=preparation.queued_recovery,
                 for_update=True,
             )
@@ -3757,6 +3778,7 @@ def _apply_recovery(
                 rerun_task_ids=task_ids,
                 org=org,
                 verified_task_ids=verified_task_ids,
+                force=force,
             )
 
         if pre_action_status == BenchmarkStatus.IN_PROGRESS and not verified_task_ids and recovery_task_ids is None:
@@ -4105,6 +4127,7 @@ async def _retry_or_resume_group(
                 keys,
                 retry=retry,
                 retry_mode=RetryMode.AUTO,
+                force=False,
                 update_agent=False,
                 agent_release=None,
                 concurrency=None,

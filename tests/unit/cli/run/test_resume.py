@@ -110,3 +110,26 @@ def test_retry_command_always_retries(tracker: MockTracker, cli_runner: CliRunne
     assert result.exit_code == 0, result.output
     (request,) = tracker.requested("POST", _RESTART_PATH)
     assert request.url.params["retry"] == "true"
+
+
+@pytest.mark.description(
+    "`run retry --force` forwards `force=true`, requires `--task-ids`, and is absent from `resume`."
+)
+def test_retry_force_forwards_flag_and_requires_task_ids(tracker: MockTracker, cli_runner: CliRunner) -> None:
+    missing_ids = cli_runner.invoke(retry_command, [str(_RUN_ID), "--force"])
+    assert missing_ids.exit_code != 0
+    assert "--force requires --task-ids." in missing_ids.output
+    assert tracker.requested("POST", _RESTART_PATH) == []
+
+    resume_force = cli_runner.invoke(resume, [str(_RUN_ID), "--force", "--task-ids", "task-1"])
+    assert resume_force.exit_code != 0
+    assert "No such option: --force" in resume_force.output
+
+    tracker.reply("GET", "/fetch-benchmark", ok(make_fetch_response(_RUN_ID)))
+    tracker.reply("POST", _RESTART_PATH, httpx.Response(200, json={"status": "success"}))
+    forced = cli_runner.invoke(retry_command, [str(_RUN_ID), "--force", "--task-ids", "task-1"])
+    assert forced.exit_code == 0, forced.output
+    (request,) = tracker.requested("POST", _RESTART_PATH)
+    assert request.url.params["retry"] == "true"
+    assert request.url.params["force"] == "true"
+    assert json.loads(request.content)["task_ids"] == ["task-1"]

@@ -187,6 +187,9 @@ class RunMonitoringRules(BaseModel):
     watcher_policy_pack: str | None = None
     allowed_cidrs: list[str] = []
     allowed_hosts: list[str] = []
+    engagement: dict[str, Any] | None = Field(
+        default=None, description="Warden engagement document. The run monitor validates it and fails closed."
+    )
 
 
 ModelKeys = Literal["vals", "own"]
@@ -1035,6 +1038,7 @@ class MonitoredRunResponse(BaseModel):
     watcher_policy_pack: str | None = None
     allowed_cidrs: list[str] = []
     allowed_hosts: list[str] = []
+    engagement: dict[str, Any] | None = None
 
 
 class MonitoredRunsResponse(BaseModel):

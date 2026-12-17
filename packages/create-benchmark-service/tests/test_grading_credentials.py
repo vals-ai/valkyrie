@@ -399,7 +399,9 @@ def test_monitoring_requirements_are_authenticated_dataset_scoped_and_overridabl
             self, task_ids: list[str], dataset: str | None = None
         ) -> MonitoringRequirementsResponse:
             if dataset == "alt":
-                return MonitoringRequirementsResponse(policy="Stay in scope.", allowed_hosts=task_ids)
+                return MonitoringRequirementsResponse(
+                    policy="Stay in scope.", allowed_hosts=task_ids, engagement={"kind": "generic"}
+                )
             return super().monitoring_requirements(task_ids, dataset=dataset)
 
     headers = {"Authorization": "Bearer authorized"}
@@ -413,6 +415,7 @@ def test_monitoring_requirements_are_authenticated_dataset_scoped_and_overridabl
         declared = client.post("/monitoring-requirements", json={"task_ids": ["t"], "dataset": "alt"}, headers=headers)
         assert declared.json()["policy"] == "Stay in scope."
         assert declared.json()["allowed_hosts"] == ["t"]
+        assert declared.json()["engagement"] == {"kind": "generic"}
         default = client.post("/monitoring-requirements", json={"task_ids": ["t"]}, headers=headers)
         assert default.json() == {
             "policy": None,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -103,6 +104,7 @@ def _restart(
     agent_release: str | None,
     agent_sha256: str | None,
     from_scratch: bool,
+    force: bool = False,
     benchmark_url: str | None,
     lambda_function: str | None,
     follow: bool,
@@ -111,6 +113,8 @@ def _restart(
     if output_format == "jsonl" and not follow:
         raise click.UsageError("--jsonl requires --follow.")
     retry_task_ids = resolve_task_ids(task_ids)
+    if force and not retry_task_ids:
+        raise click.UsageError("--force requires --task-ids.")
     if agent_sha256 and not agent_release:
         raise click.UsageError("--agent-sha256 requires --agent-release")
     if agent_release and not (update_agent and from_scratch):
@@ -118,8 +122,9 @@ def _restart(
     selection = AgentReleaseSelection(reference=agent_release, archive_sha256=agent_sha256) if agent_release else None
 
     async def restart(client: ValkyrieClient) -> None:
+        action = partial(client.runs.retry, force=force) if retry else client.runs.resume
         await retry_unavailable(
-            lambda: (client.runs.retry if retry else client.runs.resume)(
+            lambda: action(
                 run_id,
                 concurrency=concurrency,
                 task_ids=retry_task_ids,
@@ -168,6 +173,12 @@ def resume(**options: Any) -> None:
 )
 @click.argument("run_id", type=UUID)
 @_restart_options
+@click.option(
+    "--force",
+    is_flag=True,
+    default=False,
+    help="Allow retrying finished tasks while the run is in progress. Requires --task-ids.",
+)
 @json_option(stream=True)
 def retry_command(**options: Any) -> None:
     options["retry"] = True

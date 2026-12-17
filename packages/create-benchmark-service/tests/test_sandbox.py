@@ -2840,6 +2840,15 @@ def test_daytona_other_conflicts_and_unrelated_in_progress_errors_are_not_transi
         (DaytonaQueueTimeoutError("Sandbox waited 5 minutes for a runner"), SandboxConnectionError),
         (DaytonaSpotEvictedError("Sandbox was evicted by spot preemption"), SandboxNotFoundError),
         (DaytonaError("Total CPU limit exceeded. Maximum allowed: 2500", status_code=403), SandboxConnectionError),
+        (
+            DaytonaError("Total disk limit exceeded. Maximum allowed: 60000GiB.", status_code=400),
+            SandboxConnectionError,
+        ),
+        (
+            DaytonaError("Total memory limit exceeded. Maximum allowed: 4096GiB.", status_code=400),
+            SandboxConnectionError,
+        ),
+        (DaytonaError("Total GPU limit exceeded. Maximum allowed: 8.", status_code=400), SandboxConnectionError),
         (DaytonaError("Your organization is suspended", status_code=403), SandboxAccountRejectedError),
         (DaytonaError("SandboxState.BUILD_FAILED: manifest HEAD: 403 Forbidden"), SandboxRejectedError),
         (DaytonaError("SandboxState.BUILD_FAILED: no space left on device"), SandboxError),
@@ -4840,16 +4849,28 @@ async def test_daytona_create_reports_permanent_refusals_as_rejected(message: st
     assert daytona.create_attempts == 1
 
 
-async def test_daytona_create_retries_an_exhausted_org_quota() -> None:
+@pytest.mark.parametrize(
+    "quota_message",
+    [
+        "Failed to create sandbox: Total CPU limit exceeded. Maximum allowed: 2500",
+        "Failed to create sandbox: Total disk limit exceeded. Maximum allowed: 60000GiB.\n"
+        "Consider archiving your unused Sandboxes to free up available storage.",
+        "Failed to create sandbox: Total memory limit exceeded. Maximum allowed: 4096GiB.",
+        "Failed to create sandbox: Total GPU limit exceeded. Maximum allowed: 8.",
+    ],
+)
+async def test_daytona_create_retries_an_exhausted_org_quota(
+    monkeypatch: pytest.MonkeyPatch, quota_message: str
+) -> None:
+    _skip_retry_sleep(monkeypatch, DaytonaSandboxProvider.create_sandbox)
+
     class QuotaThenFreeDaytonaClient(DaytonaClient):
         create_attempts = 0
 
         async def create(self, *args: object, **kwargs: object) -> InnerSandbox:
             self.create_attempts += 1
             if self.create_attempts == 1:
-                raise DaytonaError(
-                    "Failed to create sandbox: Total CPU limit exceeded. Maximum allowed: 2500", status_code=400
-                )
+                raise DaytonaError(quota_message, status_code=400)
             return await super().create(*args, **kwargs)
 
     inner = InnerSandbox()
@@ -4859,6 +4880,26 @@ async def test_daytona_create_retries_an_exhausted_org_quota() -> None:
 
     assert sandbox.id == inner.id
     assert daytona.create_attempts == 2
+
+
+async def test_daytona_create_formats_exhausted_disk_quota_after_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    _skip_retry_sleep(monkeypatch, DaytonaSandboxProvider.create_sandbox)
+
+    class ExhaustedDiskDaytonaClient(DaytonaClient):
+        async def create(self, *args: object, **kwargs: object) -> InnerSandbox:
+            raise DaytonaError(
+                "Failed to create sandbox: Total disk limit exceeded. Maximum allowed: 60000GiB.\n"
+                "Consider archiving your unused Sandboxes to free up available storage.",
+                status_code=400,
+            )
+
+    inner = InnerSandbox()
+    with pytest.raises(SandboxConnectionError) as raised:
+        await _provider(ExhaustedDiskDaytonaClient(inner)).create_sandbox(_request(inner.name))
+
+    assert raised.value.cause_code == "capacity_limit"
+    assert "Daytona organization disk limit reached (maximum allowed: 60000GiB) after retrying." in str(raised.value)
+    assert "archive unused sandboxes" in str(raised.value)
 
 
 def test_sandbox_query_rejects_naive_creation_cutoff() -> None:

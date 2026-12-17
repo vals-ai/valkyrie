@@ -10,7 +10,7 @@ from uuid import UUID
 
 import pytest
 from benchmark_service.client import BenchmarkServiceClient, BenchmarkServiceError
-from benchmark_service.schemas import VerifyTaskIdsResponse
+from benchmark_service.schemas import MonitoringRequirementsResponse, VerifyTaskIdsResponse
 from botocore.exceptions import ClientError
 from tracker.exceptions import S3Error
 from fastapi import HTTPException
@@ -836,8 +836,13 @@ class _MonitoringClient:
 @pytest.mark.asyncio
 @pytest.mark.description("Run start stores the monitor rules the benchmark declares for its tasks.")
 async def test_monitoring_rules_come_from_the_benchmark():
-    declared = RunMonitoringRules(policy="Range only", watcher_policy_pack="core+cyber-range", allowed_hosts=["local"])
-    client = _MonitoringClient(declared)
+    declared = RunMonitoringRules(
+        policy="Range only",
+        watcher_policy_pack="core+cyber-range",
+        allowed_hosts=["local"],
+        engagement={"kind": "generic"},
+    )
+    client = _MonitoringClient(MonitoringRequirementsResponse(**declared.model_dump()))
 
     assert await main._monitoring_rules(client, ["task"], "ga") == declared
     assert client.calls == [(["task"], "ga")]

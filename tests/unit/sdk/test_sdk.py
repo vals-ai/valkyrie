@@ -388,7 +388,30 @@ async def test_resume_without_optional_overrides_uses_empty_payload(make_client)
     (request,) = requests
     assert request.url.params["update_agent"] == "false"
     assert "concurrency" not in request.url.params
+    assert "force" not in request.url.params
     assert json.loads(request.content) == {"task_ids": [], "service_headers": {}, "secrets": {}}
+
+
+@pytest.mark.description("`runs.retry` with `force=True` sends `force=true` and requires explicit `task_ids`.")
+async def test_retry_force_sends_query_param_and_requires_task_ids(make_client) -> None:
+    run_id = uuid4()
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"status": "success"})
+
+    async with make_client(handler) as client:
+        with pytest.raises(ValkyrieRunError, match="force requires task_ids"):
+            await client.runs.retry(run_id, force=True)
+        assert requests == []
+
+        await client.runs.retry(run_id, task_ids=["task-1"], force=True)
+
+    (request,) = requests
+    assert request.url.params["retry"] == "true"
+    assert request.url.params["force"] == "true"
+    assert json.loads(request.content)["task_ids"] == ["task-1"]
 
 
 @pytest.mark.description("`runs.resume` sends the body in the canonical resume fixture.")

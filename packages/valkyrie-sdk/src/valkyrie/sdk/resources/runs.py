@@ -504,12 +504,13 @@ class RunsResource:
         secrets: Mapping[str, str] | None = None,
         service_headers: Mapping[str, str] | None = None,
         from_scratch: bool = False,
+        force: bool = False,
         update_agent: bool = False,
         agent_release: AgentReleaseSelection | None = None,
         benchmark_url: str | None = None,
         lambda_function: str | None = None,
     ) -> RetryOrResumeBenchmarkResponse:
-        """Retry failed or selected work for a run; `lambda_function` replaces its post-run Lambda."""
+        """Retry failed or selected work for a run. Set `force=True` with `task_ids` to retry finished tasks mid-run."""
         return await self._retry_or_resume(
             run_id,
             retry=True,
@@ -518,6 +519,7 @@ class RunsResource:
             secrets=secrets,
             service_headers=service_headers,
             from_scratch=from_scratch,
+            force=force,
             update_agent=update_agent,
             agent_release=agent_release,
             benchmark_url=benchmark_url,
@@ -557,6 +559,7 @@ class RunsResource:
         secrets: Mapping[str, str] | None,
         service_headers: Mapping[str, str] | None,
         from_scratch: bool,
+        force: bool = False,
         update_agent: bool,
         agent_release: AgentReleaseSelection | None,
         benchmark_url: str | None,
@@ -564,12 +567,16 @@ class RunsResource:
     ) -> RetryOrResumeBenchmarkResponse:
         if concurrency is not None and concurrency < 1:
             raise ValkyrieRunError("concurrency must be greater than 0")
+        if force and not task_ids:
+            raise ValkyrieRunError("force requires task_ids")
 
         params: dict[str, Any] = {
             "retry": retry,
             "update_agent": update_agent,
             "retry_mode": RetryMode.FROM_SCRATCH.value if from_scratch else RetryMode.AUTO.value,
         }
+        if force:
+            params["force"] = True
         if concurrency is not None:
             params["concurrency"] = concurrency
 

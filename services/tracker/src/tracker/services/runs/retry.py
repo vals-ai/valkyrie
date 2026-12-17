@@ -15,7 +15,7 @@ from tracker.database.models import (
     Task,
     TaskStatus,
 )
-from tracker.exceptions import TrackerServiceError
+from tracker.exceptions import InvalidRetryRequestError, TrackerServiceError
 from tracker.services.runs.attempts import PriorAttempt, prior_attempts
 from tracker.services.benchmarks import fetch_benchmark_row
 from tracker.services.tasks.execute import task_attempt_id
@@ -35,18 +35,24 @@ def _retry_candidates(
     rerun_task_ids: list[str],
     org: Org,
     *,
+    force: bool = False,
     for_update: bool = False,
 ) -> tuple[list[Task], list[str]]:
     existing_rows = BenchmarkRepository(session).retry_candidates(
-        benchmark_row, retry, rerun_task_ids, for_update=for_update
+        benchmark_row, retry, rerun_task_ids, force=force, for_update=for_update
     )
     if benchmark_row.arguments.regraded_from_run_id is not None and not rerun_task_ids:
         existing_rows = [task for task in existing_rows if task.eval_resume_state is not None]
     existing_ids = {task.task_id for task in existing_rows}
     new_task_ids = [task_id for task_id in rerun_task_ids if task_id not in existing_ids]
     if benchmark_row.status == BenchmarkStatus.IN_PROGRESS and new_task_ids:
-        raise TrackerServiceError(
-            f"{', '.join(new_task_ids)} cannot be retried while run {benchmark_row.id} is in progress because they are not in ERROR or STOPPED status"
+        raise InvalidRetryRequestError(
+            f"{', '.join(new_task_ids)} cannot be retried while run {benchmark_row.id} is in progress because they are not in "
+            + (
+                "ERROR, STOPPED, or FINISHED status. Stop active tasks first before retrying them."
+                if force
+                else "ERROR or STOPPED status. Pass --force with --task-ids to retry FINISHED tasks, or stop active tasks first."
+            )
         )
     return existing_rows, new_task_ids
 
@@ -58,12 +64,14 @@ def regrade_rerun_error(
     rerun_task_ids: list[str],
     org: Org,
     retry_mode: RetryMode,
+    *,
+    force: bool = False,
 ) -> str | None:
     if benchmark_row.arguments.regraded_from_run_id is None:
         return None
     if retry_mode == RetryMode.FROM_SCRATCH:
         return f"Run {benchmark_row.id} is a regrade run; retry_mode from_scratch would rerun the agent."
-    rows, new_task_ids = _retry_candidates(benchmark_row, session, retry, rerun_task_ids, org)
+    rows, new_task_ids = _retry_candidates(benchmark_row, session, retry, rerun_task_ids, org, force=force)
     stateless = sorted([*new_task_ids, *(row.task_id for row in rows if row.eval_resume_state is None)])
     if stateless:
         return (
@@ -80,6 +88,7 @@ def prepare_retry_state(
     rerun_task_ids: list[str],
     org: Org,
     *,
+    force: bool = False,
     queued_recovery: bool = False,
     for_update: bool = False,
 ) -> RetryState:
@@ -94,7 +103,7 @@ def prepare_retry_state(
         attempts: tuple[PriorAttempt, ...] = ()
     else:
         rows, new_task_ids = _retry_candidates(
-            benchmark_row, session, retry, rerun_task_ids, org, for_update=for_update
+            benchmark_row, session, retry, rerun_task_ids, org, force=force, for_update=for_update
         )
         attempts = prior_attempts(session, org, rows) if retry else ()
     version = json.dumps(
@@ -128,12 +137,14 @@ def reset_to_in_progress_status(
     rerun_task_ids: list[str],
     org: Org,
     verified_task_ids: list[str],
+    *,
+    force: bool = False,
 ) -> list[str]:
     try:
         repository = BenchmarkRepository(session)
         benchmark_row = fetch_benchmark_row(benchmark_row.id, session, org, for_update=True)
         existing_rows, new_task_ids = _retry_candidates(
-            benchmark_row, session, retry, rerun_task_ids, org, for_update=True
+            benchmark_row, session, retry, rerun_task_ids, org, force=force, for_update=True
         )
         if existing_rows or new_task_ids or benchmark_row.status != BenchmarkStatus.IN_PROGRESS:
             benchmark_row.publication_phase_dispatch_id = None
