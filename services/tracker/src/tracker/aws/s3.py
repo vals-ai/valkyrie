@@ -301,7 +301,7 @@ async def create_upload_form(runtime: AWSRuntime, key: str, *, size: int, sha256
         "x-amz-checksum-sha256": base64.b64encode(bytes.fromhex(sha256)).decode("ascii"),
     }
     await asyncio.to_thread(ensure_upload_bucket_cors, runtime.resources.s3_bucket)
-    async with runtime.clients.s3_client(signature_version="s3v4") as client:
+    async with runtime.clients.s3_client() as client:
         await client.head_bucket(Bucket=runtime.resources.s3_bucket, **s3_owner_arguments(runtime))
         result = await client.generate_presigned_post(
             Bucket=runtime.resources.s3_bucket,

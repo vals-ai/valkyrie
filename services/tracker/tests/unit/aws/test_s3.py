@@ -7,7 +7,6 @@ from uuid import uuid4
 import pytest
 from aiobotocore.response import StreamingBody
 from aiohttp import StreamReader, test_utils, web
-from botocore.config import Config
 from botocore.exceptions import ClientError
 from starlette.requests import Request
 from starlette.responses import Response
@@ -757,14 +756,16 @@ class TestUploadStreamToS3:
         assert mock_s3_client.aborted
 
 
-@pytest.mark.description("Sign locally with real botocore. URL-only clients must need no owner header.")
-async def test_managed_presigned_get_requires_only_the_host_header(
+@pytest.mark.description(
+    "Sign locally with real botocore. Download links use SigV4, which KMS-encrypted buckets require,"
+    " and URL-only clients must need no owner header."
+)
+async def test_managed_presigned_get_is_sigv4_with_only_the_host_header(
     monkeypatch: pytest.MonkeyPatch,
     aws_runtime: AWSRuntime,
 ) -> None:
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
-    monkeypatch.setattr("tracker.aws.clients._S3_CLIENT_CONFIG", Config(signature_version="s3v4"))
     runtime = AWSRuntime(
         resources=aws_runtime.resources,
         clients=AWSClientProvider(region="us-east-1"),
@@ -773,6 +774,8 @@ async def test_managed_presigned_get_requires_only_the_host_header(
     url = await create_presigned_url("benchmarks/run/output.txt", runtime)
     query = parse_qs(urlparse(url).query)
 
+    assert query["X-Amz-Algorithm"] == ["AWS4-HMAC-SHA256"]
+    assert query["X-Amz-Credential"][0].endswith("/us-east-1/s3/aws4_request")
     assert query["X-Amz-SignedHeaders"] == ["host"]
     assert "x-amz-expected-bucket-owner" not in query
 
@@ -850,7 +853,6 @@ async def test_presigned_get_with_filename_forces_attachment(
 ) -> None:
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
-    monkeypatch.setattr("tracker.aws.clients._S3_CLIENT_CONFIG", Config(signature_version="s3v4"))
     runtime = AWSRuntime(resources=aws_runtime.resources, clients=AWSClientProvider(region="us-east-1"))
     url = await create_presigned_url("benchmarks/run/task/trajectory.json", runtime, filename="trajectory.json")
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## v2026.12.18.3
+
+### Tracker
+
+- Presigned download links use SigV4, which KMS-encrypted buckets require.
+
 ## v2026.12.18
 
 ### CLI

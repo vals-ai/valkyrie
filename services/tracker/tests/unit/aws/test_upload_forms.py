@@ -41,10 +41,8 @@ class TestUploadForms:
         create_client = AWSClientProvider("us-east-1").s3_client
 
         @asynccontextmanager
-        async def s3_client(
-            _provider: AWSClientProvider, *, signature_version: str | None = None
-        ) -> AsyncGenerator[Any, None]:
-            async with create_client(signature_version=signature_version) as client:
+        async def s3_client(_provider: AWSClientProvider) -> AsyncGenerator[Any, None]:
+            async with create_client() as client:
                 stubber = AioStubber(client)
                 stubber.add_response(
                     "head_bucket", {}, {"Bucket": "test-bucket", "ExpectedBucketOwner": "123456789012"}
@@ -83,7 +81,7 @@ class TestUploadForms:
         client.__aenter__.return_value = client
         client.head_bucket.side_effect = ClientError({"Error": {"Code": "403", "Message": "Forbidden"}}, "HeadBucket")
 
-        def s3_client(_provider: AWSClientProvider, *, signature_version: str | None = None) -> AsyncMock:
+        def s3_client(_provider: AWSClientProvider) -> AsyncMock:
             return client
 
         monkeypatch.setattr(AWSClientProvider, "s3_client", s3_client)
