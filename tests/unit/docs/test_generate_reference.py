@@ -140,7 +140,6 @@ _EXPECTED_RESOURCES = {
         "restore",
     ),
     "BenchmarksResource": ("fetch", "statuses", "error_history", "tasks", "iter_tasks", "task", "artifacts"),
-    "BudgetResource": ("list", "show", "update", "reset"),
     "AgentsResource": ("list", "download_url", "push", "download", "remove", "install"),
     "BenchmarkServicesResource": ("catalog", "check", "list", "task_ids"),
     "BenchmarkDefinitionsResource": ("create", "list", "get", "update", "remove", "restore"),

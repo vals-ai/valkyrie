@@ -23,8 +23,8 @@ This prints the run's details, then its progress until the run finishes.
 - Press **Control+C** to stop watching. The run keeps going.
 - Without `--follow`, `run show` prints one snapshot. `--json` prints the SDK's
   `RunSnapshot`: the run and its launch metadata.
-- While following an active managed run, updates show live quota usage when Budget is available.
-- A one-time snapshot reads Tracker's stored state and wait reason without contacting Budget.
+- Follow mode shows live model quota usage when available.
+- A one-time snapshot shows the last recorded wait reason, not live quota usage.
 - CLI snapshots omit saved agent configuration and agent secret references. Use the SDK to read
   the full launch metadata when you need it.
 
@@ -154,17 +154,16 @@ valkyrie run show RUN_ID
 valkyrie run tasks RUN_ID
 ```
 
-- **Waiting for room on the quota:** pending tasks wait for shared model capacity or pacing room.
-- **Waiting for Model Budget admission:** pending tasks await an admission decision.
-- **No eligible benchmark history before this attempt:** the task waits for earlier benchmark history without pausing the shared model quota.
-- **Model Budget unreachable:** pending tasks can proceed once Budget or its usage meter recovers.
-- **Model Budget quota paused:** the run shows a reason such as missing meter, registry, or estimator data.
-- **Model Budget misconfigured:** ask your operator to check the model's settings.
+Tasks can remain pending while waiting for shared model capacity, relevant benchmark history,
+or a capacity check. In JSON output, look for `admission_wait_reason`.
 
-Tracker retries a waiting task automatically. If it is at the head of a shared sandbox queue, later tasks in that queue wait too, even if they use another model.
+Valkyrie retries waiting tasks automatically. If one is at the head of a shared sandbox queue,
+later tasks in that queue wait too, even if they use another model.
 
-A fresh task estimate above the full admission budget fails the task instead of leaving it waiting.
-A task in a seeded benchmark with no eligible startup history also fails.
+If the run reports misconfigured model capacity, ask your operator to check the model settings.
+
+A task fails instead of waiting if a new usage estimate exceeds the full configured limit
+or if its benchmark requires startup history and none is available.
 
 Use `valkyrie run errors RUN_ID` to see those errors.
 

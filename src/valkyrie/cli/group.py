@@ -186,7 +186,7 @@ def _act(
 
 @group.command(name="stop", help="Stop every in-progress run in a run group.")
 @click.argument("group_id", type=UUID)
-@click.option("--force", is_flag=True, help="Request immediate termination and confirm Budget-managed stops.")
+@click.option("--force", is_flag=True, help="Request immediate sandbox termination.")
 @click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
 @json_option()
 def stop_group(group_id: UUID, force: bool, yes: bool, output_format: str) -> None:

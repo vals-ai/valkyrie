@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from itertools import batched
 from typing import TYPE_CHECKING
 
 from valkyrie.sdk.errors import ValkyrieInputError
@@ -35,12 +36,22 @@ class BenchmarkServicesResource:
 
     async def check(self, services: Sequence[BenchmarkServiceEntry]) -> BenchmarkServicesResponse:
         """Health-check services through Tracker, such as custom URLs alongside catalog entries."""
-        payload = BenchmarkServicesRequest(services=list(services))
+        batch_size = 50
+        if len(services) <= batch_size:
+            return await self._check_batch(services)
+
+        results = BenchmarkServicesResponse(services=[])
+        for batch in batched(services, batch_size):
+            response = await self._check_batch(batch)
+            results.services.extend(response.services)
+        return results
+
+    async def _check_batch(self, services: Sequence[BenchmarkServiceEntry]) -> BenchmarkServicesResponse:
         return await self._sdk.request_model(
             "POST",
             "/benchmark-services",
             BenchmarkServicesResponse,
-            json=payload.model_dump(mode="json"),
+            json=BenchmarkServicesRequest(services=list(services)).model_dump(mode="json"),
         )
 
     async def list(self) -> BenchmarkServicesResponse:

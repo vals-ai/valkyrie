@@ -401,7 +401,6 @@ def collect_sdk_reference() -> SDKReference:
     from valkyrie.sdk.resources.artifacts import ArtifactsResource
     from valkyrie.sdk.resources.agents import AgentsResource  # pyright: ignore[reportMissingImports]
     from valkyrie.sdk.resources.benchmarks import BenchmarksResource  # pyright: ignore[reportMissingImports]
-    from valkyrie.sdk.resources.budget import BudgetResource
     from valkyrie.sdk.resources.costs import CostsResource  # pyright: ignore[reportMissingImports]
     from valkyrie.sdk.resources.datasets import (  # pyright: ignore[reportMissingImports]
         BenchmarkDefinitionsResource,
@@ -425,7 +424,6 @@ def collect_sdk_reference() -> SDKReference:
         ("RunsResource", "client.runs", RunsResource),
         ("GroupsResource", "client.groups", GroupsResource),
         ("BenchmarksResource", "client.benchmarks", BenchmarksResource),
-        ("BudgetResource", "client.budget", BudgetResource),
         ("AgentsResource", "client.agents", AgentsResource),
         ("BenchmarkServicesResource", "client.services", BenchmarkServicesResource),
         ("BenchmarkDefinitionsResource", "client.benchmark_definitions", BenchmarkDefinitionsResource),

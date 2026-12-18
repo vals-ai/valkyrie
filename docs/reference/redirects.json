@@ -76,6 +76,26 @@
     "destination": "/sdk/quickstart"
   },
   {
+    "source": "/reference/sdk/budget",
+    "destination": "/runs/monitor"
+  },
+  {
+    "source": "/reference/sdk/budget/list",
+    "destination": "/runs/monitor"
+  },
+  {
+    "source": "/reference/sdk/budget/show",
+    "destination": "/runs/monitor"
+  },
+  {
+    "source": "/reference/sdk/budget/update",
+    "destination": "/runs/monitor"
+  },
+  {
+    "source": "/reference/sdk/budget/reset",
+    "destination": "/runs/monitor"
+  },
+  {
     "source": "/contributing/local-development",
     "destination": "/self-hosting/local-tracker"
   },
@@ -626,22 +646,6 @@
   {
     "source": "/reference/sdk/benchmarks/artifacts",
     "destination": "/reference/sdk/benchmarks#artifacts"
-  },
-  {
-    "source": "/reference/sdk/budget/list",
-    "destination": "/reference/sdk/budget#list"
-  },
-  {
-    "source": "/reference/sdk/budget/show",
-    "destination": "/reference/sdk/budget#show"
-  },
-  {
-    "source": "/reference/sdk/budget/update",
-    "destination": "/reference/sdk/budget#update"
-  },
-  {
-    "source": "/reference/sdk/budget/reset",
-    "destination": "/reference/sdk/budget#reset"
   },
   {
     "source": "/reference/sdk/agents/list",

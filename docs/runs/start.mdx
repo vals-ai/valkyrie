@@ -59,10 +59,10 @@ valkyrie run start --agent my-agent --benchmark swebench --task-ids @tasks.txt
 
 `--concurrency` sets an explicit limit on how many tasks run at once.
 
-- If omitted, runs normally default to five concurrent tasks. When Model Budget controls admission for a run, it paces starts instead, with no implicit per-run cap.
-
-- A higher value finishes sooner but spends sandbox and model budget faster, and can reach
-  your model provider's rate limits.
+- If omitted, the default is five concurrent tasks. When Valkyrie paces starts against
+  shared model limits, there is no default per-run cap.
+- A higher value can finish the run sooner, but can also use sandbox and model resources
+  faster and hit your model provider's rate limits.
 - You can [change it while the run goes](/runs/manage#change-concurrency).
 
 ```bash

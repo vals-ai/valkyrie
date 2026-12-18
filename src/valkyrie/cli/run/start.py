@@ -193,7 +193,7 @@ def _dataset_reference(dataset: str | None, benchmark: str | None) -> HostedData
     "--concurrency",
     type=click.IntRange(min=1),
     required=False,
-    help="Maximum concurrent tasks. Defaults to 5 unless Model Budget paces starts.",
+    help="Maximum concurrent tasks for this run. Defaults to 5 unless shared model limits pace task starts.",
 )
 @click.option(
     "--lambda",

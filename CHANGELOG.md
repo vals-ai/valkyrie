@@ -1,5 +1,16 @@
 # Changelog
 
+## v2026.12.18
+
+### CLI
+
+- Clarify when shared model limits pace task starts instead of a default concurrency cap.
+- List all benchmark services in JSON when the catalog exceeds 50 entries.
+
+### SDK 0.54.2
+
+- Check more than 50 benchmark services at once.
+
 ## v2026.12.17.2
 
 ### CLI
