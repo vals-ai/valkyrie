@@ -232,10 +232,13 @@ def _error(exc: DaytonaError | httpx.HTTPError, what: str) -> SandboxError:
     return SandboxError(f"{what}: Daytona v2 returned {status or 'an error'}: {detail[:500]}")
 
 
-def _rate_limited(exc: BaseException) -> bool:
+_HELD_BACK_STATUS_CODES = (429, 503)
+
+
+def _held_back_status(exc: BaseException) -> bool:
     if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code == 429
-    return isinstance(exc, DaytonaError) and exc.status_code == 429
+        return exc.response.status_code in _HELD_BACK_STATUS_CODES
+    return isinstance(exc, DaytonaError) and exc.status_code in _HELD_BACK_STATUS_CODES
 
 
 def _unsent(exc: BaseException | None) -> bool:
@@ -247,7 +250,7 @@ def _unsent(exc: BaseException | None) -> bool:
 
 
 def _held_back(exc: BaseException) -> bool:
-    return _rate_limited(exc) or _unsent(exc)
+    return _held_back_status(exc) or _unsent(exc)
 
 
 def _rate_limited_or_dropped(exc: BaseException) -> bool:
@@ -315,6 +318,14 @@ def _errors(what: str) -> Iterator[None]:
         raise _error(exc, what) from exc
 
 
+async def _before_sandbox_submit[T](operation: Awaitable[T]) -> T:
+    try:
+        return await operation
+    except SandboxRejectedError as exc:
+        exc.creation_rejected = True
+        raise
+
+
 async def _await_started(sandbox: AsyncSandbox, timeout: float) -> None:
     """Wait until v2 itself reads the sandbox as started, since the SDK's event wait can return while it is still pending."""
     loop = asyncio.get_running_loop()
@@ -377,6 +388,10 @@ def _created_at(sandbox: Mapping[str, Any]) -> datetime | None:
         return None
     created_at = datetime.fromisoformat(value)
     return created_at.astimezone(UTC) if created_at.utcoffset() is not None else None
+
+
+def _is_api_not_found(exc: NotFoundError) -> bool:
+    return (exc.status_code, exc.code, exc.source) == (404, "NOT_FOUND", "DAYTONA_API")
 
 
 def _deleted(sandbox: AsyncSandbox) -> SandboxNotFoundError:
@@ -820,7 +835,7 @@ class DaytonaV2SandboxProvider(SandboxProvider):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + request.provider_timeout
         self._reject_unsupported(request)
-        region, image_region = await self._placement(deadline)
+        region, image_region = await _before_sandbox_submit(self._placement(deadline))
         lifecycle = _lifecycle_policy(request.auto_stop_interval)
         labels = {key: value for key, value in request.labels.items() if key != "name"} | {_REGION_LABEL: region}
         command_env: dict[str, str] = {}
@@ -847,7 +862,7 @@ class DaytonaV2SandboxProvider(SandboxProvider):
                 )
             case source:
                 restored = False
-                image = await self._image(source, image_region, deadline)
+                image = await _before_sandbox_submit(self._image(source, image_region, deadline))
                 submitted = partial(
                     self._client.create,
                     image,
@@ -863,8 +878,20 @@ class DaytonaV2SandboxProvider(SandboxProvider):
                     wait_seconds=0,
                     create_timeout_seconds=request.create_timeout,
                 )
-        with _errors(f"create {request.name}"):
+        try:
             created = await _patient(submitted, deadline)
+        except (DaytonaError, httpx.HTTPError) as exc:
+            error = _error(exc, f"create {request.name}")
+            # The zero-wait submit has no post-create reads before it returns the sandbox ID.
+            if (
+                isinstance(error, SandboxRejectedError)
+                and isinstance(exc, DaytonaError)
+                and exc.source == "DAYTONA_API"
+                and exc.status_code in (402, 403, 404, 409)
+                and exc.code in _ACCOUNT_REJECTED_CODES | _REJECTED_CODES
+            ):
+                error.creation_rejected = True
+            raise error from exc
         try:
             await notify_sandbox_created("daytona_v2", created.id)
             await _await_started(created, deadline - loop.time())
@@ -892,7 +919,32 @@ class DaytonaV2SandboxProvider(SandboxProvider):
         except SandboxNotFoundError:
             return
 
-    async def list_sandboxes(self, query: SandboxQuery) -> AsyncGenerator[Sandbox, None]:
+    async def _sandbox_destroyed(self, instance_id: str) -> bool:
+        try:
+            sandbox = await _patient(lambda: self._client.get(instance_id))
+        except NotFoundError as exc:
+            if not _is_api_not_found(exc):
+                raise
+            return True
+        if sandbox.id != instance_id:
+            raise SandboxError(f"get sandbox {instance_id}: Daytona v2 returned sandbox {sandbox.id}")
+        return sandbox.state == "destroyed"
+
+    async def terminate_sandbox(self, instance_id: str) -> Literal["already_gone", "deleted"]:
+        with _errors(f"terminate sandbox {instance_id}"):
+            if await self._sandbox_destroyed(instance_id):
+                return "already_gone"
+            try:
+                await _patient(lambda: self._client.delete(instance_id))
+            except NotFoundError as exc:
+                if not _is_api_not_found(exc):
+                    raise
+                return "already_gone"
+            if not await self._sandbox_destroyed(instance_id):
+                raise SandboxError(f"Daytona v2 sandbox {instance_id} is not destroyed")
+        return "deleted"
+
+    async def _search_sandbox_ids(self, query: SandboxQuery) -> AsyncIterator[str]:
         created_end_at = None if query.created_at_lte is None else query.created_at_lte + timedelta(microseconds=1)
         cursor: str | None = None
         while True:
@@ -901,10 +953,21 @@ class DaytonaV2SandboxProvider(SandboxProvider):
                     labels=query.labels or None, created_end_at=created_end_at, limit=query.page_size, cursor=cursor
                 )
             for item in page.items:
-                try:
-                    yield await self.get_sandbox(item.id)
-                except SandboxNotFoundError:
-                    continue
+                yield item.id
             if not page.next_cursor:
                 return
             cursor = page.next_cursor
+
+    async def list_sandboxes(self, query: SandboxQuery) -> AsyncGenerator[Sandbox, None]:
+        async for instance_id in self._search_sandbox_ids(query):
+            try:
+                yield await self.get_sandbox(instance_id)
+            except SandboxNotFoundError:
+                continue
+
+    async def has_unfinished_sandboxes(self, query: SandboxQuery) -> bool:
+        async for instance_id in self._search_sandbox_ids(query):
+            with _errors(f"get sandbox {instance_id}"):
+                if not await self._sandbox_destroyed(instance_id):
+                    return True
+        return False

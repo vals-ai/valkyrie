@@ -1,13 +1,13 @@
 import asyncio
+import json
+import math
+import os
 import tarfile
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
-import json
-import math
-import os
-from pathlib import Path
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any, NamedTuple, TypeVar, cast
 from uuid import UUID, uuid4, uuid5
 
@@ -16,76 +16,63 @@ import logfire
 import sentry_sdk
 from benchmark_service import BenchmarkServiceClient
 from benchmark_service.client import BenchmarkServiceError, BenchmarkServiceUnauthenticatedError
-from benchmark_service.schemas import ResolveDatasetResponse, VerifyTaskIdsResponse
 from benchmark_service.schemas import DatasetVersion as BenchmarkDatasetVersion
-from tracker.clients.projects import ProjectServiceUnavailableError
+from benchmark_service.schemas import ResolveDatasetResponse, VerifyTaskIdsResponse
 from botocore.config import Config
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from pydantic import ValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from opentelemetry.propagate import inject
+from pydantic import ValidationError
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 from starlette.requests import ClientDisconnect
 
+from executor_protocol import ExecutorTelemetryContext
 from tracker._lambda import dry_run_lambda, invoke_lambda, is_allowed_lambda_function
+from tracker.agent.contract import get_contract_from_zip_bytes
+from tracker.agent.releases import resolve_agent_release
+from tracker.agent.schemas import AgentConfig, validate_agent_name
 from tracker.api.admin import router as admin_router
 from tracker.api.admin_explore import router as admin_explore_router
 from tracker.api.admin_incidents import router as admin_incidents_router
 from tracker.api.org_explore import router as org_explore_router
 from tracker.api.admin_members import router as admin_members_router
 from tracker.api.login import router as login_router
-from tracker.api.organizations import router as organizations_router
 from tracker.api.agents import router as agents_router
+from tracker.api.benchmark_definitions import router as benchmark_definitions_router
 from tracker.api.benchmark_services import router as benchmark_services_router
 from tracker.api.benchmarks_status import router as benchmarks_status_router
-from tracker.api.dependencies import TrackedBenchmarkId, bind_benchmark_id, get_agent_library_runtime
-from tracker.api.dependencies import RunBenchmarkDependency, RunRuntimeDependency, get_run_runtime
-from tracker.api.costs import router as costs_router
-from tracker.api.cost_reports import router as cost_reports_router
-from tracker.api.run_costs import router as run_costs_router
 from tracker.api.billing import router as billing_router
+from tracker.api.cost_reports import router as cost_reports_router
+from tracker.api.costs import router as costs_router
+from tracker.api.dataset_uploads import router as dataset_uploads_router
+from tracker.api.dataset_versions import router as dataset_versions_router
+from tracker.api.datasets import router as datasets_router
+from tracker.api.dependencies import (
+    RunBenchmarkDependency,
+    RunRuntimeDependency,
+    TrackedBenchmarkId,
+    bind_benchmark_id,
+    get_agent_library_runtime,
+    get_run_runtime,
+)
 from tracker.api.usage_export import router as usage_export_router
-from tracker.api.project_service import router as project_service_router
 from tracker.api.filter_options import router as filter_options_router
 from tracker.api.models import router as models_router
 from tracker.api.logs import monitor_router
 from tracker.api.logs import router as logs_router
-from tracker.api.scheduler_overview import router as scheduler_overview_router
-from tracker.api.single_benchmark import router as single_benchmark_router
-from tracker.api.single_task import router as single_task_router
-from tracker.api.run_artifacts import router as run_artifacts_router
-from tracker.api.run_groups import RUN_GROUP_NOT_FOUND, find_group, router as run_groups_router, summarize_group
-from tracker.api.providers import router as providers_router
-from tracker.repositories.provider_secret import ProviderSecretRepository
-from tracker.api.remote_grader import router as remote_grader_router
-from tracker.api.run_settings import (
-    require_service_secret_admin,
-    router as run_settings_router,
-    user_run_settings,
-)
-from tracker.api.benchmark_definitions import router as benchmark_definitions_router
-from tracker.api.dataset_versions import router as dataset_versions_router
-from tracker.api.dataset_uploads import router as dataset_uploads_router
-from tracker.api.datasets import router as datasets_router
-from tracker.api.usage_tokens import router as usage_tokens_router
-from tracker.repositories.benchmark import BenchmarkRepository, BenchmarkRepositoryDependency, Order
-from tracker.repositories.executor_dispatch import ExecutorDispatchRepository
-from tracker.repositories.organization import OrganizationRepository
-from tracker.repositories.project import DEFAULT_PROJECT_HANDLE, ProjectRepository, ProjectRepositoryDependency
-from tracker.repositories.run_group import RunGroupRepository
-from tracker.repositories.run_settings import RunSettingsRepository
+from tracker.api.model_budget import router as model_budget_policy_router
+from tracker.api.organizations import router as organizations_router
+from tracker.api.project_service import router as project_service_router
 from tracker.repositories.cost import CostRepository
 from tracker.repositories.wallet import WalletRepository
 from tracker.database.models import WalletStopCleanup
-from tracker.services.run_groups import AutomaticPhaseDurations, variant_of
-from tracker.repositories.scheduler import SchedulerRepository
 from tracker.api.projects import (
     PROJECT_NOT_FOUND,
     find_project,
@@ -95,9 +82,27 @@ from tracker.api.projects import (
     raw_key_links_router,
     reject_archived_project,
     reject_missing_project,
+)
+from tracker.api.projects import (
     router as projects_router,
 )
-from tracker.api.secrets import router as secrets_router, secret_store
+from tracker.api.providers import router as providers_router
+from tracker.api.remote_grader import router as remote_grader_router
+from tracker.api.run_artifacts import router as run_artifacts_router
+from tracker.api.run_costs import router as run_costs_router
+from tracker.api.run_groups import RUN_GROUP_NOT_FOUND, find_group, summarize_group
+from tracker.api.run_groups import router as run_groups_router
+from tracker.api.run_settings import require_service_secret_admin
+from tracker.api.run_settings import router as run_settings_router
+from tracker.api.run_settings import user_run_settings
+from tracker.api.scheduler_overview import router as scheduler_overview_router
+from tracker.api.secrets import router as secrets_router
+from tracker.api.secrets import secret_store
+from tracker.api.single_benchmark import router as single_benchmark_router
+from tracker.api.single_task import router as single_task_router
+from tracker.api.storage_errors import storage_errors
+from tracker.api.usage_tokens import router as usage_tokens_router
+from tracker.audit import audited
 from tracker.auth.identity import (
     RequestIdentity,
     get_current_identity,
@@ -108,49 +113,26 @@ from tracker.auth.identity import (
 )
 from tracker.auth.keys import forward_tracker_api_key
 from tracker.aws.resolver import (
-    resolve_run_metadata_aws_runtime,
     resolve_run_aws_runtime,
+    resolve_run_metadata_aws_runtime,
     resolve_start_aws_runtime,
 )
-from tracker.aws.services import CloudRuntimeFactory, CloudRuntimeServices
-from tracker.agent.contract import get_contract_from_zip_bytes
+from tracker.aws.runtime import AWSResources, AWSRuntime
 from tracker.aws.s3 import (
     S3_BENCHMARKS_PREFIX,
     S3ObjectStore,
-    create_console_url,
     copy_s3_object,
+    create_console_url,
     create_presigned_url,
     s3_object_exists,
 )
-from tracker.aws.runtime import AWSResources, AWSRuntime
-from tracker.services.gateway.keys import prepare_project_gateway_key, selects_project_gateway_key
-from tracker.services.gateway.tokens import requires_scoped_gateway
-from tracker.repositories.benchmark_definition import BenchmarkDefinitionRepository
-from tracker.repositories.dataset import DatasetRepository
-from tracker.repositories.dataset_version import DatasetVersionRepository
-from tracker.database.models import FinalEvaluation as FinalEvaluationRow
-from tracker.runtime.artifacts import (
-    AGENT_OUTPUT,
-    AGENT_OUTPUT_ZIP,
-    agent_bundle_key,
-    benchmark_agent_bundle_key,
-    benchmark_prefix as benchmark_artifact_prefix,
-    copy_agent_to_benchmark,
-)
-from tracker.runtime.secrets import (
-    SecretStore,
-    fetch_sandbox_provider_config,
-    is_vals_sandbox_credential,
-    resolve_secrets,
-    validate_provider_secret_type,
-)
-from tracker.services.runs.providers import validate_provider_destination
-from tracker.services.gateway.tokens import validate_gateway_models
-from tracker.runtime.services import RuntimeServices
-from tracker.runtime.storage import ObjectReader, ObjectStore, StoredObject, StoredObjectCopy
-from tracker.agent.releases import resolve_agent_release
-from tracker.agent.schemas import AgentConfig, validate_agent_name
-from tracker.audit import audited
+from tracker.aws.services import CloudRuntimeFactory, CloudRuntimeServices
+from tracker.clients import model_budget as budget_client
+from tracker.clients.benchmark_service import create_benchmark_service_client
+from tracker.clients.dataset_tasks import InvalidTaskError, TaskSelectionError, dataset_service
+from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
+from tracker.clients.model_gateway.machine import validate_enabled_project_gateway
+from tracker.clients.projects import ProjectServiceUnavailableError, project_service
 from tracker.config import (
     AUTH_REQUIRED,
     ENVIRONMENT,
@@ -162,9 +144,6 @@ from tracker.config import (
     default_sandbox_provider,
     is_default_sandbox_provider_secret,
 )
-from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
-from tracker.clients.model_gateway.machine import validate_enabled_project_gateway
-from tracker.types import AgentContractRequest, AgentReleaseSelection, AgentExecutionAttempt, ErrorMessage, ModelKeys
 from tracker.database.models import (
     Benchmark,
     Dataset,
@@ -177,25 +156,10 @@ from tracker.database.models import (
     RunGroup,
     RunLaunch,
     RunProject,
+    Task,
 )
-from tracker.domain import BenchmarkStatus, DocentReadingStatus, ExecutorDispatchKind, RetryMode, TaskStatus
+from tracker.database.models import FinalEvaluation as FinalEvaluationRow
 from tracker.database.scoping import assert_org
-from tracker.executor.dispatch_control import (
-    EnqueueFailureResolution,
-    admit_recovery_dispatch,
-    admit_start_dispatch,
-    resolve_enqueue_failure,
-    validate_managed_execution_release,
-)
-from tracker.executor.dispatch_payload import PayloadKey, generate_payload_key, seal_payload
-from tracker.executor.launcher import launch_dispatch, stop_local_watchdogs
-from tracker.services.health import (
-    Readiness,
-    background_jobs_running,
-    dispatches_recovered,
-    readiness,
-    scheduler_running,
-)
 from tracker.database.session import (
     check_database_connection,
     configure_server_threads,
@@ -203,23 +167,18 @@ from tracker.database.session import (
     engine,
     get_session,
 )
-from tracker.services.datasets.oracle import ORACLE_AGENT, ORACLE_CONTRACT
-from tracker.services.datasets.ref import DatasetRef, HostedDataset, LocalDataset
-from tracker.services.datasets.scoring import scorer_for
-from tracker.clients.dataset_tasks import InvalidTaskError, TaskSelectionError, dataset_service
-from tracker.clients.projects import project_service
-from tracker.services.datasets.version_ref import parse_version_ref
-from tracker.services.datasets.versions import UnresolvedDatasetError, dataset_tasks
 from tracker.docent_analysis import (
     analyze_event_stream,
 )
+from tracker.domain import BenchmarkStatus, DocentReadingStatus, ExecutorDispatchKind, RetryMode, TaskStatus
 from tracker.exceptions import (
     AmbiguousDigestError,
     BundlerError,
+    GatewayUnavailableError,
     InvalidRetryRequestError,
     InvalidSandboxConfigurationError,
-    ModelGatewayConfigurationError,
     LambdaError,
+    ModelGatewayConfigurationError,
     ProjectNotFoundError,
     ProjectServiceNotFoundError,
     RunLimitExceededError,
@@ -230,22 +189,30 @@ from tracker.exceptions import (
     SecretNotFoundError,
     TrackerServiceError,
 )
-from tracker.local import config as local_config
-from tracker.local.resources import LocalResources, reads_secrets_file
-from tracker.local.runtime import LocalRuntimeFactory
-from tracker.local.secrets import load_sandbox_provider_file
-from executor_protocol import ExecutorTelemetryContext
-from tracker.logging import add_request_fields, configure_logging, get_logger, request_id_var
+from tracker.executor.control_queue import queue_pool_id
+from tracker.executor.dispatch_control import (
+    EnqueueFailureResolution,
+    admit_recovery_dispatch,
+    admit_start_dispatch,
+    preflight_dispatch_policies,
+    resolve_enqueue_failure,
+    validate_managed_execution_release,
+)
+from tracker.executor.dispatch_payload import PayloadKey, generate_payload_key, seal_payload
+from tracker.executor.dispatch_recovery import AutomaticDispatchRecovery
+from tracker.executor.launcher import launch_dispatch, stop_local_watchdogs
 from tracker.executor.release_control import (
     MaintenanceModeError,
     ReleaseControlError,
     get_executor_admission,
     lock_executor_admission,
 )
-from tracker.executor.dispatch_recovery import AutomaticDispatchRecovery
-from tracker.scheduler.coordinator import SharedPoolScheduler
-from tracker.scheduler.service_capacity import API_WAKE_SECONDS, ServiceCapacityScheduler, wake_benchmark_service
 from tracker.executor.release_retirement import AutomaticReleaseRetirement
+from tracker.local import config as local_config
+from tracker.local.resources import LocalResources, reads_secrets_file
+from tracker.local.runtime import LocalRuntimeFactory
+from tracker.local.secrets import load_sandbox_provider_file
+from tracker.logging import add_request_fields, configure_logging, get_logger, request_id_var
 from tracker.middleware import (
     JsonGZipMiddleware,
     LocalTrustedHostMiddleware,
@@ -264,8 +231,14 @@ from tracker.secret_access import (
     validate_secret_names,
 )
 from tracker.run_access_keys import IssuedKeys, IssuedRunKey, run_service_key
-from tracker.services.cost_reports import issued_cost_report_tokens, with_cost_report_token
 from tracker.sandbox_cost import AutomaticSandboxCost
+from tracker.services.health import (
+    Readiness,
+    background_jobs_running,
+    dispatches_recovered,
+    readiness,
+    scheduler_running,
+)
 from tracker.services.run_holds import AutomaticRunHolds, OrgRunsHeldError, ensure_not_held
 from tracker.outbound_security import (
     should_restrict_custom_destination,
@@ -273,13 +246,116 @@ from tracker.outbound_security import (
     validate_service_headers,
     validate_service_url_syntax,
 )
-from tracker.executor.control_queue import queue_pool_id
+from tracker.repositories.benchmark import BenchmarkRepository, BenchmarkRepositoryDependency, Order
+from tracker.repositories.benchmark_definition import BenchmarkDefinitionRepository
+from tracker.repositories.dataset import DatasetRepository
+from tracker.repositories.dataset_version import DatasetVersionRepository
+from tracker.repositories.executor_dispatch import ExecutorDispatchRepository
+from tracker.repositories.model_budget import ModelBudgetRepository
+from tracker.repositories.organization import OrganizationRepository
+from tracker.repositories.project import DEFAULT_PROJECT_HANDLE, ProjectRepository, ProjectRepositoryDependency
+from tracker.repositories.provider_secret import ProviderSecretRepository
+from tracker.repositories.run_group import RunGroupRepository
+from tracker.repositories.run_settings import RunSettingsRepository
+from tracker.repositories.scheduler import SchedulerRepository
+from tracker.runtime.artifacts import (
+    AGENT_OUTPUT,
+    AGENT_OUTPUT_ZIP,
+    agent_bundle_key,
+    benchmark_agent_bundle_key,
+    copy_agent_to_benchmark,
+)
+from tracker.runtime.artifacts import (
+    benchmark_prefix as benchmark_artifact_prefix,
+)
+from tracker.runtime.secrets import (
+    SecretStore,
+    fetch_sandbox_provider_config,
+    is_vals_sandbox_credential,
+    resolve_secrets,
+    validate_provider_secret_type,
+)
+from tracker.runtime.services import RuntimeServices
+from tracker.runtime.storage import ObjectReader, ObjectStore, StoredObject, StoredObjectCopy
+from tracker.scheduler.coordinator import SharedPoolScheduler
+from tracker.scheduler.service_capacity import API_WAKE_SECONDS, ServiceCapacityScheduler, wake_benchmark_service
+from tracker.secret_access import (
+    PROJECT_SERVICE_GATEWAY_SECRET_PREFIX,
+    tenant_secret_prefix,
+)
+from tracker.services.benchmarks import (
+    BenchmarkConcurrencyUpdate,
+    fetch_benchmark_row,
+    start_benchmark_request_to_benchmark,
+    update_benchmark_concurrency,
+    update_benchmark_resume_arguments,
+)
+from tracker.services.cost_reports import issued_cost_report_tokens, with_cost_report_token
+from tracker.services.datasets.oracle import ORACLE_AGENT, ORACLE_CONTRACT
+from tracker.services.datasets.ref import DatasetRef, HostedDataset, LocalDataset
+from tracker.services.datasets.scoring import scorer_for
+from tracker.services.datasets.version_ref import parse_version_ref
+from tracker.services.datasets.versions import UnresolvedDatasetError, dataset_tasks
+from tracker.services.failures import is_rejected_request
+from tracker.services.final_views import create_final_view, final_view_s3_key, stored_final_view_key, upload_final_view
+from tracker.services.gateway.keys import prepare_project_gateway_key, selects_project_gateway_key
+from tracker.services.gateway.tokens import requires_scoped_gateway, scoped_gateway_url, validate_gateway_models
+from tracker.services.model_budgets import binding as budget_binding
+from tracker.services.model_budgets import policy as budget_policy
+from tracker.services.model_budgets.binding import (
+    dispatch_scope,
+    refresh_workload_binding,
+    workload_binding,
+)
+from tracker.services.results import (
+    InvalidCursorError,
+    build_benchmark_table_rows,
+    fetch_benchmark_response,
+    fetch_filtered_benchmark_rows,
+    fetch_final_score_inputs,
+    stream_benchmark_results,
+)
+from tracker.services.run_groups import AutomaticPhaseDurations, variant_of
+from tracker.services.runs.attempts import record_prior_attempts
+from tracker.services.runs.limits import RUN_LIMIT_RETRY_AFTER_SECONDS, AutomaticRunLimitsRefresh, ensure_run_capacity
+from tracker.services.runs.providers import validate_provider_destination
+from tracker.services.runs.regrade import RegradeTasks, regrade_run, regrade_task_rows, regrade_tasks, validate_regrade
+from tracker.services.runs.retry import (
+    RetryState,
+    ShedTeardownPending,
+    handoff_queued_attempts,
+    prepare_retry_state,
+    regrade_rerun_error,
+    reset_to_in_progress_status,
+)
+from tracker.services.runs.stop import (
+    ForceStopTargets,
+    PendingStop,
+    apply_shed_benchmark,
+    commit_stop_benchmark,
+    confirm_shed_stops,
+    has_managed_stop_target,
+    pending_shed_attempts,
+    stop_executor_tasks,
+)
+from tracker.services.sandboxes import (
+    RECORDED_SANDBOX_LOOKUPS,
+    ForceStopError,
+    SandboxNotObserved,
+    capture_stop_sandboxes,
+    confirm_task_sandboxes_stopped,
+    force_stop_sandboxes,
+    sandbox_generator,
+)
+from tracker.services.tasks.execute import task_attempt_id
 from tracker.types import (
-    RunConcurrency,
-    RunArchiveResponse,
+    AgentContractRequest,
+    AgentExecutionAttempt,
+    AgentReleaseSelection,
     AnalyzeBenchmarkRequest,
     AWSRuntimeResponse,
     BenchmarkArguments,
+    ErrorMessage,
     FetchBenchmarkMetadataResponse,
     FetchBenchmarkResponse,
     FetchBenchmarksRequest,
@@ -291,21 +367,25 @@ from tracker.types import (
     LaunchedRun,
     LaunchOutcome,
     ManagedExecutionContext,
+    ModelKeys,
+    ModelBudgetBinding,
     NewRunGroupRequest,
     OrgContext,
     ProjectResponse,
-    RetrieveResultsResponse,
-    RunExecutionRequest,
-    RunMonitoringRules,
-    RunProjectRequest,
-    RescoreBenchmarkResponse,
     RegradeBenchmarkRequest,
     RegradeBenchmarkResponse,
+    RescoreBenchmarkResponse,
+    RetrieveResultsResponse,
     RetryOrResumeBenchmarkResponse,
     RunActionResult,
+    RunArchiveResponse,
+    RunConcurrency,
+    RunExecutionRequest,
     RunGroupActionResponse,
     RunGroupLaunchRequest,
     RunGroupLaunchResponse,
+    RunMonitoringRules,
+    RunProjectRequest,
     S3UploadResultsResponse,
     ShedBenchmarkRequest,
     ShedBenchmarkResponse,
@@ -316,54 +396,9 @@ from tracker.types import (
     UpdateBenchmarkConcurrencyResponse,
     validate_managed_execution_request,
 )
-from tracker.services.benchmarks import (
-    BenchmarkConcurrencyUpdate,
-    fetch_benchmark_row,
-    start_benchmark_request_to_benchmark,
-    update_benchmark_concurrency,
-    update_benchmark_resume_arguments,
-)
-from tracker.clients.benchmark_service import create_benchmark_service_client
-from tracker.services.results import (
-    InvalidCursorError,
-    fetch_benchmark_response,
-    build_benchmark_table_rows,
-    fetch_filtered_benchmark_rows,
-    fetch_final_score_inputs,
-    stream_benchmark_results,
-)
-from tracker.services.failures import is_rejected_request
-from tracker.services.final_views import (
-    create_final_view,
-    final_view_s3_key,
-    stored_final_view_key,
-    upload_final_view,
-)
-from tracker.api.storage_errors import storage_errors
-from tracker.services.runs.attempts import record_prior_attempts
-from tracker.services.runs.limits import RUN_LIMIT_RETRY_AFTER_SECONDS, AutomaticRunLimitsRefresh, ensure_run_capacity
-from tracker.services.runs.regrade import (
-    RegradeTasks,
-    regrade_run,
-    regrade_task_rows,
-    regrade_tasks,
-    validate_regrade,
-)
-from tracker.services.runs.retry import (
-    RetryState,
-    prepare_retry_state,
-    regrade_rerun_error,
-    reset_to_in_progress_status,
-)
-from tracker.services.runs.stop import apply_shed_benchmark, commit_stop_benchmark, stop_executor_tasks
 from tracker.services.sandboxes import (
-    ForceStopError,
-    capture_stop_sandboxes,
     cleanup_stopped_attempts,
-    force_stop_sandboxes,
-    sandbox_generator,
 )
-from tracker.services.tasks.execute import task_attempt_id
 
 configure_logging()
 validate_enabled_project_gateway()
@@ -383,7 +418,7 @@ def _operation_id(route: APIRoute) -> str:
 
 async def _stop_held_run(benchmark_row: Benchmark, org: Org, reason: str) -> None:
     with Session(engine, expire_on_commit=False) as session:
-        _, task_arns = await database_call(
+        _, task_arns, _ = await database_call(
             lambda: _commit_stop(
                 benchmark_row.id,
                 session,
@@ -496,6 +531,7 @@ app.include_router(org_explore_router)
 app.include_router(admin_members_router)
 app.include_router(agents_router)
 app.include_router(login_router)
+app.include_router(model_budget_policy_router)
 app.include_router(organizations_router)
 app.include_router(benchmark_services_router)
 app.include_router(benchmarks_status_router)
@@ -559,12 +595,19 @@ def _persist_dispatch_payload(
     session: Session,
     dispatch: ExecutorDispatch,
     payload: dict[str, Any],
+    execution_contract: AgentContractRequest,
     telemetry_context: ExecutorTelemetryContext,
     payload_key: PayloadKey,
 ) -> None:
     benchmark = BenchmarkRepository(session).get_by_id(dispatch.benchmark_id)
     if benchmark is None:
         raise RuntimeError("Dispatch requires a durable benchmark selection")
+    dispatch.model_budget_scope = dispatch_scope(
+        execution_contract,
+        benchmark.model_budget_binding,
+    )
+    if dispatch.assigned_task_ids and budget_binding.has_managed_binding(dispatch.model_budget_scope):
+        BenchmarkRepository(session).assign_model_budget_dispatch(benchmark.id, dispatch.assigned_task_ids, dispatch.id)
     contract = benchmark.arguments.contract
     if contract.agent_release is not None:
         attempt = AgentExecutionAttempt(
@@ -598,7 +641,12 @@ def _resolve_enqueue_failure(
 ) -> EnqueueFailureResolution:
     with Session(bind) as session:
         return resolve_enqueue_failure(
-            session, benchmark_id=benchmark_id, dispatch_id=dispatch_id, task_ids=task_ids, error_message=error_message
+            session,
+            benchmark_id=benchmark_id,
+            dispatch_id=dispatch_id,
+            task_ids=task_ids,
+            states=preflight_dispatch_policies(session, {benchmark_id}),
+            error_message=error_message,
         )
 
 
@@ -891,11 +939,17 @@ def _sanitize_validation_value(value: Any) -> Any:
 @app.exception_handler(RequestValidationError)
 async def request_validation_error_handler(request: Request, exc: RequestValidationError):
     errors = exc.errors()
-    if request.url.path.startswith(f"{secrets_router.prefix}/"):
+    path = request.url.path
+    is_budget_request = path.startswith(f"{model_budget_policy_router.prefix}/")
+    if is_budget_request and any(
+        isinstance(value := error.get("input"), float) and not math.isfinite(value) for error in errors
+    ):
+        return JSONResponse(status_code=422, content={"detail": "Policy settings must contain valid JSON values"})
+    if is_budget_request or path.startswith(f"{secrets_router.prefix}/"):
         errors = [{k: v for k, v in error.items() if k != "input"} for error in errors]
-    return await request_validation_exception_handler(
-        request, RequestValidationError(_sanitize_validation_value(errors))
-    )
+    if not is_budget_request:
+        errors = _sanitize_validation_value(errors)
+    return await request_validation_exception_handler(request, RequestValidationError(errors))
 
 
 @app.get(
@@ -1084,6 +1138,18 @@ async def _with_project_gateway_secrets(
     )
 
 
+def _project_gateway_minter_id(references: dict[str, str], environment: dict[str, str], org_id: UUID) -> UUID | None:
+    prefix = tenant_secret_prefix(org_id) + PROJECT_SERVICE_GATEWAY_SECRET_PREFIX
+    reference = references[MODEL_GATEWAY_API_KEY]
+    if (
+        references[MODEL_GATEWAY_URL] == reference
+        and reference.startswith(prefix)
+        and environment[MODEL_GATEWAY_API_KEY].startswith("mgwk_")
+    ):
+        return UUID(reference.removeprefix(prefix))
+    return None
+
+
 async def _wake_hosted_service(
     benchmark_name: str,
     custom_benchmark_service: str | None,
@@ -1140,8 +1206,31 @@ def _ensure_run_capacity(session: Session, org_id: UUID, run_id: UUID) -> None:
         ) from exc
 
 
-class RepeatedAdmissionError(Exception):
-    pass
+class RepeatedAdmissionError(HTTPException):
+    def __init__(self, benchmark_id: UUID | None) -> None:
+        detail = {"message": "Admission already exists"}
+        if benchmark_id is not None:
+            detail["benchmark_id"] = str(benchmark_id)
+        super().__init__(status_code=409, detail=detail)
+
+
+def _check_start_admission(
+    repository: BenchmarkRepository,
+    benchmark_id: UUID,
+    org_id: UUID,
+    started_by_id: str | None,
+    started_by_email: str | None,
+) -> None:
+    existing = repository.get_by_id(benchmark_id)
+    if existing is None:
+        return
+    attempts = existing.arguments.agent_attempts
+    same_owner = existing.started_by_id == started_by_id and (
+        started_by_id is not None or existing.started_by_email == started_by_email
+    )
+    if existing.org_id == org_id and same_owner and attempts and attempts[0].agent_release is not None:
+        raise RepeatedAdmissionError(existing.id)
+    raise RepeatedAdmissionError(None)
 
 
 class RunMembership(NamedTuple):
@@ -1150,6 +1239,7 @@ class RunMembership(NamedTuple):
 
 
 def _commit_start(
+    *,
     bind: Engine | Connection,
     benchmark_json: str,
     request: RunExecutionRequest,
@@ -1160,8 +1250,10 @@ def _commit_start(
     issued_keys: Sequence[IssuedRunKey],
     project_id: UUID | None,
     selected_project_gateway_root: bool,
+    model_key: str | None = None,
+    gateway_minter_id: UUID | None = None,
     membership: RunMembership | None = None,
-) -> tuple[str, "AdmissionResult"]:
+) -> tuple[str, "AdmissionResult", bool]:
     payload_key = generate_payload_key(dispatch_id)
     with Session(bind, expire_on_commit=False) as session:
         benchmark = Benchmark.model_validate(json.loads(benchmark_json))
@@ -1169,6 +1261,7 @@ def _commit_start(
             update={
                 "priority": request.priority,
                 "queue_pool_id": queue_pool_id,
+                "use_default_concurrency": request.concurrency_was_omitted,
                 "dataset_ref": request.dataset_ref,
                 "selected_project_gateway_secret_ref": (
                     request.contract.secrets[MODEL_GATEWAY_API_KEY] if selected_project_gateway_root else None
@@ -1178,6 +1271,19 @@ def _commit_start(
                 ),
             }
         )
+        benchmark.model_budget_binding = workload_binding(
+            benchmark,
+            model_key,
+            gateway_minter_id,
+            managed=model_key is not None and gateway_minter_id is not None,
+        )
+        budget_uncapped = request.concurrency_was_omitted and (
+            budget_policy.scope_budget_state(
+                dispatch_scope(request.contract, benchmark.model_budget_binding),
+                lambda key: budget_policy.model_budget_state(key, session),
+            )
+            is budget_policy.BudgetState.ON
+        )
         try:
             repository = BenchmarkRepository(session)
             projects = ProjectRepository(session)
@@ -1186,8 +1292,9 @@ def _commit_start(
                 linked = projects.get_for_link(benchmark.org_id, project_id)
             if request.admission_id is not None or membership is not None:
                 repository.lock_admission(benchmark.id)
-                if repository.get_by_id(benchmark.id) is not None:
-                    raise RepeatedAdmissionError(str(benchmark.id))
+                _check_start_admission(
+                    repository, benchmark.id, benchmark.org_id, benchmark.started_by_id, benchmark.started_by_email
+                )
             if membership is not None:
                 groups = RunGroupRepository(session)
                 group = groups.get(benchmark.org_id, membership.group_id, for_update=True)
@@ -1212,9 +1319,9 @@ def _commit_start(
                 )
             dispatch = admit_start_dispatch(session, benchmark=benchmark, dispatch_id=dispatch_id, task_ids=task_ids)
             _ensure_run_capacity(session, benchmark.org_id, benchmark.id)
-            _persist_dispatch_payload(session, dispatch, payload, telemetry_context, payload_key)
+            _persist_dispatch_payload(session, dispatch, payload, request.contract, telemetry_context, payload_key)
             session.commit()
-            return benchmark.model_dump_json(), _admission_result(dispatch, task_ids)
+            return benchmark.model_dump_json(), _admission_result(dispatch, task_ids), budget_uncapped
         except Exception as exc:
             try:
                 session.rollback()
@@ -1374,8 +1481,12 @@ async def _verify_dataset_task_ids(
 @app.post(
     "/start-benchmark",
     dependencies=[audited("run.start")],
-    responses=_ORG_RUNS_HELD,
     description="Start a benchmark run from an uploaded agent or a complete contract.",
+    responses={
+        **_ORG_RUNS_HELD,
+        400: {"model": ErrorMessage, "description": "The run request does not meet admission requirements."},
+        503: {"model": ErrorMessage, "description": "A dependency required to admit the run is unavailable."},
+    },
 )
 async def start_benchmark(
     http_request: Request,
@@ -1395,6 +1506,23 @@ async def _start_run(
     run_starter: RequestIdentity,
     membership: RunMembership | None,
 ) -> StartBenchmarkResponse:
+    oracle = request.contract.name == ORACLE_AGENT
+    if oracle and request.contract.agent_release is not None:
+        raise HTTPException(status_code=400, detail="The oracle agent cannot select an agent release")
+    admission_run_id: UUID | None = None
+    if request.admission_id is not None:
+        if request.contract.agent_release is None:
+            raise HTTPException(status_code=400, detail="admission_id requires an exact agent release")
+        admission_run_id = uuid5(run_starter.org.id, str(request.admission_id))
+        await database_call(
+            lambda: _check_start_admission(
+                BenchmarkRepository(session),
+                admission_run_id,
+                run_starter.org.id,
+                run_starter.access_key_id or run_starter.user_id,
+                run_starter.email,
+            )
+        )
     acceptance_dataset = None
     if run_starter.acceptance_dataset_id is not None:
         if not isinstance(request.dataset_ref, HostedDataset):
@@ -1402,8 +1530,6 @@ async def _start_run(
         acceptance_dataset = await _resolve_hosted_dataset(
             request.dataset_ref, session.get_bind(), run_starter.org.id, run_starter.acceptance_dataset_id
         )
-    if request.admission_id is not None and request.contract.agent_release is None:
-        raise HTTPException(status_code=400, detail="admission_id requires an exact agent release")
     if request.model_keys == "own" and requires_scoped_gateway(run_starter.org.name):
         raise HTTPException(status_code=400, detail=f"Runs in {run_starter.org.name} must use Vals-provided model keys")
     provider_file_config = None
@@ -1439,10 +1565,7 @@ async def _start_run(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     reject_missing_project(run_starter.org, request.project)
-    oracle = request.contract.name == ORACLE_AGENT
     if oracle:
-        if request.contract.agent_release is not None:
-            raise HTTPException(status_code=400, detail="The oracle agent cannot select an agent release")
         if request.dataset_ref is None:
             raise HTTPException(status_code=400, detail="The oracle agent runs only on a dataset")
         request = request.model_copy(update={"contract": ORACLE_CONTRACT})
@@ -1465,7 +1588,7 @@ async def _start_run(
         try:
             request = StartBenchmarkRequest.model_validate(
                 {
-                    **request.model_dump(),
+                    **request.execution_payload(),
                     "environment": "local",
                     "properties": local_config.resources,
                     **({"sandbox_provider_secret_name": None} if reads_secrets_file(local_config.resources) else {}),
@@ -1668,7 +1791,21 @@ async def _start_run(
                 allowed_gateway_secrets=allowed_gateway_secrets,
             )
 
+    budget_model_key: str | None = None
+    budget_minter_id: UUID | None = None
     if request.contract.inference_settings_attested and request.contract.model:
+        requires_budget_gateway = (
+            selected_project_gateway_root
+            and budget_client.budget_configured()
+            and not request.contract.model.endswith("/*")
+            and request.contract.kwargs.get("model", request.contract.model) == request.contract.model
+            and await database_call(
+                lambda: (
+                    budget_policy.model_budget_state(request.contract.model, session)
+                    is not budget_policy.BudgetState.OFF
+                )
+            )
+        )
         gateway_secrets = {
             name: reference
             for name, reference in request.contract.secrets.items()
@@ -1683,16 +1820,36 @@ async def _start_run(
                     else _org_secrets(runtime.secrets, request.contract.secrets.values(), run_starter.org),
                 )
             except Exception:
+                if requires_budget_gateway:
+                    raise HTTPException(status_code=503, detail="Model Gateway credentials unavailable") from None
                 logger.warning("Model Gateway credentials unavailable for start-time model validation")
             else:
                 try:
-                    await validate_gateway_models(
+                    project_minter = (
+                        _project_gateway_minter_id(gateway_secrets, gateway_env, run_starter.org.id)
+                        if selected_project_gateway_root and gateway_env.get(MODEL_GATEWAY_API_KEY)
+                        else None
+                    )
+                    validated_url = await validate_gateway_models(
                         gateway_env,
                         attested_model=request.contract.model,
                         companion_models=request.contract.kwargs.get("companion_models"),
                         model_defaults=request.contract.model_defaults(),
                         org_name=run_starter.org.name,
+                        budget_gateway_url=None,
+                        require_registry_for_url=budget_client.TRUSTED_GATEWAY_URL
+                        if project_minter is not None and requires_budget_gateway
+                        else None,
                     )
+                    if (
+                        selected_project_gateway_root
+                        and validated_url is not None
+                        and validated_url == budget_client.TRUSTED_GATEWAY_URL
+                    ):
+                        budget_model_key = request.contract.model
+                        budget_minter_id = project_minter
+                except GatewayUnavailableError as exc:
+                    raise HTTPException(status_code=503, detail=str(exc)) from None
                 except ModelGatewayConfigurationError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from None
                 except ValueError:
@@ -1708,7 +1865,7 @@ async def _start_run(
 
     execution_request = RunExecutionRequest.model_validate(
         {
-            **request.model_dump(mode="python"),
+            **request.execution_payload(),
             "restrict_custom_destination": should_restrict_custom_destination(
                 run_starter.org.name, auth_required=AUTH_REQUIRED
             ),
@@ -1733,8 +1890,8 @@ async def _start_run(
     )
     if membership is not None:
         benchmark_row.id = membership.run_id
-    elif request.admission_id is not None:
-        benchmark_row.id = uuid5(run_starter.org.id, str(request.admission_id))
+    elif admission_run_id is not None:
+        benchmark_row.id = admission_run_id
     dispatch_id = uuid4()
     created_agent_copy: StoredObjectCopy | None = None
     try:
@@ -1748,29 +1905,27 @@ async def _start_run(
         commit_task = asyncio.create_task(
             asyncio.to_thread(
                 _commit_start,
-                bind,
-                benchmark_row.model_dump_json(),
-                execution_request,
-                dispatch_id,
-                verify_response.task_ids,
-                resolved_queue_pool_id,
-                telemetry_context,
-                issued_keys,
-                project.id,
-                selected_project_gateway_root,
-                membership,
+                bind=bind,
+                benchmark_json=benchmark_row.model_dump_json(),
+                request=execution_request,
+                dispatch_id=dispatch_id,
+                task_ids=verify_response.task_ids,
+                queue_pool_id=resolved_queue_pool_id,
+                telemetry_context=telemetry_context,
+                issued_keys=issued_keys,
+                project_id=project.id,
+                selected_project_gateway_root=selected_project_gateway_root,
+                model_key=budget_model_key,
+                gateway_minter_id=budget_minter_id,
+                membership=membership,
             )
         )
-        (benchmark_json, result), cancellation = await _await_before_cancellation(commit_task)
+        (benchmark_json, result, budget_uncapped), cancellation = await _await_before_cancellation(commit_task)
         benchmark_row = Benchmark.model_validate(json.loads(benchmark_json))
         benchmark_row.arguments = benchmark_row.arguments.model_copy(
             update={"dataset_ref": execution_request.dataset_ref}
         )
         executor_dispatch = ExecutorDispatch.model_validate(json.loads(result.dispatch_json))
-    except RepeatedAdmissionError as error:
-        raise HTTPException(
-            status_code=409, detail={"message": "Admission already exists", "benchmark_id": str(error)}
-        ) from error
     except Exception as error:
         cancellation_after_failure: asyncio.CancelledError | None = None
         exc = error
@@ -1778,9 +1933,7 @@ async def _start_run(
             cancellation_after_failure = exc.cancellation
             exc = exc.task_error
         if isinstance(exc, RepeatedAdmissionError):
-            raise HTTPException(
-                status_code=409, detail={"message": "Admission already exists", "benchmark_id": str(exc)}
-            ) from exc
+            raise exc
         if isinstance(exc, _StartAdmissionRollbackError):
             assert exc.__cause__ is not None
             exc = exc.__cause__
@@ -1835,6 +1988,7 @@ async def _start_run(
         agent_name=request.contract.name,
         benchmark_id=benchmark_row.id,
         concurrency=request.concurrency,
+        model_budget_uncapped=budget_uncapped,
         started_at=benchmark_row.started_at,
         task_count=len(verify_response.task_ids),
         dataset_version=pinned_version,
@@ -1966,7 +2120,7 @@ async def fetch_benchmark(
             },
         )
 
-    return fetch_benchmark_response(benchmark_row, session, s3_bucket_url, storage_bucket)
+    return await database_call(lambda: fetch_benchmark_response(benchmark_row, session, s3_bucket_url, storage_bucket))
 
 
 @app.post(
@@ -2377,10 +2531,11 @@ async def monitor_stop_receipt(
 @app.post(
     "/stop-benchmark/{benchmark_id}",
     dependencies=[audited("run.stop")],
+    responses={503: {"model": ErrorMessage, "description": "Could not confirm force-stop targets or termination."}},
     description=(
         "Stop a run by its ID.\n"
         "\n"
-        "With force, the run stops right away and sandboxes are killed without waiting for teardown."
+        "With force, request sandbox termination immediately. Budget retains quota until teardown is confirmed."
     ),
 )
 async def stop_benchmark(
@@ -2401,7 +2556,7 @@ async def stop_benchmark(
             raise HTTPException(status_code=422, detail="expected_attempt_ids values must not be blank")
 
     valid_stop_states = [BenchmarkStatus.IN_PROGRESS, BenchmarkStatus.ERROR, BenchmarkStatus.STOPPING]
-    if force and expected_attempt_ids is not None:
+    if force:
         valid_stop_states.append(BenchmarkStatus.STOPPED)
 
     if benchmark_row.status not in valid_stop_states:
@@ -2417,6 +2572,7 @@ async def stop_benchmark(
     runtime = _force_stop_runtime(benchmark_row, org) if force else None
 
     captured_sandboxes = None
+    capture_task_ids = []
     if expected_attempt_ids is not None:
         tasks = await database_call(
             lambda: BenchmarkRepository(session).list_tasks(org.id, benchmark_id, task_ids=selected_task_ids or [])
@@ -2425,33 +2581,56 @@ async def stop_benchmark(
             task_attempt_id(task.id, task.started_at) != expected_attempt_ids[task.task_id] for task in tasks
         ):
             raise HTTPException(status_code=409, detail="Task attempt has changed")
-        if runtime is not None:
+        managed_task_ids = {task.task_id for task in tasks if has_managed_stop_target(task)}
+        capture_task_ids = [task_id for task_id in selected_task_ids or [] if task_id not in managed_task_ids]
+        if runtime is not None and capture_task_ids:
             try:
-                captured_sandboxes = await capture_stop_sandboxes(
-                    benchmark_row, runtime, selected_task_ids or [], strict=True
-                )
+                captured_sandboxes = await capture_stop_sandboxes(benchmark_row, runtime, capture_task_ids, strict=True)
             except ForceStopError:
                 raise HTTPException(
                     status_code=503, detail="Unable to capture force-stop targets; retry the request"
                 ) from None
 
-    benchmark_row, task_arns = await database_call(
+    benchmark_row, task_arns, targets = await database_call(
         lambda: _commit_stop(benchmark_id, session, force, org, selected_task_ids, expected_attempt_ids)
     )
     await stop_executor_tasks(task_arns)
 
     if runtime is not None:
-        if expected_attempt_ids is None:
-            await force_stop_sandboxes(benchmark_row, runtime, org, task_ids=selected_task_ids)
-        else:
-            try:
-                await force_stop_sandboxes(
-                    benchmark_row, runtime, org, task_ids=selected_task_ids, sandboxes=captured_sandboxes, strict=True
-                )
-            except ForceStopError:
-                raise HTTPException(
-                    status_code=503, detail="Unable to send force-stop signals; retry the request"
-                ) from None
+        legacy_task_ids = targets.legacy_task_ids
+        bind = session.get_bind()
+
+        async def stop_legacy() -> bool:
+            if expected_attempt_ids is None:
+                if targets.legacy_inventory is not None:
+                    await force_stop_sandboxes(benchmark_row, runtime, org, legacy_inventory=targets.legacy_inventory)
+                elif legacy_task_ids is None or legacy_task_ids:
+                    await force_stop_sandboxes(benchmark_row, runtime, org, task_ids=legacy_task_ids)
+            elif captured_sandboxes is not None and legacy_task_ids:
+                sandboxes = captured_sandboxes
+                if legacy_task_ids != capture_task_ids:
+                    sandboxes = [
+                        sandbox for sandbox in sandboxes if (sandbox.labels or {}).get("Task") in legacy_task_ids
+                    ]
+                try:
+                    await force_stop_sandboxes(
+                        benchmark_row, runtime, org, task_ids=legacy_task_ids, sandboxes=sandboxes, strict=True
+                    )
+                except ForceStopError:
+                    return False
+            return True
+
+        managed_confirmed, legacy_confirmed = await asyncio.gather(
+            _confirm_managed_stops(bind, benchmark_row, runtime, org, targets.pending), stop_legacy()
+        )
+        if not managed_confirmed:
+            raise HTTPException(
+                status_code=503, detail=f"Sandbox stop not confirmed. Retry force-stop for run {benchmark_id}."
+            )
+        if not legacy_confirmed:
+            raise HTTPException(
+                status_code=503, detail=f"Unable to send force-stop signals. Retry force-stop for run {benchmark_id}."
+            )
 
     return StopBenchmarkResponse(status="success")
 
@@ -2466,12 +2645,17 @@ def _commit_stop(
     *,
     reason: str | None = None,
     queue_cleanup: bool = False,
-) -> tuple[Benchmark, list[str]]:
+) -> tuple[Benchmark, list[str], ForceStopTargets]:
     get_executor_admission(session, for_update=True)
     benchmark_row = fetch_benchmark_row(benchmark_id, session, org, for_update=True)
     valid_stop_states = [BenchmarkStatus.IN_PROGRESS, BenchmarkStatus.ERROR, BenchmarkStatus.STOPPING]
     if force and expected_attempt_ids is not None:
         valid_stop_states.append(BenchmarkStatus.STOPPED)
+    elif force and not queue_cleanup and benchmark_row.status == BenchmarkStatus.STOPPED:
+        pending = pending_shed_attempts(session, org.id, benchmark_id, task_ids)
+        if pending:
+            session.commit()
+            return benchmark_row, [], ForceStopTargets([], pending, None)
     if benchmark_row.status not in valid_stop_states:
         raise HTTPException(
             status_code=400,
@@ -2496,13 +2680,15 @@ def _commit_stop(
             WalletStopCleanup(
                 run_id=benchmark_row.id,
                 sandbox_ids=CostRepository(session).sandbox_ids(
-                    benchmark_row.id, benchmark_row.arguments.sandbox_provider, set(attempt_ids)
+                    benchmark_row.id, benchmark_row.arguments.sandbox_provider, attempt_ids=attempt_ids
                 ),
                 attempt_ids=attempt_ids,
             )
         )
-    task_arns = commit_stop_benchmark(benchmark_row, session, force, org, task_ids)
-    return benchmark_row, task_arns
+    task_arns, targets = commit_stop_benchmark(
+        benchmark_row, session, force, org, task_ids, force and not queue_cleanup
+    )
+    return benchmark_row, task_arns, targets
 
 
 def _update_benchmark_concurrency(
@@ -2566,12 +2752,56 @@ def _force_stop_runtime(benchmark_row: Benchmark, org: Org) -> RuntimeServices:
     )
 
 
+async def _confirm_managed_stops(
+    bind: Engine | Connection,
+    benchmark_row: Benchmark,
+    runtime: RuntimeServices,
+    org: Org,
+    pending: dict[str, PendingStop],
+) -> bool:
+    gate = asyncio.Semaphore(RECORDED_SANDBOX_LOOKUPS)
+
+    async def confirm(task_id: str, stop: PendingStop) -> bool:
+        async with gate:
+            return await _confirm_managed_stop(bind, benchmark_row, runtime, org, task_id, stop)
+
+    return all(await asyncio.gather(*(confirm(task_id, stop) for task_id, stop in pending.items())))
+
+
+async def _confirm_managed_stop(
+    bind: Engine | Connection,
+    benchmark_row: Benchmark,
+    runtime: RuntimeServices,
+    org: Org,
+    task_id: str,
+    stop: PendingStop,
+) -> bool:
+    async def terminate(attempt_id: str) -> bool:
+        try:
+            await force_stop_sandboxes(benchmark_row, runtime, org, strict=True, attempts={task_id: attempt_id})
+        except SandboxNotObserved:
+            return attempt_id != stop.required_id
+        except ForceStopError:
+            return False
+        return True
+
+    if not all(await asyncio.gather(*(terminate(key) for key in stop.attempt_ids))) or stop.replacement_pending:
+        return False
+    if stop.attempt_ids != {stop.execution_id}:
+        try:
+            await confirm_task_sandboxes_stopped(benchmark_row, runtime, task_id)
+        except ForceStopError:
+            return False
+    await asyncio.to_thread(confirm_shed_stops, bind, org.id, benchmark_row.id, {task_id: stop.execution_id})
+    return True
+
+
 def _commit_shed(
     bind: Engine | Connection,
     org_id: UUID,
     benchmark_id: UUID,
     request: ShedBenchmarkRequest,
-) -> list[str]:
+) -> tuple[list[str], dict[str, PendingStop], set[str]]:
     with Session(bind) as session:
         org = OrganizationRepository(session).get(org_id)
         assert org is not None
@@ -2581,22 +2811,33 @@ def _commit_shed(
         except MaintenanceModeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         benchmark_row = fetch_benchmark_row(benchmark_id, session, org, for_update=True)
+        current = benchmark_row.arguments.concurrency
+        if not request.dry_run and request.concurrency == current:
+            pending = pending_shed_attempts(session, org.id, benchmark_id)
+            if pending:
+                return list(pending), pending, set()
         if benchmark_row.status != BenchmarkStatus.IN_PROGRESS:
             raise HTTPException(
                 status_code=409,
                 detail=f"Run {benchmark_id} is currently in the {benchmark_row.status.value} state.",
             )
-        current = benchmark_row.arguments.concurrency
-        if request.concurrency >= current:
+        if request.concurrency >= current and not budget_policy.confirmed_budget_controls_concurrency(
+            benchmark_row, ModelBudgetRepository(session)
+        ):
             raise HTTPException(
                 status_code=400,
                 detail=f"Run {benchmark_id} concurrency is {current}; shed can only lower it.",
             )
 
-        task_ids = apply_shed_benchmark(benchmark_row, request.concurrency, session, org)
-        if not request.dry_run:
-            session.commit()
-        return task_ids
+        retired_without_sandbox: set[str] = set()
+        task_ids = apply_shed_benchmark(
+            benchmark_row, request.concurrency, session, org, retired_without_sandbox=retired_without_sandbox
+        )
+        if request.dry_run:
+            return task_ids, {}, set()
+        pending = pending_shed_attempts(session, org.id, benchmark_id)
+        session.commit()
+        return list(dict.fromkeys([*task_ids, *pending])), pending, retired_without_sandbox
 
 
 @app.post(
@@ -2613,9 +2854,20 @@ async def shed_benchmark(
     benchmark_row = assert_org(BenchmarkRepository(session).get(org.id, benchmark_id), org)
     runtime = None if request.dry_run else _force_stop_runtime(benchmark_row, org)
     session.close()
-    task_ids = await asyncio.to_thread(_commit_shed, session.get_bind(), org.id, benchmark_id, request)
-    if runtime is not None and task_ids:
-        await force_stop_sandboxes(benchmark_row, runtime, org, task_ids=task_ids)
+    bind = session.get_bind()
+    task_ids, pending, retired = await asyncio.to_thread(_commit_shed, bind, org.id, benchmark_id, request)
+    if runtime is not None:
+        legacy_tasks = [task_id for task_id in task_ids if task_id not in pending and task_id not in retired]
+        if legacy_tasks:
+            await force_stop_sandboxes(benchmark_row, runtime, org, task_ids=legacy_tasks)
+        confirmed = True
+        for task_id, stop in pending.items():
+            if not await _confirm_managed_stop(bind, benchmark_row, runtime, org, task_id, stop):
+                confirmed = False
+        if not confirmed:
+            raise HTTPException(
+                status_code=503, detail="Sandbox stop not confirmed. Retry shed at the current concurrency."
+            )
     return ShedBenchmarkResponse(benchmark_id=benchmark_id, concurrency=request.concurrency, task_ids=task_ids)
 
 
@@ -2709,6 +2961,7 @@ class RecoveryPreparation:
     queued_recovery: bool
     agent_name: str
     sandbox_provider: str
+    budget_binding: ModelBudgetBinding | None
     properties: AWSResources | LocalResources | None = None
     resolved_properties: AWSResources | None = None
     contract: AgentContractRequest | None = None
@@ -2718,16 +2971,71 @@ class RecoveryPreparation:
     retained_outputs: str | None = None
     gateway_project: Project | None = None
     project_gateway_secrets: dict[str, str] | None = None
+    project_gateway_minter_id: UUID | None = None
 
 
 def _rebinding_project(session: Session, benchmark: Benchmark, org: Org, state: RetryState | None) -> Project | None:
-    if state is None or (benchmark.status == BenchmarkStatus.IN_PROGRESS and not state.task_ids):
+    if state is None or (benchmark.status == BenchmarkStatus.IN_PROGRESS and not state.dispatch_task_ids):
         return None
     if benchmark.arguments.selected_project_gateway_secret_ref is None:
         return None
-    if not selects_project_gateway_key(org) or reads_secrets_file(benchmark.arguments.properties):
+    if reads_secrets_file(benchmark.arguments.properties) or not selects_project_gateway_key(org):
         return None
     return ProjectRepository(session).get_for_run(benchmark.id, strict=True)
+
+
+async def _validate_recovery_gateway_minter(
+    preparation: RecoveryPreparation, references: dict[str, str], store: SecretStore, org: Org, session: Session
+) -> UUID | None:
+    binding = preparation.budget_binding
+    if binding is None or not binding.managed or binding.model_key is None:
+        return None
+    prefix = tenant_secret_prefix(org.id) + PROJECT_SERVICE_GATEWAY_SECRET_PREFIX
+    previous_reference = f"{prefix}{binding.gateway_minter_id}"
+    if references[MODEL_GATEWAY_API_KEY] == previous_reference:
+        return None
+    contract = preparation.replacement_contract or preparation.contract
+    assert contract is not None
+    if (
+        not contract.inference_settings_attested
+        or contract.model != binding.model_key
+        or contract.kwargs.get("model", contract.model) != contract.model
+        or binding.gateway_source != budget_client.GATEWAY_SOURCE
+    ):
+        return None
+    if not budget_client.TRUSTED_GATEWAY_URL:
+        return None
+
+    environment = await resolve_secrets(references, _org_secrets(store, references.values(), org))
+    try:
+        minter_id = _project_gateway_minter_id(references, environment, org.id)
+        if minter_id is None:
+            raise HTTPException(status_code=409, detail="The current project has no reusable Model Budget Gateway key.")
+        if (
+            await database_call(lambda: budget_policy.model_budget_state(binding.model_key, session))
+            is budget_policy.BudgetState.ON
+        ):
+            await validate_gateway_models(
+                environment,
+                attested_model=binding.model_key,
+                companion_models=contract.kwargs.get("companion_models"),
+                org_name=org.name,
+                budget_gateway_url=budget_client.TRUSTED_GATEWAY_URL,
+            )
+        elif (
+            scoped_gateway_url(environment, attested_model=binding.model_key, org_name=org.name)
+            != budget_client.TRUSTED_GATEWAY_URL
+        ):
+            raise ModelGatewayConfigurationError(
+                "Use the Tracker's configured Model Gateway for Model Budget admission."
+            )
+    except GatewayUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    except (ModelGatewayConfigurationError, ValueError) as exc:
+        raise HTTPException(
+            status_code=409, detail="The current project has no reusable Model Budget Gateway key."
+        ) from exc
+    return minter_id
 
 
 def _validate_run_sandbox_provider(arguments: BenchmarkArguments, org: Org) -> None:
@@ -2794,12 +3102,17 @@ def _prepare_recovery(
             and benchmark.arguments.queue_pool_id is not None
         )
         state = None
-        if benchmark.status != BenchmarkStatus.IN_PROGRESS or retry or queued:
-            state = prepare_retry_state(benchmark, session, retry, task_ids, org, force=force, queued_recovery=queued)
-        if not queued and (
-            error := regrade_rerun_error(benchmark, session, retry, task_ids, org, retry_mode, force=force)
-        ):
-            raise HTTPException(status_code=400, detail=error)
+        try:
+            if benchmark.status != BenchmarkStatus.IN_PROGRESS or retry or queued:
+                state = prepare_retry_state(
+                    benchmark, session, retry, task_ids, org, force=force, queued_recovery=queued
+                )
+            if not queued and (
+                error := regrade_rerun_error(benchmark, session, retry, task_ids, org, retry_mode, force=force)
+            ):
+                raise HTTPException(status_code=400, detail=error)
+        except ShedTeardownPending as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return RecoveryPreparation(
             state,
             benchmark.name,
@@ -2810,6 +3123,7 @@ def _prepare_recovery(
             queued,
             benchmark.arguments.contract.name,
             benchmark.arguments.sandbox_provider,
+            benchmark.model_budget_binding,
             benchmark.arguments.properties,
             contract=benchmark.arguments.contract,
             prepared_status=benchmark.status,
@@ -2982,13 +3296,6 @@ async def retry_or_resume_benchmark(
         secrets,
         force=force,
     )
-    if preparation.gateway_project is not None:
-        preparation = replace(
-            preparation,
-            project_gateway_secrets=await asyncio.to_thread(
-                prepare_project_gateway_key, bind, preparation.gateway_project, org, secret_store(org)
-            ),
-        )
     if preparation.dataset_ref is not None and (service_headers or benchmark_url is not None):
         raise HTTPException(
             status_code=400, detail="A dataset run has no benchmark service to send headers or a URL to"
@@ -3079,6 +3386,21 @@ async def retry_or_resume_benchmark(
             verified_task_ids = (
                 await _verify_dataset_task_ids(preparation.dataset_ref, bind, objects, verified_task_ids, None)
             ).task_ids
+    needs_agent = preparation.state is not None and preparation.state.needs_agent(
+        retry_mode, queued_recovery=preparation.queued_recovery
+    )
+    if preparation.gateway_project is not None:
+        gateway_store = secret_store(org)
+        references = await asyncio.to_thread(
+            prepare_project_gateway_key, bind, preparation.gateway_project, org, gateway_store
+        )
+        minter_id = (
+            await _validate_recovery_gateway_minter(preparation, references, gateway_store, org, session)
+            if needs_agent
+            else None
+        )
+        preparation = replace(preparation, project_gateway_secrets=references, project_gateway_minter_id=minter_id)
+        await database_call(session.commit)
     telemetry_context = _executor_telemetry_context()
     prior_attempts = preparation.state.attempts if preparation.state is not None else ()
     run_store: ObjectStore | None = None
@@ -3264,6 +3586,7 @@ def _commit_regrade(
                 session,
                 dispatch,
                 _process_benchmark_kwargs(run, request, tasks.task_ids),
+                request.contract,
                 telemetry_context,
                 payload_key,
             )
@@ -3494,12 +3817,29 @@ def _rebind_recovery_gateway(
     if project is None or project.id != prepared.id:
         raise HTTPException(status_code=409, detail="Run changed project during recovery; retry the request.")
     arguments = benchmark.arguments
+    previous = preparation.budget_binding
+    binding = benchmark.model_budget_binding
+    if binding is not None and previous is not None and previous.managed:
+        binding = binding.model_copy(
+            update={
+                "model_key": previous.model_key,
+                "gateway_minter_id": preparation.project_gateway_minter_id
+                or (
+                    previous.gateway_minter_id
+                    if arguments.selected_project_gateway_secret_ref == secrets[MODEL_GATEWAY_API_KEY]
+                    else None
+                ),
+            }
+        )
+    elif binding is not None and any(arguments.contract.secrets.get(name) != ref for name, ref in secrets.items()):
+        binding = binding.model_copy(update={"model_key": None, "gateway_minter_id": None})
     benchmark.arguments = arguments.model_copy(
         update={
             "contract": arguments.contract.model_copy(update={"secrets": arguments.contract.secrets | secrets}),
             "selected_project_gateway_secret_ref": secrets[MODEL_GATEWAY_API_KEY],
         }
     )
+    benchmark.model_budget_binding = binding
 
 
 def _apply_recovery(
@@ -3527,9 +3867,16 @@ def _apply_recovery(
     get_executor_admission(session, for_update=True)
     benchmark_row = assert_org(BenchmarkRepository(session).get(org.id, benchmark_id), org)
     _validate_run_sandbox_provider(benchmark_row.arguments, org)
-    if _uses_project_gateway_key(current_project, org, benchmark_row.arguments.model_keys) and not reads_secrets_file(
-        benchmark_row.arguments.properties
-    ):
+    protect_project_gateway = (
+        not reads_secrets_file(preparation.properties)
+        and (
+            MODEL_GATEWAY_API_KEY in secrets
+            or MODEL_GATEWAY_URL in secrets
+            or preparation.replacement_contract is not None
+        )
+        and _uses_project_gateway_key(current_project, org, benchmark_row.arguments.model_keys)
+    )
+    if protect_project_gateway and not reads_secrets_file(benchmark_row.arguments.properties):
         secrets = {
             env_name: name
             for env_name, name in secrets.items()
@@ -3568,7 +3915,7 @@ def _apply_recovery(
         and concurrency is None
         and benchmark_row.arguments.queue_pool_id is not None
     )
-    recovery_task_ids: list[str] | None = None
+    recovery_tasks: tuple[Task, ...] | None = None
     if (
         preparation.state is None
         and benchmark_row.status == BenchmarkStatus.IN_PROGRESS
@@ -3647,18 +3994,25 @@ def _apply_recovery(
             raise HTTPException(
                 status_code=409, detail="Run changed during task verification; retry the request."
             ) from exc
-        if current_state != preparation.state or (
-            preparation.contract is not None
-            and benchmark_row.arguments.contract.model_dump(exclude={"secrets"})
-            != preparation.contract.model_dump(exclude={"secrets"})
+        needs_agent = current_state.needs_agent(retry_mode, queued_recovery=preparation.queued_recovery)
+        if (
+            preparation.state is None
+            or current_state != preparation.state
+            or (
+                needs_agent
+                and not preparation.state.needs_agent(retry_mode, queued_recovery=preparation.queued_recovery)
+            )
+            or (
+                preparation.contract is not None
+                and benchmark_row.arguments.contract.model_dump(exclude={"secrets"})
+                != preparation.contract.model_dump(exclude={"secrets"})
+            )
         ):
             raise HTTPException(status_code=409, detail="Run changed during task verification; retry the request.")
+        if not preparation.queued_recovery and set(verified_task_ids) != set(current_state.task_ids):
+            raise HTTPException(status_code=502, detail="Failed to verify exactly the selected recovery tasks")
         if queued_running_recovery and pre_action_status == BenchmarkStatus.IN_PROGRESS:
-            scheduler_rows = BenchmarkRepository(session).lock_tasks(
-                org.id,
-                benchmark_row.id,
-                statuses=[TaskStatus.PENDING, TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING],
-            )
+            scheduler_rows = current_state.locked_tasks
             if any(
                 task_row.status == TaskStatus.IN_PROGRESS
                 or (task_row.status == TaskStatus.EVALUATING and task_row.eval_resume_state is None)
@@ -3668,7 +4022,10 @@ def _apply_recovery(
                     status_code=409,
                     detail="Run has active tasks that cannot be resumed safely; stop the run before resuming",
                 )
-            recovery_task_ids = [task_row.task_id for task_row in scheduler_rows]
+            recovery_tasks = tuple(
+                task for task in scheduler_rows if task.task_id not in current_state.held_build_task_ids
+            )
+            verified_task_ids = [task.task_id for task in recovery_tasks]
 
         if not reads_secrets_file(benchmark_row.arguments.properties):
             prospective_request = benchmark_row.managed_start_benchmark_request(
@@ -3740,9 +4097,7 @@ def _apply_recovery(
             if pre_action_status == BenchmarkStatus.IN_PROGRESS:
                 raise HTTPException(status_code=409, detail=_UPDATE_AGENT_IN_PROGRESS)
             replacement_contract = preparation.replacement_contract
-            if _uses_project_gateway_key(
-                current_project, org, benchmark_row.arguments.model_keys
-            ) and not reads_secrets_file(benchmark_row.arguments.properties):
+            if protect_project_gateway and not reads_secrets_file(benchmark_row.arguments.properties):
                 replacement_secrets = dict(replacement_contract.secrets)
                 for name in (MODEL_GATEWAY_URL, MODEL_GATEWAY_API_KEY):
                     replacement_secrets.pop(name, None)
@@ -3751,11 +4106,11 @@ def _apply_recovery(
                 replacement_contract = replacement_contract.model_copy(update={"secrets": replacement_secrets})
             benchmark_row.arguments = benchmark_row.arguments.model_copy(update={"contract": replacement_contract})
 
-        if recovery_task_ids is not None or retry_mode == RetryMode.AUTO:
+        if recovery_tasks is not None or retry_mode == RetryMode.AUTO:
             evaluation_candidates = BenchmarkRepository(session).lock_tasks(
                 org.id,
                 benchmark_row.id,
-                task_ids=recovery_task_ids if recovery_task_ids is not None else verified_task_ids,
+                task_ids=verified_task_ids,
                 statuses=[TaskStatus.EVALUATING],
             )
             for task in evaluation_candidates:
@@ -3767,21 +4122,24 @@ def _apply_recovery(
                         detail="Run has an evaluation that is already owned by an active executor",
                     )
 
-        if recovery_task_ids is not None:
-            verified_task_ids = recovery_task_ids
-        else:
+        if recovery_tasks is None:
             verified_task_ids = reset_to_in_progress_status(
                 benchmark_row=benchmark_row,
                 session=session,
-                retry=retry,
+                current_state=current_state,
                 retry_mode=retry_mode,
-                rerun_task_ids=task_ids,
                 org=org,
                 verified_task_ids=verified_task_ids,
-                force=force,
             )
 
-        if pre_action_status == BenchmarkStatus.IN_PROGRESS and not verified_task_ids and recovery_task_ids is None:
+        if update_agent or preparation.replacement_contract is not None:
+            refresh_workload_binding(benchmark_row, gateway_credentials_changed=False)
+
+        if (
+            pre_action_status == BenchmarkStatus.IN_PROGRESS
+            and not verified_task_ids
+            and (recovery_tasks is None or current_state.held_build_task_ids)
+        ):
             if secrets or concurrency is not None or benchmark_url is not None or lambda_function is not None:
                 update_benchmark_resume_arguments(
                     benchmark_id,
@@ -3823,7 +4181,6 @@ def _apply_recovery(
             )
 
         _rebind_recovery_gateway(benchmark_row, projects, preparation)
-
         restrict_destination = should_restrict_custom_destination(org.name, auth_required=AUTH_REQUIRED)
         if benchmark_row.arguments.environment == "local":
             resume_request = benchmark_row.local_start_benchmark_request(
@@ -3842,6 +4199,8 @@ def _apply_recovery(
                 service_headers=service_headers,
                 restrict_custom_destination=restrict_destination,
             )
+        if recovery_tasks is not None:
+            handoff_queued_attempts(session, benchmark_row, recovery_tasks)
         dispatch_kind = ExecutorDispatchKind.RETRY if retry else ExecutorDispatchKind.RESUME
         executor_dispatch = admit_recovery_dispatch(
             session,
@@ -3853,12 +4212,14 @@ def _apply_recovery(
         )
         if resumable_evaluations:
             transferred = BenchmarkRepository(session).restart_evaluations(
-                [task.id for task in resumable_evaluations], executor_dispatch.created_at
+                [task.id for task in resumable_evaluations], executor_dispatch
             )
             if transferred != len(resumable_evaluations):
                 raise TrackerServiceError("Recovery evaluation ownership changed before dispatch admission")
         executor_payload = _process_benchmark_kwargs(benchmark_row, resume_request, verified_task_ids)
-        _persist_dispatch_payload(session, executor_dispatch, executor_payload, telemetry_context, payload_key)
+        _persist_dispatch_payload(
+            session, executor_dispatch, executor_payload, resume_request.contract, telemetry_context, payload_key
+        )
         BenchmarkRepository(session).save(
             *(RunAccessKey(key_id=key.key_id, benchmark_id=benchmark_row.id) for key in issued_keys)
         )
@@ -3890,10 +4251,18 @@ _Result = TypeVar("_Result")
 
 
 def _open_launch(
-    session: Session, request: RunGroupLaunchRequest, starter: RequestIdentity, group: RunGroup, *, adding: bool
-) -> RunGroup:
+    session: Session,
+    request: RunGroupLaunchRequest,
+    starter: RequestIdentity,
+    group: RunGroup,
+    project: str | None,
+    *,
+    adding: bool,
+) -> tuple[RunGroup, list[LaunchCell]]:
     groups = RunGroupRepository(session)
     launch = groups.launch(starter.org.id, request.launch_id)
+    launch_request = request.replay(launch.request_digest) if launch is not None else request
+    cells = _launch_cells(request if launch_request is None else launch_request, project)
     if launch is None:
         try:
             groups.save(
@@ -3910,14 +4279,14 @@ def _open_launch(
         except IntegrityError as error:
             session.rollback()
             raise HTTPException(status_code=409, detail="This launch is already being started") from error
-        return group
-    if launch.request_digest != request.digest or (adding and launch.group_id != group.id):
+        return group, cells
+    if launch_request is None or (adding and launch.group_id != group.id):
         raise HTTPException(status_code=409, detail=f"Launch {request.launch_id} was used for a different request")
     existing = groups.get(starter.org.id, launch.group_id)
     assert existing is not None
     if existing.archived_at is not None:
         raise HTTPException(status_code=409, detail=f"Run group {existing.id} is archived")
-    return existing
+    return existing, cells
 
 
 def _launch_cells(request: RunGroupLaunchRequest, project: str | None) -> list[LaunchCell]:
@@ -4016,8 +4385,9 @@ async def create_run_group(
     group = RunGroup(
         org_id=run_starter.org.id, project_id=project.id, name=request.name, created_by_email=run_starter.email
     )
-    cells = _launch_cells(request, request.run.project)
-    group = await asyncio.to_thread(_open_launch, session, request, run_starter, group, adding=False)
+    group, cells = await asyncio.to_thread(
+        _open_launch, session, request, run_starter, group, request.run.project, adding=False
+    )
     return await _launch(http_request, request, issued_keys, session.get_bind(), run_starter, group, cells)
 
 
@@ -4047,8 +4417,15 @@ async def add_run_group_runs(
         raise HTTPException(status_code=409, detail=f"Run group {group_id} belongs to a deleted project")
     if request.run.project not in (None, project.handle):
         raise HTTPException(status_code=409, detail=f"Run group {group_id} belongs to project '{project.handle}'")
-    cells = _launch_cells(request, None if project.handle == DEFAULT_PROJECT_HANDLE else project.handle)
-    group = await asyncio.to_thread(_open_launch, session, request, run_starter, group, adding=True)
+    group, cells = await asyncio.to_thread(
+        _open_launch,
+        session,
+        request,
+        run_starter,
+        group,
+        None if project.handle == DEFAULT_PROJECT_HANDLE else project.handle,
+        adding=True,
+    )
     return await _launch(http_request, request, issued_keys, session.get_bind(), run_starter, group, cells)
 
 

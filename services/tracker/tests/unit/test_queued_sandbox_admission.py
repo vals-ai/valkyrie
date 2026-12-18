@@ -1,8 +1,9 @@
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
+from functools import partial
 from unittest.mock import AsyncMock, Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from benchmark_service import ResourceCapacity, Sandbox, SandboxCapacity, SandboxReservationDemand
@@ -19,16 +20,15 @@ from tracker.sandbox import SandboxCreationState
 from tracker.scheduler import admission, store
 
 
-@pytest.mark.parametrize(("queue_kind", "claims"), [("reserved", [True]), ("legacy", [False, True])])
+@pytest.mark.parametrize("reserved", [True, False], ids=["reserved", "legacy"])
 @pytest.mark.description(
-    "Control acceptance or legacy queue claim surrounds sandbox creation and publishes its build phase once."
+    "A queued worker waits for its build phase before creating a sandbox and publishes the phase after creation."
 )
-async def test_claim_phase_surrounds_sandbox_creation(queue_kind: str, claims: list[bool]) -> None:
+async def test_claim_phase_surrounds_sandbox_creation(reserved: bool) -> None:
     phase = PhaseRef(token=uuid4())
     attempt = AttemptRef(
         org_id=uuid4(), task_row_id=uuid4(), task_id="queued", started_at=datetime(2026, 7, 27, tzinfo=UTC)
     )
-    events: list[object] = []
     provider = Mock()
     provider.check_admission = AsyncMock(return_value=True)
     provider.reservable_demand = AsyncMock(
@@ -41,40 +41,57 @@ async def test_claim_phase_surrounds_sandbox_creation(queue_kind: str, claims: l
             gpu=0,
         )
     )
-    remaining_claims = iter(claims)
+    pool_id = reserved_queue_pool_id(queue_pool_id("pool")) if reserved else queue_pool_id("pool")
+    remaining_claims = iter([False, True])
+    prepared: set[UUID] = set()
+    granted = False
+    sandbox_exists = False
+    worker_phase: PhaseRef | None = None
+    published = False
+    released = False
 
-    async def claim(*_args: object) -> QueueClaimResponse:
-        events.append("claim")
+    async def prepare(_pool: str, preparing: AttemptRef, *_args: object) -> None:
+        prepared.add(preparing.task_row_id)
+
+    async def clear(_pool: str, preparing: AttemptRef) -> None:
+        prepared.remove(preparing.task_row_id)
+
+    async def state(_pool: str, checking: AttemptRef) -> QueueStateResponse:
+        return QueueStateResponse(
+            status="BUILDING" if checking.task_row_id in prepared else "PENDING", readiness_requested_at=None
+        )
+
+    async def claim(operation: str, pool: str, claiming: AttemptRef) -> QueueClaimResponse:
+        nonlocal granted
+        if (
+            pool != pool_id
+            or claiming != attempt
+            or operation != ("accept" if reserved else "claim")
+            or (reserved and claiming.task_row_id not in prepared)
+        ):
+            return QueueClaimResponse(phase=None, waiting=False)
         granted = next(remaining_claims)
-        return QueueClaimResponse(phase=phase if granted else None, waiting=True)
 
-    async def accept(*_args: object) -> PhaseRef | None:
-        events.append("claim")
-        assert next(remaining_claims)
-        return phase
+        return QueueClaimResponse(phase=phase if granted else None, waiting=not granted)
 
-    async def build(*_args: object) -> QueueBuildResponse:
-        events.append("finish")
-        return QueueBuildResponse(started=True)
+    async def build(action: str, pool: str, claiming: AttemptRef, completed: PhaseRef) -> QueueBuildResponse:
+        nonlocal published
+        published = sandbox_exists and (action, pool, claiming, completed) == ("queue-finish", pool_id, attempt, phase)
 
-    reserved = queue_kind == "reserved"
+        return QueueBuildResponse(started=published)
+
     control = Mock(
         eligibility=AsyncMock(return_value=True),
-        state=AsyncMock(
-            side_effect=[
-                QueueStateResponse(status="PENDING", readiness_requested_at=None),
-                QueueStateResponse(status="BUILDING", readiness_requested_at=None),
-            ]
-        ),
-        prepare=AsyncMock(),
-        claim=AsyncMock(side_effect=claim),
-        accept=AsyncMock(side_effect=accept),
-        build=AsyncMock(side_effect=build),
-        clear=AsyncMock(),
+        state=state,
+        prepare=prepare,
+        claim=partial(claim, "claim"),
+        accept=partial(claim, "accept"),
+        build=build,
+        clear=clear,
     )
     context = admission.SandboxQueueContext(
         provider=provider,
-        pool_id=reserved_queue_pool_id(queue_pool_id("pool")) if reserved else queue_pool_id("pool"),
+        pool_id=pool_id,
         control=control,
         poll_interval_seconds=0,
     )
@@ -82,11 +99,22 @@ async def test_claim_phase_surrounds_sandbox_creation(queue_kind: str, claims: l
 
     @asynccontextmanager
     async def create() -> AsyncGenerator[Sandbox, None]:
-        events.append("create")
+        nonlocal sandbox_exists
+        assert granted and worker_phase == phase
+        sandbox_exists = True
         try:
             yield sandbox
         finally:
-            events.append("cleanup")
+            sandbox_exists = False
+
+    def adopt_phase(claimed: PhaseRef) -> None:
+        nonlocal worker_phase
+        worker_phase = claimed
+
+    def release_phase(started: bool) -> None:
+        nonlocal released
+        assert published and started
+        released = True
 
     async with AsyncExitStack() as stack, AsyncExitStack() as preparation_stack:
         await preparation_stack.enter_async_context(context.preparation_slots)
@@ -99,21 +127,15 @@ async def test_claim_phase_surrounds_sandbox_creation(queue_kind: str, claims: l
             creation_state=SandboxCreationState(cleanup_pending=False),
             create=create,
             preparation_stack=preparation_stack,
-            on_phase_claimed=lambda claimed: events.append(claimed),
-            on_phase_released=lambda started: events.append(started),
+            on_phase_claimed=adopt_phase,
+            on_phase_released=release_phase,
             on_phase_abandon=lambda _phase: None,
         )
         assert result is sandbox
+        assert sandbox_exists and released
 
-    assert events == ["claim"] * len(claims) + [phase, "create", "finish", True, "cleanup"]
-    if reserved:
-        control.prepare.assert_awaited_once()
-        control.accept.assert_awaited_once_with(context.pool_id, attempt)
-        control.clear.assert_awaited_once_with(context.pool_id, attempt)
-    else:
-        control.prepare.assert_not_awaited()
-        control.accept.assert_not_awaited()
-    control.build.assert_awaited_once_with("queue-finish", context.pool_id, attempt, phase)
+    assert not sandbox_exists
+    assert not prepared
 
 
 @pytest.mark.description("Zero-charge resource dimensions do not block otherwise fitting CPU or GPU work.")

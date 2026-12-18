@@ -1,27 +1,29 @@
-import base64
 import asyncio
+import base64
 import json
 import os
 import socket
 import subprocess
 import sys
 import tempfile
-import types
 import threading
+import types
 from asyncio import Semaphore
-from hashlib import sha256
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
-from alembic.config import Config
-from alembic.script import ScriptDirectory
 import boto3
 import httpx
+import pytest
+import uvicorn
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from benchmark_service import (
     DaytonaProviderConfig,
     ImageSource,
@@ -31,20 +33,20 @@ from benchmark_service import (
     SandboxCapacity,
     SandboxCapacityDomain,
     SandboxCreatedData,
-    SandboxReservationDemand,
     SandboxCreateRequest,
     SandboxError,
     SandboxNotFoundError,
     SandboxProvider,
     SandboxProviderConfig,
+    SandboxReservationDemand,
     SandboxSource,
     SnapshotSource,
     TargetedSnapshotSource,
 )
 from benchmark_service.app import BenchmarkServiceApp
 from benchmark_service.base import BenchmarkService
-from benchmark_service.grading_credentials import current_grading_credentials
 from benchmark_service.client import BenchmarkServiceClient, BenchmarkServiceError
+from benchmark_service.grading_credentials import current_grading_credentials
 from benchmark_service.schemas import (
     EvalSandboxSpec,
     EvaluateResponseRequest,
@@ -58,36 +60,44 @@ from benchmark_service.schemas import (
     VersionResponse,
 )
 from fastapi import HTTPException, Request
-import pytest
 from sqlalchemy import event, text, update
 from sqlalchemy.engine import Connection, Engine, ExecutionContext
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session, col, func, select
 from testcontainers.core.container import DockerContainer
-import uvicorn
 
-from tests.project_service import MockProjectRoutes
+import main as tracker_main
+import tracker.remote_grader as remote_grader
+import tracker.scheduler.admission as admission
+import tracker.scheduler.coordinator as coordinator
+import tracker.scheduler.store as store
+import tracker.services.gateway.tokens as tokens
+import tracker.services.runs.retry as retry_control
+import tracker.services.runs.stop as lifecycle_control
+import tracker.services.tasks.execute as task_execution
+from executor_protocol import (
+    DEFAULT_EXECUTOR_DISPATCH_LEASE_SECONDS,
+    SUPPORTED_PROTOCOL_VERSION,
+    ExecutorDispatchStatus,
+)
 from tests.factories import make_task
+from tests.integration.local.database.conftest import BudgetCycle, bind_budget_dispatch
+from tests.project_service import MockProjectRoutes
 from tests.unit.services.task_execution_support import finalize_agent_generation
-from executor_protocol import SUPPORTED_PROTOCOL_VERSION
-from tracker.repositories import advisory_lock
-from tracker.repositories.scheduler import SchedulerRepository
-from tracker.secret_access import tenant_secret_prefix
-from tracker.repositories.benchmark import BenchmarkRepository
-from tracker.repositories.sandbox_build_reservation import SandboxBuildReservationRepository
 from tracker.auth.identity import RequestIdentity
 from tracker.aws.runtime import AWSRuntime
 from tracker.aws.services import CloudRuntimeFactory
-from tracker.runtime.run_egress import ScopedGateway
-from tracker.runtime.services import RuntimeServices
+from tracker.clients import model_budget as budget_client
+from tracker.clients.dataset_tasks import DatasetTaskService
+from tracker.clients.model_gateway import tenant
 from tracker.database.models import (
     Benchmark,
     ErrorResult,
-    FailurePhase,
+    EvaluationResult,
     ExecutorAdmission,
     ExecutorDispatch,
     ExecutorRelease,
-    EvaluationResult,
+    FailurePhase,
     Org,
     OrgProviderSecret,
     Project,
@@ -99,38 +109,48 @@ from tracker.database.models import (
     SpendType,
     Task,
 )
-from executor_protocol import ExecutorDispatchStatus
-from tracker.types import AgentContractRequest, AWSBenchmarkArguments
+from tracker.database.session import get_session
 from tracker.domain import BenchmarkStatus, ExecutorDispatchKind, RetryMode, TaskStatus
 from tracker.exceptions import ExecutionAuthorityRevoked, SandboxSetupError
-import tracker.executor.dispatch_control as dispatch_control
+from tracker.executor.control_app import app as control_app
 from tracker.executor.control_protocol import AttemptRef, PhaseRef
-from tracker.executor.control_runs import RunControl
-from tracker.executor.control_tasks import SandboxLink, TaskControl, TaskMutationRequest, TaskState
 from tracker.executor.control_queue import (
-    QueueControl,
     QueueBuildResponse,
+    QueueControl,
     is_reserved_queue_pool_id,
     queue_pool_id,
-    reserved_queue_pool_id,
     queue_pool_lock_id,
+    reserved_queue_pool_id,
+    task_attempt_id,
 )
+from tracker.executor.control_runs import RunControl
+from tracker.executor.control_tasks import SandboxLink, TaskControl, TaskMutationRequest, TaskState
 from tracker.executor.release_control import promote_release
-import tracker.remote_grader as remote_grader
-import tracker.services.gateway.tokens as tokens
-from tracker.clients.dataset_tasks import DatasetTaskService
-from tracker.services.datasets.config import VerifierConfig
-from tracker.clients.model_gateway import tenant
-import tracker.scheduler.admission as admission
-import tracker.scheduler.coordinator as coordinator
-import tracker.scheduler.store as store
+from tracker.repositories import advisory_lock
+from tracker.repositories import project as project_repository
+from tracker.repositories.benchmark import BenchmarkRepository
+from tracker.repositories.model_budget import ModelBudgetRepository
+from tracker.repositories.sandbox_build_reservation import SandboxBuildReservationRepository
+from tracker.repositories.scheduler import SchedulerRepository
+from tracker.scheduler.admissions import budget_policy_keys, grant_prepared_tasks
+from tracker.runtime.run_egress import ScopedGateway
+from tracker.runtime.services import RuntimeServices
 from tracker.sandbox import SandboxCreationState, create_sandbox
-from tracker.types import OrgContext, StartBenchmarkRequest
-import tracker.services.tasks.execute as task_execution
-import tracker.services.runs.stop as lifecycle_control
-import tracker.services.runs.retry as retry_control
-from tracker.services.benchmarks import update_benchmark_resume_arguments
-import main as tracker_main
+from tracker.secret_access import PROJECT_SERVICE_GATEWAY_SECRET_PREFIX, tenant_secret_prefix
+from tracker.services.benchmarks import update_benchmark_concurrency, update_benchmark_resume_arguments
+from tracker.services.datasets.config import VerifierConfig
+from tracker.services.model_budgets import admission as budget_admission
+from tracker.services.model_budgets import delivery as budget_delivery
+from tracker.services.model_budgets import policy as budget_policy
+from tracker.services.runs import stop
+from tracker.types import (
+    AgentContractRequest,
+    AWSBenchmarkArguments,
+    ModelBudgetGrantBinding,
+    ModelBudgetGrantHandoff,
+    OrgContext,
+    StartBenchmarkRequest,
+)
 
 _ATTEMPT = datetime(2026, 7, 27, 12)
 _SOURCE = ImageSource(image="scheduler-test-image")
@@ -305,6 +325,11 @@ def _run(
             benchmark_id=benchmark.id,
             kind=ExecutorDispatchKind.START,
             status=executor,
+            lease_expires_at=(
+                datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=DEFAULT_EXECUTOR_DISPATCH_LEASE_SECONDS)
+                if executor is ExecutorDispatchStatus.RUNNING
+                else None
+            ),
             executor_release_id=release.id,
             executor_artifact_uri=release.artifact_uri,
             executor_artifact_digest=release.artifact_digest,
@@ -313,6 +338,123 @@ def _run(
     )
     session.commit()
     return org, benchmark, rows
+
+
+def _grant_binding(task: Task, dispatch_id: UUID, valid_until: datetime) -> ModelBudgetGrantBinding:
+    return ModelBudgetGrantBinding(
+        attempt_id=task_attempt_id(task.id, task.started_at),
+        model_key="model",
+        workload_key="key",
+        gateway_source="dev",
+        gateway_minter_id=str(uuid4()),
+        handoff=ModelBudgetGrantHandoff(
+            dispatch_id=dispatch_id, valid_until=valid_until, verified=False, phase_delivery="open"
+        ),
+    )
+
+
+@pytest.mark.description("Stopping a run omits its stopped attempts from the next complete Budget snapshot.")
+@pytest.mark.usefixtures("budget_service")
+def test_stop_releases_budget_by_snapshot(postgres_session: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    org, run, (bound, unbound) = _run(
+        postgres_session, "pool", [("bound", TaskStatus.BUILDING, _ATTEMPT), ("unbound", TaskStatus.PENDING, _ATTEMPT)]
+    )
+    dispatch_id = bind_budget_dispatch(postgres_session, run).id
+    bound.model_budget_grant_binding = _grant_binding(bound, dispatch_id, _ATTEMPT.replace(tzinfo=UTC))
+    postgres_session.commit()
+    repository = ModelBudgetRepository(postgres_session)
+    assert [task_id for _, task_id, _ in repository.claim_attempts()] == [bound.task_id]
+    post = Mock(return_value=httpx.Response(204))
+    monkeypatch.setattr(budget_client, "post_tracker", post)
+
+    stop.apply_stop_benchmark(run, postgres_session, force=False, org=org)
+    post.assert_not_called()
+    postgres_session.commit()
+
+    post.assert_not_called()
+    assert repository.claim_attempts() == []
+    postgres_session.expire_all()
+    assert bound.status == unbound.status == TaskStatus.STOPPED
+
+
+@pytest.mark.description("Run status reports the highest-priority Budget wait reason from eligible tasks.")
+def test_run_budget_wait_reason_priority(postgres_session: Session) -> None:
+    _, run, (quota, outage, unknown, finished) = _run(
+        postgres_session,
+        "pool",
+        [
+            ("quota", TaskStatus.PENDING, _ATTEMPT),
+            ("outage", TaskStatus.BUILDING, _ATTEMPT),
+            ("unknown", TaskStatus.PENDING, _ATTEMPT),
+            ("finished", TaskStatus.FINISHED, _ATTEMPT),
+        ],
+    )
+    quota.admission_wait_reason = "quota"
+    outage.admission_wait_reason = "misconfigured"
+    unknown.admission_wait_reason = "unknown"
+    finished.admission_wait_reason = "unreachable"
+    repository = BenchmarkRepository(postgres_session)
+
+    assert repository.admission_waits([run.id]) == {run.id: (3, "model budget misconfigured")}
+
+
+@pytest.mark.description("Setting an explicit queue cap clears Budget wait reasons on pending tasks.")
+def test_reserved_run_clears_budget_wait_when_capped(postgres_session: Session) -> None:
+    org, run, (waiting, building) = _run(
+        postgres_session,
+        reserved_queue_pool_id(queue_pool_id("daytona:budget-capped")),
+        [("waiting", TaskStatus.PENDING, _ATTEMPT), ("building", TaskStatus.BUILDING, _ATTEMPT)],
+    )
+    run.arguments = run.arguments.model_copy(update={"use_default_concurrency": True})
+    waiting.admission_wait_reason = "quota"
+    postgres_session.add_all([run, waiting])
+    postgres_session.commit()
+    repository = BenchmarkRepository(postgres_session)
+    assert repository.admission_waits([run.id]) == {run.id: (1, "waiting for room on the quota")}
+
+    update_benchmark_concurrency(run.id, 1, postgres_session, org)
+
+    assert repository.admission_waits([run.id]) == {}
+    assert waiting.admission_wait_reason is None
+    assert building.status == TaskStatus.BUILDING
+
+
+@pytest.mark.description("An expired handoff confirms the same generation with Budget before it becomes verified.")
+@pytest.mark.usefixtures("budget_service")
+def test_expired_budget_handoff_renews(
+    postgres_session: Session,
+    budget_cycle: BudgetCycle,
+) -> None:
+    _, run, (task,) = _run(postgres_session, "pool", [("task", TaskStatus.BUILDING, _ATTEMPT)])
+    clock = SchedulerRepository(postgres_session).database_now
+    now = clock()
+    dispatch_id = bind_budget_dispatch(postgres_session, run, "model").id
+    task.model_budget_grant_binding = _grant_binding(task, dispatch_id, now - timedelta(seconds=1))
+    task.model_budget_grant_generation = 2
+    postgres_session.commit()
+    task_id = task.id
+
+    def lock_current_task() -> Task | None:
+        return postgres_session.get(Task, task_id, populate_existing=True, with_for_update=True)
+
+    def decide(candidate: Mapping[str, object]) -> Mapping[str, object]:
+        if (candidate["attempt_id"], candidate["grant_generation"], candidate["model_key"]) == (
+            task_attempt_id(task.id, task.started_at),
+            2,
+            "model",
+        ):
+            return {"admitted": True, "valid_for": "PT30S"}
+        return {"admitted": False}
+
+    budget_cycle(decide)
+    assert budget_delivery.verify_grant_handoff(
+        postgres_session, task, dispatch_id, database_now=clock, lock_current_task=lock_current_task
+    )
+    binding = task.model_budget_grant_binding
+    assert binding is not None and binding.handoff.verified
+    assert binding.handoff.valid_until > now
+    assert task.model_budget_grant_generation == 2
+    assert task.admission_wait_reason is None
 
 
 def _claim_executor(engine: Engine, benchmark: Benchmark) -> None:
@@ -475,126 +617,91 @@ def test_queue_context_requires_managed_provider() -> None:
         )
 
 
-@pytest.mark.description(
-    "A run start request waits on a held Postgres row lock without blocking the event loop, then enqueues once."
-)
+def _http_admission_request(
+    operation: str,
+    postgres_session: Session,
+    aws_runtime: AWSRuntime,
+    bound_controls: Callable[..., dict[str, object]],
+    *,
+    reserved: bool,
+) -> tuple[Org, Benchmark, str, dict[str, Any]]:
+    pool_id = queue_pool_id(f"daytona:{uuid4()}")
+    org, benchmark, _ = _run(
+        postgres_session,
+        reserved_queue_pool_id(pool_id) if reserved else pool_id,
+        [("admission", TaskStatus.STOPPED, _ATTEMPT)],
+    )
+    if not reserved:
+        benchmark.arguments = benchmark.arguments.model_copy(update={"queue_pool_id": None, "priority": None})
+    bound_controls(benchmark, session=postgres_session)
+    assert benchmark.current_execution_release_id is not None
+    benchmark.status = BenchmarkStatus.STOPPED
+    promote_release(postgres_session, benchmark.current_execution_release_id)
+    postgres_session.commit()
+    if operation == "retry":
+        return org, benchmark, f"/retry-or-resume-benchmark/{benchmark.id}", {}
+
+    body = StartBenchmarkRequest(
+        benchmark_name=f"admission-{uuid4()}",
+        contract=AgentContractRequest(name="agent", install_cmd="true", run_cmd="true"),
+        task_ids=["new-task"],
+        properties=aws_runtime.resources,
+        sandbox_provider="daytona",
+    ).model_dump(mode="json")
+    postgres_session.add(OrgProviderSecret(org_id=org.id, provider="daytona", secret_name="provider"))
+    postgres_session.commit()
+
+    return org, benchmark, "/start-benchmark", body
+
+
+@pytest.mark.description("Start and retry wait for the admission lock without blocking other HTTP requests.")
 @pytest.mark.parametrize("operation", ["retry", "start"])
 async def test_http_admission_waits_for_real_postgres_row_lock_without_blocking_loop(
     operation: str,
     postgres_engine: Engine,
     postgres_session: Session,
-    monkeypatch: pytest.MonkeyPatch,
     aws_runtime: AWSRuntime,
     bound_controls: Callable[..., dict[str, object]],
+    http_admission_client: Callable[[Org], httpx.AsyncClient],
+    wait_for_database_lock: Callable[[], None],
 ) -> None:
-    org, benchmark, _ = _run(
-        postgres_session,
-        reserved_queue_pool_id(queue_pool_id(f"daytona:{uuid4()}")),
-        [("locked-admission", TaskStatus.STOPPED, _ATTEMPT)],
+    org, benchmark, url, body = _http_admission_request(
+        operation, postgres_session, aws_runtime, bound_controls, reserved=True
     )
-    bound_controls(benchmark, session=postgres_session)
-    assert benchmark.current_execution_release_id is not None
-    benchmark.status = BenchmarkStatus.STOPPED
-    postgres_session.add(benchmark)
-    promote_release(postgres_session, benchmark.current_execution_release_id)
-    postgres_session.commit()
-    identity = RequestIdentity(org=org)
 
-    def request_session() -> Generator[Session, None, None]:
-        with Session(postgres_engine) as session:
-            yield session
+    def set_lock_timeout(connection: Connection) -> None:
+        connection.execute(text("SET LOCAL lock_timeout = '5s'"))
 
-    monkeypatch.setitem(tracker_main.app.dependency_overrides, tracker_main.get_session, request_session)
-    monkeypatch.setitem(tracker_main.app.dependency_overrides, tracker_main.get_current_org, lambda: org)
-    monkeypatch.setitem(tracker_main.app.dependency_overrides, tracker_main.get_current_runner, lambda: identity)
-    monkeypatch.setattr(tracker_main, "check_database_connection", lambda: True)
-    monkeypatch.setattr(tracker_main, "SANDBOX_QUEUE_ENABLED", False)
-    _use_managed_runtime(monkeypatch, aws_runtime)
-
-    async def health_check(*_args: Any, **_kwargs: Any) -> object:
-        return object()
-
-    async def verify_task_ids(*_args: Any, **_kwargs: Any) -> VerifyTaskIdsResponse:
-        return VerifyTaskIdsResponse(task_ids=["new-task"])
-
-    async def close(*_args: Any, **_kwargs: Any) -> None:
-        return None
-
-    async def copy_agent(*_args: Any, **_kwargs: Any) -> None:
-        return None
-
-    enqueued: list[UUID] = []
-
-    async def enqueue(dispatch: ExecutorDispatch, **_kwargs: Any) -> None:
-        enqueued.append(dispatch.id)
-
-    monkeypatch.setattr(BenchmarkServiceClient, "health_check", health_check)
-    monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", verify_task_ids)
-    monkeypatch.setattr(BenchmarkServiceClient, "version", _version)
-    monkeypatch.setattr(BenchmarkServiceClient, "close", close)
-    monkeypatch.setattr(tracker_main, "copy_agent_to_benchmark", copy_agent)
-    monkeypatch.setattr("tracker.aws.s3.S3ObjectStore.exists", AsyncMock(return_value=True))
-    monkeypatch.setattr(tracker_main, "_launch_executor_dispatch", enqueue)
-    lock_entered = threading.Event()
-    if operation == "retry":
-        original_lock = tracker_main.get_executor_admission
-
-        def observed_recovery_lock(session: Session, *, for_update: bool) -> ExecutorAdmission:
-            assert for_update
-            session.connection().execute(text("SET LOCAL lock_timeout = '5s'"))
-            lock_entered.set()
-            return original_lock(session, for_update=for_update)
-
-        monkeypatch.setattr(tracker_main, "get_executor_admission", observed_recovery_lock)
-        url = f"/retry-or-resume-benchmark/{benchmark.id}"
-        body: dict[str, Any] = {}
-    else:
-        original_select_active_release = dispatch_control.select_active_release
-
-        def observed_start_lock(
-            session: Session, *, for_update: bool = False, for_share: bool = False
-        ) -> ExecutorRelease:
-            if for_update or for_share:
-                session.connection().execute(text("SET LOCAL lock_timeout = '5s'"))
-                lock_entered.set()
-            return original_select_active_release(session, for_update=for_update, for_share=for_share)
-
-        monkeypatch.setattr(dispatch_control, "select_active_release", observed_start_lock)
-        url = "/start-benchmark"
-        body = StartBenchmarkRequest(
-            benchmark_name=f"postgres-lock-{uuid4()}",
-            contract=AgentContractRequest(name="agent", install_cmd="true", run_cmd="true"),
-            task_ids=["new-task"],
-            properties=aws_runtime.resources,
-            sandbox_provider="daytona",
-        ).model_dump(mode="json")
-        postgres_session.add(OrgProviderSecret(org_id=org.id, provider="daytona", secret_name="provider"))
-        postgres_session.commit()
-
-    request: asyncio.Task[httpx.Response] | None = None
-    with Session(postgres_engine) as blocker:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=tracker_main.app), base_url="http://test"
-        ) as client:
-            try:
+    event.listen(postgres_engine, "begin", set_lock_timeout)
+    try:
+        with Session(postgres_engine) as blocker:
+            async with http_admission_client(org) as client:
                 blocker.exec(select(ExecutorAdmission).with_for_update()).one()
                 request = asyncio.create_task(client.post(url, json=body))
-                assert await asyncio.to_thread(lock_entered.wait, 5)
-                assert not request.done()
-                health = await asyncio.wait_for(client.get("/health"), timeout=2)
-                assert health.status_code == 200
-                blocker.rollback()
-                response = await asyncio.wait_for(request, timeout=5)
-            finally:
-                blocker.rollback()
-                if request is not None:
-                    await asyncio.wait_for(
-                        asyncio.gather(request, return_exceptions=True),
-                        timeout=5,
-                    )
+                try:
+                    await asyncio.to_thread(wait_for_database_lock)
+                    assert not request.done()
+                    assert (await asyncio.wait_for(client.get("/health"), timeout=2)).status_code == 200
+                finally:
+                    blocker.rollback()
+                    response = await asyncio.wait_for(request, timeout=5)
+    finally:
+        event.remove(postgres_engine, "begin", set_lock_timeout)
 
     assert response.status_code == 200, response.text
-    assert len(enqueued) == 1
+    run_id = UUID(response.json()["benchmark_id"]) if operation == "start" else benchmark.id
+    dispatch_kind = ExecutorDispatchKind.START if operation == "start" else ExecutorDispatchKind.RESUME
+    with Session(postgres_engine) as session:
+        assert (
+            session.exec(
+                select(ExecutorDispatch).where(
+                    col(ExecutorDispatch.benchmark_id) == run_id, col(ExecutorDispatch.kind) == dispatch_kind
+                )
+            )
+            .one()
+            .finished_at
+            is None
+        )
 
 
 @pytest.mark.description(
@@ -795,54 +902,11 @@ async def test_http_admission_generates_payload_key_without_holding_admission_lo
     monkeypatch: pytest.MonkeyPatch,
     aws_runtime: AWSRuntime,
     bound_controls: Callable[..., dict[str, object]],
+    http_admission_client: Callable[[Org], httpx.AsyncClient],
 ) -> None:
-    org, benchmark, _ = _run(
-        postgres_session,
-        queue_pool_id(f"daytona:{uuid4()}"),
-        [("payload-key", TaskStatus.STOPPED, _ATTEMPT)],
+    org, _, url, body = _http_admission_request(
+        operation, postgres_session, aws_runtime, bound_controls, reserved=False
     )
-    benchmark.arguments = benchmark.arguments.model_copy(update={"queue_pool_id": None, "priority": None})
-    bound_controls(benchmark, session=postgres_session)
-    assert benchmark.current_execution_release_id is not None
-    benchmark.status = BenchmarkStatus.STOPPED
-    postgres_session.add(benchmark)
-    promote_release(postgres_session, benchmark.current_execution_release_id)
-    postgres_session.commit()
-    identity = RequestIdentity(org=org)
-
-    def request_session() -> Generator[Session, None, None]:
-        with Session(postgres_engine) as session:
-            yield session
-
-    monkeypatch.setitem(tracker_main.app.dependency_overrides, tracker_main.get_session, request_session)
-    monkeypatch.setitem(tracker_main.app.dependency_overrides, tracker_main.get_current_org, lambda: org)
-    monkeypatch.setitem(tracker_main.app.dependency_overrides, tracker_main.get_current_runner, lambda: identity)
-    monkeypatch.setattr(tracker_main, "check_database_connection", lambda: True)
-    monkeypatch.setattr(tracker_main, "SANDBOX_QUEUE_ENABLED", False)
-    _use_managed_runtime(monkeypatch, aws_runtime)
-
-    async def health_check(*_args: Any, **_kwargs: Any) -> object:
-        return object()
-
-    async def verify_task_ids(*_args: Any, **_kwargs: Any) -> VerifyTaskIdsResponse:
-        return VerifyTaskIdsResponse(task_ids=["new-task"])
-
-    async def close(*_args: Any, **_kwargs: Any) -> None:
-        return None
-
-    async def copy_agent(*_args: Any, **_kwargs: Any) -> None:
-        return None
-
-    async def enqueue(_dispatch: ExecutorDispatch, **_kwargs: Any) -> None:
-        return None
-
-    monkeypatch.setattr(BenchmarkServiceClient, "health_check", health_check)
-    monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", verify_task_ids)
-    monkeypatch.setattr(BenchmarkServiceClient, "version", _version)
-    monkeypatch.setattr(BenchmarkServiceClient, "close", close)
-    monkeypatch.setattr(tracker_main, "copy_agent_to_benchmark", copy_agent)
-    monkeypatch.setattr("tracker.aws.s3.S3ObjectStore.exists", AsyncMock(return_value=True))
-    monkeypatch.setattr(tracker_main, "_launch_executor_dispatch", enqueue)
     original_generate_payload_key = tracker_main.generate_payload_key
     admission_lockable_during_key_generation: list[bool] = []
 
@@ -850,25 +914,11 @@ async def test_http_admission_generates_payload_key_without_holding_admission_lo
         with Session(postgres_engine) as other_replica:
             other_replica.exec(select(ExecutorAdmission).with_for_update(nowait=True)).one()
             admission_lockable_during_key_generation.append(True)
+
         return original_generate_payload_key(dispatch_id)
 
     monkeypatch.setattr(tracker_main, "generate_payload_key", generate_payload_key)
-    if operation == "retry":
-        url = f"/retry-or-resume-benchmark/{benchmark.id}"
-        body: dict[str, Any] = {}
-    else:
-        url = "/start-benchmark"
-        body = StartBenchmarkRequest(
-            benchmark_name=f"payload-key-{uuid4()}",
-            contract=AgentContractRequest(name="agent", install_cmd="true", run_cmd="true"),
-            task_ids=["new-task"],
-            properties=aws_runtime.resources,
-            sandbox_provider="daytona",
-        ).model_dump(mode="json")
-        postgres_session.add(OrgProviderSecret(org_id=org.id, provider="daytona", secret_name="daytona"))
-        postgres_session.commit()
-
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=tracker_main.app), base_url="http://test") as client:
+    async with http_admission_client(org) as client:
         response = await asyncio.wait_for(client.post(url, json=body), timeout=10)
 
     assert response.status_code == 200, response.text
@@ -1648,12 +1698,18 @@ async def test_two_recovery_handoffs_leave_one_evaluation_owner(
         )
 
     stale_result = await run(stale_state, first_control)
+    with pytest.raises(ExecutionAuthorityRevoked, match="Task attempt authority changed"):
+        await first_control.preclaim_evaluation(winning_state.ref)
     winner_result = await run(winning_state, winner_control)
 
     assert stale_result == {task.task_id: None}
     assert winner_result == {task.task_id: {"score": 1.0}}
     service.resume_evaluation.assert_awaited_once()
     assert _task(postgres_engine, task).status == TaskStatus.FINISHED
+    with Session(postgres_engine) as session:
+        assert session.exec(select(EvaluationResult).where(EvaluationResult.task == task.id)).one().result == {
+            "score": 1.0
+        }
 
 
 @pytest.mark.description(
@@ -2350,12 +2406,12 @@ async def test_recovery_removes_candidates_without_current_execution_authority(
             owner = session.get(Org, org.id)
             assert row is not None and owner is not None
             lifecycle_control.apply_stop_benchmark(row, session, force=True, org=owner, task_ids=[task.task_id])
+            retry_state = retry_control.prepare_retry_state(row, session, False, [task.task_id], owner, for_update=True)
             retry_control.reset_to_in_progress_status(
                 row,
                 session,
-                retry=False,
+                current_state=retry_state,
                 retry_mode=RetryMode.FROM_SCRATCH,
-                rerun_task_ids=[task.task_id],
                 org=owner,
                 verified_task_ids=[task.task_id],
             )
@@ -2376,6 +2432,627 @@ async def test_recovery_removes_candidates_without_current_execution_authority(
 
     assert _candidate_count(postgres_engine, pool_id) == 0
     assert _reservation_count(postgres_engine, pool_id) == 0
+
+
+def _reserve_grant_permission(
+    session: Session, scheduler: SchedulerRepository
+) -> Callable[[Task, budget_admission.BudgetAttempt, UUID, Callable[[], Task | None]], datetime | str | None]:
+    def permission(
+        task: Task,
+        attempt: budget_admission.BudgetAttempt,
+        dispatch_id: UUID,
+        lock_current_task: Callable[[], Task | None],
+    ) -> datetime | str | None:
+        return budget_admission.reserve_permission(
+            session,
+            task,
+            attempt,
+            dispatch_id,
+            database_now=scheduler.database_now,
+            lock_current_task=lock_current_task,
+        )
+
+    return permission
+
+
+def _stub_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+    decision: dict[str, object] | None,
+) -> None:
+    def post(path: str, body: dict[str, object]) -> httpx.Response:
+        assert path == "/v1/reserve"
+        if decision is None:
+            pytest.fail("A policy outage must not request a Budget reservation")
+        return httpx.Response(200, json={"quota_key": body["model_key"], **decision})
+
+    monkeypatch.setattr(budget_client, "post_tracker", post)
+
+
+@pytest.mark.description("An unavailable Budget decision holds the queue head until Budget recovers.")
+@pytest.mark.parametrize(("with_disabled_work", "use_default_concurrency"), [(False, False), (True, True)])
+@pytest.mark.usefixtures("budget_service")
+def test_reserved_grant_recovers_after_budget_outage(
+    postgres_engine: Engine,
+    postgres_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    budget_cycle: BudgetCycle,
+    with_disabled_work: bool,
+    use_default_concurrency: bool,
+) -> None:
+    pool_id = reserved_queue_pool_id(queue_pool_id(f"daytona:{uuid4()}"))
+    _, run, (task, running) = _run(
+        postgres_session,
+        pool_id,
+        [("pending", TaskStatus.PENDING, _ATTEMPT), ("running", TaskStatus.IN_PROGRESS, _ATTEMPT)],
+        concurrency=1 if use_default_concurrency else 2,
+    )
+    run.arguments = run.arguments.model_copy(update={"use_default_concurrency": use_default_concurrency})
+    dispatch = bind_budget_dispatch(postgres_session, run)
+    _prepare(postgres_session, pool_id, task, dispatch_id=dispatch.id)
+    disabled_task = None
+    if with_disabled_work:
+        _, _, (disabled_task,) = _run(
+            postgres_session, pool_id, [("disabled", TaskStatus.PENDING, _ATTEMPT)], priority=4
+        )
+        _prepare(postgres_session, pool_id, disabled_task)
+    monkeypatch.setattr(
+        budget_client,
+        "lookup_policy",
+        lambda *_: budget_client.PolicyResolution(
+            enabled=True,
+            quota_members=("test-model",),
+        ),
+    )
+    requests: list[Mapping[str, object]] = []
+
+    def decide(candidate: Mapping[str, object]) -> Mapping[str, object]:
+        requests.append(candidate)
+        if len(requests) == 1:
+            return {"admitted": False, "shared_meter_unavailable": True, "reason": "registry_snapshot_stale"}
+        return {"admitted": True, "valid_for": "PT30S"}
+
+    budget_cycle(decide)
+    scheduler = SchedulerRepository(postgres_session)
+    benchmarks = BenchmarkRepository(postgres_session)
+
+    def grant() -> int:
+        result = grant_prepared_tasks(
+            postgres_session,
+            pool_id,
+            {("region-a", "sysbox"): _CAPACITY},
+            scheduler.database_now(),
+            1,
+            reserve_permission=_reserve_grant_permission(postgres_session, scheduler),
+            states=budget_policy.preflight_budget_policies(budget_policy_keys(scheduler, pool_id), postgres_session),
+            claim_limit=lambda: 1,
+            can_start=lambda _: True,
+        )
+        postgres_session.commit()
+        return result
+
+    assert grant() == 0
+    if disabled_task is not None:
+        postgres_session.refresh(disabled_task)
+        assert disabled_task.status == TaskStatus.PENDING
+        assert disabled_task.model_budget_grant_generation is None
+    postgres_session.refresh(task)
+    assert task.status == TaskStatus.PENDING
+    assert task.admission_wait_reason == "unreachable"
+    assert benchmarks.admission_waits([run.id]) == {run.id: (1, "model budget unreachable")}
+
+    assert len(requests) == 1
+    assert grant() == 1
+    assert len(requests) == 2
+    postgres_session.refresh(task)
+    postgres_session.refresh(running)
+    assert task.status == TaskStatus.BUILDING
+    assert task.admission_wait_reason is None
+    assert task.model_budget_dispatch_id == dispatch.id
+    assert task.model_budget_grant_generation == 1
+    assert requests[0]["attempt_id"] == requests[1]["attempt_id"]
+    assert running.status == TaskStatus.IN_PROGRESS
+    assert running.model_budget_grant_generation is None
+    if disabled_task is not None:
+        assert grant() == 1
+        postgres_session.refresh(disabled_task)
+        assert disabled_task.status == TaskStatus.BUILDING
+
+
+@pytest.mark.description("An executor clears its admission candidate while another transaction holds the task row.")
+async def test_queue_clear_does_not_wait_for_task_lock(
+    postgres_engine: Engine,
+    postgres_session: Session,
+    bound_controls: Callable[..., dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool_id = reserved_queue_pool_id(queue_pool_id(f"daytona:{uuid4()}"))
+    _, benchmark, (task,) = _run(postgres_session, pool_id, [("waiting", TaskStatus.PENDING, _ATTEMPT)])
+    dispatch_id = _prepare(postgres_session, pool_id, task)
+    control = cast(
+        QueueControl, bound_controls(benchmark, session=postgres_session, dispatch_id=dispatch_id)["queue_control"]
+    )
+    attempt = AttemptRef(org_id=task.org_id, task_row_id=task.id, task_id=task.task_id, started_at=task.started_at)
+    assert _candidate_count(postgres_engine, pool_id) == 1
+
+    def request_session() -> Generator[Session, None, None]:
+        with Session(postgres_engine) as session:
+            session.connection().execute(text("SET LOCAL lock_timeout = '100ms'"))
+            yield session
+
+    monkeypatch.setitem(control_app.dependency_overrides, get_session, request_session)
+    with Session(postgres_engine) as writer:
+        BenchmarkRepository(writer).lock_task_by_row_id(task.id)
+        await control.clear(pool_id, attempt)
+
+    assert _candidate_count(postgres_engine, pool_id) == 0
+
+
+@pytest.mark.description("An unavailable managed head blocks both a healthy quota tail and a legacy tail.")
+@pytest.mark.parametrize(
+    ("reason", "managed_count", "tail_model"),
+    [
+        ("shared_meter_unavailable", 2, "healthy"),
+        ("registry_snapshot_stale", 12, None),
+    ],
+)
+@pytest.mark.usefixtures("budget_service")
+def test_unavailable_head_blocks_queue(
+    postgres_session: Session,
+    budget_cycle: BudgetCycle,
+    reason: str,
+    managed_count: int,
+    tail_model: str | None,
+) -> None:
+    pool_id = reserved_queue_pool_id(queue_pool_id(f"daytona:{uuid4()}"))
+    models = ["held"] * managed_count + [tail_model]
+    keys = {model for model in models if model is not None}
+    tasks = []
+    for index, model in enumerate(models):
+        _, run, (task,) = _run(
+            postgres_session,
+            pool_id,
+            [(model if model is not None else "legacy", TaskStatus.PENDING, _ATTEMPT + timedelta(seconds=index))],
+        )
+        dispatch_id = bind_budget_dispatch(postgres_session, run, model).id if model is not None else None
+        _prepare(postgres_session, pool_id, task, dispatch_id=dispatch_id)
+        tasks.append(task)
+    ModelBudgetRepository(postgres_session).remember(keys, True)
+    postgres_session.commit()
+    requests: list[object] = []
+    scheduler = SchedulerRepository(postgres_session)
+
+    def decide(candidate: Mapping[str, object]) -> Mapping[str, object]:
+        model = candidate["model_key"]
+        requests.append(model)
+        if model == "held":
+            return {"admitted": False, "shared_meter_unavailable": True, "reason": reason}
+        return {"admitted": True, "valid_for": "PT30S"}
+
+    budget_cycle(decide)
+    permission = Mock(wraps=_reserve_grant_permission(postgres_session, scheduler))
+
+    assert (
+        grant_prepared_tasks(
+            postgres_session,
+            pool_id,
+            {("region-a", "sysbox"): _CAPACITY},
+            scheduler.database_now(),
+            1,
+            reserve_permission=permission,
+            states=dict.fromkeys(keys, budget_policy.BudgetState.ON),
+            claim_limit=lambda: 1,
+            can_start=lambda _: True,
+        )
+        == 0
+    )
+    postgres_session.commit()
+    assert requests == ["held"]
+    permission.assert_called_once()
+    for task in tasks:
+        postgres_session.refresh(task)
+    assert [task.status for task in tasks] == [TaskStatus.PENDING] * len(tasks)
+    assert [task.admission_wait_reason for task in tasks] == ["unreachable", *([None] * (len(tasks) - 1))]
+
+
+@pytest.mark.description("A reservation expiring before admission leaves the head pending without granting the tail.")
+@pytest.mark.usefixtures("budget_service")
+def test_expired_head_claim_stops_pass(postgres_session: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    pool_id = reserved_queue_pool_id(queue_pool_id(f"daytona:{uuid4()}"))
+    _, run, (held,) = _run(postgres_session, pool_id, [("held", TaskStatus.PENDING, _ATTEMPT)], priority=1)
+    dispatch = bind_budget_dispatch(postgres_session, run)
+    _prepare(postgres_session, pool_id, held, dispatch_id=dispatch.id)
+    _, _, (legacy,) = _run(postgres_session, pool_id, [("legacy", TaskStatus.PENDING, _ATTEMPT)], priority=2)
+    _prepare(postgres_session, pool_id, legacy)
+    ModelBudgetRepository(postgres_session).remember({"test-model"}, True)
+    postgres_session.commit()
+    scheduler = SchedulerRepository(postgres_session)
+    _stub_reservation(monkeypatch, {"admitted": True, "valid_for": "PT10S"})
+    now = scheduler.database_now()
+    calls: list[UUID] = []
+    reads = 0
+
+    def clock() -> datetime:
+        nonlocal reads
+        reads += 1
+        return now + timedelta(seconds=11) if reads > 1 else now
+
+    def permission(
+        task: Task,
+        attempt: budget_admission.BudgetAttempt,
+        dispatch_id: UUID,
+        lock_current_task: Callable[[], Task | None],
+    ) -> datetime | str | None:
+        calls.append(task.id)
+        return budget_admission.reserve_permission(
+            postgres_session,
+            task,
+            attempt,
+            dispatch_id,
+            database_now=clock,
+            lock_current_task=lock_current_task,
+        )
+
+    assert (
+        grant_prepared_tasks(
+            postgres_session,
+            pool_id,
+            {("region-a", "sysbox"): _CAPACITY},
+            now,
+            1,
+            permission,
+            {"test-model": budget_policy.BudgetState.ON},
+            claim_limit=lambda: 1,
+            can_start=lambda _: True,
+        )
+        == 0
+    )
+    assert calls == [held.id]
+    postgres_session.refresh(held)
+    postgres_session.refresh(legacy)
+    assert held.status == TaskStatus.PENDING
+    assert held.model_budget_grant_binding is None
+    assert legacy.status == TaskStatus.PENDING
+
+
+@pytest.mark.description("An unprepared tail retains precedence and a Budget wait stops the pass.")
+@pytest.mark.parametrize("mode", ["policy_outage", "reserve_outage", "healthy"])
+@pytest.mark.parametrize("managed_tail", [True, False])
+@pytest.mark.usefixtures("budget_service")
+def test_budget_head_and_unprepared_tail_retain_precedence(
+    postgres_session: Session, monkeypatch: pytest.MonkeyPatch, mode: str, managed_tail: bool
+) -> None:
+    pool_id = reserved_queue_pool_id(queue_pool_id(f"daytona:{uuid4()}"))
+    _, run, (held, _) = _run(
+        postgres_session,
+        pool_id,
+        [("held", TaskStatus.PENDING, _ATTEMPT), ("tail", TaskStatus.PENDING, _ATTEMPT + timedelta(seconds=1))],
+        priority=1,
+        concurrency=2,
+    )
+    dispatch = bind_budget_dispatch(postgres_session, run)
+    if not managed_tail:
+        dispatch.assigned_task_ids = [held.task_id]
+    _prepare(postgres_session, pool_id, held, dispatch_id=dispatch.id)
+    _, _, (legacy,) = _run(
+        postgres_session,
+        pool_id,
+        [("legacy", TaskStatus.PENDING, _ATTEMPT + timedelta(seconds=2))],
+        priority=2,
+    )
+    _prepare(postgres_session, pool_id, legacy)
+    ModelBudgetRepository(postgres_session).remember({"test-model"}, True)
+    postgres_session.commit()
+    scheduler = SchedulerRepository(postgres_session)
+    _stub_reservation(
+        monkeypatch,
+        decision=(
+            None
+            if mode == "policy_outage"
+            else {"admitted": False, "shared_meter_unavailable": True, "reason": "registry_snapshot_stale"}
+            if mode == "reserve_outage"
+            else {"admitted": True, "valid_for": "PT30S"}
+        ),
+    )
+
+    granted = grant_prepared_tasks(
+        postgres_session,
+        pool_id,
+        {("region-a", "sysbox"): _CAPACITY},
+        scheduler.database_now(),
+        2,
+        _reserve_grant_permission(postgres_session, scheduler),
+        {
+            "test-model": budget_policy.BudgetState.UNREACHABLE
+            if mode == "policy_outage"
+            else budget_policy.BudgetState.ON
+        },
+        claim_limit=lambda: 2,
+        can_start=lambda _: True,
+    )
+
+    postgres_session.refresh(held)
+    postgres_session.refresh(legacy)
+    assert granted == int(mode == "healthy")
+    assert legacy.status == TaskStatus.PENDING
+    assert held.status == (TaskStatus.BUILDING if mode == "healthy" else TaskStatus.PENDING)
+
+
+def _reserved_budget_grants(
+    engine: Engine,
+    org: Org,
+    run: Benchmark,
+    provider_pool: str,
+    *models: str,
+) -> Callable[[], int]:
+    pool_id = reserved_queue_pool_id(queue_pool_id(provider_pool))
+    owner = coordinator.PoolCoordinator(engine, coordinator.PoolReference(pool_id, run, org), rate_per_minute=0)
+    context = coordinator._PoolContext(cast(SandboxProvider, MockProvider(provider_pool, [])), pool_id, engine)
+    snapshot = coordinator.CapacitySnapshot({("region-a", "sysbox"): _CAPACITY}, datetime.now(UTC), 0)
+    states = dict.fromkeys(models, budget_policy.BudgetState.ON)
+    with Session(engine) as session:
+        ModelBudgetRepository(session).remember(set(models), True)
+        session.commit()
+
+    def grant() -> int:
+        with engine.connect() as connection:
+            return owner._commit_grants(connection, context, snapshot, states, 100, lambda _: True)
+
+    return grant
+
+
+@pytest.mark.description("A blocked queue head is retried until granted, before probing the next head.")
+@pytest.mark.usefixtures("budget_service")
+@pytest.mark.parametrize("task_count", [10, 3])
+def test_reserved_pool_retries_head_then_resumes(
+    postgres_session: Session,
+    postgres_engine: Engine,
+    budget_cycle: BudgetCycle,
+    monkeypatch: pytest.MonkeyPatch,
+    task_count: int,
+) -> None:
+    provider_pool = f"daytona:{uuid4()}"
+    pool_id = reserved_queue_pool_id(queue_pool_id(provider_pool))
+    org, run, tasks = _run(
+        postgres_session,
+        pool_id,
+        [(f"task-{index}", TaskStatus.PENDING, _ATTEMPT + timedelta(seconds=index)) for index in range(task_count)],
+        concurrency=task_count,
+    )
+    dispatch = bind_budget_dispatch(postgres_session, run)
+    for task in tasks:
+        _prepare(postgres_session, pool_id, task, dispatch_id=dispatch.id)
+    _, _, (legacy,) = _run(
+        postgres_session, pool_id, [("legacy", TaskStatus.PENDING, _ATTEMPT + timedelta(seconds=task_count))]
+    )
+    _prepare(postgres_session, pool_id, legacy)
+
+    requests: list[object] = []
+    allow_first = False
+
+    def decide(candidate: Mapping[str, object]) -> Mapping[str, object]:
+        requests.append(candidate["task_id"])
+        if allow_first and candidate["task_id"] == tasks[0].task_id:
+            return {"admitted": True, "valid_for": "PT30S"}
+        return {"admitted": False, "reason": "merged_fit"}
+
+    budget_cycle(decide)
+    grant = _reserved_budget_grants(postgres_engine, org, run, provider_pool, "test-model")
+    now = 0.0
+    monkeypatch.setattr(coordinator, "monotonic", lambda: now)
+
+    assert grant() == 0
+    now = 5.0
+    assert grant() == 0
+    assert requests == [tasks[0].task_id] * 2
+    postgres_session.refresh(legacy)
+    assert legacy.status == TaskStatus.PENDING
+    allow_first = True
+    now = 10.0
+    assert grant() == 1
+    assert requests == [tasks[0].task_id] * 3 + [tasks[1].task_id]
+    for task in [*tasks, legacy]:
+        postgres_session.refresh(task)
+
+    assert all(task.status == TaskStatus.PENDING for task in [*tasks[1:], legacy])
+    assert tasks[0].status == TaskStatus.BUILDING
+    assert tasks[0].model_budget_grant_generation == 1
+
+
+@pytest.mark.description(
+    "A maintenance fence blocks the head reservation until the scheduler retries the same head on its next pass."
+)
+@pytest.mark.usefixtures("budget_service")
+def test_reserved_pool_rechecks_maintenance_after_budget_reserve(
+    postgres_session: Session,
+    postgres_engine: Engine,
+    budget_cycle: BudgetCycle,
+) -> None:
+    provider_pool = f"daytona:{uuid4()}"
+    pool_id = reserved_queue_pool_id(queue_pool_id(provider_pool))
+    org, run, (first, second) = _run(
+        postgres_session,
+        pool_id,
+        [("first", TaskStatus.PENDING, _ATTEMPT), ("second", TaskStatus.PENDING, _ATTEMPT + timedelta(seconds=1))],
+        concurrency=2,
+    )
+    dispatch = bind_budget_dispatch(postgres_session, run)
+    for task in (first, second):
+        _prepare(postgres_session, pool_id, task, dispatch_id=dispatch.id)
+
+    def set_maintenance(target: str | None) -> None:
+        with Session(postgres_engine) as other:
+            assert (
+                other.connection()
+                .execute(
+                    text("SELECT pg_try_advisory_xact_lock(:key)"),
+                    {"key": advisory_lock.advisory_lock_key("executor-admission")},
+                )
+                .scalar_one()
+            )
+            admission = other.get(ExecutorAdmission, 1)
+            assert admission is not None
+            admission.maintenance_target_sha = target
+            other.commit()
+
+    fence_closed = False
+    requests: list[object] = []
+
+    def decide(candidate: Mapping[str, object]) -> Mapping[str, object]:
+        nonlocal fence_closed
+        requests.append(candidate["task_id"])
+        if not fence_closed:
+            set_maintenance("a" * 40)
+            fence_closed = True
+        if candidate["task_id"] == first.task_id:
+            return {"admitted": True, "valid_for": "PT30S"}
+        return {"admitted": False, "reason": "merged_fit"}
+
+    budget_cycle(decide)
+    grant = _reserved_budget_grants(postgres_engine, org, run, provider_pool, "test-model")
+    assert grant() == 0
+    assert requests == [first.task_id]
+
+    postgres_session.refresh(first)
+    assert first.status == TaskStatus.PENDING
+    assert _reservation_count(postgres_engine, pool_id) == 0
+    set_maintenance(None)
+    assert grant() == 1
+
+    postgres_session.refresh(first)
+    postgres_session.refresh(second)
+    assert first.status == TaskStatus.BUILDING
+    assert second.status == TaskStatus.PENDING
+    assert requests == [first.task_id, first.task_id, second.task_id]
+
+
+@pytest.mark.description("A never-seen model in a reserved queue keeps the default cap and admits when a slot opens.")
+@pytest.mark.usefixtures("budget_service")
+def test_reserved_never_seen_model_at_default_cap(postgres_session: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    pool_id = reserved_queue_pool_id(queue_pool_id(f"daytona:{uuid4()}"))
+    model_key = f"never-seen-{uuid4()}"
+    _, run, (pending, *running) = _run(
+        postgres_session,
+        pool_id,
+        [("pending", TaskStatus.PENDING, _ATTEMPT)]
+        + [(f"active-{i}", TaskStatus.IN_PROGRESS, _ATTEMPT) for i in range(5)],
+        concurrency=5,
+    )
+    run.arguments = run.arguments.model_copy(
+        update={
+            "use_default_concurrency": True,
+            "contract": run.arguments.contract.model_copy(update={"model": model_key}),
+        }
+    )
+    _prepare(postgres_session, pool_id, pending, dispatch_id=bind_budget_dispatch(postgres_session, run, model_key).id)
+    scheduler = SchedulerRepository(postgres_session)
+
+    def offline(*_args: object) -> budget_client.PolicyResolution:
+        raise httpx.ConnectError("offline")
+
+    def reserve(*_args: object) -> datetime:
+        pytest.fail("A never-seen model must not reserve Budget capacity.")
+
+    monkeypatch.setattr(budget_client, "lookup_policy", offline)
+    states = budget_policy.preflight_budget_policies(budget_policy_keys(scheduler, pool_id), postgres_session)
+
+    assert (
+        grant_prepared_tasks(
+            postgres_session,
+            pool_id,
+            {("region-a", "sysbox"): _CAPACITY},
+            scheduler.database_now(),
+            1,
+            reserve,
+            states,
+            claim_limit=lambda: 1,
+            can_start=lambda _: True,
+        )
+        == 0
+    )
+
+    running[0].status = TaskStatus.FINISHED
+    postgres_session.flush()
+    assert (
+        grant_prepared_tasks(
+            postgres_session,
+            pool_id,
+            {("region-a", "sysbox"): _CAPACITY},
+            scheduler.database_now(),
+            1,
+            reserve,
+            states,
+            claim_limit=lambda: 1,
+            can_start=lambda _: True,
+        )
+        == 1
+    )
+    postgres_session.refresh(pending)
+    assert pending.status == TaskStatus.BUILDING
+    assert pending.model_budget_grant_generation is None
+
+
+@pytest.mark.description("An uncapped Budget run retains pool priority and cannot exceed sandbox capacity.")
+@pytest.mark.usefixtures("budget_service")
+def test_uncapped_budget_respects_priority_and_capacity(
+    postgres_session: Session, postgres_engine: Engine, budget_cycle: BudgetCycle
+) -> None:
+    pool_id = reserved_queue_pool_id(queue_pool_id(f"daytona:{uuid4()}"))
+    _, run, (first, second, _) = _run(
+        postgres_session,
+        pool_id,
+        [
+            ("first", TaskStatus.PENDING, _ATTEMPT),
+            ("second", TaskStatus.PENDING, _ATTEMPT + timedelta(microseconds=1)),
+            ("running", TaskStatus.IN_PROGRESS, _ATTEMPT),
+        ],
+        priority=0,
+    )
+    _, _, (lower_priority,) = _run(postgres_session, pool_id, [("lower", TaskStatus.PENDING, _ATTEMPT)], priority=4)
+    run.arguments = run.arguments.model_copy(update={"use_default_concurrency": True})
+    dispatch = bind_budget_dispatch(postgres_session, run)
+    for task in (lower_priority, first, second):
+        _prepare(postgres_session, pool_id, task)
+    ModelBudgetRepository(postgres_session).remember({"test-model"}, True)
+    postgres_session.commit()
+    scheduler = SchedulerRepository(postgres_session)
+    run_id, dispatch_id, first_id = run.id, dispatch.id, first.id
+    reserved: list[object] = []
+
+    def decide(candidate: Mapping[str, object]) -> Mapping[str, object]:
+        with Session(postgres_engine) as other:
+            assert other.exec(select(Benchmark).where(col(Benchmark.id) == run_id).with_for_update(nowait=True)).one()
+            assert other.exec(
+                select(ExecutorDispatch).where(col(ExecutorDispatch.id) == dispatch_id).with_for_update(nowait=True)
+            ).one()
+            assert other.exec(select(Task).where(col(Task.id) == first_id).with_for_update(nowait=True)).one()
+        reserved.append(candidate["task_id"])
+        return {"admitted": True, "valid_for": "PT30S"}
+
+    budget_cycle(decide)
+
+    capacity = _CAPACITY.model_copy(update={"cpu": ResourceCapacity(total=_DEMAND.vcpu * 2, used=0)})
+    assert (
+        grant_prepared_tasks(
+            postgres_session,
+            pool_id,
+            {("region-a", "sysbox"): capacity},
+            scheduler.database_now(),
+            2,
+            _reserve_grant_permission(postgres_session, scheduler),
+            {"test-model": budget_policy.BudgetState.ON},
+            claim_limit=lambda: 2,
+            can_start=lambda _: True,
+        )
+        == 1
+    )
+    assert reserved == [first.task_id]
+    for task, status in (
+        (first, TaskStatus.BUILDING),
+        (second, TaskStatus.PENDING),
+        (lower_priority, TaskStatus.PENDING),
+    ):
+        postgres_session.refresh(task)
+        assert task.status == status
 
 
 @pytest.mark.description(
@@ -2533,7 +3210,7 @@ async def test_failed_reserved_create_recovers_after_provider_cleanup(
     task.status = TaskStatus.IN_PROGRESS
     postgres_session.add(task)
     postgres_session.commit()
-    previous_attempt = remote_grader.attempt_id_for(task)
+    previous_attempt = task_attempt_id(task.id, task.started_at)
     with Session(postgres_engine) as issuer_session:
         grant = remote_grader.issue_remote_grader_grant(
             issuer_session,
@@ -2965,12 +3642,12 @@ async def test_reserved_cancellation_releases_only_acknowledged_cleanup(
             owner = session.get(Org, org.id)
             assert run is not None and owner is not None
             lifecycle_control.apply_stop_benchmark(run, session, force=True, org=owner, task_ids=[task.task_id])
+            retry_state = retry_control.prepare_retry_state(run, session, False, [task.task_id], owner, for_update=True)
             retry_control.reset_to_in_progress_status(
                 run,
                 session,
-                retry=False,
+                current_state=retry_state,
                 retry_mode=RetryMode.FROM_SCRATCH,
-                rerun_task_ids=[task.task_id],
                 org=owner,
                 verified_task_ids=[task.task_id],
             )
@@ -3289,8 +3966,16 @@ async def test_promotion_database_error_cleans_up_before_releasing_ownership(
                     recovered,
                     dispatch_id=UUID(cast(str, recovery["executor_dispatch_id"])),
                 )
-                assert SchedulerRepository(session).grant_prepared_tasks(
-                    context.pool_id, {("region-a", "sysbox"): _CAPACITY}, SchedulerRepository(session).database_now(), 1
+                assert grant_prepared_tasks(
+                    session,
+                    context.pool_id,
+                    {("region-a", "sysbox"): _CAPACITY},
+                    SchedulerRepository(session).database_now(),
+                    1,
+                    lambda *_: pytest.fail(),
+                    {},
+                    claim_limit=lambda: 1,
+                    can_start=lambda _: True,
                 ) == (0 if delete_fails else 1)
             else:
                 assert SchedulerRepository(session).eligible_task_is(
@@ -3370,12 +4055,14 @@ async def test_reserved_promotion_requires_exact_attempt_live_run_and_authority(
                 owner = session.get(Org, org.id)
                 assert row is not None and owner is not None
                 lifecycle_control.apply_stop_benchmark(row, session, force=True, org=owner, task_ids=[task.task_id])
+                retry_state = retry_control.prepare_retry_state(
+                    row, session, False, [task.task_id], owner, for_update=True
+                )
                 retry_control.reset_to_in_progress_status(
                     row,
                     session,
-                    retry=False,
+                    current_state=retry_state,
                     retry_mode=RetryMode.FROM_SCRATCH,
-                    rerun_task_ids=[task.task_id],
                     org=owner,
                     verified_task_ids=[task.task_id],
                 )
@@ -3460,7 +4147,7 @@ async def test_reserved_promotion_requires_exact_attempt_live_run_and_authority(
     if interruption == "superseded":
         stale = AttemptRef(org_id=task.org_id, task_row_id=task.id, task_id=task.task_id, started_at=_ATTEMPT)
         assert (await control.state(pool_id, stale)).status is None
-        assert await control.accept(pool_id, stale) is None
+        assert (await control.accept(pool_id, stale)).phase is None
         current = stale.model_copy(update={"started_at": _task(postgres_engine, task).started_at})
         assert (await control.state(pool_id, current)).status == TaskStatus.PENDING.value
 
@@ -4536,6 +5223,7 @@ async def test_saved_project_grader_records_real_gateway_ledger(
                     gateway_url = f"http://127.0.0.1:{gateway_port}"
                     monkeypatch.setenv("MODEL_GATEWAY_URL", gateway_url)
                     monkeypatch.setenv("MODEL_GATEWAY_API_KEY", "wrong-service-root")
+                    monkeypatch.setenv("MODEL_GATEWAY_MACHINE_API_KEY", "sk-local")
                     monkeypatch.setenv("GRADING_MODELS", "openai/gpt-4o")
                     monkeypatch.setenv("AUTH_REQUIRED", "false")
                     gateway_module = types.ModuleType("model_library.base.gateway")
@@ -4628,11 +5316,17 @@ async def test_saved_project_grader_records_real_gateway_ledger(
                         assert seed.current_execution_release_id is not None
                         promote_release(postgres_session, seed.current_execution_release_id)
                         postgres_session.commit()
-                        monkeypatch.setattr(tracker_main, "secret_store", lambda _org: Mock())
-                        request = await tracker_main._with_project_gateway_secrets(
-                            seed.managed_start_benchmark_request(), project_id, org, postgres_engine
+                        reference = (
+                            tenant_secret_prefix(org.id) + PROJECT_SERVICE_GATEWAY_SECRET_PREFIX + proof["key_id"]
                         )
-                        reference = f"{tenant_secret_prefix(org.id)}model-gateway-{project.gateway_key_id}"
+                        monkeypatch.setattr(
+                            "tracker.services.gateway.keys.project_service", project_repository.project_service
+                        )
+                        secret_store = Mock(get=AsyncMock(return_value={"MODEL_GATEWAY_API_KEY": proof["root"]}))
+                        monkeypatch.setattr(tracker_main, "secret_store", lambda _org: secret_store)
+                        request = await tracker_main._with_project_gateway_secrets(
+                            seed.managed_start_benchmark_request(), project, org, postgres_engine
+                        )
                         assert request.contract.secrets["MODEL_GATEWAY_API_KEY"] == reference
                         assert request.contract.secrets["MODEL_GATEWAY_URL"] == reference
                         benchmark = Benchmark(
@@ -4644,14 +5338,14 @@ async def test_saved_project_grader_records_real_gateway_ledger(
                         monkeypatch.setenv("EXECUTOR_PAYLOAD_LOCAL_KEY", base64.b64encode(b"0" * 32).decode())
                         dispatch_id = uuid4()
                         tracker_main._commit_start(
-                            postgres_engine,
-                            benchmark.model_dump_json(),
-                            request.model_copy(update={"benchmark_name": benchmark.name, "priority": 0}),
-                            dispatch_id,
-                            ["task_0"],
-                            pool_id,
-                            {"request_id": "local-ledger-proof", "trace_headers": {}},
-                            (),
+                            bind=postgres_engine,
+                            benchmark_json=benchmark.model_dump_json(),
+                            request=request.model_copy(update={"benchmark_name": benchmark.name, "priority": 0}),
+                            dispatch_id=dispatch_id,
+                            task_ids=["task_0"],
+                            queue_pool_id=pool_id,
+                            telemetry_context={"request_id": "local-ledger-proof", "trace_headers": {}},
+                            issued_keys=(),
                             project_id=project_id,
                             selected_project_gateway_root=True,
                         )
@@ -4666,7 +5360,9 @@ async def test_saved_project_grader_records_real_gateway_ledger(
                         assert first_link.project_id == project_id
                         controls = bound_controls(benchmark, dispatch_id=dispatch_id, session=postgres_session)
                         task_control = cast(TaskControl, controls["task_control"])
-                        context = _context(cast(QueueControl, controls["queue_control"]), provider_pool_id, events)
+                        context = _context(
+                            cast(QueueControl, controls["queue_control"]), provider_pool_id, events, reserved=True
+                        )
                         task_state = (
                             await task_control.read(
                                 AttemptRef(
@@ -4705,7 +5401,9 @@ async def test_saved_project_grader_records_real_gateway_ledger(
                         service.setup_task.return_value = SetupTaskResponse(status="ok")
                         service.grading_requirements.side_effect = real_client.grading_requirements
                         service.evaluate_instance.side_effect = real_client.evaluate_instance
-                        try:
+                        async with AsyncExitStack() as stack:
+                            stack.push_async_callback(real_client.close)
+                            await stack.enter_async_context(_drive_queue(postgres_engine, context))
                             result = await task_execution.process_task(
                                 task_state,
                                 benchmark.managed_start_benchmark_request(),
@@ -4725,8 +5423,6 @@ async def test_saved_project_grader_records_real_gateway_ledger(
                                 control=task_control,
                                 started_by_email=benchmark.started_by_email,
                             )
-                        finally:
-                            await real_client.close()
                         assert result == {"task_0": {"score": 1.0}}
                         rows = dynamodb_client.scan(TableName="tracker-grader-proof")["Items"]
                         assert len(rows) == 1

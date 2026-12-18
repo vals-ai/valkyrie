@@ -1,13 +1,16 @@
 import asyncio
+import json
 from asyncio import Semaphore
 from datetime import datetime
 from collections.abc import Awaitable, Callable, Generator
 from typing import Any, cast
 from uuid import UUID
 
+import httpx
 import pytest
 from benchmark_service import ImageSource, Resources
 from benchmark_service.schemas import RetrieveTaskResponse
+from cachetools import TTLCache
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
@@ -15,6 +18,7 @@ from main import app
 from tests.utils import TEST_ORG_ID
 from tracker.auth.identity import RequestIdentity, get_current_org
 from tracker.clients.task_service import TaskService
+from tracker.clients.model_gateway import tenant
 from tracker.aws.runtime import AWSResources
 from tracker.database.models import Org, Task
 from tracker.database.session import get_session
@@ -30,6 +34,37 @@ from tracker.services.benchmarks import start_benchmark_request_to_benchmark
 
 TEST_ORG = Org(id=TEST_ORG_ID, name="default")
 _TEST_STARTER = RequestIdentity(org=TEST_ORG)
+
+
+def install_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+    minted: list[dict[str, Any]],
+    mint_requests: list[httpx.Request] | None = None,
+    on_revoke: Callable[[], Awaitable[None]] | None = None,
+    registry_models: dict[str, object] | None = None,
+    expires_at: float = 1_800_000_000.0,
+) -> None:
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/registry":
+            return (
+                httpx.Response(503)
+                if registry_models is None
+                else httpx.Response(200, json={"models": registry_models})
+            )
+        if request.url.path == "/service-auth":
+            if mint_requests is not None:
+                mint_requests.append(request)
+            minted.append(json.loads(request.content))
+            return httpx.Response(200, json={"token": "mgwt_scoped", "lease_id": "lease-1", "expires_at": expires_at})
+        assert request.url.path == "/service-auth/revoke", request.url.path
+        if on_revoke is not None:
+            await on_revoke()
+
+        return httpx.Response(200, json={"revoked": 1})
+
+    monkeypatch.setattr(tenant, "_registry_cache", TTLCache(maxsize=128, ttl=60))
+    gateway_client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(tenant, "_http_client", lambda _url: gateway_client)
 
 
 class FixedClock:

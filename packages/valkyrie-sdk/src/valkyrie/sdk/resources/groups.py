@@ -21,6 +21,7 @@ from valkyrie.sdk.models import (
     RunGroupsResponse,
     StartBenchmarkRequest,
 )
+from valkyrie.sdk.resources.runs import start_exclude
 
 if TYPE_CHECKING:
     from valkyrie.sdk.client import ValkyrieClient
@@ -43,7 +44,7 @@ def _launch(
 
 
 def _body(request: RunGroupLaunchRequest) -> dict[str, Any]:
-    return request.model_dump(mode="json", exclude={"run": {"environment"}}, exclude_none=True)
+    return request.model_dump(mode="json", exclude={"run": start_exclude(request.run)}, exclude_none=True)
 
 
 class GroupsResource:

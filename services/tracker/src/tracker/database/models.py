@@ -1,10 +1,10 @@
 from decimal import Decimal
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-from pydantic import field_serializer
+from pydantic import BaseModel, field_serializer
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -52,7 +52,16 @@ from tracker.domain import (
     TaskStatus,
 )
 from executor_protocol import ExecutorDispatchStatus as ExecutorDispatchStatus
-from tracker.types import ActiveNativeOutput, BenchmarkArguments, benchmark_arguments_adapter
+from model_budget_wire import StartupHistoryFinish
+from tracker.types import (
+    ActiveNativeOutput,
+    BenchmarkArguments,
+    DaytonaCreateMarker,
+    ModelBudgetBinding,
+    ModelBudgetDispatchScope,
+    ModelBudgetGrantBinding,
+    benchmark_arguments_adapter,
+)
 
 if TYPE_CHECKING:
     from benchmark_service.client import BenchmarkServiceClient
@@ -124,6 +133,8 @@ class BenchmarkArgumentsType(TypeDecorator[BenchmarkArguments]):
             serialized["dataset_ref"] = value.dataset_ref.model_dump(mode="json")
         if value.queue_pool_id is not None:
             serialized["queue_pool_id"] = value.queue_pool_id
+        if value.use_default_concurrency:
+            serialized["use_default_concurrency"] = True
         if value.selected_project_gateway_secret_ref is not None:
             serialized["selected_project_gateway_secret_ref"] = value.selected_project_gateway_secret_ref
         if value.uses_default_sandbox_provider:
@@ -138,6 +149,24 @@ class BenchmarkArgumentsType(TypeDecorator[BenchmarkArguments]):
         if value is None:
             return None
         return benchmark_arguments_adapter.validate_python({"environment": "aws", **value})
+
+
+_Model = TypeVar("_Model", bound=BaseModel)
+
+
+class _PydanticJSON(TypeDecorator[_Model]):
+    impl = JSON
+    cache_ok = True
+
+    def __init__(self, model: type[_Model]) -> None:
+        super().__init__()
+        self.model = model
+
+    def process_bind_param(self, value: _Model | None, dialect: Dialect) -> dict[str, Any] | None:
+        return value.model_dump(mode="json") if value is not None else None
+
+    def process_result_value(self, value: dict[str, Any] | None, dialect: Dialect) -> _Model | None:
+        return self.model.model_validate(value) if value is not None else None
 
 
 class ExecutorRelease(SQLModel, table=True):
@@ -159,6 +188,16 @@ class ExecutorAdmission(SQLModel, table=True):
     release_id: str | None = Field(default=None, foreign_key="executorrelease.id")
     maintenance_target_sha: str | None = None
     updated_at: datetime = Field(default_factory=lambda: datetime.now(ZoneInfo("UTC")))
+
+
+class ModelBudgetPolicyState(SQLModel, table=True):
+    __tablename__ = "model_budget_policy_state"
+
+    model_key: str = Field(primary_key=True)
+    enabled: bool
+    policy_revision: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True))
+    quota_key: str | None = None
+    pause_reason: str | None = None
 
 
 class ExecutorDispatch(SQLModel, table=True):
@@ -189,6 +228,9 @@ class ExecutorDispatch(SQLModel, table=True):
     lease_expires_at: datetime | None = None
     relaunch_count: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default=text("0")))
     last_relaunch_reason: str | None = None
+    model_budget_scope: ModelBudgetDispatchScope | None = Field(
+        default=None, exclude=True, sa_column=Column(_PydanticJSON(ModelBudgetDispatchScope), nullable=True)
+    )
 
 
 class OrganizationInvite(SQLModel, table=True):
@@ -284,6 +326,27 @@ class SandboxRecord(SQLModel, table=True):
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True, server_default=func.now())
     )
     attempt_id: str | None = None
+
+
+class ModelBudgetAttemptFinish(SQLModel, table=True):
+    __tablename__ = "model_budget_attempt_finish"
+
+    task_row_id: UUID = Field(primary_key=True, foreign_key="task.id", ondelete="CASCADE")
+    attempt_id: str = Field(primary_key=True)
+    finished_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+    startup_history: StartupHistoryFinish | None = Field(
+        default=None, sa_column=Column(_PydanticJSON(StartupHistoryFinish), nullable=True)
+    )
+
+
+class ModelBudgetAttemptOutcome(SQLModel, table=True):
+    __tablename__ = "model_budget_attempt_outcome"
+
+    task_row_id: UUID = Field(primary_key=True, foreign_key="task.id", ondelete="CASCADE")
+    attempt_id: str = Field(primary_key=True)
+    model_key: str
+    workload_key: str
+    adopted: bool
 
 
 class WalletStopCleanup(SQLModel, table=True):
@@ -662,6 +725,9 @@ class Benchmark(SQLModel, table=True):
     arguments: BenchmarkArguments = Field(
         sa_column=Column(BenchmarkArgumentsType),
     )
+    model_budget_binding: ModelBudgetBinding | None = Field(
+        default=None, exclude=True, sa_column=Column(_PydanticJSON(ModelBudgetBinding), nullable=True)
+    )
     queue_pool_id: str | None = Field(
         default=None, sa_column=Column(String, Computed("arguments ->> 'queue_pool_id'", persisted=True))
     )
@@ -750,13 +816,13 @@ class Benchmark(SQLModel, table=True):
         benchmark_url: str | None = None,
         restrict_custom_destination: bool = True,
     ) -> "BenchmarkServiceClient":
+        from tracker.clients.benchmark_service import create_benchmark_service_client
         from tracker.config import (
             AUTH_REQUIRED,
             BenchmarkServiceDestination,
             classify_benchmark_service_destination,
             create_benchmark_service_url,
         )
-        from tracker.clients.benchmark_service import create_benchmark_service_client
 
         custom_url = benchmark_url if benchmark_url is not None else self.custom_benchmark_service
         url = custom_url or create_benchmark_service_url(self.name)
@@ -960,17 +1026,6 @@ def set_finished_at_when_benchmark_finished(_mapper: Mapper[Benchmark], _connect
         target.finished_at = datetime.now(ZoneInfo("UTC"))
 
 
-class ActiveNativeOutputType(TypeDecorator[ActiveNativeOutput]):
-    impl = JSON
-    cache_ok = True
-
-    def process_bind_param(self, value: ActiveNativeOutput | None, dialect: Dialect) -> dict[str, Any] | None:
-        return value.model_dump(mode="json") if value is not None else None
-
-    def process_result_value(self, value: dict[str, Any] | None, dialect: Dialect) -> ActiveNativeOutput | None:
-        return ActiveNativeOutput.model_validate(value) if value is not None else None
-
-
 class Task(SQLModel, table=True):
     __table_args__: tuple[CheckConstraint, UniqueConstraint, Index, Index, Index, Index] = (
         CheckConstraint(
@@ -1004,11 +1059,21 @@ class Task(SQLModel, table=True):
     phase_started_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
     build_phase_dispatch_id: UUID | None = Field(default=None, foreign_key="executordispatch.id")
     build_phase_token: UUID | None = None
+    model_budget_direct_grant_token: UUID | None = Field(default=None, exclude=True)
+    model_budget_grant_generation: int | None = Field(default=None, exclude=True)
+    admission_wait_reason: str | None = Field(default=None, exclude=True)
+    model_budget_grant_binding: ModelBudgetGrantBinding | None = Field(
+        default=None, exclude=True, sa_column=Column(_PydanticJSON(ModelBudgetGrantBinding), nullable=True)
+    )
+    model_budget_dispatch_id: UUID | None = Field(default=None, exclude=True)
+    daytona_create_marker: DaytonaCreateMarker | None = Field(
+        default=None, exclude=True, sa_column=Column(_PydanticJSON(DaytonaCreateMarker), nullable=True)
+    )
     evaluation_phase_dispatch_id: UUID | None = Field(default=None, foreign_key="executordispatch.id")
     evaluation_phase_token: UUID | None = None
     eval_resume_state: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
     active_native_output: ActiveNativeOutput | None = Field(
-        default=None, exclude=True, sa_column=Column(ActiveNativeOutputType(), nullable=True)
+        default=None, exclude=True, sa_column=Column(_PydanticJSON(ActiveNativeOutput), nullable=True)
     )
     credited_wall_deadline_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)

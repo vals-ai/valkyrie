@@ -150,6 +150,13 @@ AWS_DEPLOYMENT_ACCOUNT_ID = os.environ.get("AWS_DEPLOYMENT_ACCOUNT_ID")
 AWS_DEPLOYMENT_REGION = os.environ.get("AWS_DEPLOYMENT_REGION") or os.environ.get("AWS_REGION")
 AWS_DEPLOYMENT_S3_BUCKET = os.environ.get("AWS_DEPLOYMENT_S3_BUCKET")
 AWS_TENANT_BUCKET_PREFIX = os.environ.get("AWS_TENANT_BUCKET_PREFIX")
+TENANT_DATA_KMS_KEY_ID = os.environ.get("TENANT_DATA_KMS_KEY_ID") or None
+TENANT_DATA_PRINCIPALS = tuple(
+    principal.strip() for principal in os.environ.get("TENANT_DATA_PRINCIPALS", "").split(",") if principal.strip()
+)
+TENANT_BUCKET_PRINCIPALS = tuple(
+    principal.strip() for principal in os.environ.get("TENANT_BUCKET_PRINCIPALS", "").split(",") if principal.strip()
+)
 DEFAULT_AGENTS_ORG = os.environ.get("DEFAULT_AGENTS_ORG", "valkyrie-defaults")
 AWS_DEPLOYMENT_LOG_GROUP = os.environ.get("AWS_DEPLOYMENT_LOG_GROUP")
 AWS_DEPLOYMENT_LOG_RETENTION_DAYS = os.environ.get("AWS_DEPLOYMENT_LOG_RETENTION_DAYS")
@@ -186,6 +193,7 @@ PLATFORM_ORIGINS = frozenset(
 if "*" in PLATFORM_ORIGINS:
     raise ValueError("PLATFORM_CORS_ORIGINS must list explicit origins")
 PLATFORM_URL = os.environ.get("PLATFORM_URL", "").rstrip("/")
+ADMIN_URL = os.environ.get("ADMIN_URL", "").strip().rstrip("/") or None
 INVITE_EMAIL_SENDER = os.environ.get("INVITE_EMAIL_SENDER", "")
 if SELF_HOSTED_AUTH_FILE and (not AUTH_REQUIRED or DESCOPE_PROJECT_ID or DESCOPE_MANAGEMENT_KEY):
     raise ValueError("SELF_HOSTED_AUTH_FILE requires AUTH_REQUIRED=true and no Descope configuration")

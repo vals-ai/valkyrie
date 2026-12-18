@@ -1,6 +1,7 @@
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 from collections.abc import Callable
@@ -12,6 +13,7 @@ import pytest
 from click.testing import CliRunner
 
 import valkyrie.cli.main as cli_main
+import valkyrie.cli.tracker as tracker_cli
 import valkyrie.cli.tracker_profiles as tracker_profiles
 from valkyrie.sdk import LoginSession
 
@@ -226,6 +228,7 @@ print(CliRunner().invoke(cli, ["profile", "list", "--json"]).stdout)
 def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "local-server.yaml").touch()
+    (tmp_path / "services" / "tracker").mkdir(parents=True)
     monkeypatch.delenv("EXECUTOR_BOOTSTRAP_KEY", raising=False)
     monkeypatch.delenv("EXECUTOR_PAYLOAD_LOCAL_KEY", raising=False)
     return tmp_path
@@ -321,3 +324,74 @@ def test_stop_signal_during_launch_interrupts_tracker(checkout: Path, monkeypatc
 
     assert interrupted == [(4242, signal.SIGINT)]
     assert result.exit_code == 2
+
+
+@pytest.mark.description(
+    "Outside a checkout, `tracker start` runs the bundled Compose file with images tagged with the CLI version. "
+    "A port 8000 held by anything but its own Tracker stops it before Docker starts."
+)
+def test_start_without_checkout_runs_published_images(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    launches: list[tuple[list[str], dict[str, str]]] = []
+
+    class Tracker:
+        pid = 0
+
+        def __init__(self, command: list[str], *, env: dict[str, str], start_new_session: bool) -> None:
+            if not launches and command[0] == "missing":
+                raise FileNotFoundError(2, "No such file or directory", command[0])
+            launches.append((command, env))
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tracker_cli, "LOCAL_HOME", tmp_path / "state")
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "2026.11.28")
+    for name in (
+        "EXECUTOR_BOOTSTRAP_KEY",
+        "EXECUTOR_PAYLOAD_LOCAL_KEY",
+        "VALKYRIE_TRACKER_IMAGE",
+        "VALKYRIE_PROJECTS_IMAGE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(subprocess, "Popen", Tracker)
+    monkeypatch.setattr(signal, "signal", {}.__setitem__)
+
+    def refuse(address: tuple[str, int], timeout: float) -> socket.socket:
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+
+    result = _invoke("tracker", "start")
+    assert result.exit_code == 0, result.output
+    assert str(tmp_path / "state" / ".env") in result.output
+    command, env = launches[0]
+    assert command[:5] == ["docker", "compose", "-f", str(tracker_cli.COMPOSE_FILE), "up"]
+    assert tracker_cli.COMPOSE_FILE.is_file()
+    assert env["VALKYRIE_TRACKER_IMAGE"] == "ghcr.io/vals-ai/valkyrie-tracker:2026.11.28"
+    assert env["VALKYRIE_PROJECTS_IMAGE"] == "ghcr.io/vals-ai/valkyrie-projects:2026.11.28"
+    assert env["VALKYRIE_LOCAL_HOME"] == str(tmp_path / "state")
+    assert (tmp_path / "state" / "local-server.yaml").read_text() == "data_root: /data\n"
+    keys = (tmp_path / "state" / "executor.keys").read_text().splitlines()
+    assert [env["EXECUTOR_BOOTSTRAP_KEY"], env["EXECUTOR_PAYLOAD_LOCAL_KEY"]] == keys
+    monkeypatch.chdir(tmp_path / "state")
+    assert _invoke("tracker", "start").exit_code == 0
+    assert launches[-1][0][:2] == ["docker", "compose"]
+    assert _invoke("tracker", "start", "--config", str(tmp_path / "state" / "local-server.yaml")).exit_code == 2
+
+    launches.clear()
+    monkeypatch.setattr(socket, "create_connection", lambda address, timeout: socket.socket())
+    for running, exit_code in (("", 1), ("abc123\n", 0)):
+        monkeypatch.setattr(
+            subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, running, "")
+        )
+        result = _invoke("tracker", "start")
+        assert result.exit_code == exit_code, result.output
+        assert ("Port 8000 is already in use." in result.output) == (not running)
+        assert len(launches) == (not exit_code)
+
+    launches.clear()
+    monkeypatch.setattr(tracker_cli, "_published_tracker", lambda env: ["missing"])
+    result = _invoke("tracker", "start")
+    assert result.exit_code == 1
+    assert "`missing` is not installed." in result.output

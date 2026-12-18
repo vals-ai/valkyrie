@@ -170,7 +170,7 @@ async def test_start_can_omit_optional_run_configuration(make_client) -> None:
 
     assert "custom_benchmark_service" not in captured_body
     assert captured_body["service_headers"] == {}
-    assert captured_body["concurrency"] == 5
+    assert "concurrency" not in captured_body
     assert "priority" not in captured_body
     assert "environment" not in captured_body
     assert "properties" not in captured_body

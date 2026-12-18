@@ -40,6 +40,13 @@ if TYPE_CHECKING:
         TaskSummary,
     )
     from valkyrie.sdk.models.config import AWSResources, LocalResources
+    from valkyrie.sdk.models.budget import (
+        BudgetGatewayPolicy,
+        BudgetModelPolicy,
+        BudgetModelPolicyDetail,
+        BudgetPolicySettings,
+        BudgetPolicyUpdate,
+    )
     from valkyrie.sdk.models.usage import UsageTile, UsageTokenResponse, UsageView
     from valkyrie.sdk.models.costs import (
         CostsByProjectResponse,
@@ -136,6 +143,7 @@ if TYPE_CHECKING:
         RegradeBenchmarkRequest,
         RegradeBenchmarkResponse,
         RetryOrResumeBenchmarkResponse,
+        RunBudgetStatus,
         RunSnapshot,
         RunStreamEvent,
         S3UploadResultsResponse,
@@ -205,6 +213,11 @@ _MODULES = {
     "TaskErrorEvent": "benchmarks",
     "TasksResponse": "benchmarks",
     "TaskSummary": "benchmarks",
+    "BudgetGatewayPolicy": "budget",
+    "BudgetModelPolicy": "budget",
+    "BudgetModelPolicyDetail": "budget",
+    "BudgetPolicySettings": "budget",
+    "BudgetPolicyUpdate": "budget",
     "AWSResources": "config",
     "LocalResources": "config",
     "CostsByProjectResponse": "costs",
@@ -297,6 +310,7 @@ _MODULES = {
     "RegradeBenchmarkRequest": "runs",
     "RegradeBenchmarkResponse": "runs",
     "RetryOrResumeBenchmarkResponse": "runs",
+    "RunBudgetStatus": "runs",
     "RunSnapshot": "runs",
     "RunStreamEvent": "runs",
     "S3UploadResultsResponse": "runs",
@@ -334,6 +348,11 @@ _MODULES = {
 }
 
 __all__ = [
+    "BudgetGatewayPolicy",
+    "BudgetModelPolicy",
+    "BudgetModelPolicyDetail",
+    "BudgetPolicySettings",
+    "BudgetPolicyUpdate",
     "folder_run_name",
     "AccessKeyResponse",
     "IdentityResponse",
@@ -450,6 +469,7 @@ __all__ = [
     "RegradeBenchmarkRequest",
     "RegradeBenchmarkResponse",
     "RetryOrResumeBenchmarkResponse",
+    "RunBudgetStatus",
     "RunSnapshot",
     "RunStreamEvent",
     "S3UploadResultsResponse",

@@ -1,5 +1,31 @@
 # Changelog
 
+## v2026.12.17.2
+
+### CLI
+
+- Show why tasks are waiting for model capacity.
+- Add commands to view and manage model quota settings.
+- Add run and task write actions, command palette, and Trace/Submission tabs to the TUI.
+- Add terminal progress, notification, and hyperlink protocol support to the TUI.
+- Print web UI links on runs and datasets, and add `--open` to `run start` and `run show`.
+- Run `valk tracker start` from any folder, using published Tracker images and Docker.
+- Sign in from `valk tui` by pressing `l`, without quitting.
+- List saved profiles by name in the `valk tui` Tracker menu.
+
+### SDK 0.54.1
+
+- Expose model admission status and quota settings.
+- Let runs, datasets, and groups omit concurrency to use server defaults.
+
+### Tracker
+
+- Pace task starts for enabled models against shared quota.
+- Use trained startup and running estimates when Budget is enabled.
+- Fix CPU use that grew with every outbound request when Sentry tracing is enabled.
+- Fix leaked build reservations when local executor dispatches stop or fail.
+- Retry transient Daytona v2 HTTP 503 errors during sandbox operations.
+
 ## v2026.12.16
 
 ### CLI

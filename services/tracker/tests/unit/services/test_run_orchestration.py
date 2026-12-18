@@ -28,7 +28,8 @@ from tracker.domain import BenchmarkStatus, FailureCategory, TaskStatus
 from tracker.executor import control_client
 from tracker.executor.control_client import ControlClient
 from tracker.executor.control_queue import queue_pool_id, reserved_queue_pool_id
-from tracker.executor.control_tasks import TaskState
+from tracker.executor.control_protocol import AttemptRef
+from tracker.executor.control_tasks import TaskControl, TaskEvaluationResponse, TaskState
 from tracker.aws.runtime import AWSResources
 from tracker.types import AgentContractRequest, ManagedExecutionContext, RunExecutionRequest, StartBenchmarkRequest
 from tracker.logging.context import sandbox_provider_var
@@ -42,6 +43,73 @@ _RESOURCES = AWSResources(
     log_group="test-log-group",
     log_retention_days=30,
 )
+
+
+@pytest.mark.description("An unavailable checkpoint does not delay another checkpoint that fits in the same poll.")
+@pytest.mark.parametrize("replaced", [False, True], ids=["stopped-task", "replaced-attempt"])
+@pytest.mark.usefixtures("process_benchmark_env")
+async def test_declined_checkpoint_leaves_slot(
+    contract: AgentContractRequest,
+    control_postgres_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    bound_controls: Any,
+    replaced: bool,
+) -> None:
+    task_ids = ["first", "second"]
+    request, benchmark = _queued_run(contract, control_postgres_session, task_ids, concurrency=1)
+    _add_tasks(control_postgres_session, benchmark, dict.fromkeys(task_ids, TaskStatus.EVALUATING))
+    original_preclaim = TaskControl.preclaim_evaluation
+    declined: str | None = None
+    polled = asyncio.Event()
+    original_sleep = asyncio.sleep
+
+    async def preclaim(control: TaskControl, attempt: AttemptRef) -> TaskEvaluationResponse:
+        nonlocal declined
+        if declined is None:
+            declined = attempt.task_id
+            with Session(bind=control_postgres_session.bind) as session:
+                task = session.get(Task, attempt.task_row_id)
+                assert task is not None
+                if replaced:
+                    task.started_at += timedelta(microseconds=1)
+                else:
+                    task.status = TaskStatus.STOPPED
+                session.commit()
+
+        return await original_preclaim(control, attempt)
+
+    async def controlled_sleep(seconds: float) -> None:
+        if seconds == 1.0:
+            polled.set()
+            await asyncio.Future()
+        await original_sleep(seconds)
+
+    monkeypatch.setattr(TaskControl, "preclaim_evaluation", preclaim)
+    monkeypatch.setattr("tracker.services.runs.start.asyncio.sleep", controlled_sleep)
+    monkeypatch.setattr("tracker.services.runs.start.process_task", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        DaytonaProviderConfig,
+        "create_provider",
+        Mock(return_value=Mock(spec=SandboxProvider, admission_pool_id="coordinator-pool")),
+    )
+    run = asyncio.create_task(
+        process_benchmark(
+            execution_context_json=_context(request, benchmark, task_ids),
+            **bound_controls(benchmark, session=control_postgres_session),
+        )
+    )
+    try:
+        await asyncio.wait_for(polled.wait(), timeout=5)
+        control_postgres_session.expire_all()
+        claimed = control_postgres_session.exec(
+            select(Task.task_id).where(Task.benchmark == benchmark.id, col(Task.evaluation_phase_token).is_not(None))
+        ).all()
+        assert declined in task_ids
+        assert claimed == [task_id for task_id in task_ids if task_id != declined]
+    finally:
+        run.cancel()
+        with suppress(asyncio.CancelledError):
+            await run
 
 
 def _persist_benchmark(

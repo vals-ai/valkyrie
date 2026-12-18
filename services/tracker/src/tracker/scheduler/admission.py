@@ -116,7 +116,12 @@ async def _release_failed_build(
         if is_reserved_queue_pool_id(context.pool_id):
             on_phase_abandon(phase)
         return
-    await finish_cleanup(asyncio.create_task(context.control.build("queue-abort", context.pool_id, attempt, phase)))
+    operation = (
+        "queue-abort-unstarted"
+        if is_reserved_queue_pool_id(context.pool_id) and not creation_state.create_entered
+        else "queue-abort"
+    )
+    await finish_cleanup(asyncio.create_task(context.control.build(operation, context.pool_id, attempt, phase)))
     on_phase_released(False)
 
 
@@ -186,51 +191,66 @@ async def enter_queued_sandbox(
             state = await context.control.state(context.pool_id, attempt)
         except ExecutionAuthorityRevoked:
             return None
-        if state.status != "PENDING":
+        if state.status not in ("PENDING", "BUILDING"):
             return None
-        context.provider.fit(resources, requires_nested_docker=isinstance(source, ComposeSource))
-        demand = _queue_demand(await context.provider.reservable_demand(source, resources))
-        grading_demand = None if grading is None else _queue_demand(await context.provider.reservable_demand(*grading))
-        prepared = False
+        prepared_demand = None
+        grading_demand = None
+        admission_ready = False
         try:
-            admission_ready = await context.provider.check_admission(source, resources)
-            await context.control.prepare(context.pool_id, attempt, demand, admission_ready, grading_demand)
-            prepared = True
+            if state.status == "PENDING":
+                context.provider.fit(resources, requires_nested_docker=isinstance(source, ComposeSource))
+                demand = _queue_demand(await context.provider.reservable_demand(source, resources))
+                grading_demand = (
+                    None if grading is None else _queue_demand(await context.provider.reservable_demand(*grading))
+                )
+                admission_ready = await context.provider.check_admission(source, resources)
+                await context.control.prepare(context.pool_id, attempt, demand, admission_ready, grading_demand)
+                prepared_demand = demand
             await preparation_stack.aclose()
             last_request = None
-            while True:
+            if prepared_demand is not None:
                 state = await context.control.state(context.pool_id, attempt)
+            while True:
                 if state.status == "BUILDING":
-                    phase = await context.control.accept(context.pool_id, attempt)
-                    if phase is None:
+                    response = await context.control.accept(context.pool_id, attempt)
+                    phase = response.phase
+                    if phase is not None:
+                        on_phase_claimed(phase)
+                        return await _start_sandbox(
+                            stack=stack,
+                            context=context,
+                            attempt=attempt,
+                            phase=phase,
+                            creation_state=creation_state,
+                            create=create,
+                            on_phase_released=on_phase_released,
+                            on_phase_abandon=on_phase_abandon,
+                        )
+                    if not response.waiting:
                         return None
-                    on_phase_claimed(phase)
-                    return await _start_sandbox(
-                        stack=stack,
-                        context=context,
-                        attempt=attempt,
-                        phase=phase,
-                        creation_state=creation_state,
-                        create=create,
-                        on_phase_released=on_phase_released,
-                        on_phase_abandon=on_phase_abandon,
-                    )
-                if state.status != "PENDING" or not state.queued:
+                elif state.status != "PENDING" or not state.queued:
                     return None
-                request = state.readiness_requested_at
-                if not admission_ready and request is not None and request != last_request:
-                    last_request = request
-                    async with context.preparation_slots:
-                        if await context.control.begin_readiness(context.pool_id, attempt, request):
-                            admission_ready = await context.provider.check_admission(source, resources)
-                            await context.control.prepare(
-                                context.pool_id, attempt, demand, admission_ready, grading_demand
-                            )
+                else:
+                    request = state.readiness_requested_at
+                    if (
+                        prepared_demand is not None
+                        and not admission_ready
+                        and request is not None
+                        and request != last_request
+                    ):
+                        last_request = request
+                        async with context.preparation_slots:
+                            if await context.control.begin_readiness(context.pool_id, attempt, request):
+                                admission_ready = await context.provider.check_admission(source, resources)
+                                await context.control.prepare(
+                                    context.pool_id, attempt, prepared_demand, admission_ready, grading_demand
+                                )
                 await _poll_sleep(context)
+                state = await context.control.state(context.pool_id, attempt)
         except ExecutionAuthorityRevoked:
             return None
         finally:
-            if prepared:
+            if prepared_demand is not None:
                 await context.control.clear(context.pool_id, attempt)
 
     while True:

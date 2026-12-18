@@ -27,6 +27,8 @@ class AttemptRef(TaskRef):
 
 class PhaseRef(BaseModel):
     token: UUID
+    runtime_witness: bool = Field(default=False, exclude_if=lambda requested: not requested)
+    replacement: bool = Field(default=False, exclude_if=lambda replacement: not replacement)
 
 
 class ClaimDispatchRequest(BaseModel):

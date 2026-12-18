@@ -20,6 +20,17 @@ DATETIME: dict[str, Any] = {"format": "date-time", "x-python-type": "valkyrie.sd
 FINITE_NON_NEGATIVE: dict[str, Any] = {"minimum": 0, "x-python-type": "pydantic.FiniteFloat"}
 
 MODELS: dict[str, ModelOverlay] = {
+    "BudgetGatewayPolicy": {"module": "budget"},
+    "BudgetPolicySettings": {"module": "budget"},
+    "BudgetPolicyUpdate": {
+        "module": "budget",
+        "base": REQUEST,
+        "config": {"extra": "'forbid'"},
+        "fields": {"tpm": {"maximum": 2**63 - 1}},
+    },
+    "BudgetEstimatorScore": {"module": "budget"},
+    "BudgetModelPolicy": {"module": "budget", "fields": {"estimator_scores": {"default": []}}},
+    "BudgetModelPolicyDetail": {"module": "budget", "parent": "BudgetModelPolicy"},
     "AccessKeyResponse": {
         "module": "account",
         "doc": "A new access key; Tracker returns `key` only when it creates the key.",
@@ -393,6 +404,7 @@ MODELS: dict[str, ModelOverlay] = {
         "base": REQUEST,
     },
     "RunMonitoringRules": {"module": "runs", "doc": "Monitor rules the benchmark declares for its runs."},
+    "RunBudgetStatus": {"module": "runs", "doc": "Shared quota usage and admission counts for a run."},
     "S3UploadResultsResponse": {"module": "runs", "doc": "URLs returned when final results are uploaded to S3."},
     "ShedBenchmarkRequest": {
         "module": "runs",

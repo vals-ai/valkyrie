@@ -454,6 +454,21 @@ class TestGatewayRegistry:
         assert other_url is not None and not other_url.serves(MODEL)
         assert expired is not None and not expired.serves(MODEL)
 
+    @pytest.mark.description("A fresh Gateway registry lookup bypasses the cache and updates subsequent cached reads.")
+    async def test_fresh_lookup_refreshes_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        gateway = RecordingGateway()
+        gateway.install(monkeypatch)
+
+        first = await tenant.gateway_registry("https://gateway.test", STATIC_KEY)
+        gateway.registry_models = {}
+        fresh = await tenant.gateway_registry("https://gateway.test", STATIC_KEY, fresh=True)
+        cached = await tenant.gateway_registry("https://gateway.test", STATIC_KEY)
+
+        assert first is not None and first.serves(MODEL)
+        assert fresh is not None and not fresh.serves(MODEL)
+        assert cached is not None and not cached.serves(MODEL)
+        assert len(gateway.registry_requests) == 2
+
 
 class TestDirectProviderGatewayCredentials:
     @pytest.mark.description("Direct-provider tasks mint no Gateway token and receive no root Gateway configuration.")

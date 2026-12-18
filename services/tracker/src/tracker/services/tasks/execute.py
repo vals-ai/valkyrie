@@ -26,6 +26,7 @@ from benchmark_service import (
     ComposeSource,
     Sandbox,
     SandboxCreatedData,
+    SandboxError as ProviderSandboxError,
     SandboxNotFoundError,
     SandboxProvider,
     SandboxAccountRejectedError,
@@ -40,6 +41,7 @@ from benchmark_service.remote_grading import RemoteGradingAuthorization
 from benchmark_service.grading_spec import resolve_grading_spec
 from benchmark_service.sandbox.egress import resolve_allowed_addresses
 from benchmark_service.schemas import BenchmarkEgressPlan, EgressPolicy
+from daytona.v0 import SandboxState as DaytonaSandboxState
 
 from tracker.runtime.lifecycle import finish_cleanup
 from tracker.runtime.logs import task_log_stream_name
@@ -97,7 +99,7 @@ from tracker.executor.control_tasks import (
     TaskSearchCostsRequest,
     TaskState,
 )
-from tracker.executor.control_queue import queued_sandbox_name
+from tracker.executor.control_queue import queued_sandbox_name, task_attempt_id
 from tracker.services.datasets.config import MultiStepRewardStrategy
 from tracker.services.datasets.egress import allow_inference_hosts
 from tracker.services.datasets.oracle import ORACLE_AGENT
@@ -190,6 +192,7 @@ def sighting_time() -> datetime:
 logger = get_logger(__name__)
 
 _SANDBOX_RETRY_DELAY_SECONDS: float = 2
+_DAYTONA_CLEANUP_CONFIRMATION_ATTEMPTS = 3
 _DIRECT_ADMISSION_POLL_SECONDS: float = 2
 
 
@@ -212,10 +215,6 @@ def _normalized_attempt_time(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value
     return value.astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
-
-
-def task_attempt_id(task_row_id: UUID, started_at: datetime) -> str:
-    return queued_sandbox_name(task_row_id, started_at).removeprefix("queued-")
 
 
 def _validate_strict_egress(
@@ -463,6 +462,7 @@ class TrackedTask:
         self._attempt_started_at = _normalized_attempt_time(started_at)
         self._status = TrackedTaskStatus.WAITING
         self._task = None
+        self._cancellation_requested = False
 
     @property
     def status(self) -> str:
@@ -475,6 +475,12 @@ class TrackedTask:
     @property
     def attempt_started_at(self) -> datetime:
         return self._attempt_started_at
+
+    def cancel(self, reason: str) -> None:
+        task = self._task
+        if task is not None and not task.done() and not self._cancellation_requested:
+            self._cancellation_requested = True
+            task.cancel(reason)
 
     async def run(
         self,
@@ -504,7 +510,9 @@ class TrackedTask:
                 return {task_row.task_id: None}
             except Exception as e:
                 failure = describe_failure(e, _exception_message(e), phase=getattr(e, "phase", None))
-                error_message = f"Task error was not handled: {failure.message}\n{traceback.format_exc()}"
+                error_message = (
+                    f"Task error was not handled: {failure.message}\n{''.join(traceback.format_exception(e))}"
+                )
                 try:
                     accepted = await self._control.fail(
                         TaskFailureRequest(
@@ -558,7 +566,6 @@ class TaskMonitor:
         self._task_tracking = task_tracking
         self._limiter = limiter
         self._coordinator_done = coordinator_done
-        self._cancellation_requested: set[TrackedTask] = set()
         self._control = control
 
     async def track_tasks(self) -> None:
@@ -585,11 +592,8 @@ class TaskMonitor:
                     await asyncio.sleep(self._TRACK_INTERVAL)
                     continue
             for task_id, tracked in tracking_snapshot:
-                if self._task_tracking.get(task_id) is not tracked:
-                    self._cancellation_requested.discard(tracked)
-                elif tracked.status == TrackedTaskStatus.DONE:
+                if self._task_tracking.get(task_id) is tracked and tracked.status == TrackedTaskStatus.DONE:
                     del self._task_tracking[task_id]
-                    self._cancellation_requested.discard(tracked)
             if not self._task_tracking:
                 if self._coordinator_done is not None and self._coordinator_done.is_set():
                     break
@@ -605,10 +609,7 @@ class TaskMonitor:
                 for task_id, tracked in tasks_to_check.items():
                     if self._task_tracking.get(task_id) is not tracked or tracked.status == TrackedTaskStatus.DONE:
                         continue
-                    task = tracked.task
-                    if task is not None and not task.done() and tracked not in self._cancellation_requested:
-                        self._cancellation_requested.add(tracked)
-                        task.cancel(f"Task {task_id} has been invalidated. Dispatch authority was revoked")
+                    tracked.cancel(f"Task {task_id} has been invalidated. Dispatch authority was revoked")
                 await asyncio.sleep(self._TRACK_INTERVAL)
                 continue
             if self._limiter is not None:
@@ -622,12 +623,9 @@ class TaskMonitor:
                     or tick.benchmark_status == BenchmarkStatus.ERROR
                     or _normalized_attempt_time(task_state.started_at) != tracked.attempt_started_at
                 )
-                task = tracked.task
                 if invalid:
                     self._control.invalidate(task_state.id)
-                if invalid and task is not None and not task.done() and tracked not in self._cancellation_requested:
-                    self._cancellation_requested.add(tracked)
-                    task.cancel(f"Task {task_id} has been invalidated. Run has been requested to stop")
+                    tracked.cancel(f"Task {task_id} has been invalidated. Run has been requested to stop")
             await asyncio.sleep(self._TRACK_INTERVAL)
 
 
@@ -761,6 +759,11 @@ async def process_task(
         pass
 
     claimed_at = datetime.now(UTC)
+    last_admitted_direct_phase: PhaseRef | None = None
+
+    def remember_direct_admission(phase: PhaseRef) -> None:
+        nonlocal last_admitted_direct_phase
+        last_admitted_direct_phase = phase
 
     async def run_attempt(
         recovery_attempt: SandboxRecoveryAttempt,
@@ -780,10 +783,13 @@ async def process_task(
                 org=org,
                 sandbox_provider_config=sandbox_provider_config,
                 creation_semaphore=creation_semaphore,
+                creation_state=SandboxCreationState(cleanup_pending=False),
                 dependency_setup_recovery=dependency_setup_recovery,
                 recovery_attempt=recovery_attempt,
                 control=control,
                 claimed_at=claimed_at,
+                previous_direct_phase=last_admitted_direct_phase,
+                on_direct_admission=remember_direct_admission,
                 sandbox_provider=sandbox_provider,
                 queue_context=queue_context,
             )
@@ -829,7 +835,13 @@ async def process_task(
     return result
 
 
-async def _admit_direct_task(task: TaskState, control: TaskControl) -> bool | None:
+async def _admit_direct_task(
+    task: TaskState,
+    control: TaskControl,
+    grant_token: UUID,
+    previous_phase: PhaseRef | None,
+    on_admitted: Callable[[PhaseRef], None],
+) -> bool | None:
     with observability_span(
         "task.status_transition",
         benchmark_id=str(task.benchmark),
@@ -837,9 +849,10 @@ async def _admit_direct_task(task: TaskState, control: TaskControl) -> bool | No
         from_status=task.status.value,
         to_status=TaskStatus.BUILDING.value,
     ):
-        response = await control.admit(task.ref)
+        response = await control.admit(task.ref, grant_token=grant_token, previous_phase=previous_phase)
     if response.admitted:
         assert response.phase is not None
+        on_admitted(response.phase)
         task.status = TaskStatus.BUILDING
         task.build_phase = response.phase
         control.track(task)
@@ -862,12 +875,15 @@ async def _process_task_attempt(
     org: OrgContext,
     sandbox_provider_config: SandboxProviderConfig,
     creation_semaphore: Semaphore,
+    creation_state: SandboxCreationState,
     dependency_setup_recovery: _DependencySetupRecoveryState,
     recovery_attempt: SandboxRecoveryAttempt,
     control: TaskControl,
     *,
     setup_service: SetupTaskService,
     claimed_at: datetime,
+    previous_direct_phase: PhaseRef | None,
+    on_direct_admission: Callable[[PhaseRef], None],
     sandbox_provider: SandboxProvider | None = None,
     queue_context: SandboxQueueContext | None = None,
 ) -> dict[str, dict[str, Any] | None]:
@@ -1085,7 +1101,7 @@ async def _process_task_attempt(
             passthrough=passthrough,
             run_id=str(benchmark_id),
             task_id=task_row.task_id,
-            attempt_id=attempt_id,
+            attempt_id=task_row.budget_attempt_id or attempt_id,
             identity={**identity, "agent_name": "grader"},
             org_name=org.name,
         ) as gateway:
@@ -1185,6 +1201,40 @@ async def _process_task_attempt(
 
     def task_is_stopped() -> bool:
         return not execution_is_current()
+
+    async def reserved_daytona_cleanup_confirmed() -> bool:
+        if (
+            queue_context is None
+            or not is_reserved_queue_pool_id(queue_context.pool_id)
+            or sandbox_provider_config.type != "daytona"
+        ):
+            return True
+        if sandbox_id_for_recovery is None:
+            return not creation_state.cleanup_pending
+        assert sandbox_provider is not None
+        for check in range(_DAYTONA_CLEANUP_CONFIRMATION_ATTEMPTS):
+            if check:
+                await asyncio.sleep(_SANDBOX_RETRY_DELAY_SECONDS)
+            try:
+                previous = await sandbox_provider.get_sandbox(sandbox_id_for_recovery)
+            except SandboxNotFoundError:
+                return True
+            except ProviderSandboxError:
+                logger.warning(
+                    "Could not verify Daytona sandbox removal",
+                    extra={"sandbox_id": sandbox_id_for_recovery},
+                    exc_info=True,
+                )
+                continue
+            if previous.id == sandbox_id_for_recovery and (
+                previous.state == str(DaytonaSandboxState.DESTROYED)
+                or (not creation_state.cleanup_pending and previous.state == str(DaytonaSandboxState.DESTROYING))
+            ):
+                return True
+        logger.warning(
+            "Blocking reserved Daytona retry after unconfirmed cleanup", extra={"sandbox_id": sandbox_id_for_recovery}
+        )
+        return False
 
     async def return_queued_task_to_pending() -> bool:
         if queue_context is None:
@@ -1361,7 +1411,9 @@ async def _process_task_attempt(
             note = f"Automatic retry limit ({AUTO_RETRY_LIMIT}) exhausted"
         return disposition, replace(failure, message=f"{note}. {failure.message}")
 
-    async def requeue_task(failure: Failure) -> dict[str, dict[str, Any] | None]:
+    async def requeue_task(failure: Failure, *, cleanup_confirmed: bool = False) -> dict[str, dict[str, Any] | None]:
+        if not cleanup_confirmed and not await reserved_daytona_cleanup_confirmed():
+            return await commit_terminal_error(failure)
         if not await return_queued_task_to_pending():
             return {task_id: None}
         log_output(f"\n[WARNING] {failure.message}; retrying on a fresh sandbox\n")
@@ -1377,6 +1429,8 @@ async def _process_task_attempt(
 
     async def recreate_sandbox(failure: Failure) -> dict[str, dict[str, Any] | None]:
         exc = failure.exc
+        if not await reserved_daytona_cleanup_confirmed():
+            return await commit_terminal_error(failure)
         if not await return_queued_task_to_pending():
             return {task_id: None}
         log_output(f"\n[ERROR] {_exception_message(exc)}")
@@ -1457,9 +1511,15 @@ async def _process_task_attempt(
                 sandbox_run_duration,
             )
 
-    pending_build_abandon: tuple[SandboxQueueContext, AttemptRef, PhaseRef] | None = None
+    pending_build_abandon: Callable[[], Coroutine[Any, Any, None]] | None = None
     pending_disposition_committed = False
     authority_revoked = False
+    admitted_direct_phase: PhaseRef | None = None
+
+    def record_direct_admission(phase: PhaseRef) -> None:
+        nonlocal admitted_direct_phase
+        admitted_direct_phase = phase
+        on_direct_admission(phase)
 
     if task_row.credited_wall_deadline_at is not None:
         try:
@@ -1541,7 +1601,17 @@ async def _process_task_attempt(
                 raise e from e
 
         if queue_context is None:
-            while not (admitted := await _admit_direct_task(task_row, control)):
+            pending_token = read_result.pending_direct_grant_token
+            if pending_token is not None and previous_direct_phase is not None:
+                grant_token, previous_phase = uuid4(), previous_direct_phase
+            else:
+                grant_token = pending_token or uuid4()
+                previous_phase = PhaseRef(token=task_row.direct_grant_token) if task_row.direct_grant_token else None
+            while not (
+                admitted := await _admit_direct_task(
+                    task_row, control, grant_token, previous_phase, record_direct_admission
+                )
+            ):
                 if admitted is None:
                     return {task_id: None}
                 await asyncio.sleep(_DIRECT_ADMISSION_POLL_SECONDS)
@@ -1675,12 +1745,12 @@ async def _process_task_attempt(
 
         start_sandbox_build_time = time.perf_counter()
         object_store = runtime.objects
-        creation_state = SandboxCreationState(cleanup_pending=False)
 
         @asynccontextmanager
         async def sandbox_context() -> AsyncGenerator[Sandbox]:
             nonlocal deadline_controller, start_sandbox_build_time, redact_error, phase, sandbox_gateway_url
             nonlocal secret_env_names, agent_env
+            nonlocal sandbox_id_for_recovery
             start_sandbox_build_time = time.perf_counter()
             sandbox_name = (
                 task_row.task_id if queue_context is None else queued_sandbox_name(task_row.id, attempt_started_at)
@@ -1735,6 +1805,9 @@ async def _process_task_attempt(
                     else ()
                 )
                 phase = FailurePhase.SANDBOX
+                build_phase = task_row.build_phase
+                if build_phase is not None and not (build_phase.runtime_witness or build_phase.replacement):
+                    build_phase = None
 
                 async with create_sandbox(
                     provider=sandbox_provider,
@@ -1754,11 +1827,16 @@ async def _process_task_attempt(
                     creation_state=creation_state,
                     unique_name=queue_context is None,
                     sandbox_link=SandboxLink(
-                        benchmark_id=benchmark_id, provider=sandbox_provider_config.type, attempt_id=attempt_id
+                        benchmark_id=benchmark_id,
+                        provider=sandbox_provider_config.type,
+                        attempt_id=attempt_id,
+                        task_row_id=task_row.id if build_phase is not None else None,
+                        build_phase=build_phase,
                     ),
                     record_sandbox=control.record_sandbox,
                     record_sandbox_cost=control.record_sandbox_cost,
                 ) as sandbox:
+                    sandbox_id_for_recovery = sandbox.id
                     try:
                         async with token_rotation.into(sandbox):
                             yield sandbox
@@ -1790,7 +1868,9 @@ async def _process_task_attempt(
 
                 def phase_abandon(build_phase: PhaseRef) -> None:
                     nonlocal pending_build_abandon
-                    pending_build_abandon = (queue_context, task_row.ref, build_phase)
+                    pending_build_abandon = partial(
+                        queue_context.control.abandon, queue_context.pool_id, task_row.ref, build_phase
+                    )
 
                 sandbox = await enter_queued_sandbox(
                     stack=sandbox_stack,
@@ -1807,12 +1887,13 @@ async def _process_task_attempt(
                     on_phase_abandon=phase_abandon,
                 )
                 if sandbox is None:
+                    if pending_build_abandon is not None:
+                        authority_revoked = True
                     return {task_id: None}
                 task_row.status = TaskStatus.IN_PROGRESS
                 control.track(task_row)
             if remote_grading_service is not None:
                 await issue_remote_grading_authorization(remote_grading_service)
-            sandbox_id_for_recovery = sandbox.id
             phase = FailurePhase.SETUP
             if isinstance(benchmark_service, DatasetTaskService) and folder is not None and folder.cwd_from_image:
                 task_data = folder = await benchmark_service.use_image_workdir(
@@ -2360,10 +2441,10 @@ async def _process_task_attempt(
             category=FailureCategory.INFRASTRUCTURE,
         )
         disposition, failure = auto_retry_disposition(failure)
-        if dependency_setup_recovery.final_sandbox_failed:
+        if dependency_setup_recovery.final_sandbox_failed or not await reserved_daytona_cleanup_confirmed():
             disposition = Disposition.TERMINAL
         if agent_attempt_started and disposition in (Disposition.REQUEUE, Disposition.RECREATE_SANDBOX):
-            return await requeue_task(failure)
+            return await requeue_task(failure, cleanup_confirmed=True)
         if agent_attempt_started or disposition is Disposition.TERMINAL:
             log_output(f"\n[ERROR] {failure.message}")
             return await commit_terminal_error(failure)
@@ -2386,6 +2467,7 @@ async def _process_task_attempt(
             and not agent_attempt_started
             and task_row.auto_retries + grading_retries < AUTO_RETRY_LIMIT
             and not repeats_last_run(failure)
+            and await reserved_daytona_cleanup_confirmed()
         ):
             if pending_build_abandon is not None and not await return_queued_task_to_pending():
                 return {task_id: None}
@@ -2429,13 +2511,14 @@ async def _process_task_attempt(
         return await commit_terminal_error(failure)
     finally:
         try:
+            if admitted_direct_phase is not None and not creation_state.create_entered:
+                await finish_cleanup(
+                    asyncio.create_task(control.report_build_unstarted(task_row.ref, admitted_direct_phase))
+                )
             if pending_build_abandon is not None and (
                 pending_disposition_committed or task_is_stopped() or authority_revoked
             ):
-                context, attempt, build_phase = pending_build_abandon
-                await finish_cleanup(
-                    asyncio.create_task(context.control.abandon(context.pool_id, attempt, build_phase))
-                )
+                await finish_cleanup(asyncio.create_task(pending_build_abandon()))
                 task_row.build_phase = None
                 control.track(task_row)
             await drain_sandbox_writes()

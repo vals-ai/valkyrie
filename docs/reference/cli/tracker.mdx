@@ -9,7 +9,7 @@ This page documents all 1 commands in the `tracker` group in registration order.
 
 ## `valkyrie tracker start` {#start}
 
-Run a local Tracker from a Valkyrie checkout until Ctrl+C.
+Run a local Tracker until Ctrl+C. Outside a Valkyrie checkout it runs the published images with Docker.
 
 ```bash Syntax
 valkyrie tracker start \
@@ -20,7 +20,7 @@ valkyrie tracker start \
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--config"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"path"}</code> · constraints: {"must exist; file; readable"}</span></div>
-  <p className="mb-0 mt-1">{"Local Tracker configuration file. Defaults to `local-server.yaml` with `.env` as the secrets file."}</p>
+  <p className="mb-0 mt-1">{"Checkout Tracker configuration file. Defaults to `local-server.yaml` with `.env` as the secrets file."}</p>
 </div>
 
 Task guidance: [Tracker guides](/self-hosting/local-tracker).

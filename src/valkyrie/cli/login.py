@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 import click
 
 from valkyrie.cli.client import call
-from valkyrie.cli.display import emit, utc_isoformat, json_option
+from valkyrie.cli.display import emit, json_option, utc_isoformat, warn
 from valkyrie.cli.tracker_profiles import TrackerProfiles
 from valkyrie.sdk import (
     IdentityResponse,
@@ -70,6 +70,10 @@ def login(no_browser: bool, yes: bool, output_format: str) -> None:
     if output_format != "text" and not yes:
         raise click.UsageError("Use --yes to allow browser sign-in with --json.")
     tracker_url = ValkyrieConfig().url
+    meta = click.get_current_context().meta
+    variable = meta.get("tracker_env")
+    if variable and "tracker" not in meta:
+        warn(f"{variable} is set, so this signs in to {tracker_url}. Unset it to use the default profile.")
 
     def announce(link: str, user_code: str) -> None:
         click.echo(f"Open {link} and confirm the code {user_code}.", err=True)

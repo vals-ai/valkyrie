@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from tracker import config
+from tracker import config, secret_access
 from tracker.exceptions import (
     SecretAccessDeniedError,
     SecretConfigurationError,
@@ -13,6 +13,7 @@ from tracker.exceptions import (
     SecretNotFoundError,
     SecretsError,
 )
+from tracker.runtime import secrets as runtime_secrets
 from tracker.runtime.secrets import SecretValue, secret_display_name
 from tracker.runtime.services import RuntimeServices
 from tracker.services.datasets.env import resolve_env
@@ -463,3 +464,28 @@ def test_validate_contract_secrets_allows_normal_and_injected_gateway_secrets() 
         provider_secret_names=("e2bsecret",),
         allowed_gateway_secrets={"MODEL_GATEWAY_URL": gateway_ref, "MODEL_GATEWAY_API_KEY": gateway_ref},
     )
+
+
+@pytest.mark.description("A stage with its own tenant root resolves a GA-qualified tenant secret under that root.")
+def test_ga_qualified_secret_names_resolve_under_the_stage_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runtime_secrets, "TENANT_SECRET_ROOT", "valkyrie/smith/tenants/")
+    monkeypatch.setattr(secret_access, "TENANT_SECRET_ROOT", "valkyrie/smith/tenants/")
+    name = f"valkyrie/tenants/{_ORG_ID}/TOKEN"
+
+    expected = f"valkyrie/smith/tenants/{_ORG_ID}/TOKEN"
+    assert resolve_secret_name(name, org_id=_ORG_ID, org_name="notion", auth_required=True) == expected
+    assert secret_name_candidates(name, org_id=_ORG_ID, org_name="notion", auth_required=True) == [expected]
+
+
+@pytest.mark.description(
+    "A stage with its own tenant root blocks a provider credential mapped by its GA-qualified name."
+)
+def test_ga_qualified_provider_mappings_stay_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runtime_secrets, "TENANT_SECRET_ROOT", "valkyrie/smith/tenants/")
+    monkeypatch.setattr(secret_access, "TENANT_SECRET_ROOT", "valkyrie/smith/tenants/")
+    secrets = {"DAYTONA_API_KEY": f"valkyrie/smith/tenants/{_ORG_ID}/daytona"}
+
+    with pytest.raises(ValueError, match="sandbox provider credential"):
+        validate_contract_secrets(
+            secrets, org_id=_ORG_ID, provider_secret_names=[f"valkyrie/tenants/{_ORG_ID}/daytona"]
+        )

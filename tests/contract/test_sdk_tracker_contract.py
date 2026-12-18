@@ -116,6 +116,8 @@ from valkyrie.sdk.models.costs import (
 )
 from valkyrie.sdk.models import (
     AccessKeyResponse as SDKAccessKeyResponse,
+    BudgetPolicySettings as SDKBudgetPolicySettings,
+    BudgetPolicyUpdate as SDKBudgetPolicyUpdate,
     IdentityResponse as SDKIdentityResponse,
     InviteResponse as SDKInviteResponse,
     MemberEntry as SDKMemberEntry,
@@ -209,6 +211,10 @@ from valkyrie.sdk.models import (
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "sdk_api"
 ROUTES = (
+    ("/budget/models", "get", ""),
+    ("/budget/models/{model_key}", "get", "model_key"),
+    ("/budget/models/{model_key}", "patch", "model_key expected_quota_key"),
+    ("/budget/models/{model_key}", "delete", "model_key expected_quota_key"),
     ("/benchmarks/filter-options", "get", "project"),
     ("/benchmarks/{benchmark_id}/concurrency", "patch", "benchmark_id"),
     ("/benchmarks/{benchmark_id}/shed", "post", "benchmark_id"),
@@ -967,6 +973,41 @@ def test_tracker_routes_match_the_sdk_http_contract() -> None:
     for (path, method), model in RESPONSE_MODELS.items():
         response = schema["paths"][path][method]["responses"]["200"]["content"]["application/json"]["schema"]
         assert response == {"$ref": f"#/components/schemas/{model}"}
+
+    policy_operations = schema["paths"]["/budget/models/{model_key}"]
+    policy_request = policy_operations["patch"]["requestBody"]["content"]["application/json"]["schema"]
+    assert policy_request == {"$ref": "#/components/schemas/BudgetPolicyUpdate"}
+    reset_invalid = policy_operations["delete"]["responses"]["422"]
+    assert reset_invalid["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/BudgetPolicyValidationError"
+    }
+    policy_controls = {
+        "enabled",
+        "tpm",
+        "target",
+        "count_cache_reads",
+        "estimator",
+        "running_estimator",
+        "pacing_share",
+        "pacing_refill_seconds",
+    }
+    policy_schemas = schema["components"]["schemas"]
+    policy_update = policy_schemas["BudgetPolicyUpdate"]
+    assert policy_update["additionalProperties"] is False
+    assert set(policy_update["properties"]) == SDKBudgetPolicyUpdate.model_fields.keys() == policy_controls
+    assert (
+        set(policy_schemas["BudgetPolicySettings"]["properties"])
+        == SDKBudgetPolicySettings.model_fields.keys()
+        == policy_controls
+    )
+    for field, value in (("peak_percentile", 0.8), ("scale_learning_rate", 0.2), ("meter_window", "average")):
+        with pytest.raises(ValidationError, match="extra_forbidden"):
+            SDKBudgetPolicyUpdate.model_validate({field: value})
+    with pytest.raises(ValidationError, match="string_pattern_mismatch"):
+        SDKBudgetPolicyUpdate(estimator="simple")
+    for estimator in ("trained", "opening-v2"):
+        assert SDKBudgetPolicyUpdate(estimator=estimator).estimator == estimator
+
     fetch_content = schema["paths"]["/fetch-benchmark"]["get"]["responses"]["200"]["content"]
     assert (
         fetch_content["application/json"]["schema"]

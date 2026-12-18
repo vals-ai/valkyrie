@@ -1,6 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import os
+import re
+import time
+from collections.abc import Sequence
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, cast
 
 from rich.console import Group, RenderableType
@@ -17,8 +24,19 @@ from textual.markup import escape
 from textual.widget import Widget
 
 from valkyrie.sdk.errors import ValkyrieSDKError
-from valkyrie.sdk.models import BenchmarkStatusEntry, BenchmarkTableRow, TaskStatus
+from valkyrie.sdk.models import BenchmarkStatus, BenchmarkStatusEntry, BenchmarkTableRow, TaskStatus
 from valkyrie.palette import status_label
+from valkyrie.tui.actions import (
+    PaletteAction,
+    PendingWrite,
+    StartRunInput,
+    StartRunModal,
+    UndoBar,
+    resume_run_command,
+    retry_run_command,
+    start_run_command,
+    stop_run_command,
+)
 from valkyrie.tui.theme import palette
 from valkyrie.tui.browse import BrowseScreen, matches
 from valkyrie.tui.datasets import DatasetsScreen
@@ -44,6 +62,91 @@ WINDOW_DAYS = (2, 7, 30)
 RUN_LIMIT = 1000
 STATUS_POLL_SECONDS = 3
 LIST_REFRESH_SECONDS = 30
+CATALOG_TTL_SECONDS = 60.0
+
+
+class CatalogCache:
+    def __init__(self, environment: str, *, cache_dir: Path | None = None, ttl: float = CATALOG_TTL_SECONDS) -> None:
+        self._environment = environment
+        self._ttl = ttl
+        self._cache_dir = (
+            cache_dir
+            if cache_dir is not None
+            else Path(os.environ.get("XDG_CACHE_HOME") or "~/.cache").expanduser() / "valkyrie"
+        )
+        self._benchmarks: list[str] = []
+        self._agents: list[str] = []
+        self._models: list[str] = []
+        self._fetched_at: float = 0.0
+        self._loaded_disk = False
+
+    def _path(self) -> Path | None:
+        if not self._environment or self._environment == "fake":
+            return None
+        slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", self._environment).strip("_") or "default"
+        return self._cache_dir / f"tui-catalog-{slug}.json"
+
+    def _load_disk_once(self) -> None:
+        if self._loaded_disk:
+            return
+        self._loaded_disk = True
+        path = self._path()
+        if path is None or not path.exists():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(payload, dict):
+            return
+        self._benchmarks = [str(item) for item in payload.get("benchmarks", []) if isinstance(item, str)]
+        self._agents = [str(item) for item in payload.get("agents", []) if isinstance(item, str)]
+        self._models = [str(item) for item in payload.get("models", []) if isinstance(item, str)]
+        saved_at = payload.get("saved_at", 0.0)
+        self._fetched_at = float(saved_at) if isinstance(saved_at, (int, float)) else 0.0
+
+    def read(self, *, now: float | None = None) -> tuple[list[str], list[str], list[str], bool]:
+        self._load_disk_once()
+        current = time.time() if now is None else now
+        stale = self._fetched_at <= 0.0 or (current - self._fetched_at) >= self._ttl
+        return list(self._benchmarks), list(self._agents), list(self._models), stale
+
+    def write(
+        self,
+        *,
+        benchmarks: Sequence[str],
+        agents: Sequence[str],
+        models: Sequence[str],
+        now: float | None = None,
+    ) -> None:
+        self._loaded_disk = True
+        self._benchmarks = sorted({*benchmarks})
+        self._agents = sorted({*agents})
+        self._models = sorted({*models})
+        self._fetched_at = time.time() if now is None else now
+        path = self._path()
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "saved_at": self._fetched_at,
+                        "benchmarks": self._benchmarks,
+                        "agents": self._agents,
+                        "models": self._models,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(tmp, 0o600)
+            tmp.replace(path)
+        except OSError:
+            pass
+
+
 COUNT_ORDER = [
     TaskStatus.FINISHED,
     TaskStatus.ERROR,
@@ -154,6 +257,9 @@ class MenuScreen(ModalScreen[str | None]):
 
 class RunsScreen(BrowseScreen[None]):
     BINDINGS = [
+        Binding("N", "start_run", "start"),
+        Binding("R", "retry_run", "retry"),
+        Binding("X", "stop_run", "stop"),
         Binding("r", "reload", "reload"),
         Binding("s", "pick_window", "since"),
         Binding("c", "switch_environment", "tracker"),
@@ -163,12 +269,17 @@ class RunsScreen(BrowseScreen[None]):
         ("j k ↑ ↓", "move"),
         ("g G", "top, bottom"),
         ("enter", "open the run"),
+        ("N", "start a new run"),
+        ("R", "retry failed tasks in the highlighted run"),
+        ("X", "stop the highlighted run (with undo window)"),
+        ("u", "undo a pending write before it commits"),
         ("/", "filter by benchmark, agent, model, label, status or who started it"),
         ("esc", "clear the filter"),
         ("s", "pick how far back the list goes, or click it in the title. Runs still going always show"),
         ("y", "copy the command on the bottom line"),
         ("r", "reload the list"),
-        ("c", "switch to another Tracker you've logged in to; clicking its name does too"),
+        ("d", "browse datasets"),
+        ("c", "switch to a saved profile or a Tracker you've logged in to. Clicking its name does too"),
     ]
 
     def __init__(self, source: RunSource) -> None:
@@ -178,6 +289,7 @@ class RunsScreen(BrowseScreen[None]):
         self.window_days = WINDOW_DAYS[0]
         self.capped = False
         self.fetching = False
+        self.catalog = CatalogCache(source.environment.cache_key)
 
     def compose(self) -> ComposeResult:
         yield TopBar(self.source.environment)
@@ -195,15 +307,17 @@ class RunsScreen(BrowseScreen[None]):
             table.add_column(label, key=key)
         self.query_one(KeyBar).show(
             ("enter", "open"),
+            (":", "palette"),
             ("/", "filter"),
-            ("s", "since"),
-            ("c", "tracker"),
+            ("N", "start"),
+            ("R", "retry"),
+            ("X", "stop"),
             ("y", "copy cmd"),
             ("?", "keys"),
-            ("q", "quit"),
         )
         self.query_one(CommandLine).show("valk run list")
         self.load_runs()
+        self.revalidate_catalog()
         self.set_interval(STATUS_POLL_SECONDS, self._poll_statuses_when_idle)
         self.set_interval(LIST_REFRESH_SECONDS, self._load_runs_when_idle)
 
@@ -217,9 +331,9 @@ class RunsScreen(BrowseScreen[None]):
         if current.url not in {choice.url for choice in choices}:
             choices = [current, *choices]
         if len(choices) < 2:
-            self.notify("Only this Tracker has a saved login. `VALKYRIE_PROFILE=<url> valk login` adds another.")
+            self.notify("There's no other profile to switch to. `valk profile add NAME URL` saves one.")
             return
-        menu = MenuScreen("Tracker", {choice.url: choice.url for choice in choices}, current.url, key="c")
+        menu = MenuScreen("Tracker", {choice.url: choice.label for choice in choices}, current.url, key="c")
         app.push_screen(menu, self._switch_to)
 
     def on_top_bar_badge_clicked(self) -> None:
@@ -230,11 +344,11 @@ class RunsScreen(BrowseScreen[None]):
             cast("ValkyrieApp", self.app).switch_environment(url)
 
     def _load_runs_when_idle(self) -> None:
-        if not self.busy("runs"):
+        if not self.busy("runs") and self.query_one(UndoBar).pending is None:
             self.load_runs()
 
     def _poll_statuses_when_idle(self) -> None:
-        if not self.busy("statuses"):
+        if not self.busy("statuses") and self.query_one(UndoBar).pending is None:
             self.poll_statuses()
 
     @work(exclusive=True, group="runs")
@@ -279,12 +393,20 @@ class RunsScreen(BrowseScreen[None]):
             self.report(error)
             return
         table = self.query_one(Table)
+        app = cast("ValkyrieApp", self.app)
         changed = False
         for entry in entries:
             key = str(entry.id)
             if key in self.rows:
-                changed |= self.rows[key].status != entry.status
+                previous_status = self.rows[key].status
+                changed |= previous_status != entry.status
                 self._apply_status(key, entry)
+                if previous_status not in FINAL_STATUSES and entry.status in FINAL_STATUSES:
+                    run = self.rows[key]
+                    app.notify_terminal(
+                        f"Run {status_label(entry.status.value)}",
+                        f"{run.name} ({short_id(run.id)}) · {entry.finished_tasks}/{entry.total_tasks}",
+                    )
                 if key in table.rows:
                     table.update_row(key, self._cells(self.rows[key]))
         if changed and self.filter:
@@ -308,7 +430,7 @@ class RunsScreen(BrowseScreen[None]):
     def _cells(self, run: BenchmarkTableRow) -> list[Text]:
         now = cast("ValkyrieApp", self.app).now()
         if run.total_tasks:
-            progress = progress_bar(run.task_state_counts, run.total_tasks, 10)
+            progress = progress_bar(run.task_state_counts, run.total_tasks, 10, compact=True)
             progress.append(f" {run.finished_tasks}/{run.total_tasks}", style=palette().muted)
         else:
             progress = Text(status_label(run.status.value), style=status_glyph(run.status)[1])
@@ -332,6 +454,7 @@ class RunsScreen(BrowseScreen[None]):
 
     def action_reload(self) -> None:
         self.load_runs()
+        self.revalidate_catalog()
 
     def action_open_datasets(self) -> None:
         self.app.push_screen(DatasetsScreen(self.source))
@@ -354,6 +477,271 @@ class RunsScreen(BrowseScreen[None]):
 
     def _since(self) -> datetime:
         return cast("ValkyrieApp", self.app).now() - timedelta(days=self.window_days)
+
+    def _highlighted_run(self) -> BenchmarkTableRow | None:
+        key = self.query_one(Table).highlighted_key()
+        return self.rows.get(key) if key else None
+
+    def _replace_row(self, run: BenchmarkTableRow) -> None:
+        key = str(run.id)
+        self.rows[key] = run
+        table = self.query_one(Table)
+        if key in table.rows:
+            table.update_row(key, self._cells(run))
+        self._show_highlighted()
+
+    def palette_actions(self) -> list[PaletteAction]:
+        run = self._highlighted_run()
+        actions = [
+            PaletteAction(
+                "start", "Start new run", "configure benchmark, agent, model", key="N", keywords="launch new"
+            ),
+        ]
+        if run is not None:
+            sid = short_id(run.id)
+            actions.append(PaletteAction("open", f"Open run {sid}", run.name, key="enter", keywords="inspect"))
+            if run.status not in FINAL_STATUSES:
+                if run.status != BenchmarkStatus.STOPPING:
+                    actions.append(
+                        PaletteAction(
+                            "stop", f"Stop run {sid}", "gracefully stop active tasks", key="X", keywords="cancel"
+                        )
+                    )
+                actions.append(
+                    PaletteAction(
+                        "force-stop", f"Force stop run {sid}", "terminate sandboxes immediately", keywords="kill cancel"
+                    )
+                )
+            actions.append(
+                PaletteAction(
+                    "retry", f"Retry failed tasks {sid}", "re-run errored or stopped tasks", key="R", keywords="rerun"
+                )
+            )
+            actions.append(
+                PaletteAction(
+                    "retry-scratch", f"Retry from scratch {sid}", "re-run without resume state", keywords="rerun"
+                )
+            )
+            if run.status in (BenchmarkStatus.STOPPED, BenchmarkStatus.ERROR):
+                actions.append(
+                    PaletteAction(
+                        "resume", f"Resume run {sid}", "continue stopped or pending tasks", keywords="continue"
+                    )
+                )
+        actions += [
+            PaletteAction("datasets", "Browse datasets", "inspect benchmark datasets", key="d", keywords="tasks"),
+            PaletteAction(
+                "window", "Change time window", f"currently last {self.window_days} days", key="s", keywords="since"
+            ),
+            PaletteAction("tracker", "Switch tracker", self.source.environment.name, key="c", keywords="environment"),
+            PaletteAction("reload", "Reload runs", "refresh run list now", key="r", keywords="refresh"),
+            *super().palette_actions(),
+        ]
+        return actions
+
+    def run_palette_action(self, action_id: str | None) -> None:
+        if action_id == "start":
+            self.action_start_run()
+        elif action_id == "open":
+            if run := self._highlighted_run():
+                self.app.push_screen(RunScreen(self.source, run))
+        elif action_id == "stop":
+            self.action_stop_run()
+        elif action_id == "force-stop":
+            self.action_stop_run(force=True)
+        elif action_id == "retry":
+            self.action_retry_run()
+        elif action_id == "retry-scratch":
+            self.action_retry_run(from_scratch=True)
+        elif action_id == "resume":
+            self.action_resume_run()
+        elif action_id == "datasets":
+            self.action_open_datasets()
+        elif action_id == "window":
+            self.action_pick_window()
+        elif action_id == "tracker":
+            self.action_switch_environment()
+        elif action_id == "reload":
+            self.action_reload()
+        else:
+            super().run_palette_action(action_id)
+
+    def action_start_run(self) -> None:
+        run = self._highlighted_run()
+        cached_benchmarks, cached_agents, cached_models, stale = self.catalog.read()
+        benchmarks = sorted({*cached_benchmarks, *(item.name for item in self.rows.values())})
+        agents = sorted({*cached_agents, *(item.agent_name for item in self.rows.values())})
+        models = sorted({*cached_models, *(item.model for item in self.rows.values() if item.model)})
+        modal = StartRunModal(
+            benchmark=run.name if run else (benchmarks[0] if benchmarks else ""),
+            agent=run.agent_name if run else (agents[0] if agents else ""),
+            model=(run.model or "") if run else "",
+            benchmarks=benchmarks,
+            agents=agents,
+            models=models,
+            on_refresh=self.revalidate_catalog,
+        )
+        self.app.push_screen(modal, self._on_start_run)
+        if stale:
+            self.revalidate_catalog(modal)
+
+    @work(exclusive=True, group="catalog")
+    async def revalidate_catalog(self, modal: StartRunModal | None = None) -> None:
+        raw_benchmarks, raw_agents = await asyncio.gather(
+            self.source.benchmarks(),
+            self.source.agents(),
+            return_exceptions=True,
+        )
+        benchmarks_ok = isinstance(raw_benchmarks, list)
+        agents_ok = isinstance(raw_agents, list)
+        if not benchmarks_ok and not agents_ok:
+            return
+        cached_benchmarks, cached_agents, cached_models, _ = self.catalog.read()
+        benchmarks = sorted(set(raw_benchmarks)) if benchmarks_ok else cached_benchmarks
+        agents = sorted(set(raw_agents)) if agents_ok else cached_agents
+        models = sorted({*cached_models, *(item.model for item in self.rows.values() if item.model)})
+        self.catalog.write(benchmarks=benchmarks, agents=agents, models=models)
+        if modal is not None and modal.is_mounted:
+            modal.update_choices(benchmarks=benchmarks, agents=agents, models=models)
+
+    def _on_start_run(self, params: StartRunInput | None) -> None:
+        if params is None:
+            return
+        self.query_one(CommandLine).show(start_run_command(params))
+        self._launch_run(params)
+
+    @work(group="writes")
+    async def _launch_run(self, params: StartRunInput) -> None:
+        try:
+            created = await self.source.start_run(
+                benchmark=params.benchmark,
+                agent=params.agent,
+                model=params.model,
+                provider=params.provider,
+                concurrency=params.concurrency,
+                dataset=params.dataset,
+                label=params.label,
+            )
+        except ValkyrieSDKError as error:
+            self.notify(str(error), title="Start failed", severity="error")
+            return
+        self.rows = {str(created.id): created, **self.rows}
+        self.refilter()
+        self.notify(f"Started {created.name} ({short_id(created.id)}).")
+
+    def action_stop_run(self, *, force: bool = False) -> None:
+        run = self._highlighted_run()
+        if run is None:
+            return
+        if run.status in FINAL_STATUSES:
+            self.notify(f"Run {short_id(run.id)} is already {status_label(run.status.value)}.")
+            return
+        cmd = stop_run_command(run.id, force=force)
+        sid = short_id(run.id)
+
+        def proceed() -> None:
+            previous = run
+            optimistic = run.model_copy(
+                update={"status": BenchmarkStatus.STOPPED if force else BenchmarkStatus.STOPPING}
+            )
+            self._replace_row(optimistic)
+
+            async def commit() -> None:
+                message = await self.source.stop_run(run.id, force=force)
+                self.notify(message or f"Stopped {sid}.")
+                self.load_runs()
+
+            self.stage_write(
+                PendingWrite(
+                    label=f"{'Force stopping' if force else 'Stopping'} {sid} ({run.name})",
+                    command=cmd,
+                    commit=commit,
+                    rollback=lambda: self._replace_row(previous),
+                )
+            )
+
+        self.confirm_action(
+            title="Force stop run" if force else "Stop run",
+            message=(
+                f"Terminate active sandboxes immediately for {sid} ({run.name})?"
+                if force
+                else f"Gracefully stop active tasks in {sid} ({run.name})?"
+            ),
+            command=cmd,
+            confirm_label="Force stop" if force else "Stop run",
+            destructive=True,
+            on_confirm=proceed,
+        )
+
+    def action_retry_run(self, *, from_scratch: bool = False) -> None:
+        run = self._highlighted_run()
+        if run is None:
+            return
+        cmd = retry_run_command(run.id, from_scratch=from_scratch)
+        sid = short_id(run.id)
+
+        def proceed() -> None:
+            previous = run
+            self._replace_row(run.model_copy(update={"status": BenchmarkStatus.IN_PROGRESS, "finished_at": None}))
+
+            async def commit() -> None:
+                message = await self.source.retry_run(run.id, from_scratch=from_scratch)
+                self.notify(message or f"Retrying {sid}.")
+                self.load_runs()
+
+            self.stage_write(
+                PendingWrite(
+                    label=f"Retrying {sid} ({run.name})",
+                    command=cmd,
+                    commit=commit,
+                    rollback=lambda: self._replace_row(previous),
+                )
+            )
+
+        self.confirm_action(
+            title="Retry from scratch" if from_scratch else "Retry run",
+            message=(
+                f"Re-run failed tasks from scratch for {sid} ({run.name})?"
+                if from_scratch
+                else f"Retry failed or stopped tasks in {sid} ({run.name})?"
+            ),
+            command=cmd,
+            confirm_label="Retry",
+            on_confirm=proceed,
+        )
+
+    def action_resume_run(self) -> None:
+        run = self._highlighted_run()
+        if run is None:
+            return
+        cmd = resume_run_command(run.id)
+        sid = short_id(run.id)
+
+        def proceed() -> None:
+            previous = run
+            self._replace_row(run.model_copy(update={"status": BenchmarkStatus.IN_PROGRESS, "finished_at": None}))
+
+            async def commit() -> None:
+                message = await self.source.resume_run(run.id)
+                self.notify(message or f"Resumed {sid}.")
+                self.load_runs()
+
+            self.stage_write(
+                PendingWrite(
+                    label=f"Resuming {sid} ({run.name})",
+                    command=cmd,
+                    commit=commit,
+                    rollback=lambda: self._replace_row(previous),
+                )
+            )
+
+        self.confirm_action(
+            title="Resume run",
+            message=f"Resume stopped or pending tasks in {sid} ({run.name})?",
+            command=cmd,
+            confirm_label="Resume",
+            on_confirm=proceed,
+        )
 
     def _show_highlighted(self) -> None:
         key = self.query_one(Table).highlighted_key()

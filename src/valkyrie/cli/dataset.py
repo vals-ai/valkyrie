@@ -15,17 +15,20 @@ from valkyrie.sdk.models import (
 
 from valkyrie.cli.client import call
 from valkyrie.cli.display import (
-    emit,
-    json_option,
-    format_table,
-    local_time,
-    one_line,
+    command,
     confirm,
     console,
     done,
+    echo,
+    emit,
     fail,
+    format_table,
+    json_option,
+    local_time,
+    one_line,
     warn,
 )
+from valkyrie.cli.web import dataset_url, resolve_organization
 from valkyrie.cli.resource import (
     DATASET_REFERENCE,
     INCLUDE_ARCHIVED,
@@ -83,18 +86,21 @@ def list_datasets(benchmark: str, include_archived: bool, output_format: str) ->
 @click.argument("name", metavar="NAME", type=RESOURCE_NAME)
 @json_option()
 def show_dataset(benchmark: str, name: str, output_format: str) -> None:
-    async def fetch(client: ValkyrieClient) -> tuple[DatasetResponse, DatasetVersionDetailResponse | None]:
+    async def fetch(
+        client: ValkyrieClient,
+    ) -> tuple[DatasetResponse, DatasetVersionDetailResponse | None, str | None]:
         found = await client.datasets.get(benchmark, name)
         if output_format == "json":
-            return found, None
+            return found, None, None
         try:
-            return found, await client.datasets.versions.get(benchmark, name)
+            latest = await client.datasets.versions.get(benchmark, name)
         except ValkyrieAPIError as error:
             if error.status_code != 404:
                 raise
-            return found, None
+            latest = None
+        return found, latest, await resolve_organization(client)
 
-    found, latest = call(fetch)
+    found, latest, organization = call(fetch)
     manifest = latest.manifest if latest is not None else None
     show_resource(
         found,
@@ -102,6 +108,15 @@ def show_dataset(benchmark: str, name: str, output_format: str) -> None:
         "Dataset",
         before=[("Benchmark", one_line(found.benchmark))],
         after=[
+            (
+                "Web",
+                dataset_url(
+                    found.benchmark,
+                    found.name,
+                    version=latest.revision if latest is not None else None,
+                    organization=organization,
+                ),
+            ),
             (
                 "Version",
                 f"@{latest.revision} ({latest.digest.removeprefix('sha256:')[:12]}), {latest.task_count} task(s), "
@@ -207,10 +222,10 @@ def _publish(
         names = ", ".join(one_line(entry) for entry in entries)
         warn(f"{one_line(task_id)}: not stored because they are not part of a task: {names}")
 
-    async def push(client: ValkyrieClient) -> DatasetVersionDetailResponse:
+    async def push(client: ValkyrieClient) -> tuple[DatasetVersionDetailResponse, str | None]:
         try:
             if isinstance(source, Path):
-                return await client.datasets.push(
+                version = await client.datasets.push(
                     benchmark,
                     dataset_name,
                     source,
@@ -221,20 +236,21 @@ def _publish(
                     on_left_out=left_out,
                     on_warning=note,
                 )
-            location, name = source
-            click.echo(f"Downloading {one_line(name)} from {location.replace('_', ' ')}...", err=True)
-            return await client.datasets.install(
-                benchmark,
-                dataset_name,
-                name,
-                location=location,
-                tags=tags,
-                concurrency=concurrency,
-                on_stored=report,
-                on_created=announce,
-                on_left_out=left_out,
-                on_warning=note,
-            )
+            else:
+                location, name = source
+                click.echo(f"Downloading {one_line(name)} from {location.replace('_', ' ')}...", err=True)
+                version = await client.datasets.install(
+                    benchmark,
+                    dataset_name,
+                    name,
+                    location=location,
+                    tags=tags,
+                    concurrency=concurrency,
+                    on_stored=report,
+                    on_created=announce,
+                    on_left_out=left_out,
+                    on_warning=note,
+                )
         except ValkyrieDatasetPushError as error:
             for task_id, message in error.failed.items():
                 fail(f"{one_line(task_id)}: {one_line(message)}")
@@ -242,14 +258,21 @@ def _publish(
                 f"{len(error.failed)} of {len(error.stored) + len(error.failed)} uploads failed and nothing was "
                 "published; run the command again to retry them"
             ) from error
+        return version, await resolve_organization(client) if output_format != "json" else None
 
     with progress:
-        version = call(push)
+        version, organization = call(push)
     if emit(version, output_format):
         return
     done(
         f"Published {benchmark}/{dataset_name}@{version.revision}: {version.task_count} task(s), "
         f"{len(uploaded)} uploaded{', with metric.py' if version.metric_digest else ''}. Tags: {', '.join(version.tags)}."
+    )
+    if web := dataset_url(benchmark, dataset_name, version=version.revision, organization=organization):
+        echo(("Web  ", "muted"), web)
+    echo(
+        ("Next ", "muted"),
+        command("run", "start", "--dataset", f"{benchmark}/{dataset_name}@{version.revision}", "--agent", "<agent>"),
     )
 
 

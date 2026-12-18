@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
@@ -9,6 +9,7 @@ from sqlmodel import Session, SQLModel, col, select
 
 from tracker.database.models import Benchmark, ExecutorDispatch, ExecutorDispatchPayload, ExecutorDispatchStatus
 from tracker.database.session import get_session
+from tracker.types import ModelBudgetDispatchScope
 
 _ACTIVE_DISPATCH_STATUSES = (ExecutorDispatchStatus.QUEUED, ExecutorDispatchStatus.RUNNING)
 
@@ -164,6 +165,14 @@ class ExecutorDispatchRepository:
             select(ExecutorDispatch)
             .where(col(ExecutorDispatch.benchmark_id) == benchmark_id)
             .where(col(ExecutorDispatch.id) != except_dispatch_id)
+            .where(col(ExecutorDispatch.status).in_(_ACTIVE_DISPATCH_STATUSES))
+            .execution_options(populate_existing=True)
+        ).all()
+
+    def active_budget_scopes(self, benchmark_ids: Collection[UUID]) -> Sequence[ModelBudgetDispatchScope | None]:
+        return self._session.exec(
+            select(col(ExecutorDispatch.model_budget_scope))
+            .where(col(ExecutorDispatch.benchmark_id).in_(benchmark_ids))
             .where(col(ExecutorDispatch.status).in_(_ACTIVE_DISPATCH_STATUSES))
         ).all()
 

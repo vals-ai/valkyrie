@@ -21,7 +21,7 @@ from tracker.clients.model_gateway.tenant import (
 )
 from tracker.config import AUTH_REQUIRED, PASSKEY_ORGS, is_self_hosted_model_gateway
 from tracker.egress import EgressPolicy
-from tracker.exceptions import InvalidSandboxConfigurationError, ModelGatewayConfigurationError
+from tracker.exceptions import GatewayUnavailableError, InvalidSandboxConfigurationError, ModelGatewayConfigurationError
 from tracker.logging import get_logger
 from tracker.outbound_security import (
     DestinationNotAllowedError,
@@ -56,14 +56,27 @@ async def validate_gateway_models(
     companion_models: str | None,
     model_defaults: dict[str, str] | None = None,
     org_name: str,
-) -> None:
+    budget_gateway_url: str | None,
+    require_registry_for_url: str | None = None,
+) -> str | None:
     url = scoped_gateway_url(env_vars, attested_model=attested_model, org_name=org_name)
+    if budget_gateway_url is not None and url != budget_gateway_url:
+        raise ModelGatewayConfigurationError("Use the Tracker's configured Model Gateway for Model Budget admission.")
     if url is None or attested_model is None:
         return
-    registry = await gateway_registry(url, env_vars[MODEL_GATEWAY_API_KEY])
+    registry = await gateway_registry(url, env_vars[MODEL_GATEWAY_API_KEY], fresh=budget_gateway_url is not None)
     if registry is None:
+        if budget_gateway_url is not None or url == require_registry_for_url:
+            raise GatewayUnavailableError(
+                "Model Gateway registry unavailable for Model Budget admission; repeat the same operation later."
+            )
         return
     if not registry.serves(attested_model):
+        if budget_gateway_url is not None:
+            raise ModelGatewayConfigurationError(
+                f"Model '{attested_model}' isn't served by the configured Model Gateway. "
+                "Pick a Gateway model with --model."
+            )
         if requires_scoped_gateway(org_name):
             raise ModelGatewayConfigurationError(
                 f"Model '{attested_model}' isn't served by the Model Gateway, and Valkyrie runs in org {org_name} "
@@ -83,6 +96,11 @@ async def validate_gateway_models(
                 f"Model '{attested_model}' runs at {name} '{default}' on the Model Gateway, so this Valkyrie run "
                 f"can't use {name} '{value}'. Set {name} to '{default}' and start the run again."
             )
+    if attested_model in registry.models and not attested_model.endswith("/*"):
+        return url
+    if budget_gateway_url is not None:
+        raise ModelGatewayConfigurationError("Pick an exact Model Gateway registry key with --model, not a wildcard.")
+    return None
 
 
 def scoped_gateway_url(env_vars: dict[str, str], *, attested_model: str | None, org_name: str) -> str | None:

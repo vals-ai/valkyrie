@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Never, cast
 from unittest.mock import AsyncMock, Mock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from benchmark_service import (
@@ -35,6 +35,7 @@ from sqlmodel import Session, col, desc, select
 from tests.unit.services.task_execution_support import (
     create_task_environment,
     finalize_agent_generation,
+    install_gateway,
     make_retrieve_task_response,
     run_process_task,
 )
@@ -49,7 +50,7 @@ from tracker.database.models import (
     Task,
 )
 from executor_protocol import ExecutorDispatchStatus
-from tracker.types import AgentContractRequest
+from tracker.types import AgentContractRequest, ModelBudgetGrantBinding, ModelBudgetGrantHandoff
 from tracker.domain import FailureCategory, FailurePhase, TaskStatus
 from tracker.egress import EgressPolicy
 from tracker.egress_proxy.settings import EgressProxyEndpoint
@@ -65,6 +66,7 @@ from tracker.exceptions import (
 from tracker.sandbox import DependencySetupMode, apply_egress_policy, create_sandbox
 from tracker.executor import control_task_api as control_task_api_module
 from tracker.executor.control_protocol import TaskRef
+from tracker.executor.control_tasks import TaskReadResponse
 from tracker.services.tasks.execute import TrackedTask
 from tracker.services.failures import AUTO_RETRY_LIMIT
 import tracker.services.tasks.execute as task_execution_module
@@ -170,6 +172,66 @@ class TestTaskExecutionRetry:
         create.assert_not_called()
         rows = control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task.id)).all()
         assert [row.retry_scheduled for row in rows] == [True]
+
+    @pytest.mark.description("A resumed local grader attributes its Gateway calls to the retained Budget reservation.")
+    @pytest.mark.usefixtures("process_benchmark_env")
+    async def test_resumed_grading_uses_budget_attempt(
+        self,
+        contract: AgentContractRequest,
+        control_postgres_session: Session,
+        bound_controls: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        contract = contract.model_copy(
+            update={"secrets": {"MODEL_GATEWAY_URL": "gateway", "MODEL_GATEWAY_API_KEY": "gateway"}}
+        )
+        request, task, benchmark_id, control = create_task_environment(
+            contract, control_postgres_session, bound_controls
+        )
+        task.status = TaskStatus.EVALUATING
+        task.eval_resume_state = {"artifact_prefix": "s3://bucket/run"}
+        task.model_budget_grant_generation = 1
+        task.model_budget_grant_binding = ModelBudgetGrantBinding(
+            attempt_id="generation-attempt",
+            model_key="provider/model",
+            workload_key="workload",
+            gateway_source="dev",
+            gateway_minter_id="minter",
+            handoff=ModelBudgetGrantHandoff(
+                dispatch_id=uuid4(), valid_until=datetime.now(UTC), verified=True, phase_delivery="sealed"
+            ),
+        )
+        control_postgres_session.add(task)
+        control_postgres_session.commit()
+        minted: list[dict[str, Any]] = []
+
+        monkeypatch.setattr(
+            task_execution_module, "selected_project_gateway_reference", lambda *_args, **_kwargs: "gateway"
+        )
+        monkeypatch.setattr(
+            task_execution_module,
+            "resolve_secrets",
+            AsyncMock(
+                return_value={"MODEL_GATEWAY_URL": "https://gateway.example.test", "MODEL_GATEWAY_API_KEY": "gateway"}
+            ),
+        )
+        monkeypatch.setattr(task_execution_module, "EGRESS_PROXY", None)
+        install_gateway(monkeypatch, minted)
+        monkeypatch.setattr(BenchmarkServiceClient, "grading_requirements", AsyncMock(return_value=["provider/model"]))
+
+        async def grade(*_args: Any, grading_token: str | None, **_kwargs: Any) -> dict[str, float]:
+            assert grading_token == "mgwt_scoped"
+
+            return {"score": 1.0}
+
+        monkeypatch.setattr(BenchmarkServiceClient, "resume_evaluation", grade)
+
+        result = await run_process_task(request, task, benchmark_id, runtime_services, control)
+
+        assert result["task_0"] is not None
+        (grant,) = minted
+        assert grant["attempt_id"] == "generation-attempt"
 
     @pytest.mark.description(
         "A rate-limited discovery call while resuming evaluation ends in ERROR and spends no retry."
@@ -1710,6 +1772,54 @@ class TestTaskExecutionRetry:
         assert (
             control_postgres_session.exec(select(ErrorResult).where(col(ErrorResult.task) == task_row.id)).all() == []
         )
+
+    @pytest.mark.description("A retry that fails before admission does not replay the prior direct grant.")
+    async def test_direct_retry_keeps_last_admission_after_read_failure(
+        self,
+        contract: AgentContractRequest,
+        control_postgres_session: Session,
+        bound_controls: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        request, task, benchmark_id, control = create_task_environment(
+            contract, control_postgres_session, bound_controls
+        )
+        monkeypatch.setattr(task_execution_module, "_SANDBOX_RETRY_DELAY_SECONDS", 0)
+        monkeypatch.setattr(
+            BenchmarkServiceClient, "retrieve_task", AsyncMock(return_value=make_retrieve_task_response())
+        )
+        admit = AsyncMock(side_effect=control.admit)
+        monkeypatch.setattr(control, "admit", admit)
+        original_read = control.read
+        reads = 0
+
+        async def read(ref: TaskRef) -> TaskReadResponse:
+            nonlocal reads
+            reads += 1
+            if reads == 3:
+                raise SandboxSetupError("Before admission")
+            response = await original_read(ref)
+            if reads == 4:
+                response.pending_direct_grant_token = admit.await_args_list[0].kwargs["grant_token"]
+            return response
+
+        @asynccontextmanager
+        async def create(*_args: Any, **_kwargs: Any) -> AsyncGenerator[AsyncMock, None]:
+            if admit.await_count == 1:
+                raise SandboxSetupError("After admission")
+            raise asyncio.CancelledError
+            yield AsyncMock()
+
+        monkeypatch.setattr(control, "read", read)
+        monkeypatch.setattr(task_execution_module, "create_sandbox", create)
+
+        with pytest.raises(asyncio.CancelledError):
+            await run_process_task(request, task, benchmark_id, runtime_services, control)
+
+        first, replacement = admit.await_args_list
+        assert replacement.kwargs["grant_token"] != first.kwargs["grant_token"]
+        assert replacement.kwargs["previous_phase"] is not None
 
     @pytest.mark.description("Sandbox recovery before and after the agent starts stops at the task's attempt limit.")
     @pytest.mark.parametrize(

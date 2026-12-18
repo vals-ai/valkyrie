@@ -13,6 +13,7 @@ from valkyrie.sdk.models import (
     FetchBenchmarkMetadataResponse,
     ProjectResponse,
     AgentReleaseSelection,
+    RunBudgetStatus,
     SpendType,
     TaskStatus,
 )
@@ -46,6 +47,19 @@ def _tagged_metadata() -> FetchBenchmarkMetadataResponse:
 
 def _records(output: str) -> list[dict[str, object]]:
     return [json.loads(line) for line in output.splitlines()]
+
+
+@pytest.mark.description("Text fetch tells the operator why Budget is holding the run.")
+def test_show_budget_wait(tracker: MockTracker, cli_runner: CliRunner) -> None:
+    reason = "Model Budget unreachable"
+    serve_run(
+        tracker, make_fetch_response(_RUN_ID, admission_wait_reason=reason), metadata=make_fetch_metadata(_RUN_ID)
+    )
+
+    result = cli_runner.invoke(fetch, [str(_RUN_ID)])
+
+    assert result.exit_code == 0, result.output
+    assert f"Waiting {reason}" in " ".join(result.output.split())
 
 
 @pytest.mark.description("JSON snapshots retain release identities and regrade fields but omit saved configuration.")
@@ -136,6 +150,20 @@ def test_fetch_text_shows_the_runs_launch_details(tracker: MockTracker, cli_runn
     ):
         assert line in " ".join(result.output.split())
     assert not any(secret in result.output for secret in _SECRETS)
+
+
+@pytest.mark.description("Text fetch shows uncapped concurrency for a run paced by Model Budget.")
+def test_fetch_shows_uncapped_budget_concurrency(tracker: MockTracker, cli_runner: CliRunner) -> None:
+    serve_run(
+        tracker,
+        make_fetch_response(_RUN_ID, model_budget_uncapped=True),
+        metadata=make_fetch_metadata(_RUN_ID),
+    )
+
+    result = cli_runner.invoke(fetch, [str(_RUN_ID)])
+
+    assert result.exit_code == 0, result.output
+    assert "Concurrency uncapped (Model Budget)" in " ".join(result.output.split())
 
 
 @pytest.mark.description("Text fetch shows the run's project.")
@@ -380,6 +408,39 @@ def test_connected_fetch_of_an_active_run_shows_the_runs_project(
     assert "Run details" in result.output
     assert "Spend" in result.output
     assert spend_line in " ".join(result.output.split())
+
+
+@pytest.mark.description("Run progress shows the Budget snapshot from the stream only while Budget is on.")
+@pytest.mark.parametrize(
+    ("waiting", "reason", "line"),
+    [
+        (12, "waiting for room on the quota", "2.1M/2.8M TPM · 34 holding quota · 12 waiting (no room)"),
+        (
+            0,
+            "Model Budget quota paused: budget unreachable",
+            "2.1M/2.8M TPM · 34 holding quota · 0 waiting (Model Budget quota paused: budget unreachable)",
+        ),
+        (None, "Model Budget quota paused: budget unreachable", "Model Budget quota paused: budget unreachable"),
+    ],
+)
+def test_follow_renders_budget_status(
+    tracker: MockTracker, cli_runner: CliRunner, waiting: int | None, reason: str, line: str
+) -> None:
+    run = make_fetch_response(_RUN_ID)
+    budget = (
+        RunBudgetStatus(used_tpm=2_100_000, admission_limit_tpm=2_800_000, holding_tasks=34, waiting_tasks=waiting)
+        if waiting is not None
+        else None
+    )
+    update = run.model_copy(
+        update={"details": run.details.model_copy(update={"budget": budget, "admission_wait_reason": reason})}
+    )
+    serve_run(tracker, run, stream=run_stream(update, run), metadata=make_fetch_metadata(_RUN_ID))
+
+    result = cli_runner.invoke(fetch, [str(_RUN_ID), "--follow"])
+
+    assert result.exit_code == 0, result.output
+    assert [line for line in result.stderr.splitlines() if line.startswith("Budget:")] == [f"Budget: {line}"]
 
 
 @pytest.mark.description("Fetching a finished run with `--follow` shows its spend line in the run status.")

@@ -7,11 +7,13 @@ import logfire
 from opentelemetry import trace
 from opentelemetry.baggage.propagation import W3CBaggagePropagator
 from opentelemetry.context import Context
+from opentelemetry.propagators.textmap import CarrierT, Setter, default_setter
 from opentelemetry.propagate import set_global_textmap
 from opentelemetry.propagators.composite import CompositePropagator
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 from opentelemetry.trace import Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+from sentry_sdk.tracing import BAGGAGE_HEADER_NAME, SENTRY_TRACE_HEADER_NAME
 from sentry_sdk.integrations.opentelemetry import SentryPropagator, SentrySpanProcessor
 
 from tracker.logging.context import get_context_tags
@@ -116,6 +118,26 @@ class _FilteredSentrySpanProcessor(SpanProcessor):
         return self._delegate.force_flush(timeout_millis)
 
 
+class _SentryPropagator(SentryPropagator):
+    def inject(
+        self,
+        carrier: CarrierT,
+        context: Context | None = None,
+        setter: Setter[CarrierT] = default_setter,
+    ) -> None:
+        span_context = trace.get_current_span(context).get_span_context()
+        if not span_context.is_valid:
+            return
+        sentry_span = SentrySpanProcessor.otel_span_map.get(trace.format_span_id(span_context.span_id))
+        if sentry_span is None:
+            return
+        setter.set(carrier, SENTRY_TRACE_HEADER_NAME, sentry_span.to_traceparent())
+        transaction = sentry_span.containing_transaction
+        baggage = transaction.get_baggage() if transaction is not None else None
+        if baggage is not None and (baggage_header := baggage.serialize()):
+            setter.set(carrier, BAGGAGE_HEADER_NAME, baggage_header)
+
+
 def configure_tracing(service_name: str, environment: str) -> None:
     logfire.configure(
         service_name=service_name,
@@ -131,7 +153,7 @@ def configure_tracing(service_name: str, environment: str) -> None:
         additional_span_processors=[_ContextVarSpanProcessor(), _FilteredSentrySpanProcessor()],
     )
     set_global_textmap(
-        CompositePropagator([TraceContextTextMapPropagator(), W3CBaggagePropagator(), SentryPropagator()])
+        CompositePropagator([TraceContextTextMapPropagator(), W3CBaggagePropagator(), _SentryPropagator()])
     )
 
     logfire.instrument_httpx()

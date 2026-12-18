@@ -32,6 +32,7 @@ from valkyrie.sdk.models._generated.runs import (
     RegradeBenchmarkRequest,
     RegradeBenchmarkResponse,
     RetryOrResumeBenchmarkResponse,
+    RunBudgetStatus,
     RunMonitoring,
     RunMonitoringRules,
     S3UploadResultsResponse,
@@ -77,6 +78,7 @@ __all__ = [
     "RegradeBenchmarkRequest",
     "RegradeBenchmarkResponse",
     "RetryOrResumeBenchmarkResponse",
+    "RunBudgetStatus",
     "RunMonitoring",
     "RunMonitoringRules",
     "RunStreamEvent",
@@ -134,6 +136,9 @@ class BenchmarkDetails(ResponseModel):
     """Detailed progress for a fetched run."""
 
     status: BenchmarkStatus
+    model_budget_uncapped: bool = False
+    admission_wait_reason: str | None = None
+    budget: RunBudgetStatus | None = None
     started_at: datetime
     total_tasks: int
     finished_tasks: int

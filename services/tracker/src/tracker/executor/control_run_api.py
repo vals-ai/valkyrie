@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
@@ -8,11 +9,13 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlmodel import Session
 
-from tracker.database.models import Benchmark, ErrorResult, ExecutorDispatch, FinalEvaluation
 from executor_protocol import ExecutorDispatchStatus
+from tracker.clients import model_budget as budget_client
+from tracker.database.models import Benchmark, ErrorResult, ExecutorDispatch, FinalEvaluation, Task
 from tracker.database.session import get_session
 from tracker.domain import BenchmarkStatus, DocentReadingStatus, FailureCategory, TaskStatus
 from tracker.executor.control_protocol import AttemptRef, PhaseRef
+from tracker.executor.control_queue import is_reserved_queue_pool_id, task_attempt_id
 from tracker.executor.control_runs import (
     CommitFinalScoreRequest,
     CommitRunErrorDecision,
@@ -36,13 +39,18 @@ from tracker.executor.control_store import (
     authenticated_invocation,
     complete_response,
     dispatch_storage_time,
+    preview_dispatch_owner,
     require_dispatch_owner,
     require_publication_phase_owner,
     verify_invocation,
 )
 from tracker.executor.dispatch_control import (
     awaits_relaunch,
+    owns_legacy_build_phase,
+    owns_task_attempt,
+    preflight_dispatch_policies,
     record_dispatch_failure,
+    task_failure_dispatch_id,
     terminalize_active_dispatches,
 )
 from tracker.executor.release_control import share_executor_admission
@@ -50,13 +58,22 @@ from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.repositories.dataset_version import DatasetVersionRepository
 from tracker.repositories.executor_dispatch import ExecutorDispatchRepository
 from tracker.repositories.organization import OrganizationRepository
-from tracker.remote_grader import attempt_id_for
 from tracker.repositories.remote_grader import RemoteGraderRepository
-from tracker.repositories.sandbox_build_reservation import SandboxBuildReservationRepository
+from tracker.repositories.sandbox_build_reservation import BuildReservationOwner, SandboxBuildReservationRepository
 from tracker.repositories.scheduler import SchedulerRepository
 from tracker.repositories.service_demand import wake_recorded
 from tracker.services.datasets.ref import HostedDataset
 from tracker.services.final_views import create_final_view
+from tracker.services.model_budgets.delivery import (
+    matching_grant_binding,
+    model_budget_build_has_runtime,
+)
+from tracker.services.model_budgets.policy import (
+    budget_controls_concurrency,
+    preflight_after_rollback,
+    scope_budget_keys,
+    snapshot_scope_budget_state,
+)
 
 router = APIRouter(prefix="/executor-control/v1")
 _RUNNABLE = (TaskStatus.PENDING, TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
@@ -125,12 +142,32 @@ def _set_final_status(session: Session, benchmark: Benchmark, dispatch_id: UUID)
     return status
 
 
+def _actionable_task_status(task: Task, dispatch_id: UUID, *, can_reenter_build: bool) -> TaskStatus | None:
+    if not owns_task_attempt(dispatch_id, task):
+        return None
+    if (
+        task.status == TaskStatus.BUILDING
+        and can_reenter_build
+        and matching_grant_binding(task, dispatch_id) is not None
+    ):
+        return TaskStatus.PENDING
+    return task.status
+
+
 @router.post(
     "/read_run_state",
     response_model=RunSnapshot,
     description="Return the persisted run and task state for an owned dispatch.",
 )
 def read_run_state(body: ReadRunStateRequest, request: Request, session: Session = Depends(get_session)) -> RunSnapshot:
+    states = {}
+    if budget_client.budget_configured():
+        preview = preview_dispatch_owner(session, authenticated_invocation(request), body.ref, live=False)
+        keys = scope_budget_keys(preview.model_budget_scope)
+        if keys:
+            run = BenchmarkRepository(session).get_by_id(body.ref.benchmark_id)
+            if run is not None and run.arguments.use_default_concurrency:
+                states = preflight_after_rollback(keys, session)
     benchmark, dispatch = _owned_run(session, request, body.ref, live=False, lock=body.create_missing_tasks)
     current = (
         dispatch.status == ExecutorDispatchStatus.RUNNING
@@ -152,24 +189,49 @@ def read_run_state(body: ReadRunStateRequest, request: Request, session: Session
         )
         session.flush()
     rows = BenchmarkRepository(session).list_tasks(benchmark.org_id, benchmark.id)
-    reservations = SandboxBuildReservationRepository(session).active_task_ids([row.id for row in rows]) if rows else []
+    reservations: Sequence[BuildReservationOwner] = (
+        SandboxBuildReservationRepository(session).active_owners_for_tasks([row.id for row in rows]) if rows else []
+    )
+    replayable_reservations = {
+        (owner.task_row_id, owner.attempt_started_at)
+        for owner in reservations
+        if owner.executor_dispatch_id == dispatch.id
+        and (owner.accepted_at is None or (owner.phase_dispatch_id == dispatch.id and owner.phase_token is not None))
+    }
+    pool_id = benchmark.arguments.queue_pool_id
+    reserved_pool = pool_id is not None and is_reserved_queue_pool_id(pool_id)
     org = OrganizationRepository(session).get(benchmark.org_id)
     assert org is not None
     snapshot = RunSnapshot(
         authority_current=current,
         status=benchmark.status,
-        concurrency=benchmark.arguments.concurrency,
-        queue_pool_id=benchmark.arguments.queue_pool_id,
+        concurrency=max(1, len(rows))
+        if budget_controls_concurrency(benchmark, snapshot_scope_budget_state(dispatch.model_budget_scope, states))
+        else benchmark.arguments.concurrency,
+        queue_pool_id=pool_id,
         tasks=[
             RunTaskState(
                 ref=AttemptRef(org_id=row.org_id, task_row_id=row.id, task_id=row.task_id, started_at=row.started_at),
                 status=row.status,
+                actionable_status=_actionable_task_status(
+                    row,
+                    dispatch.id,
+                    can_reenter_build=not model_budget_build_has_runtime(row)
+                    and (
+                        (row.id, row.started_at) in replayable_reservations
+                        if reserved_pool
+                        else pool_id is not None and owns_legacy_build_phase(dispatch.id, row)
+                    ),
+                )
+                if current
+                else None,
                 eval_resume_state=row.eval_resume_state,
+                evaluation_claimed=row.evaluation_phase_token is not None,
             )
             for row in rows
         ],
         reserved_task_ids=[
-            *reservations,
+            *(owner.task_row_id for owner in reservations),
             *SchedulerRepository(session).task_row_ids_queued_by_newer_dispatches(
                 [row.id for row in rows if row.status == TaskStatus.PENDING], dispatch.created_at
             ),
@@ -333,6 +395,10 @@ def publish_final_view(
 def commit_run_error(
     body: CommitRunErrorRequest, request: Request, session: Session = Depends(get_session)
 ) -> CommitRunErrorDecision:
+    states = {}
+    if budget_client.budget_configured():
+        preview_dispatch_owner(session, authenticated_invocation(request), body.ref)
+        states = preflight_dispatch_policies(session, {body.ref.benchmark_id})
     benchmark = _owner(session, request, body.ref, live=True)
     if benchmark.status in _TERMINAL:
         return complete_response(session, CommitRunErrorDecision(committed=False, status=benchmark.status))
@@ -348,6 +414,7 @@ def commit_run_error(
         benchmark_id=benchmark.id,
         dispatch_id=body.ref.dispatch_id,
         task_ids=body.failure.task_ids,
+        states=states,
         error_message=body.failure.error_message,
         producer=body.failure.producer,
         operation=body.failure.operation,
@@ -373,7 +440,7 @@ def record_run_cancellation(
     if benchmark.status in _TERMINAL or awaits_relaunch(session, benchmark, body.ref.dispatch_id):
         return complete_response(session, CommitRunErrorDecision(committed=False, status=benchmark.status))
     transitioned = False
-    rows = (
+    rows: Sequence[Task] = (
         BenchmarkRepository(session).lock_tasks(benchmark.org_id, benchmark.id, row_ids=list(body.owned_attempts))
         if body.owned_attempts
         else []
@@ -382,7 +449,11 @@ def record_run_cancellation(
         irrecoverable = task.status == TaskStatus.IN_PROGRESS or (
             task.status == TaskStatus.EVALUATING and task.eval_resume_state is None
         )
-        if task.started_at != body.owned_attempts[task.id] or not irrecoverable:
+        if (
+            task.started_at != body.owned_attempts[task.id]
+            or not irrecoverable
+            or task_failure_dispatch_id(task) not in (None, body.ref.dispatch_id)
+        ):
             continue
         BenchmarkRepository(session).save(
             ErrorResult(
@@ -395,7 +466,7 @@ def record_run_cancellation(
                 category=FailureCategory.CANCELLED,
             )
         )
-        RemoteGraderRepository(session).close_attempt(task.id, attempt_id_for(task))
+        RemoteGraderRepository(session).close_attempt(task.id, task_attempt_id(task.id, task.started_at))
         task.status = TaskStatus.ERROR
         task.finished_at = datetime.now(UTC)
         BenchmarkRepository(session).save(task)
@@ -421,6 +492,10 @@ def record_run_cancellation(
     description="Fail unfinished tasks when an owned run exits without finalization.",
 )
 def sweep_exit(body: SweepExitRequest, request: Request, session: Session = Depends(get_session)) -> WriteDecision:
+    states = {}
+    if budget_client.budget_configured():
+        preview_dispatch_owner(session, authenticated_invocation(request), body.ref, live=False)
+        states = preflight_dispatch_policies(session, {body.ref.benchmark_id})
     benchmark = _owner(session, request, body.ref, live=False)
     if benchmark.status in _TERMINAL:
         return complete_response(session, WriteDecision(committed=False))
@@ -435,6 +510,7 @@ def sweep_exit(body: SweepExitRequest, request: Request, session: Session = Depe
         benchmark_id=benchmark.id,
         dispatch_id=body.ref.dispatch_id,
         task_ids=[task.task_id for task in rows],
+        states=states,
         error_message=f"Run {benchmark.id} exited without finishing",
         producer="tracker",
         operation="cleanup",

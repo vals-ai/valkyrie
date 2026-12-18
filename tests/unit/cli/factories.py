@@ -30,6 +30,8 @@ def make_fetch_response(
     task_breakdown: dict[TaskStatus, int] | None = None,
     final_score: float | None = None,
     error_message: str | None = None,
+    model_budget_uncapped: bool = False,
+    admission_wait_reason: str | None = None,
 ) -> FetchBenchmarkResponse:
     return FetchBenchmarkResponse(
         benchmark_name="swebench",
@@ -46,6 +48,8 @@ def make_fetch_response(
                 TaskStatus.IN_PROGRESS: total_tasks - finished_tasks,
             },
             docent_reading_status=DocentReadingStatus.IDLE,
+            model_budget_uncapped=model_budget_uncapped,
+            admission_wait_reason=admission_wait_reason,
         ),
         s3_bucket_url="s3://example/run",
         label="release-candidate",

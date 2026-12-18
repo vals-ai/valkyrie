@@ -16,6 +16,17 @@ from tracker.services.runs.regrade import regrade_run, regrade_tasks
 STARTED_AT = datetime(2026, 11, 21, tzinfo=UTC)
 
 
+@pytest.mark.description("Regrades preserve the source concurrency mode only when no explicit cap is requested.")
+@pytest.mark.parametrize(("concurrency", "expected"), [(None, (5, True)), (5, (5, False)), (3, (3, False))])
+def test_regrade_concurrency(concurrency: int | None, expected: tuple[int, bool]) -> None:
+    source = make_benchmark(concurrency=5)
+    source.arguments = source.arguments.model_copy(update={"use_default_concurrency": True})
+
+    run = regrade_run(source, regrade_tasks([]), RequestIdentity(org=None), concurrency=concurrency)
+
+    assert (run.arguments.concurrency, run.arguments.use_default_concurrency) == expected
+
+
 def task(
     task_id: str,
     status: TaskStatus,

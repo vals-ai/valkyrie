@@ -4,21 +4,30 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import HTTPException
 from benchmark_service.schemas import DatasetVersion
+from fastapi import HTTPException
 from sqlmodel import Session, col, select
+from starlette.requests import Request
 
 from executor_protocol import (
     DATASET_VERSION_PROTOCOL_VERSION,
-    ExecutorDispatchStatus,
     MANAGED_EXECUTION_PROTOCOL_VERSION,
+    MODEL_BUDGET_PROTOCOL_VERSION,
     RESERVED_QUEUE_PROTOCOL_VERSION,
     SHARED_POOL_QUEUE_PROTOCOL_VERSION,
+    ExecutorDispatchStatus,
 )
-from tests.factories import make_benchmark
-from tracker.types import AgentReleaseSelection
-from tracker.database.models import Benchmark, ErrorResult, ExecutorDispatch, ExecutorRelease, Task
+from tests.factories import make_benchmark, make_task
+from tracker.database.models import (
+    Benchmark,
+    ErrorResult,
+    ExecutorDispatch,
+    ExecutorDispatchPayload,
+    ExecutorRelease,
+    Task,
+)
 from tracker.domain import BenchmarkStatus, ExecutorDispatchKind, FailureCategory, TaskStatus
+from tracker.executor import control_dispatch
 from tracker.executor.control_protocol import (
     AckDispatchRequest,
     ClaimDispatchRequest,
@@ -28,20 +37,21 @@ from tracker.executor.control_protocol import (
     FinishDispatchRequest,
     FinishDispatchResponse,
 )
+from tracker.executor.control_queue import queue_pool_id, reserved_queue_pool_id
 from tracker.executor.control_runs import RunControl, RunFailure
 from tracker.executor.control_store import Invocation
-from tracker.executor import control_dispatch
 from tracker.executor.dispatch_control import (
-    unowned_pending_task_ids,
     EnqueueFailureResolution,
     admit_recovery_dispatch,
     admit_start_dispatch,
+    dispatch_can_grant_attempt,
+    owns_task_attempt,
     record_dispatch_failure,
     resolve_enqueue_failure,
     terminalize_active_dispatches,
+    unowned_pending_task_ids,
 )
 from tracker.executor.dispatch_payload import generate_payload_key, seal_payload
-from tracker.database.models import ExecutorDispatchPayload
 from tracker.executor.release_control import (
     ReleaseControlError,
     create_executor_dispatch,
@@ -49,8 +59,8 @@ from tracker.executor.release_control import (
     promote_release,
     register_release,
 )
-from tracker.executor.control_queue import queue_pool_id, reserved_queue_pool_id
-from starlette.requests import Request
+from tracker.services.model_budgets.policy import BudgetState
+from tracker.types import AgentReleaseSelection, ModelBudgetBinding
 
 
 def _control_request() -> Request:
@@ -95,6 +105,7 @@ def _fail_stopped_task(session: Session, dispatch: ExecutorDispatch) -> bool:
         benchmark_id=dispatch.benchmark_id,
         dispatch_id=dispatch.id,
         task_ids=dispatch.assigned_task_ids or [],
+        states={},
         error_message="Executor task stopped",
         producer="executor_dispatch",
         operation="dispatch_reconciliation",
@@ -138,6 +149,25 @@ def test_start_admission_selects_active_release(
     assert dispatch.executor_release_id == "active"
 
 
+@pytest.mark.description("Disabling Budget preserves an existing attempt owner without assigning unmanaged work.")
+def test_budget_off_preserves_attempt_ownership(
+    database_session: Session, example_benchmark_object: Benchmark, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    register_release(database_session, _release("active"))
+    promote_release(database_session, "active")
+    database_session.commit()
+    dispatch = admit_start_dispatch(database_session, benchmark=example_benchmark_object, dispatch_id=uuid4())
+    task = make_task(example_benchmark_object, "ownership")
+    monkeypatch.setattr("tracker.executor.dispatch_control.budget_configured", lambda: False)
+
+    assert dispatch_can_grant_attempt(dispatch, task, budget_state=BudgetState.OFF)
+    task.model_budget_dispatch_id = uuid4()
+    assert not owns_task_attempt(dispatch.id, task)
+    assert not dispatch_can_grant_attempt(dispatch, task, budget_state=BudgetState.OFF)
+    task.model_budget_dispatch_id = dispatch.id
+    assert dispatch_can_grant_attempt(dispatch, task, budget_state=BudgetState.OFF)
+
+
 @pytest.mark.description("A managed start needs a compatible active release.")
 @pytest.mark.parametrize("protocol_version", ["1", "2"])
 def test_managed_start_requires_a_compatible_active_release(
@@ -154,6 +184,53 @@ def test_managed_start_requires_a_compatible_active_release(
             benchmark=example_benchmark_object,
             dispatch_id=uuid4(),
         )
+
+
+@pytest.mark.description("Direct Budget dispatch rejects an executor that cannot request grant tokens.")
+@pytest.mark.parametrize("pre_action_status", [None, BenchmarkStatus.IN_PROGRESS, BenchmarkStatus.STOPPED])
+@pytest.mark.parametrize("protocol_version", ["7", MODEL_BUDGET_PROTOCOL_VERSION])
+def test_budget_direct_dispatch_requires_grant_token_support(
+    pre_action_status: BenchmarkStatus | None,
+    protocol_version: str,
+    database_session: Session,
+    example_benchmark_object: Benchmark,
+) -> None:
+    release = _release("active", protocol_version=protocol_version)
+    register_release(database_session, release)
+    promote_release(database_session, release.id)
+    benchmark = example_benchmark_object
+    if pre_action_status is BenchmarkStatus.IN_PROGRESS:
+        pin_benchmark_to_release(benchmark, release)
+    benchmark.model_budget_binding = ModelBudgetBinding(
+        model_key="provider/model",
+        workload_key="workload",
+        gateway_source="dev",
+        gateway_minter_id=uuid4(),
+        managed=True,
+    )
+    database_session.add(benchmark)
+    database_session.commit()
+    dispatch_id = uuid4()
+
+    def admit() -> ExecutorDispatch:
+        if pre_action_status is None:
+            return admit_start_dispatch(database_session, benchmark=benchmark, dispatch_id=dispatch_id)
+
+        return admit_recovery_dispatch(
+            database_session,
+            benchmark=benchmark,
+            pre_action_status=pre_action_status,
+            dispatch_id=dispatch_id,
+            kind=ExecutorDispatchKind.RETRY,
+        )
+
+    if protocol_version == MODEL_BUDGET_PROTOCOL_VERSION:
+        assert admit().executor_protocol_version == protocol_version
+    else:
+        with pytest.raises(ReleaseControlError, match="supports Model Budget admission"):
+            admit()
+
+        assert database_session.get(ExecutorDispatch, dispatch_id) is None
 
 
 @pytest.mark.description("A managed start outside the queue accepts compatible protocols.")
@@ -524,6 +601,7 @@ def test_enqueue_failure_makes_start_retryable(
         benchmark_id=example_benchmark_object.id,
         dispatch_id=dispatch.id,
         task_ids=[task.task_id for task in tasks],
+        states={},
     )
     database_session.refresh(example_benchmark_object)
     database_session.refresh(dispatch)
@@ -628,6 +706,7 @@ def test_additive_retry_enqueue_failure_keeps_original_execution_active(
         database_session,
         benchmark_id=example_benchmark_object.id,
         dispatch_id=dispatch.id,
+        states={},
         task_ids=[
             *(task.task_id for task in shared_tasks),
             owned_evaluation.task_id,
@@ -684,6 +763,7 @@ def test_enqueue_failure_does_not_override_claimed_delivery(
         benchmark_id=example_benchmark_object.id,
         dispatch_id=dispatch.id,
         task_ids=[],
+        states={},
     )
     database_session.refresh(example_benchmark_object)
 
@@ -754,6 +834,7 @@ def test_running_dispatch_failure_preserves_active_sibling(
         database_session,
         benchmark_id=example_benchmark_object.id,
         dispatch_id=failing_dispatch.id,
+        states={},
         task_ids=[
             *(task.task_id for task in shared_tasks),
             newer_retry_task.task_id,
@@ -1208,7 +1289,7 @@ def test_failed_retry_dispatch_errors_its_task_even_though_the_start_dispatch_li
     assert example_benchmark_object.status == BenchmarkStatus.IN_PROGRESS
     error = database_session.exec(select(ErrorResult).where(ErrorResult.task == retried.id)).one()
     assert error.cause_code == "ECS_TASK_STOPPED"
-    assert unowned_pending_task_ids(database_session, example_benchmark_object) == []
+    assert unowned_pending_task_ids(database_session, example_benchmark_object, {}) == []
 
 
 @pytest.mark.description(
@@ -1224,27 +1305,27 @@ def test_unowned_pending_tasks_are_those_no_active_dispatch_runs(
     start, retry, retried, _running = _retried_run(
         database_session, example_benchmark_object, retry_status=ExecutorDispatchStatus.QUEUED
     )
-    assert unowned_pending_task_ids(database_session, example_benchmark_object) == []
+    assert unowned_pending_task_ids(database_session, example_benchmark_object, {}) == []
 
     retry.status = ExecutorDispatchStatus.FAILED
     database_session.add(retry)
     database_session.commit()
-    assert unowned_pending_task_ids(database_session, example_benchmark_object) == ["task-a"]
+    assert unowned_pending_task_ids(database_session, example_benchmark_object, {}) == ["task-a"]
 
     retried.started_at = retry.created_at + timedelta(minutes=1)
     database_session.add(retried)
     database_session.commit()
-    assert unowned_pending_task_ids(database_session, example_benchmark_object) == []
+    assert unowned_pending_task_ids(database_session, example_benchmark_object, {}) == []
 
     start.status = ExecutorDispatchStatus.FINISHED
     database_session.add(start)
     database_session.commit()
-    assert unowned_pending_task_ids(database_session, example_benchmark_object) == ["task-a"]
+    assert unowned_pending_task_ids(database_session, example_benchmark_object, {}) == ["task-a"]
 
     example_benchmark_object.status = BenchmarkStatus.ERROR
     database_session.add(example_benchmark_object)
     database_session.commit()
-    assert unowned_pending_task_ids(database_session, example_benchmark_object) == []
+    assert unowned_pending_task_ids(database_session, example_benchmark_object, {}) == []
 
 
 @pytest.mark.description("Pending tasks of a run with no dispatch rows have no known owner.")
@@ -1260,7 +1341,7 @@ def test_unowned_pending_tasks_are_unknown_for_a_run_without_dispatch_rows(
     database_session.add_all([example_benchmark_object, pending])
     database_session.commit()
 
-    assert unowned_pending_task_ids(database_session, example_benchmark_object) == []
+    assert unowned_pending_task_ids(database_session, example_benchmark_object, {}) == []
 
 
 @pytest.mark.description(
@@ -1307,7 +1388,7 @@ def test_failed_resume_of_untouched_attempts_keeps_tasks_the_start_dispatch_stil
     assert pending.status == TaskStatus.PENDING
     assert resume.status == ExecutorDispatchStatus.FAILED
     assert start.status == ExecutorDispatchStatus.RUNNING
-    assert unowned_pending_task_ids(database_session, example_benchmark_object) == []
+    assert unowned_pending_task_ids(database_session, example_benchmark_object, {}) == []
 
 
 @pytest.fixture

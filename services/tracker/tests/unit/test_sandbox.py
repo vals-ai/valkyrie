@@ -76,7 +76,8 @@ from tracker.exceptions import (
     SandboxImageBuildError,
     SandboxSetupError,
 )
-from tracker.executor.control_tasks import SandboxLink
+from tracker.executor.control_protocol import DispatchRef, PhaseRef
+from tracker.executor.control_tasks import SandboxLink, TaskControl
 from tracker.search_cost import SearchCharge
 from tracker.sandbox import (
     render_run_cmd,
@@ -5363,18 +5364,77 @@ class TestSandboxLifecycle:
         assert str(error.value).count("step 3: pip install failed") == 1
         assert len(str(error.value)) < 2_500
 
+    @pytest.mark.description("A failed link write prevents sandbox use only when a runtime witness is required.")
+    @pytest.mark.parametrize("witness_requested", [True, False])
+    async def test_create_sandbox_on_link_write_failure(
+        self, monkeypatch: pytest.MonkeyPatch, witness_requested: bool
+    ) -> None:
+        sandbox = AsyncMock()
+        sandbox.id = "sandbox-123"
+        sandbox.name = "task-alias"
+        active_sandbox_ids: set[str] = set()
+
+        async def create_remote(*_args: object, **_kwargs: object) -> AsyncMock:
+            active_sandbox_ids.add(sandbox.id)
+
+            return sandbox
+
+        async def delete_remote(deleting: AsyncMock, _provider: object, **_kwargs: object) -> bool:
+            active_sandbox_ids.remove(deleting.id)
+
+            return True
+
+        monkeypatch.setattr(sandbox_module, "_create_sandbox", create_remote)
+        monkeypatch.setattr(sandbox_module, "delete_sandbox", delete_remote)
+        ref = DispatchRef(benchmark_id=uuid4(), dispatch_id=uuid4())
+        control = TaskControl(Mock(call=AsyncMock(side_effect=RuntimeError("witness write failed"))), ref)
+        link = SandboxLink(
+            benchmark_id=ref.benchmark_id,
+            provider="daytona",
+            attempt_id="attempt-1",
+            task_row_id=uuid4() if witness_requested else None,
+            build_phase=PhaseRef(token=uuid4(), runtime_witness=True) if witness_requested else None,
+        )
+        creation_state = SandboxCreationState(cleanup_pending=False)
+
+        async def use_sandbox() -> None:
+            async with create_sandbox(
+                provider=AsyncMock(),
+                sandbox_name="task-alias",
+                source=ImageSource(image="ghcr.io/vals/swebench:latest"),
+                resources=Resources(vcpu=2, memory=4, disk=5),
+                creation_semaphore=asyncio.Semaphore(1),
+                creation_state=creation_state,
+                sandbox_link=link,
+                record_sandbox=control.record_sandbox,
+            ) as created:
+                assert created is sandbox
+                assert not witness_requested
+
+        if witness_requested:
+            with pytest.raises(RuntimeError, match="witness write failed"):
+                await use_sandbox()
+        else:
+            await use_sandbox()
+
+        assert not creation_state.cleanup_pending
+        assert not active_sandbox_ids
+
     @pytest.mark.description(
         (
             "Cancellation during remote creation must not leave a sandbox running.\n"
             "\n"
             "Test cases:\n"
             "- Remote creation completes after the caller is cancelled.\n"
-            "- The completed sandbox is deleted before cancellation reaches the caller."
+            "- The completed sandbox is deleted before cancellation reaches the caller.\n"
+            "- Only a replacement retains its build token, without a runtime witness."
         )
     )
+    @pytest.mark.parametrize("replacement", [False, True])
     async def test_create_sandbox_deletes_resource_when_cancelled_during_creation(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        replacement: bool,
     ) -> None:
         mock_sandbox = AsyncMock()
         mock_sandbox.id = "sandbox-123"
@@ -5398,6 +5458,13 @@ class TestSandboxLifecycle:
             return await asyncio.shield(remote_creation_task)
 
         deletion_initiators: list[Any] = []
+        recorded_links: list[tuple[SandboxLink, str]] = []
+        provider = "modal" if replacement else "daytona"
+        phase = PhaseRef(token=uuid4(), runtime_witness=True, replacement=replacement)
+        link = SandboxLink(uuid4(), provider, "attempt-1", uuid4(), phase)
+
+        async def record_sandbox(link: SandboxLink, sandbox_id: str) -> None:
+            recorded_links.append((link, sandbox_id))
 
         async def mock_delete_sandbox(sandbox: AsyncMock, _provider: Any, **kwargs: Any) -> bool:
             active_sandbox_ids.remove(sandbox.id)
@@ -5415,7 +5482,8 @@ class TestSandboxLifecycle:
                 resources=Resources(vcpu=2, memory=4, disk=5),
                 creation_semaphore=asyncio.Semaphore(1),
                 creation_state=SandboxCreationState(cleanup_pending=False),
-                record_sandbox=unexpected_sandbox_record,
+                sandbox_link=link,
+                record_sandbox=record_sandbox,
             ):
                 pass
 
@@ -5432,6 +5500,11 @@ class TestSandboxLifecycle:
         await remote_creation_task
         assert active_sandbox_ids == set()
         assert deletion_initiators == ["create_cancelled"]
+        expected = SandboxLink(link.benchmark_id, provider, link.attempt_id)
+        if replacement:
+            saved = PhaseRef(token=phase.token, replacement=True)
+            expected = SandboxLink(link.benchmark_id, provider, link.attempt_id, link.task_row_id, saved)
+        assert recorded_links == [(expected, mock_sandbox.id)]
 
     @pytest.mark.description("Normal context-manager exit attributes the deletion to task_teardown in the audit trail.")
     async def test_create_sandbox_teardown_names_initiator(self, monkeypatch: pytest.MonkeyPatch) -> None:

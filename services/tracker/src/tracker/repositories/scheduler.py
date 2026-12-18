@@ -1,12 +1,27 @@
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, TypeVar, cast
 from uuid import UUID
 
 from benchmark_service import SandboxCapacity, SandboxReservationDemand
 from fastapi import Depends
-from sqlalchemy import JSON, Numeric, Subquery, and_, case, or_, text, tuple_, type_coerce, union
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    DateTime,
+    Numeric,
+    Subquery,
+    and_,
+    case,
+    false,
+    or_,
+    text,
+    tuple_,
+    type_coerce,
+    union,
+)
+from sqlalchemy import cast as sa_cast
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import aliased
@@ -14,6 +29,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, delete, func, select, update
 from sqlmodel.sql.expression import Select, SelectOfScalar
 
+from tracker.clients.model_budget import budget_configured
 from tracker.database.models import (
     Benchmark,
     BenchmarkStatus,
@@ -27,14 +43,11 @@ from tracker.database.models import (
     TaskStatus,
 )
 from tracker.database.session import get_session
-from tracker.executor.control_queue import queued_sandbox_name
 from tracker.repositories.advisory_lock import (
     advisory_lock_key,
     task_build_lock_resource_id,
     task_evaluation_lock_resource_id,
 )
-from tracker.repositories.remote_grader import RemoteGraderRepository
-from tracker.types import DEFAULT_RUN_CONCURRENCY, MAX_RUN_CONCURRENCY
 from tracker.scheduler.store import (
     GRANT_ACCEPTANCE_TIMEOUT,
     READINESS_CHECK_TIMEOUT,
@@ -42,6 +55,7 @@ from tracker.scheduler.store import (
     fits_in_capacity,
     queue_pool_lock_id,
 )
+from tracker.types import DEFAULT_RUN_CONCURRENCY, MAX_RUN_CONCURRENCY, ModelBudgetDispatchScope
 
 _Statement = TypeVar("_Statement", Select[Any], SelectOfScalar[Any])
 _ADMISSION_SCAN_CHUNK = 256
@@ -49,15 +63,62 @@ _ACTIVE_STATUSES = (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVAL
 
 _ARGUMENTS = type_coerce(col(Benchmark.arguments), JSON)
 _IS_QUEUED = col(Benchmark.queue_pool_id).is_not(None)
+_GRANT_HANDOFF = type_coerce(col(Task.model_budget_grant_binding), JSON)["handoff"]
+_HANDOFF_PENDING = _GRANT_HANDOFF["verified"].as_boolean().is_(False)
 
 
-def _open_runs(pool_id: str):
+@dataclass
+class _AdmissionPacking:
+    charged: dict[tuple[str, str], ActiveReservations]
+    slots: dict[UUID, int]
+
+    def charge(self, benchmark_id: UUID, demands: Sequence[SandboxReservationDemand]) -> None:
+        self.slots[benchmark_id] -= 1
+        for demand in demands:
+            domain = demand.target_id, demand.sandbox_class
+            self.charged[domain] = _with_demand(self.charged[domain], demand)
+
+    def fits(
+        self, capacities: Mapping[tuple[str, str], SandboxCapacity], demands: Sequence[SandboxReservationDemand]
+    ) -> bool:
+        previous = None
+        for demand in demands:
+            domain = demand.target_id, demand.sandbox_class
+            if domain not in capacities:
+                return False
+            reserved = self.charged[domain]
+            if previous is not None and domain == (previous.target_id, previous.sandbox_class):
+                reserved = _with_demand(reserved, previous)
+            if not fits_in_capacity(demand, capacities[domain], reserved):
+                return False
+            previous = demand
+        return True
+
+
+def _reservation_demand(reservation: SandboxAdmissionCandidate | SandboxGradingReservation) -> SandboxReservationDemand:
+    return SandboxReservationDemand(
+        target_id=reservation.target_id,
+        sandbox_class=reservation.sandbox_class,
+        vcpu=reservation.requested_vcpu,
+        memory=reservation.requested_memory,
+        disk=reservation.requested_disk,
+        gpu=reservation.requested_gpu,
+    )
+
+
+def _open_runs(pool_id: str, uncapped_runs: Collection[UUID] = ()):
     stored = _ARGUMENTS["concurrency"].as_string().cast(Numeric)
     concurrency = case((stored > MAX_RUN_CONCURRENCY, DEFAULT_RUN_CONCURRENCY), else_=stored)
     active_task = aliased(Task)
     active = func.count(col(active_task.id))
+    uncapped = (
+        and_(col(Benchmark.id).in_(uncapped_runs), _ARGUMENTS["use_default_concurrency"].as_boolean().is_(True))
+        if uncapped_runs
+        else false()
+    )
+    slots = case((uncapped, 2**63 - 1), else_=concurrency - active).cast(BigInteger)
     return (
-        select(col(Benchmark.id).label("benchmark_id"), (concurrency - active).label("slots"))
+        select(cast(ColumnElement[UUID], col(Benchmark.id).label("benchmark_id")), slots.label("slots"))
         .outerjoin(
             active_task,
             and_(col(active_task.benchmark) == col(Benchmark.id), col(active_task.status).in_(_ACTIVE_STATUSES)),
@@ -72,7 +133,7 @@ def _open_runs(pool_id: str):
             )
         )
         .group_by(col(Benchmark.id))
-        .having(active < concurrency)
+        .having(or_(uncapped, active < concurrency))
         .subquery()
     )
 
@@ -108,8 +169,8 @@ def _pending_tasks(statement: _Statement, open_runs: Subquery) -> _Statement:
     )
 
 
-def _eligible_tasks(pool_id: str):
-    return _pending_tasks(select(col(Task.id)), _open_runs(pool_id))
+def _eligible_tasks(pool_id: str, uncapped_runs: Collection[UUID] = ()):
+    return _pending_tasks(select(col(Task.id)), _open_runs(pool_id, uncapped_runs))
 
 
 def _blocking_reservation_exists():
@@ -125,8 +186,8 @@ def _blocking_reservation_exists():
     )
 
 
-def _admissible_ids(pool_id: str, limit: int | None):
-    eligible = _eligible_tasks(pool_id)
+def _admissible_ids(pool_id: str, limit: int | None, uncapped_runs: Collection[UUID] = ()):
+    eligible = _eligible_tasks(pool_id, uncapped_runs)
     if limit is None:
         return eligible
     priority = type_coerce(col(Benchmark.arguments), JSON)["priority"].as_integer()
@@ -134,7 +195,7 @@ def _admissible_ids(pool_id: str, limit: int | None):
 
 
 def _current_candidate_attempt():
-    return (
+    current = (
         select(col(Task.id))
         .join(Benchmark, col(Benchmark.id) == col(Task.benchmark))
         .join(
@@ -150,6 +211,12 @@ def _current_candidate_attempt():
         .where(col(Benchmark.status) == BenchmarkStatus.IN_PROGRESS)
         .where(col(ExecutorDispatch.status) == ExecutorDispatchStatus.RUNNING)
     )
+    if budget_configured():
+        current = current.where(
+            col(Task.model_budget_dispatch_id).is_(None)
+            | (col(Task.model_budget_dispatch_id) == col(ExecutorDispatch.id))
+        )
+    return current
 
 
 @dataclass(frozen=True)
@@ -162,31 +229,48 @@ class SchedulerRepository:
     def __init__(self, session: Session = Depends(get_session)) -> None:
         self._session = session
 
-    def eligible_task_ids(self, pool_id: str, task_row_ids: Sequence[UUID]) -> set[UUID]:
-        return set(self._session.exec(_eligible_tasks(pool_id).where(col(Task.id).in_(task_row_ids))).all())
+    def eligible_task_ids(
+        self, pool_id: str, task_row_ids: Sequence[UUID], *, uncapped_runs: Collection[UUID] = ()
+    ) -> set[UUID]:
+        return set(
+            self._session.exec(_eligible_tasks(pool_id, uncapped_runs).where(col(Task.id).in_(task_row_ids))).all()
+        )
 
     def eligible_task_is(
-        self, pool_id: str, task_row_id: UUID, expected_started_at: datetime, limit: int | None
+        self,
+        pool_id: str,
+        task_row_id: UUID,
+        expected_started_at: datetime,
+        limit: int | None,
+        *,
+        uncapped_runs: Collection[UUID] = (),
     ) -> bool:
         return (
             self._session.exec(
                 select(col(Task.id))
                 .where(col(Task.id) == task_row_id)
                 .where(col(Task.started_at) == expected_started_at)
-                .where(col(Task.id).in_(_admissible_ids(pool_id, limit)))
+                .where(col(Task.id).in_(_admissible_ids(pool_id, limit, uncapped_runs)))
             ).first()
             is not None
         )
 
-    def claim_eligible_task(self, pool_id: str, task_row_id: UUID, expected_started_at: datetime) -> bool:
-        result = self._session.exec(
+    def claim_eligible_task(
+        self,
+        pool_id: str,
+        task_row_id: UUID,
+        expected_started_at: datetime,
+        *,
+        uncapped_runs: Collection[UUID] = (),
+    ) -> bool:
+        claim = (
             update(Task)
             .where(col(Task.id) == task_row_id)
             .where(col(Task.started_at) == expected_started_at)
-            .where(col(Task.id).in_(_admissible_ids(pool_id, 1)))
-            .values(status=TaskStatus.BUILDING, phase_started_at=func.now())
+            .where(col(Task.id).in_(_admissible_ids(pool_id, 1, uncapped_runs)))
+            .values(status=TaskStatus.BUILDING, phase_started_at=func.now(), admission_wait_reason=None)
         )
-        return result.rowcount == 1
+        return self._session.exec(claim).rowcount == 1
 
     def reserved_builds(self, pool_id: str) -> dict[UUID, SandboxReservationDemand]:
         rows = self._session.exec(
@@ -507,12 +591,20 @@ class SchedulerRepository:
             .where(col(SandboxAdmissionCandidate.executor_dispatch_id) == dispatch_id)
         )
 
+    def discard_admission_candidate(self, task_row_id: UUID, expected_started_at: datetime) -> None:
+        self._session.exec(
+            delete(SandboxAdmissionCandidate)
+            .where(col(SandboxAdmissionCandidate.task_row_id) == task_row_id)
+            .where(col(SandboxAdmissionCandidate.attempt_started_at) == expected_started_at)
+        )
+
     def request_readiness_checks(
         self,
         pool_id: str,
         *,
         limit: int,
         retry_delay: timedelta,
+        uncapped_runs: Collection[UUID] = (),
     ) -> int:
         now = self.database_now()
         cutoff = now - READINESS_CHECK_TIMEOUT
@@ -542,7 +634,7 @@ class SchedulerRepository:
                 | (col(SandboxAdmissionCandidate.readiness_requested_at) <= cutoff)
             )
             .where(_current_candidate_attempt().exists())
-            .where(col(SandboxAdmissionCandidate.task_row_id).in_(_eligible_tasks(pool_id)))
+            .where(col(SandboxAdmissionCandidate.task_row_id).in_(_eligible_tasks(pool_id, uncapped_runs)))
             .order_by(last_activity, col(SandboxAdmissionCandidate.task_row_id))
             .limit(available)
         )
@@ -600,13 +692,23 @@ class SchedulerRepository:
         capacities: Mapping[tuple[str, str], SandboxCapacity],
         capacity_read_at: datetime,
         limit: int | None,
+        *,
+        uncapped_runs: Collection[UUID] = (),
     ) -> Iterator[SandboxAdmissionCandidate]:
         arguments = type_coerce(col(Benchmark.arguments), JSON)
         priority = arguments["priority"].as_integer()
-        open_runs = _open_runs(pool_id)
-        candidates = self._session.exec(
+        open_runs = _open_runs(pool_id, uncapped_runs)
+        statement = (
             _pending_tasks(
-                select(
+                Select[
+                    tuple[
+                        UUID,
+                        SandboxAdmissionCandidate | None,
+                        SandboxGradingReservation | None,
+                        int | None,
+                        int,
+                    ]
+                ](
                     col(Task.benchmark),
                     SandboxAdmissionCandidate,
                     SandboxGradingReservation,
@@ -632,132 +734,114 @@ class SchedulerRepository:
                 ),
             )
             .order_by(priority, col(Task.started_at), col(Task.id))
-            .execution_options(yield_per=_ADMISSION_SCAN_CHUNK)
+            .execution_options(yield_per=_ADMISSION_SCAN_CHUNK, populate_existing=True)
         )
+        candidates = self._session.exec(statement)
         charged = {key: ActiveReservations(count=0, vcpu=0, memory=0, disk=0, gpu=0) for key in capacities}
         charged.update(self.charged_reservations_by_domain(pool_id, capacity_read_at))
-        slots: dict[UUID, int] = {}
+        packing = _AdmissionPacking(charged, {})
         selected = 0
         unknown_priority: int | None = None
-        for benchmark_id, joined_candidate, joined_grading, rank, available_slots in candidates:
-            if limit is not None and selected >= limit:
+        for benchmark_id, candidate, grading, rank, available_slots in candidates:
+            if unknown_priority is not None and rank != unknown_priority:
                 return
-            if unknown_priority is not None and rank > unknown_priority:
-                return
-            candidate = cast(SandboxAdmissionCandidate | None, joined_candidate)
-            if benchmark_id not in slots:
-                slots[benchmark_id] = available_slots
-            if slots[benchmark_id] <= 0:
+            if packing.slots.setdefault(benchmark_id, available_slots) <= 0:
                 continue
             if candidate is None:
                 unknown_priority = rank
                 continue
             if not candidate.admission_ready:
                 continue
-            domain = candidate.target_id, candidate.sandbox_class
-            if domain not in capacities:
-                continue
-            demand = SandboxReservationDemand(
-                target_id=candidate.target_id,
-                sandbox_class=candidate.sandbox_class,
-                vcpu=candidate.requested_vcpu,
-                memory=candidate.requested_memory,
-                disk=candidate.requested_disk,
-                gpu=candidate.requested_gpu,
-            )
-            if not fits_in_capacity(demand, capacities[domain], charged[domain]):
-                continue
-            grading = cast(SandboxGradingReservation | None, joined_grading)
-            grading_demand = (
-                None
-                if grading is None
-                else SandboxReservationDemand(
-                    target_id=grading.target_id,
-                    sandbox_class=grading.sandbox_class,
-                    vcpu=grading.requested_vcpu,
-                    memory=grading.requested_memory,
-                    disk=grading.requested_disk,
-                    gpu=grading.requested_gpu,
-                )
-            )
-            if grading_demand is not None:
-                grading_domain = grading_demand.target_id, grading_demand.sandbox_class
-                if grading_domain not in capacities:
-                    continue
-                reserved = charged[grading_domain]
-                if grading_domain == domain:
-                    reserved = _with_demand(reserved, demand)
-                if not fits_in_capacity(grading_demand, capacities[grading_domain], reserved):
-                    continue
-            slots[benchmark_id] -= 1
-            selected += 1
-            charged[domain] = _with_demand(charged[domain], demand)
-            if grading_demand is not None:
-                grading_domain = grading_demand.target_id, grading_demand.sandbox_class
-                charged[grading_domain] = _with_demand(charged[grading_domain], grading_demand)
-            yield candidate
+            build_demand = _reservation_demand(candidate)
+            demands = (build_demand,) if grading is None else (build_demand, _reservation_demand(grading))
+            if packing.fits(capacities, demands):
+                yield candidate
+                selected += 1
+                if selected == limit:
+                    return
+                packing.charge(benchmark_id, demands)
 
-    def grant_prepared_tasks(
-        self,
-        pool_id: str,
-        capacities: Mapping[tuple[str, str], SandboxCapacity],
-        capacity_read_at: datetime,
-        limit: int,
-    ) -> int:
-        candidates = list(self.packed_admission_candidates(pool_id, capacities, capacity_read_at, limit))
-        if not candidates:
-            return 0
-
-        task_ids = [candidate.task_row_id for candidate in candidates]
-        benchmark_ids = select(col(Task.benchmark)).where(col(Task.id).in_(task_ids))
-        locked_benchmarks = self._session.exec(
-            select(col(Benchmark.id))
-            .where(col(Benchmark.id).in_(benchmark_ids))
-            .where(col(Benchmark.status) == BenchmarkStatus.IN_PROGRESS)
-            .order_by(col(Benchmark.id))
-            .with_for_update()
-        ).all()
-        dispatch_ids = [candidate.executor_dispatch_id for candidate in candidates]
-        locked_dispatches = set(
-            self._session.exec(
-                select(col(ExecutorDispatch.id))
-                .where(col(ExecutorDispatch.id).in_(dispatch_ids))
-                .where(col(ExecutorDispatch.benchmark_id).in_(locked_benchmarks))
-                .where(col(ExecutorDispatch.status) == ExecutorDispatchStatus.RUNNING)
-                .order_by(col(ExecutorDispatch.id))
-                .with_for_update()
-            ).all()
+    def pool_budget_scopes(
+        self, pool_id: str, *, uncapped_only: bool = False
+    ) -> Sequence[tuple[UUID, ModelBudgetDispatchScope | None]]:
+        query = (
+            select(col(ExecutorDispatch.id), col(ExecutorDispatch.model_budget_scope))
+            .join(Benchmark, col(Benchmark.id) == col(ExecutorDispatch.benchmark_id))
+            .where(col(Benchmark.status) == BenchmarkStatus.IN_PROGRESS, col(Benchmark.queue_pool_id) == pool_id)
+            .where(col(ExecutorDispatch.status) == ExecutorDispatchStatus.RUNNING)
         )
-        selected_tasks = set(task_ids)
-        eligible = [
-            candidate
-            for candidate in self.packed_admission_candidates(pool_id, capacities, capacity_read_at, limit)
-            if candidate.task_row_id in selected_tasks and candidate.executor_dispatch_id in locked_dispatches
-        ]
-        if not eligible:
-            return 0
+        if uncapped_only:
+            query = query.where(_ARGUMENTS["use_default_concurrency"].as_boolean().is_(True))
+        return self._session.exec(query).all()
 
-        claimed = {
-            (task_id, started_at)
-            for task_id, started_at in self._session.exec(
-                update(Task)
-                .where(
-                    tuple_(col(Task.id), col(Task.started_at)).in_(
-                        [(candidate.task_row_id, candidate.attempt_started_at) for candidate in eligible]
-                    )
-                )
-                .where(col(Task.status) == TaskStatus.PENDING)
-                .values(status=TaskStatus.BUILDING, phase_started_at=func.now())
-                .returning(col(Task.id), col(Task.started_at))
-                .execution_options(synchronize_session="fetch")
+    def default_concurrency_scopes(self, pool_id: str) -> Sequence[tuple[UUID, ModelBudgetDispatchScope | None]]:
+        return self._session.exec(
+            select(col(Benchmark.id), col(ExecutorDispatch.model_budget_scope))
+            .join(ExecutorDispatch, col(ExecutorDispatch.benchmark_id) == col(Benchmark.id))
+            .where(col(Benchmark.status) == BenchmarkStatus.IN_PROGRESS, col(Benchmark.queue_pool_id) == pool_id)
+            .where(_ARGUMENTS["use_default_concurrency"].as_boolean().is_(True))
+            .where(col(ExecutorDispatch.status) == ExecutorDispatchStatus.RUNNING)
+        ).all()
+
+    def lock_admission_runs(self, task_ids: Sequence[UUID], *, refresh: bool) -> dict[UUID, Benchmark]:
+        benchmark_ids = select(col(Task.benchmark)).where(col(Task.id).in_(task_ids))
+        return {
+            benchmark.id: benchmark
+            for benchmark in self._session.exec(
+                select(Benchmark)
+                .where(col(Benchmark.id).in_(benchmark_ids))
+                .where(col(Benchmark.status) == BenchmarkStatus.IN_PROGRESS)
+                .order_by(col(Benchmark.id))
+                .with_for_update()
+                .execution_options(populate_existing=refresh)
             ).all()
         }
-        granted = [
-            candidate for candidate in eligible if (candidate.task_row_id, candidate.attempt_started_at) in claimed
-        ]
-        if not granted:
-            return 0
 
+    def lock_admission_dispatches(
+        self, dispatch_ids: Sequence[UUID], run_ids: Collection[UUID], *, load_scopes: bool
+    ) -> tuple[dict[UUID, ExecutorDispatch], set[UUID]]:
+        dispatch_selector = select(ExecutorDispatch) if load_scopes else select(col(ExecutorDispatch.id))
+        dispatch_rows = self._session.exec(
+            dispatch_selector.where(col(ExecutorDispatch.id).in_(dispatch_ids))
+            .where(col(ExecutorDispatch.benchmark_id).in_(run_ids))
+            .where(col(ExecutorDispatch.status) == ExecutorDispatchStatus.RUNNING)
+            .order_by(col(ExecutorDispatch.id))
+            .with_for_update()
+            .execution_options(populate_existing=load_scopes)
+        ).all()
+        dispatches = {row.id: row for row in dispatch_rows if isinstance(row, ExecutorDispatch)}
+        return dispatches, set(dispatches) if load_scopes else {row for row in dispatch_rows if isinstance(row, UUID)}
+
+    def lock_pending_admission_task(self, task_id: UUID, started_at: datetime) -> Task | None:
+        return self._session.exec(
+            select(Task)
+            .where(col(Task.id) == task_id)
+            .where(col(Task.started_at) == started_at)
+            .where(col(Task.status) == TaskStatus.PENDING)
+            .with_for_update(of=Task)
+            .execution_options(populate_existing=True)
+        ).one_or_none()
+
+    def claim_pending_admissions(
+        self, attempts: Sequence[tuple[UUID, datetime]], *, valid_until: datetime | None = None
+    ) -> set[tuple[UUID, datetime]]:
+        claim_pending = (
+            update(Task)
+            .where(col(Task.status) == TaskStatus.PENDING)
+            .values(status=TaskStatus.BUILDING, phase_started_at=func.now(), admission_wait_reason=None)
+            .returning(col(Task.id), col(Task.started_at))
+            .execution_options(synchronize_session="fetch")
+        )
+        if valid_until is not None:
+            claim_pending = claim_pending.where(func.clock_timestamp() <= valid_until)
+        if len(attempts) == 1:
+            ((task_id, started_at),) = attempts
+            claim_pending = claim_pending.where(col(Task.id) == task_id).where(col(Task.started_at) == started_at)
+        else:
+            claim_pending = claim_pending.where(tuple_(col(Task.id), col(Task.started_at)).in_(attempts))
+        return {(task_id, started_at) for task_id, started_at in self._session.exec(claim_pending).tuples()}
+
+    def record_build_reservations(self, pool_id: str, granted: Sequence[SandboxAdmissionCandidate]) -> None:
         reserved_at = self.database_now()
         self._session.exec(
             insert(SandboxBuildReservation).values(
@@ -795,7 +879,16 @@ class SchedulerRepository:
             )
             .execution_options(synchronize_session="fetch")
         )
-        return len(granted)
+
+    def claim_direct_build(self, task_row_id: UUID, valid_until: datetime) -> bool:
+        result = self._session.exec(
+            update(Task)
+            .where(col(Task.id) == task_row_id)
+            .where(func.clock_timestamp() <= valid_until)
+            .values(status=TaskStatus.BUILDING, phase_started_at=func.now())
+            .execution_options(synchronize_session="fetch")
+        )
+        return result.rowcount == 1
 
     def accept_grant(
         self,
@@ -803,7 +896,7 @@ class SchedulerRepository:
         expected_started_at: datetime,
         dispatch_id: UUID,
     ) -> bool:
-        now = self.database_now()
+        now_utc = self.database_now().astimezone(UTC).replace(tzinfo=None)
         building_attempt = (
             select(col(Task.id))
             .join(Benchmark, col(Benchmark.id) == col(Task.benchmark))
@@ -811,6 +904,7 @@ class SchedulerRepository:
             .where(col(Task.started_at) == expected_started_at)
             .where(col(Task.status) == TaskStatus.BUILDING)
             .where(col(Benchmark.status) == BenchmarkStatus.IN_PROGRESS)
+            .where(~_HANDOFF_PENDING)
         )
         result = self._session.exec(
             update(SandboxBuildReservation)
@@ -819,13 +913,14 @@ class SchedulerRepository:
             .where(col(SandboxBuildReservation.executor_dispatch_id) == dispatch_id)
             .where(col(SandboxBuildReservation.released_at).is_(None))
             .where(col(SandboxBuildReservation.accepted_at).is_(None))
-            .where(col(SandboxBuildReservation.reserved_at) > now - GRANT_ACCEPTANCE_TIMEOUT)
-            .values(accepted_at=now)
+            .where(col(SandboxBuildReservation.reserved_at) > now_utc - GRANT_ACCEPTANCE_TIMEOUT)
+            .values(accepted_at=now_utc)
         )
         return result.rowcount == 1
 
-    def expire_unaccepted_grants(self, pool_id: str) -> None:
+    def expire_unaccepted_grants(self, pool_id: str, retire_attempt: Callable[[Task, datetime], None]) -> None:
         now = self.database_now()
+        now_utc = now.astimezone(UTC).replace(tzinfo=None)
         live_owner = (
             select(col(Task.id))
             .join(Benchmark, col(Benchmark.id) == col(Task.benchmark))
@@ -837,13 +932,22 @@ class SchedulerRepository:
             .where(col(ExecutorDispatch.id) == col(SandboxBuildReservation.executor_dispatch_id))
             .where(col(ExecutorDispatch.status) == ExecutorDispatchStatus.RUNNING)
             .correlate(SandboxBuildReservation)
-            .exists()
         )
+        if budget_configured():
+            live_owner = live_owner.where(
+                col(Task.model_budget_dispatch_id).is_(None)
+                | (col(Task.model_budget_dispatch_id) == col(ExecutorDispatch.id))
+            )
+            live_owner = live_owner.where(
+                ~_HANDOFF_PENDING
+                | col(ExecutorDispatch.ecs_task_arn).is_not(None)
+                | (col(ExecutorDispatch.lease_expires_at) > now_utc)
+            )
         revocable = and_(
             col(SandboxBuildReservation.pool_id) == queue_pool_lock_id(pool_id),
             col(SandboxBuildReservation.released_at).is_(None),
             col(SandboxBuildReservation.accepted_at).is_(None),
-            (col(SandboxBuildReservation.reserved_at) <= now - GRANT_ACCEPTANCE_TIMEOUT) | ~live_owner,
+            (col(SandboxBuildReservation.reserved_at) <= now_utc - GRANT_ACCEPTANCE_TIMEOUT) | ~live_owner.exists(),
         )
         candidates = self._session.exec(select(col(SandboxBuildReservation.task_row_id)).where(revocable)).all()
         claimed = self.try_task_build_transaction_locks(candidates)
@@ -872,28 +976,28 @@ class SchedulerRepository:
             col(Benchmark.status) == BenchmarkStatus.IN_PROGRESS,
             col(Benchmark.queue_pool_id) == pool_id,
         )
-        reset = self._session.exec(
-            update(Task)
-            .where(tuple_(col(Task.id), col(Task.started_at)).in_(revoked))
-            .where(col(Task.status) == TaskStatus.BUILDING)
-            .where(col(Task.benchmark).in_(queued_benchmarks))
-            .values(
-                status=TaskStatus.PENDING,
-                last_log_at=None,
-                started_at=case(
-                    (col(Task.started_at) >= now, col(Task.started_at) + timedelta(microseconds=1)),
-                    else_=now,
-                ),
+        reset = (
+            self._session.exec(
+                update(Task)
+                .where(tuple_(col(Task.id), col(Task.started_at)).in_(revoked))
+                .where(col(Task.status) == TaskStatus.BUILDING)
+                .where(col(Task.benchmark).in_(queued_benchmarks))
+                .values(status=TaskStatus.PENDING, last_log_at=None)
+                .returning(Task)
+                .execution_options(populate_existing=True)
             )
-            .returning(col(Task.id))
-        ).all()
-        previous = dict(revoked)
-        for (task_row_id,) in reset:
-            attempt_id = queued_sandbox_name(task_row_id, previous[task_row_id]).removeprefix("queued-")
-            RemoteGraderRepository(self._session).close_attempt(task_row_id, attempt_id)
+            .scalars()
+            .all()
+        )
+        previous = {task_id: started_at for task_id, started_at in revoked}
+        for task in reset:
+            self._retire_replaced_attempt(task, previous[task.id], now_utc, retire_attempt)
 
     def database_now(self) -> datetime:
         return self._session.connection().execute(sa_select(func.clock_timestamp())).scalar_one()
+
+    def reservation_instant(self, reserved_at: datetime) -> datetime:
+        return self._session.connection().execute(sa_select(sa_cast(reserved_at, DateTime(timezone=True)))).scalar_one()
 
     def active_reservations(self, pool_id: str) -> ActiveReservations:
         count, vcpu, memory, disk, gpu = (
@@ -995,10 +1099,18 @@ class SchedulerRepository:
         )
 
     def purge_released_reservations(self, pool_id: str, released_before: datetime) -> None:
+        current_build_attempt = (
+            select(col(Task.id))
+            .where(col(Task.id) == col(SandboxBuildReservation.task_row_id))
+            .where(col(Task.started_at) == col(SandboxBuildReservation.attempt_started_at))
+            .where(col(Task.status) == TaskStatus.BUILDING)
+            .correlate(SandboxBuildReservation)
+        )
         self._session.exec(
             delete(SandboxBuildReservation)
             .where(col(SandboxBuildReservation.pool_id) == queue_pool_lock_id(pool_id))
             .where(col(SandboxBuildReservation.released_at) < released_before)
+            .where(~current_build_attempt.exists())
         )
         self._session.exec(
             delete(SandboxGradingReservation)
@@ -1015,6 +1127,23 @@ class SchedulerRepository:
             .where(col(SandboxBuildReservation.phase_dispatch_id) == dispatch_id)
             .where(col(SandboxBuildReservation.accepted_at).is_not(None))
             .where(col(SandboxBuildReservation.released_at).is_(None))
+            .values(phase_dispatch_id=None, phase_token=None)
+        )
+
+    def handoff_terminal_local_dispatch_phases(self, pool_id: str) -> None:
+        now = self.database_now()
+        storage_now = now.astimezone(UTC).replace(tzinfo=None) if now.tzinfo is not None else now
+        terminal_local_dispatches = select(col(ExecutorDispatch.id)).where(
+            col(ExecutorDispatch.status) != ExecutorDispatchStatus.RUNNING,
+            col(ExecutorDispatch.ecs_task_arn).is_(None),
+            col(ExecutorDispatch.lease_expires_at).is_(None) | (col(ExecutorDispatch.lease_expires_at) <= storage_now),
+        )
+        self._session.exec(
+            update(SandboxBuildReservation)
+            .where(col(SandboxBuildReservation.pool_id) == queue_pool_lock_id(pool_id))
+            .where(col(SandboxBuildReservation.accepted_at).is_not(None))
+            .where(col(SandboxBuildReservation.released_at).is_(None))
+            .where(col(SandboxBuildReservation.phase_dispatch_id).in_(terminal_local_dispatches))
             .values(phase_dispatch_id=None, phase_token=None)
         )
 
@@ -1092,7 +1221,10 @@ class SchedulerRepository:
         )
         return {keys[key] for (key,) in locked}
 
-    def reset_abandoned_builds(self, pool_id: str, now: datetime) -> None:
+    def reset_abandoned_builds(
+        self, pool_id: str, now: datetime, retire_attempt: Callable[[Task, datetime], None]
+    ) -> None:
+        now_utc = now.astimezone(UTC).replace(tzinfo=None)
         queued_benchmarks = select(col(Benchmark.id)).where(
             col(Benchmark.status) == BenchmarkStatus.IN_PROGRESS,
             col(Benchmark.queue_pool_id) == pool_id,
@@ -1125,25 +1257,29 @@ class SchedulerRepository:
         if not current:
             return
 
-        reset = self._session.exec(
-            update(Task)
-            .where(col(Task.id).in_(current))
-            .where(col(Task.status) == TaskStatus.BUILDING)
-            .where(col(Task.benchmark).in_(queued_benchmarks))
-            .where(col(Task.id).not_in(unhanded_reservations))
-            .values(
-                status=TaskStatus.PENDING,
-                last_log_at=None,
-                started_at=case(
-                    (col(Task.started_at) >= now, col(Task.started_at) + timedelta(microseconds=1)),
-                    else_=now,
-                ),
+        reset = (
+            self._session.exec(
+                update(Task)
+                .where(col(Task.id).in_(current))
+                .where(col(Task.status) == TaskStatus.BUILDING)
+                .where(col(Task.benchmark).in_(queued_benchmarks))
+                .where(col(Task.id).not_in(unhanded_reservations))
+                .values(status=TaskStatus.PENDING, last_log_at=None)
+                .returning(Task)
+                .execution_options(populate_existing=True)
             )
-            .returning(col(Task.id))
-        ).all()
-        for (task_row_id,) in reset:
-            attempt_id = queued_sandbox_name(task_row_id, current[task_row_id]).removeprefix("queued-")
-            RemoteGraderRepository(self._session).close_attempt(task_row_id, attempt_id)
+            .scalars()
+            .all()
+        )
+        for task in reset:
+            self._retire_replaced_attempt(task, current[task.id], now_utc, retire_attempt)
+
+    def _retire_replaced_attempt(
+        self, task: Task, previous: datetime, now: datetime, retire_attempt: Callable[[Task, datetime], None]
+    ) -> None:
+        self.discard_admission_candidate(task.id, previous)
+        retire_attempt(task, previous)
+        task.started_at = max(previous + timedelta(microseconds=1), now)
 
     def is_waiting(self, task_row_id: UUID, expected_started_at: datetime) -> bool:
         return (

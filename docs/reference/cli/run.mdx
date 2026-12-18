@@ -94,6 +94,7 @@ Show one run's details or several runs' status. Use --follow to stream one run.
 valkyrie run show \
   <RUN_IDS> \
   [--follow] \
+  [--open] \
   [--jsonl] \
   [--json]
 ```
@@ -109,6 +110,11 @@ valkyrie run show \
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--follow"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"boolean"}</code> · default: <code>{"False"}</code></span></div>
   <p className="mb-0 mt-1">{"Connect to the tracker service to stream run updates."}</p>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--open"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"boolean"}</code> · default: <code>{"False"}</code></span></div>
+  <p className="mb-0 mt-1">{"Open the run in your browser."}</p>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
@@ -818,6 +824,7 @@ valkyrie run start \
   [--count <INTEGER>] \
   [--group-name <TEXT>] \
   [--group <UUID>] \
+  [--open] \
   [--jsonl] \
   [--json]
 ```
@@ -858,8 +865,8 @@ valkyrie run start \
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
-  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--concurrency"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"integer"}</code> · default: <code>{"5"}</code> · constraints: {">= 1"}</span></div>
-  <p className="mb-0 mt-1">{"Maximum concurrent tasks. Defaults to 5."}</p>
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--concurrency"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"integer"}</code> · constraints: {">= 1"}</span></div>
+  <p className="mb-0 mt-1">{"Maximum concurrent tasks. Defaults to 5 unless Model Budget paces starts."}</p>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
@@ -950,6 +957,11 @@ valkyrie run start \
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--group"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"UUID"}</code> · default: <code>{"None"}</code></span></div>
   <p className="mb-0 mt-1">{"ID of an existing run group to add the runs to."}</p>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--open"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"boolean"}</code> · default: <code>{"False"}</code></span></div>
+  <p className="mb-0 mt-1">{"Open the started run or run group in your browser."}</p>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">

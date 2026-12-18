@@ -17,7 +17,6 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import httpx
-from cachetools import TTLCache
 import pytest
 import tracker.services.gateway.tokens as gateway_tokens
 from benchmark_service import (
@@ -25,6 +24,8 @@ from benchmark_service import (
     DaytonaProviderConfig,
     MCPServer,
     SandboxCreateRequest,
+    SandboxError as ProviderSandboxError,
+    SandboxNotFoundError,
     SandboxSource,
     TargetedSnapshotSource,
 )
@@ -34,7 +35,6 @@ from benchmark_service.sandbox import DockerProviderConfig, ModalProviderConfig
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 
-import tracker.executor.control_task_api as control_task_api
 import tracker.services.tasks.execute as utils_module
 import tracker.sandbox as sandbox_module
 from tests.unit.services.task_execution_support import (
@@ -44,6 +44,7 @@ from tests.unit.services.task_execution_support import (
     make_retrieve_task_response,
     run_process_task,
 )
+from tests.unit.services.task_execution_support import install_gateway as _install_gateway
 from tracker.auth.identity import RequestIdentity
 from tracker.runtime.services import RuntimeServices
 from tracker.runtime.logs import TaskLogLine
@@ -66,7 +67,7 @@ from tracker.database.models import (
 from executor_protocol import ExecutorDispatchStatus
 from tracker.types import AgentContractRequest
 from tracker.domain import TaskStatus
-from tracker.exceptions import ExecutionAuthorityRevoked, InvalidSandboxConfigurationError
+from tracker.exceptions import ExecutionAuthorityRevoked, InvalidSandboxConfigurationError, SandboxError
 from tracker.executor.control_protocol import AttemptRef, TaskRef
 from tracker.executor.control_tasks import (
     TaskAccountingRequest,
@@ -79,43 +80,11 @@ from tracker.sandbox import SandboxCreationState, create_sandbox
 from tracker.scheduler.admission import SandboxQueueContext
 import tracker.egress_proxy.run_stage as proxy_run_stage
 
-from tracker.clients.model_gateway import tenant
 from tracker.egress_proxy.settings import EgressProxyEndpoint
 
 _GATEWAY_HOST = "gateway.example.test"
 _GENERATION_PROXY_HOST = "generation.benchmark-tracker-dev.vals.ai"
 _EGRESS_PROXY_CIDR = "192.0.2.1/32"
-
-
-def _install_gateway(
-    monkeypatch: pytest.MonkeyPatch,
-    minted: list[dict[str, Any]],
-    mint_requests: list[httpx.Request] | None = None,
-    on_revoke: Callable[[], Awaitable[None]] | None = None,
-    registry_models: dict[str, object] | None = None,
-    expires_at: float = 1_800_000_000.0,
-) -> None:
-
-    async def handle(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/registry":
-            return (
-                httpx.Response(503)
-                if registry_models is None
-                else httpx.Response(200, json={"models": registry_models})
-            )
-        if request.url.path == "/service-auth":
-            if mint_requests is not None:
-                mint_requests.append(request)
-            minted.append(json.loads(request.content))
-            return httpx.Response(200, json={"token": "mgwt_scoped", "lease_id": "lease-1", "expires_at": expires_at})
-        assert request.url.path == "/service-auth/revoke", request.url.path
-        if on_revoke is not None:
-            await on_revoke()
-        return httpx.Response(200, json={"revoked": 1})
-
-    monkeypatch.setattr(tenant, "_registry_cache", TTLCache(maxsize=128, ttl=60))
-    gateway_client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
-    monkeypatch.setattr(tenant, "_http_client", lambda _url: gateway_client)
 
 
 @asynccontextmanager
@@ -250,6 +219,94 @@ class TestQueuedTaskSource:
             for runner in running:
                 runner.cancel()
             await asyncio.gather(*running, return_exceptions=True)
+
+    @pytest.mark.usefixtures("process_benchmark_env")
+    @pytest.mark.description(
+        "A reserved Daytona task retries generation only after confirming removal of the old sandbox."
+    )
+    @pytest.mark.parametrize(
+        "removed",
+        [False, True],
+        ids=["cleanup-unconfirmed", "absence-confirmed-despite-failed-delete"],
+    )
+    async def test_reserved_daytona_agent_requeue_requires_cleanup(
+        self,
+        contract: AgentContractRequest,
+        control_postgres_session: Session,
+        bound_controls: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+        removed: bool,
+    ) -> None:
+        request, task_row, benchmark_id, control = create_task_environment(
+            contract, control_postgres_session, bound_controls
+        )
+        sandbox = SimpleNamespace(
+            id="previous-sandbox", name="previous-sandbox", state="started", labels={}, cost_usd=lambda _ended_at: None
+        )
+        provider = Mock()
+        provider.get_sandbox = AsyncMock(
+            side_effect=[
+                ProviderSandboxError("Confirming read failed"),
+                SandboxNotFoundError("Sandbox removed") if removed else sandbox,
+                sandbox,
+            ]
+        )
+        provider.create_sandbox = AsyncMock(return_value=sandbox)
+        provider.delete_sandbox = AsyncMock(side_effect=ProviderSandboxError("Delete failed"))
+
+        @asynccontextmanager
+        async def provider_context(_config: DaytonaProviderConfig) -> AsyncGenerator[Any, None]:
+            yield provider
+
+        async def enter_queue(
+            *,
+            stack: AsyncExitStack,
+            attempt: AttemptRef,
+            create: Callable[[], Any],
+            on_phase_claimed: Callable[[Any], None],
+            on_phase_released: Callable[[bool], None],
+            **_kwargs: Any,
+        ) -> Any:
+            admission = await control.admit(attempt)
+            assert admission.phase is not None
+            on_phase_claimed(admission.phase)
+            created = await stack.enter_async_context(create())
+            assert await control.transition(
+                TaskMutationRequest(
+                    ref=control.ref,
+                    attempt=attempt,
+                    to_status=TaskStatus.IN_PROGRESS,
+                    expected_status=TaskStatus.BUILDING,
+                )
+            )
+            on_phase_released(True)
+            return created
+
+        queue = SandboxQueueContext(
+            provider=provider,
+            pool_id=reserved_queue_pool_id("pool_test"),
+            control=QueueControl(control.client, control.ref),
+        )
+        monkeypatch.setattr(DaytonaProviderConfig, "create_provider", provider_context)
+        monkeypatch.setattr(utils_module, "create_sandbox", create_sandbox)
+        monkeypatch.setattr(utils_module, "enter_queued_sandbox", enter_queue)
+        run_agent = AsyncMock(
+            side_effect=[
+                SandboxError("Agent transport failed", transient=True),
+                SandboxError("Permanent failure", transient=False),
+            ]
+        )
+        monkeypatch.setattr(utils_module, "_SANDBOX_RETRY_DELAY_SECONDS", 0)
+        monkeypatch.setattr(utils_module, "run_agent", run_agent)
+
+        result = await run_process_task(request, task_row, benchmark_id, runtime_services, control, queue_context=queue)
+
+        assert result == {"task_0": None}
+        control_postgres_session.refresh(task_row)
+        assert task_row.status == TaskStatus.ERROR
+        errors = control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).all()
+        assert any(error.retry_scheduled for error in errors) is removed
 
     @pytest.mark.usefixtures("process_benchmark_env")
     async def test_targeted_source_is_shared_by_admission_and_creation(
@@ -1258,7 +1315,7 @@ class TestProcessTaskEnvironment:
         assert safe_python_paths == [True]
 
     @pytest.mark.description(
-        "The task wall interrupts agent execution and revokes scoped gateway tokens with either credential mode."
+        "Wall expiry cancels the running agent with or without a gateway token and revokes any token minted for it."
     )
     @pytest.mark.parametrize("native_key", [False, True], ids=["without-token", "with-token"])
     @pytest.mark.usefixtures("process_benchmark_env")
@@ -1286,12 +1343,15 @@ class TestProcessTaskEnvironment:
         captured_env_vars: list[dict[str, str]] = []
         minted: list[dict[str, Any]] = []
         revoked = asyncio.Event()
-        wall_timeouts: list[asyncio.Timeout] = []
+        agent_cancelled = asyncio.Event()
+        timeouts: list[asyncio.Timeout] = []
+        sandbox_wall_timeouts: list[asyncio.Timeout] = []
         original_timeout_at = asyncio.timeout_at
 
         def record_timeout_at(when: float | None) -> asyncio.Timeout:
             timeout = original_timeout_at(when)
-            wall_timeouts.append(timeout)
+            timeouts.append(timeout)
+
             return timeout
 
         async def revoke() -> None:
@@ -1302,19 +1362,26 @@ class TestProcessTaskEnvironment:
                 return {}
             return {"MODEL_GATEWAY_URL": "https://gateway.example.test", "MODEL_GATEWAY_API_KEY": "gateway-key"}
 
+        @asynccontextmanager
+        async def capture_sandbox(*args: Any, **kwargs: Any) -> AsyncGenerator[SimpleNamespace, None]:
+            sandbox_wall_timeouts.append(timeouts[-1])
+            async with _capture_sandbox_environment(captured_env_vars, *args, **kwargs) as sandbox:
+                yield sandbox
+
         async def wait_for_wall(*_args: Any, **_kwargs: Any) -> tuple[None, float]:
-            assert wall_timeouts and not wall_timeouts[-1].expired()
-            loop = asyncio.get_running_loop()
-            deadline = wall_timeouts[-1].when()
-            assert deadline is not None
-            assert 0 < deadline - loop.time() <= control_task_api._TASK_WALL_SECONDS
-            wall_timeouts[-1].reschedule(loop.time())
-            await asyncio.Event().wait()
+            (wall,) = sandbox_wall_timeouts
+            assert wall.when() is not None
+            wall.reschedule(asyncio.get_running_loop().time())
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                agent_cancelled.set()
+                raise
             pytest.fail("the wall deadline must interrupt agent execution")
 
         _install_gateway(monkeypatch, minted, on_revoke=revoke)
         monkeypatch.setattr("tracker.services.tasks.execute.resolve_secrets", resolve_secrets)
-        monkeypatch.setattr(utils_module, "create_sandbox", partial(_capture_sandbox_environment, captured_env_vars))
+        monkeypatch.setattr(utils_module, "create_sandbox", capture_sandbox)
         monkeypatch.setattr(utils_module, "run_agent", wait_for_wall)
         monkeypatch.setattr(asyncio, "timeout_at", record_timeout_at)
         monkeypatch.setattr(utils_module, "EXTERNAL_SERVICE_GATEWAY_URL", None)
@@ -1324,6 +1391,7 @@ class TestProcessTaskEnvironment:
         )
 
         assert result == {"task_0": None}
+        assert agent_cancelled.is_set()
         assert len(captured_env_vars) == 1
         if native_key:
             assert captured_env_vars[0]["MODEL_GATEWAY_API_KEY"] == "mgwt_scoped"

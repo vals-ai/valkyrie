@@ -43,7 +43,7 @@ from tracker.auth.identity import RequestIdentity
 from tracker.services.results import fetch_final_score_inputs
 from tracker.services.runs.regrade import regrade_run, regrade_task_rows, regrade_tasks
 from tracker.services.runs.stop import initiate_stop_benchmark
-from tracker.services.runs.retry import regrade_rerun_error, reset_to_in_progress_status
+from tracker.services.runs.retry import prepare_retry_state, regrade_rerun_error, reset_to_in_progress_status
 from tracker.services.benchmarks import fetch_benchmark_row
 from tracker.services.tasks.error_summary import summarize_task_errors
 from tracker.services.tasks.execute import TaskMonitor
@@ -248,12 +248,12 @@ class TestRunFinalization:
         postgres_session.refresh(benchmark)
         assert benchmark.current_execution_release_id is not None
         promote_release(postgres_session, benchmark.current_execution_release_id)
+        retry_state = prepare_retry_state(benchmark, postgres_session, True, [task.task_id], org, for_update=True)
         reset_to_in_progress_status(
             benchmark,
             postgres_session,
-            retry=True,
+            current_state=retry_state,
             retry_mode=RetryMode.FROM_SCRATCH,
-            rerun_task_ids=[task.task_id],
             org=org,
             verified_task_ids=[task.task_id],
         )
@@ -367,12 +367,14 @@ class TestRunFinalization:
                         slice_str=None,
                         dataset=retry_benchmark.arguments.dataset,
                     )
+                    retry_state = prepare_retry_state(
+                        retry_benchmark, retry_session, True, [task.task_id], org, for_update=True
+                    )
                     verified_task_ids = reset_to_in_progress_status(
                         retry_benchmark,
                         retry_session,
-                        retry=True,
+                        current_state=retry_state,
                         retry_mode=RetryMode.FROM_SCRATCH,
-                        rerun_task_ids=[task.task_id],
                         org=org,
                         verified_task_ids=verified.task_ids,
                     )
@@ -1002,8 +1004,9 @@ def test_regrade_run_default_retry_leaves_skipped_tasks_out(postgres_session: Se
     postgres_session.commit()
 
     assert regrade_rerun_error(run, postgres_session, True, [], org, RetryMode.AUTO) is None
+    retry_state = prepare_retry_state(run, postgres_session, True, [], org, for_update=True)
     reset_to_in_progress_status(
-        run, postgres_session, retry=True, retry_mode=RetryMode.AUTO, rerun_task_ids=[], org=org, verified_task_ids=[]
+        run, postgres_session, current_state=retry_state, retry_mode=RetryMode.AUTO, org=org, verified_task_ids=[]
     )
     postgres_session.commit()
 

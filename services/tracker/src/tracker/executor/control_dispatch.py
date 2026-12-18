@@ -13,6 +13,7 @@ from executor_protocol import (
     ExecutorDispatchStatus,
     executor_payload_benchmark_id,
 )
+from tracker.clients.model_budget import budget_configured
 from tracker.database.models import ExecutorDispatch, ExecutorDispatchPayload
 from tracker.database.session import get_session
 from tracker.domain import BenchmarkStatus, FailureCategory
@@ -29,15 +30,15 @@ from tracker.executor.control_protocol import (
 )
 from tracker.executor.control_store import (
     Invocation,
-    complete_response,
     authenticated_invocation,
+    complete_response,
     dispatch_storage_time,
     invocation_digest,
     require_dispatch_owner,
     require_invocation_key,
     verify_invocation,
 )
-from tracker.executor.dispatch_control import record_dispatch_failure
+from tracker.executor.dispatch_control import preflight_dispatch_policies, record_dispatch_failure
 from tracker.executor.dispatch_payload import SealedPayload, open_payload
 from tracker.executor.release_control import share_executor_admission
 from tracker.repositories.benchmark import BenchmarkRepository
@@ -134,7 +135,8 @@ def claim_dispatch(
     snapshot = _eligible_claim(session, request, digest, must_still_replay=False)
     if isinstance(snapshot, ClaimDispatchResponse):
         return snapshot
-    _, initial_replay, _, _, sealed_row = snapshot
+    dispatch_preview, initial_replay, _, _, sealed_row = snapshot
+    benchmark_id = dispatch_preview.benchmark_id
     sealed = SealedPayload(sealed_row.ciphertext, sealed_row.encrypted_data_key, sealed_row.nonce)
     session.rollback()
     try:
@@ -147,6 +149,7 @@ def claim_dispatch(
     else:
         decrypt_failed = False
 
+    states = preflight_dispatch_policies(session, {benchmark_id}) if decrypt_failed and not initial_replay else {}
     revalidated = _eligible_claim(session, request, digest, must_still_replay=initial_replay)
     if isinstance(revalidated, ClaimDispatchResponse):
         return revalidated
@@ -159,6 +162,7 @@ def claim_dispatch(
             benchmark_id=dispatch.benchmark_id,
             dispatch_id=request.dispatch_id,
             task_ids=dispatch.assigned_task_ids or [],
+            states=states,
             error_message=f"Executor payload decrypt failed: {error_type}",
             producer="executor_dispatch",
             operation="claim_dispatch",
@@ -278,6 +282,9 @@ def finish_dispatch(
     session: Session = Depends(get_session),
 ) -> FinishDispatchResponse:
     verify_invocation(session, invocation, request.ref)
+    states = {}
+    if isinstance(request, FailedFinishDispatchRequest) and budget_configured():
+        states = preflight_dispatch_policies(session, {request.ref.benchmark_id})
     share_executor_admission(session)
     benchmark = BenchmarkRepository(session).get_by_id(request.ref.benchmark_id, for_update=True)
     if benchmark is None:
@@ -302,6 +309,7 @@ def finish_dispatch(
             benchmark_id=benchmark.id,
             dispatch_id=dispatch.id,
             task_ids=dispatch.assigned_task_ids or [],
+            states=states,
             error_message=request.error_message,
             producer="executor_dispatch",
             operation="finish_dispatch",

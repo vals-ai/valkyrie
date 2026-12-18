@@ -75,9 +75,9 @@ class GatewayRegistry(BaseModel):
 _registry_cache = TTLCache[tuple[str, str], GatewayRegistry](maxsize=128, ttl=60)
 
 
-async def gateway_registry(url: str, api_key: str) -> GatewayRegistry | None:
+async def gateway_registry(url: str, api_key: str, *, fresh: bool = False) -> GatewayRegistry | None:
     cache_key = (url, hashlib.sha256(api_key.encode()).hexdigest())
-    if cache_key in _registry_cache:
+    if not fresh and cache_key in _registry_cache:
         return _registry_cache[cache_key]
     try:
         response = await _http_client(url).get(
@@ -89,10 +89,9 @@ async def gateway_registry(url: str, api_key: str) -> GatewayRegistry | None:
         response.raise_for_status()
         registry = GatewayRegistry.model_validate(response.json())
     except (httpx.HTTPError, ValueError):
-        logger.warning("Model Gateway registry lookup failed, deferring model validation to token minting")
+        logger.warning("Model Gateway registry lookup failed")
         return None
     _registry_cache[cache_key] = registry
-
     return registry
 
 

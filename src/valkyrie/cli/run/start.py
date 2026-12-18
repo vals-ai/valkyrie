@@ -23,9 +23,10 @@ from valkyrie.cli.client import call, retry_unavailable
 from valkyrie.cli.display import command, details, emit, fail, local_time, one_line, json_option, warn
 from valkyrie.cli.project import describe_project, project_option
 from valkyrie.cli.resource import validate_versioned_dataset_reference
-from valkyrie.cli.run.progress import follow_run_status
+from valkyrie.cli.run.progress import concurrency_text, follow_run_status
 from valkyrie.cli.run.task_ids import resolve_task_ids
 from valkyrie.cli.tracker_profiles import TrackerProfiles
+from valkyrie.cli.web import group_url, open_web_url, resolve_organization, run_url
 
 if TYPE_CHECKING:
     from valkyrie.sdk import ValkyrieClient
@@ -37,7 +38,7 @@ _CLEAR_LINE = "\r\033[K"
 def format_run_start_details(
     benchmark: str,
     dataset: str | None,
-    concurrency: int,
+    concurrency: int | None,
     slice_str: str | None,
     task_ids: str | None,
     priority: int | None,
@@ -47,7 +48,7 @@ def format_run_start_details(
         [
             ("Name", benchmark),
             ("Dataset", dataset or "default"),
-            ("Concurrency", str(concurrency)),
+            ("Concurrency", str(concurrency) if concurrency is not None else "Tracker default"),
             ("Priority override", str(priority) if priority is not None else None),
             ("Slice", slice_str),
             ("Task IDs", (task_ids[:60] + "..." if len(task_ids) > 60 else task_ids) if task_ids else "all tasks"),
@@ -81,7 +82,9 @@ def format_agent_start_details(
     click.echo(err=True)
 
 
-def format_start_benchmark_response(start_benchmark_response: StartBenchmarkResponse, follow: bool = False) -> None:
+def format_start_benchmark_response(
+    start_benchmark_response: StartBenchmarkResponse, follow: bool = False, *, organization: str | None = None
+) -> None:
     run_id = str(start_benchmark_response.benchmark_id)
     version = start_benchmark_response.dataset_version
     project = start_benchmark_response.project
@@ -89,9 +92,15 @@ def format_start_benchmark_response(start_benchmark_response: StartBenchmarkResp
         "Run details",
         [
             ("Run ID", run_id),
+            ("Web", run_url(run_id, organization=organization)),
             ("Tracker", TrackerProfiles.load().describe(ValkyrieConfig().url)),
             ("Started at", local_time(start_benchmark_response.started_at)),
-            ("Max concurrency", str(start_benchmark_response.concurrency)),
+            (
+                "Max concurrency",
+                concurrency_text(
+                    start_benchmark_response.concurrency, uncapped=start_benchmark_response.model_budget_uncapped
+                ),
+            ),
             ("Total tasks", str(start_benchmark_response.task_count)),
             ("Dataset version", version.label or version.id if version else "not pinned"),
             ("Spend", describe_project(project) if project is not None else "untagged"),
@@ -183,9 +192,8 @@ def _dataset_reference(dataset: str | None, benchmark: str | None) -> HostedData
 @click.option(
     "--concurrency",
     type=click.IntRange(min=1),
-    default=5,
     required=False,
-    help="Maximum concurrent tasks. Defaults to 5.",
+    help="Maximum concurrent tasks. Defaults to 5 unless Model Budget paces starts.",
 )
 @click.option(
     "--lambda",
@@ -292,6 +300,7 @@ def _dataset_reference(dataset: str | None, benchmark: str | None) -> HostedData
 )
 @click.option("--group-name", default=None, help="Name of a new run group to start the runs in.")
 @click.option("--group", "group_id", type=UUID, default=None, help="ID of an existing run group to add the runs to.")
+@click.option("--open", "open_browser", is_flag=True, help="Open the started run or run group in your browser.")
 @json_option(stream=True)
 def start(
     agent: str,
@@ -299,7 +308,7 @@ def start(
     agent_sha256: str | None,
     models: tuple[str, ...],
     benchmark: str | None,
-    concurrency: int,
+    concurrency: int | None,
     lambda_function: str | None,
     task_ids: str | None,
     slice_str: str | None,
@@ -318,6 +327,7 @@ def start(
     count: int,
     group_name: str | None,
     group_id: UUID | None,
+    open_browser: bool,
     output_format: str,
 ) -> None:
     if group_name is not None and group_id is not None:
@@ -408,7 +418,10 @@ def start(
             _warn_unknown_outcome()
             raise
         click.echo(_CLEAR_LINE, nl=False, err=True)
-        format_start_benchmark_response(response, follow)
+        organization = await resolve_organization(client)
+        format_start_benchmark_response(response, follow, organization=organization)
+        if open_browser:
+            open_web_url(run_url(response.benchmark_id, organization=organization))
         return [response.benchmark_id]
 
     async def launch_group(client: ValkyrieClient, agent_name: str, benchmark_name: str) -> list[UUID]:
@@ -448,9 +461,14 @@ def start(
                 fail(f"{line}: {one_line(launched.error or '')}")
             else:
                 click.echo(line, err=True)
+        organization = await resolve_organization(client)
         details(
             "Run group",
-            [("Group ID", str(response.group.id)), ("Name", response.group.name)],
+            [
+                ("Group ID", str(response.group.id)),
+                ("Web", group_url(response.group.id, organization=organization)),
+                ("Name", response.group.name),
+            ],
             [
                 ("Track progress", command("group", "show", str(response.group.id))),
                 ("Errors", command("group", "errors", str(response.group.id))),
@@ -458,6 +476,8 @@ def start(
             ],
             err=True,
         )
+        if open_browser:
+            open_web_url(group_url(response.group.id, organization=organization))
         failed = sum(launched.outcome is LaunchOutcome.FAILED for launched in response.runs)
         if failed:
             raise click.ClickException(

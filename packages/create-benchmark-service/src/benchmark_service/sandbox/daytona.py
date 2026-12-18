@@ -1662,6 +1662,12 @@ class DaytonaSandboxProvider(SandboxProvider):
                 continue
             yield DaytonaSandbox(sandbox, self._daytona)
 
+    async def has_unfinished_sandboxes(self, query: SandboxQuery) -> bool:
+        return any(
+            sandbox.state not in (SandboxState.STOPPED, SandboxState.DESTROYED)
+            for sandbox in await self._list_sandboxes(query)
+        )
+
     @_PROVIDER_RETRY
     async def _list_sandboxes(self, query: SandboxQuery) -> list[AsyncSandbox]:
         try:

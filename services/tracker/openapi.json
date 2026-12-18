@@ -3025,6 +3025,347 @@
         ]
       }
     },
+    "/budget/models": {
+      "get": {
+        "summary": "List Models",
+        "description": "List configured Budget model policies.",
+        "operationId": "list_models",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/BudgetModelPolicy"
+                  },
+                  "type": "array",
+                  "title": "Response List Models"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is not a platform administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "This Tracker does not support operator login.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Model Budget is not configured or reachable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/budget/models/{model_key}": {
+      "get": {
+        "summary": "Show Model",
+        "description": "Return a model's effective Budget policy.",
+        "operationId": "show_model",
+        "parameters": [
+          {
+            "name": "model_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Model Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetModelPolicyDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is not a platform administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "This Tracker does not support operator login.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Model Budget is not configured or reachable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "patch": {
+        "summary": "Set Model",
+        "description": "Update a model's Budget policy.",
+        "operationId": "set_model",
+        "parameters": [
+          {
+            "name": "model_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Model Key"
+            }
+          },
+          {
+            "name": "expected_quota_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expected Quota Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BudgetPolicyUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetModelPolicyDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is not a platform administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "This Tracker does not support operator login.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Model Budget is not configured or reachable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The change conflicts with the current quota or active holds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The change does not produce a valid model policy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetPolicyValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Reset Model",
+        "description": "Reset a model's Budget policy. When the registry is stale, only turn admission off.",
+        "operationId": "reset_model",
+        "parameters": [
+          {
+            "name": "model_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Model Key"
+            }
+          },
+          {
+            "name": "expected_quota_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expected Quota Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetModelPolicyDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is not a platform administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "This Tracker does not support operator login.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Model Budget is not configured or reachable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The change conflicts with the current quota or active holds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The change does not produce a valid model policy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetPolicyValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
     "/orgs": {
       "get": {
         "tags": [
@@ -11240,6 +11581,26 @@
               }
             }
           },
+          "400": {
+            "description": "The run request does not meet admission requirements.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency required to admit the run is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -11689,7 +12050,7 @@
     "/stop-benchmark/{benchmark_id}": {
       "post": {
         "summary": "Stop Benchmark",
-        "description": "Stop a run by its ID.\n\nWith force, the run stops right away and sandboxes are killed without waiting for teardown.",
+        "description": "Stop a run by its ID.\n\nWith force, request sandbox termination immediately. Budget retains quota until teardown is confirmed.",
         "operationId": "stop_benchmark",
         "parameters": [
           {
@@ -11729,6 +12090,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/StopBenchmarkResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Could not confirm force-stop targets or termination.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             }
@@ -15277,6 +15648,32 @@
           "status": {
             "$ref": "#/components/schemas/BenchmarkStatus"
           },
+          "model_budget_uncapped": {
+            "type": "boolean",
+            "title": "Model Budget Uncapped",
+            "default": false
+          },
+          "admission_wait_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admission Wait Reason"
+          },
+          "budget": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunBudgetStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "started_at": {
             "type": "string",
             "format": "date-time",
@@ -15583,6 +15980,17 @@
             },
             "type": "object",
             "title": "Task State Counts"
+          },
+          "admission_wait_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admission Wait Reason"
           }
         },
         "type": "object",
@@ -16019,6 +16427,541 @@
         },
         "type": "object",
         "title": "Body_stop_benchmark"
+      },
+      "BudgetEstimatorScore": {
+        "properties": {
+          "estimator": {
+            "type": "string",
+            "title": "Estimator"
+          },
+          "scored_attempts": {
+            "type": "integer",
+            "title": "Scored Attempts"
+          },
+          "miss_rate": {
+            "type": "number",
+            "title": "Miss Rate"
+          }
+        },
+        "type": "object",
+        "required": [
+          "estimator",
+          "scored_attempts",
+          "miss_rate"
+        ],
+        "title": "BudgetEstimatorScore"
+      },
+      "BudgetGatewayPolicy": {
+        "properties": {
+          "tpm": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tpm"
+          },
+          "count_cache_reads": {
+            "type": "boolean",
+            "title": "Count Cache Reads"
+          }
+        },
+        "type": "object",
+        "required": [
+          "tpm",
+          "count_cache_reads"
+        ],
+        "title": "BudgetGatewayPolicy"
+      },
+      "BudgetModelPolicy": {
+        "properties": {
+          "model_key": {
+            "type": "string",
+            "title": "Model Key"
+          },
+          "quota_key": {
+            "type": "string",
+            "title": "Quota Key"
+          },
+          "quota_members": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Quota Members"
+          },
+          "pending_quota_changes": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Pending Quota Changes"
+          },
+          "registry_observed_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Registry Observed At"
+          },
+          "registry_stale": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Registry Stale"
+          },
+          "registry_policy_invalid": {
+            "type": "boolean",
+            "title": "Registry Policy Invalid"
+          },
+          "gateway": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetGatewayPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effective": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetPolicySettings"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "used_tpm": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Used Tpm"
+          },
+          "defaults": {
+            "$ref": "#/components/schemas/BudgetPolicySettings"
+          },
+          "overrides": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Overrides"
+          },
+          "estimator_available": {
+            "type": "boolean",
+            "title": "Estimator Available",
+            "default": true
+          },
+          "running_estimator_available": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Running Estimator Available"
+          },
+          "estimator_scores": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetEstimatorScore"
+            },
+            "type": "array",
+            "title": "Estimator Scores"
+          }
+        },
+        "type": "object",
+        "required": [
+          "model_key",
+          "quota_key",
+          "quota_members",
+          "pending_quota_changes",
+          "registry_observed_at",
+          "registry_policy_invalid",
+          "gateway",
+          "effective",
+          "used_tpm",
+          "defaults",
+          "overrides"
+        ],
+        "title": "BudgetModelPolicy"
+      },
+      "BudgetModelPolicyDetail": {
+        "properties": {
+          "model_key": {
+            "type": "string",
+            "title": "Model Key"
+          },
+          "quota_key": {
+            "type": "string",
+            "title": "Quota Key"
+          },
+          "quota_members": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Quota Members"
+          },
+          "pending_quota_changes": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Pending Quota Changes"
+          },
+          "registry_observed_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Registry Observed At"
+          },
+          "registry_stale": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Registry Stale"
+          },
+          "registry_policy_invalid": {
+            "type": "boolean",
+            "title": "Registry Policy Invalid"
+          },
+          "gateway": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetGatewayPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effective": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetPolicySettings"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "used_tpm": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Used Tpm"
+          },
+          "defaults": {
+            "$ref": "#/components/schemas/BudgetPolicySettings"
+          },
+          "overrides": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Overrides"
+          },
+          "estimator_available": {
+            "type": "boolean",
+            "title": "Estimator Available",
+            "default": true
+          },
+          "running_estimator_available": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Running Estimator Available"
+          },
+          "estimator_scores": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetEstimatorScore"
+            },
+            "type": "array",
+            "title": "Estimator Scores"
+          },
+          "running_tasks": {
+            "type": "integer",
+            "title": "Running Tasks"
+          },
+          "held_tasks": {
+            "type": "integer",
+            "title": "Held Tasks"
+          }
+        },
+        "type": "object",
+        "required": [
+          "model_key",
+          "quota_key",
+          "quota_members",
+          "pending_quota_changes",
+          "registry_observed_at",
+          "registry_policy_invalid",
+          "gateway",
+          "effective",
+          "used_tpm",
+          "defaults",
+          "overrides",
+          "running_tasks",
+          "held_tasks"
+        ],
+        "title": "BudgetModelPolicyDetail"
+      },
+      "BudgetPolicySettings": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "tpm": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tpm"
+          },
+          "target": {
+            "type": "number",
+            "title": "Target",
+            "default": 0.7
+          },
+          "count_cache_reads": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Count Cache Reads"
+          },
+          "estimator": {
+            "type": "string",
+            "title": "Estimator",
+            "default": "trained"
+          },
+          "running_estimator": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Running Estimator"
+          },
+          "pacing_share": {
+            "type": "number",
+            "title": "Pacing Share",
+            "default": 0.5
+          },
+          "pacing_refill_seconds": {
+            "type": "integer",
+            "title": "Pacing Refill Seconds",
+            "default": 300
+          }
+        },
+        "type": "object",
+        "required": [
+          "enabled",
+          "tpm",
+          "count_cache_reads"
+        ],
+        "title": "BudgetPolicySettings"
+      },
+      "BudgetPolicyUpdate": {
+        "properties": {
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "tpm": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 9.223372036854776e+18,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tpm"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          },
+          "count_cache_reads": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Count Cache Reads"
+          },
+          "estimator": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 80,
+                "pattern": "^(trained|[a-z][a-z0-9_-]*[-_]v[1-9][0-9]*)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Estimator"
+          },
+          "running_estimator": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 80,
+                "pattern": "^[a-z][a-z0-9_-]*[-_]v[1-9][0-9]*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Running Estimator"
+          },
+          "pacing_share": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "exclusiveMinimum": 0.0,
+                "description": "Set the bucket capacity as a fraction of current room."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pacing Share"
+          },
+          "pacing_refill_seconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 86400.0,
+                "exclusiveMinimum": 0.0,
+                "description": "Set the number of seconds to refill the pacing bucket."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pacing Refill Seconds"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "BudgetPolicyUpdate"
+      },
+      "BudgetPolicyValidationError": {
+        "properties": {
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            ],
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "detail"
+        ],
+        "title": "BudgetPolicyValidationError"
       },
       "CostsByEmailResponse": {
         "properties": {
@@ -21750,6 +22693,48 @@
         "title": "RunArtifactsResponse",
         "description": "One page of run artifacts."
       },
+      "RunBudgetStatus": {
+        "properties": {
+          "used_tpm": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Used Tpm"
+          },
+          "admission_limit_tpm": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admission Limit Tpm"
+          },
+          "holding_tasks": {
+            "type": "integer",
+            "title": "Holding Tasks"
+          },
+          "waiting_tasks": {
+            "type": "integer",
+            "title": "Waiting Tasks"
+          }
+        },
+        "type": "object",
+        "required": [
+          "used_tpm",
+          "admission_limit_tpm",
+          "holding_tasks",
+          "waiting_tasks"
+        ],
+        "title": "RunBudgetStatus"
+      },
       "RunCosts": {
         "properties": {
           "run_id": {
@@ -23579,6 +24564,17 @@
             ],
             "title": "Error Message"
           },
+          "admission_wait_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admission Wait Reason"
+          },
           "cloudwatch_url": {
             "anyOf": [
               {
@@ -23689,6 +24685,17 @@
               }
             ]
           },
+          "admission_wait_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admission Wait Reason"
+          },
           "evaluation_result": {
             "anyOf": [
               {
@@ -23752,6 +24759,17 @@
               }
             ],
             "title": "Email"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
           }
         },
         "type": "object",
@@ -24038,6 +25056,11 @@
           "concurrency": {
             "type": "integer",
             "title": "Concurrency"
+          },
+          "model_budget_uncapped": {
+            "type": "boolean",
+            "title": "Model Budget Uncapped",
+            "default": false
           },
           "started_at": {
             "type": "string",
@@ -24614,6 +25637,17 @@
                 "type": "null"
               }
             ]
+          },
+          "admission_wait_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admission Wait Reason"
           },
           "reward": {
             "anyOf": [

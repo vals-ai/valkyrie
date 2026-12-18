@@ -33,26 +33,29 @@ def _invoke(tracker: MockTracker, response: TasksResponse, *arguments: str):
     return CliRunner().invoke(tasks, [str(RUN_ID), *arguments])
 
 
-@pytest.mark.description("Text tasks show a category column that is blank for legacy rows.")
+@pytest.mark.description("The task table shows errors and pending admission waits under Reason.")
 def test_tasks_text_shows_category_column_and_blank_for_legacy_rows(tracker: MockTracker) -> None:
+    pending = _summary(3).model_copy(update={"status": TaskStatus.PENDING, "admission_wait_reason": "quota wait"})
     response = TasksResponse(
         tasks=[
             _summary(0, error="Agent command failed with exit code 2", category=FailureCategory.AGENT),
             _summary(1, error="legacy failure"),
             _summary(2),
+            pending,
         ],
-        total_count=3,
+        total_count=4,
     )
 
     result = _invoke(tracker, response)
 
     assert result.exit_code == 0, result.output
     header, *body = [line for line in result.output.splitlines() if line.strip()]
-    assert header.split() == ["Task", "Status", "Category", "Error", "Started", "Last", "log", "Finished"]
+    assert header.split() == ["Task", "Status", "Category", "Reason", "Started", "Last", "log", "Finished"]
     category_start = header.index("Category")
-    error_start = header.index("Error")
-    rows = {line.split()[0]: line[category_start:error_start].strip() for line in body if line.startswith("task-")}
-    assert rows == {"task-0": "agent", "task-1": "", "task-2": ""}
+    reason_start = header.index("Reason")
+    rows = {line.split()[0]: line[category_start:reason_start].strip() for line in body if line.startswith("task-")}
+    assert rows == {"task-0": "agent", "task-1": "", "task-2": "", "task-3": ""}
+    assert "quota wait" in next(line for line in body if line.startswith("task-3"))
     assert "Agent command failed with exit code 2" in result.output
     assert all(line.rstrip().endswith("-") for line in body if line.startswith("task-"))
 

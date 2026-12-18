@@ -6,7 +6,13 @@ from uuid import UUID
 from tracker import config
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
 from tracker.exceptions import SecretAccessDeniedError, SecretNotFoundError
-from tracker.runtime.secrets import TENANT_SECRET_ROOT, SecretStore, SecretValue, secret_display_name
+from tracker.runtime.secrets import (
+    TENANT_SECRET_ROOT,
+    SecretStore,
+    SecretValue,
+    secret_display_name,
+    stage_secret_name,
+)
 
 if TYPE_CHECKING:
     from tracker.database.models import Org
@@ -49,12 +55,14 @@ def is_other_tenant_secret(name: str, org_id: UUID) -> bool:
 
 
 def resolve_secret_name(name: str, *, org_id: UUID, org_name: str, auth_required: bool) -> str:
+    name = stage_secret_name(name)
     if not auth_required or may_use_shared_secrets(org_name) or name.startswith(TENANT_SECRET_ROOT):
         return name
     return f"{tenant_secret_prefix(org_id)}{name}"
 
 
 def secret_name_candidates(name: str, *, org_id: UUID, org_name: str, auth_required: bool) -> list[str]:
+    name = stage_secret_name(name)
     if auth_required and may_use_shared_secrets(org_name) and not name.startswith(TENANT_SECRET_ROOT):
         return [f"{tenant_secret_prefix(org_id)}{name}", name]
     return [resolve_secret_name(name, org_id=org_id, org_name=org_name, auth_required=auth_required)]
@@ -130,7 +138,7 @@ def validate_contract_secrets(
 ) -> None:
     prefix = tenant_secret_prefix(org_id)
     blocked_provider: set[str] = set()
-    for name in provider_secret_names:
+    for name in map(stage_secret_name, provider_secret_names):
         display = secret_display_name(name)
         blocked_provider.update({name, display, f"{prefix}{display}"})
     allowed_gateway = allowed_gateway_secrets or {}

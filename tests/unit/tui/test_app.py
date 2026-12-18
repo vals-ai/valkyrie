@@ -4,6 +4,7 @@ import subprocess
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
+import threading
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import cast
@@ -24,7 +25,14 @@ from valkyrie.tui.browse import KeysScreen
 from valkyrie.tui.datasets import DatasetPreview, DatasetsScreen, DatasetTasksScreen
 from valkyrie.tui.errors import ErrorsScreen
 from valkyrie.tui.fake import FIXTURES, FakeSource
-from valkyrie.sdk import ValkyrieAPIError, ValkyrieClient, ValkyrieConfig, ValkyrieSDKError
+from valkyrie.sdk import (
+    LoginSession,
+    ValkyrieAPIError,
+    ValkyrieClient,
+    ValkyrieConfig,
+    ValkyrieConfigError,
+    ValkyrieSDKError,
+)
 from valkyrie.sdk.models import (
     BenchmarkStatus,
     BenchmarkStatusEntry,
@@ -37,7 +45,15 @@ from valkyrie.sdk.models import (
 )
 from valkyrie.tui.run import RunScreen, TaskLog, _detail, log_line
 from valkyrie.tui.runs import MenuScreen, RunsScreen
-from valkyrie.tui.source import ACTIVE_TASKS, FINAL_STATUSES, LIVE_STATUSES, Environment, RunSource, TrackerSource
+from valkyrie.tui.source import (
+    ACTIVE_TASKS,
+    FINAL_STATUSES,
+    LIVE_STATUSES,
+    Environment,
+    RunSource,
+    TrackerSource,
+    TrackerSwitcher,
+)
 from valkyrie.tui.widgets import TopBar
 
 from tests.unit.tui.conftest import MockClock
@@ -198,6 +214,9 @@ class TestRunsScreen:
             def open(self, url: str) -> RunSource:
                 return sources[url]
 
+            def login(self, url: str, announce: Callable[[str, str], None]) -> LoginSession:
+                raise AssertionError("no login expected")
+
         app = ValkyrieApp(first, now=clock, switcher=Switcher())
 
         async def close() -> None:
@@ -244,6 +263,9 @@ class TestRunsScreen:
 
             def open(self, url: str) -> RunSource:
                 return sources[url]
+
+            def login(self, url: str, announce: Callable[[str, str], None]) -> LoginSession:
+                raise AssertionError("no login expected")
 
         app = ValkyrieApp(sources[urls[0]], now=clock, switcher=Switcher())
         async with app.run_test(size=_SIZE) as pilot:
@@ -599,7 +621,7 @@ class TestRunScreen:
             await pilot.click(pane, offset=(4, 0))
             assert pane.current == "logs"
             await pilot.click(pane, offset=(12, 0))
-            assert pane.current == "detail"
+            assert pane.current == "trace"
 
             await pilot.press("escape")
             runs = cast(RunsScreen, pilot.app.screen)
@@ -727,7 +749,7 @@ async def test_a_tracker_without_credentials_opens(monkeypatch: pytest.MonkeyPat
     await source.close()
 
 
-@pytest.mark.description("A 401 from the Tracker shows a notice to run `valk login`.")
+@pytest.mark.description("A 401 from the Tracker shows a notice to press `l` to log in.")
 @pytest.mark.parametrize(("method", "keys"), [("runs", ()), ("datasets", ("d",))])
 async def test_a_tracker_that_needs_a_login_says_how_to_log_in(
     clock: MockClock, monkeypatch: pytest.MonkeyPatch, method: str, keys: tuple[str, ...]
@@ -745,7 +767,7 @@ async def test_a_tracker_that_needs_a_login_says_how_to_log_in(
         await pilot.press(*keys)
         await _settle(pilot)
 
-    assert any("valk login" in message for message in notified)
+    assert any("Press l to log in" in message for message in notified)
 
 
 @pytest.mark.description(
@@ -942,3 +964,102 @@ def test_ui_reaches_the_tracker_only_through_the_sdk() -> None:
     loaded = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
 
     assert loaded.strip() == "[]"
+
+
+@pytest.mark.description(
+    "Pressing `l` signs in to the current Tracker from the TUI and shows the code to confirm.\n\n"
+    "Test cases:\n"
+    "- An approved login is saved and the runs reload.\n"
+    "- A denied login says why and keeps the old source.\n"
+    "- Escape before approval saves nothing, even when approval arrives later."
+)
+@pytest.mark.parametrize("outcome", ["approved", "denied", "cancelled"])
+async def test_l_logs_in_without_leaving_the_tui(
+    clock: MockClock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("VALKYRIE_API_KEY", raising=False)
+    monkeypatch.setattr("valkyrie.tui.login._has_gui_browser", lambda: True)
+    url = "https://dev-tracker.test"
+    before, after = FakeSource(clock=clock, follow=False), FakeSource(clock=clock, follow=False)
+    before.environment = after.environment = Environment("dev", url)
+    opened: list[str] = []
+    browser_opened = threading.Event()
+
+    def open_browser(link: str) -> None:
+        opened.append(link)
+        browser_opened.set()
+
+    monkeypatch.setattr("webbrowser.open", open_browser)
+    approved = threading.Event()
+    returned = threading.Event()
+
+    class Switcher:
+        def choices(self) -> list[Environment]:
+            return [before.environment]
+
+        def open(self, url: str) -> RunSource:
+            return after
+
+        def login(self, url: str, announce: Callable[[str, str], None]) -> LoginSession:
+            announce(f"{url}/device", "ABCD-1234")
+            if outcome == "cancelled":
+                approved.wait(5)
+            returned.set()
+            if outcome == "denied":
+                raise ValkyrieConfigError("The login was denied.")
+            return LoginSession(
+                tracker_url=url,
+                project_id="p",
+                refresh_url="https://login.test/refresh",
+                access_token="a",
+                expires_at=0,
+            )
+
+    app = ValkyrieApp(before, now=clock, switcher=Switcher())
+    notified: list[str] = []
+    monkeypatch.setattr(app, "notify", lambda message, **_: notified.append(str(message)))
+    async with app.run_test(size=_SIZE) as pilot:
+        await _settle(pilot)
+        await pilot.press("l")
+        if outcome == "cancelled":
+            await pilot.pause()
+            assert "ABCD-1234" in str(pilot.app.screen.query_one("#login", Static).render())
+            await pilot.press("escape")
+            approved.set()
+            assert returned.wait(5)
+        await _settle(pilot)
+
+        assert browser_opened.wait(5)
+        assert opened == [f"{url}/device"]
+        assert isinstance(pilot.app.screen, RunsScreen)
+        assert app.source is (after if outcome == "approved" else before)
+    assert (LoginSession.load(url) is not None) == (outcome == "approved")
+    expected = {"approved": ["Logged in to dev."], "denied": ["The login was denied."], "cancelled": []}[outcome]
+    assert [message for message in notified if "dev" in message or "denied" in message] == expected
+
+
+@pytest.mark.description(
+    "The Tracker menu lists saved profiles by name next to Trackers with a saved login, without repeats. "
+    "Opening one keeps its name and a catalog cache key."
+)
+def test_tracker_switcher_names_profiles_and_adds_other_logins(monkeypatch: pytest.MonkeyPatch) -> None:
+    other = LoginSession(
+        tracker_url="https://other.test",
+        project_id="p",
+        refresh_url="https://login.test/refresh",
+        access_token="a",
+        expires_at=0,
+    )
+    dev = other.model_copy(update={"tracker_url": "https://dev.test"})
+    monkeypatch.setattr(LoginSession, "saved", classmethod(lambda cls: [dev, other]))
+    switcher = TrackerSwitcher({"vals": "https://prod.test", "dev": "https://dev.test/"})
+
+    assert [choice.label for choice in switcher.choices()] == [
+        "vals  https://prod.test",
+        "dev  https://dev.test",
+        "https://other.test",
+    ]
+    opened = switcher.open("https://dev.test").environment
+    assert (opened.name, opened.url) == ("dev", "https://dev.test")
+    assert opened.cache_key

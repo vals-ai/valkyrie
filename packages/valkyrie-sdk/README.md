@@ -1,9 +1,10 @@
 # Valkyrie SDK
 
-Async Python client for [Valkyrie](https://docs.valkyrie.vals.ai/introduction/what-is-valkyrie),
-Vals AI's platform for running AI agents on benchmarks. Start runs, follow their progress,
-read results, logs, and task details, and manage agents, projects, secrets, and benchmark
-services from your own code.
+Use the async Python client to run agents on
+[Valkyrie](https://docs.valkyrie.vals.ai/introduction/what-is-valkyrie).
+
+- Start runs, follow progress, and read results, logs, and task details.
+- Manage agents, projects, secrets, and benchmark services.
 
 **Documentation:** [docs.valkyrie.vals.ai](https://docs.valkyrie.vals.ai/sdk/quickstart) ·
 **SDK reference:** [docs.valkyrie.vals.ai/reference/sdk](https://docs.valkyrie.vals.ai/reference/sdk)
@@ -86,10 +87,10 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`agent` is the name of an agent you
-[uploaded](https://docs.valkyrie.vals.ai/agents/manage-agents) to your library. `stream`
-yields the run's state each time it changes. It ends when the run finishes or when the
-Tracker disconnects, so the loop reconnects until the run reaches a final status.
+- Set `agent` to the name of an agent you
+  [uploaded](https://docs.valkyrie.vals.ai/agents/manage-agents) to your library.
+- `stream` yields changes in run state until the run finishes or the Tracker disconnects.
+  The loop reconnects until the run reaches a final status.
 
 ## Download outputs
 

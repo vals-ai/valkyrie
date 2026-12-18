@@ -1,5 +1,6 @@
 import asyncio
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -44,6 +45,33 @@ async def test_shutdown_preserves_cancellation_when_lock_acquisition_fails() -> 
         await scheduler.stop()
         if stopping is not None:
             await stopping
+
+
+@pytest.mark.description("A timed-out Budget cycle is cancelled without starting a second worker.")
+async def test_budget_deadline_signals_worker_without_overlapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    cancelled = threading.Event()
+    release = threading.Event()
+    calls: list[threading.Event] = []
+    scheduler = coordinator.SharedPoolScheduler(Mock())
+
+    def renew(stop: threading.Event, _still_leading: Callable[[], bool] | None, *, deadline: float) -> None:
+        calls.append(stop)
+        if stop.wait(5):
+            cancelled.set()
+        release.wait(5)
+
+    monkeypatch.setattr(coordinator, "_BUDGET_CYCLE_SECONDS", 0.1)
+    monkeypatch.setattr(scheduler, "_run_budget_admission_cycle", renew)
+    try:
+        await scheduler._run_budget_admission_cycle_once()
+        assert await asyncio.to_thread(cancelled.wait, 10)
+        await scheduler._run_budget_admission_cycle_once()
+
+        assert len(calls) == 1
+    finally:
+        release.set()
+        if scheduler._budget_cycle is not None:
+            await scheduler._budget_cycle
 
 
 @pytest.mark.description("The pool provider uses the run's saved runtime.")

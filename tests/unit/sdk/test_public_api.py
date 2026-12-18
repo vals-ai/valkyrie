@@ -156,7 +156,7 @@ EXPECTED_SIGNATURES = {
     LoginSession.load: "tracker_url",
     LoginSession.forget: "tracker_url",
     RunsResource.start: (
-        "self, agent, benchmark, *, model=None, agent_release=None, admission_id=None, concurrency=5, priority=None, task_ids=None, "
+        "self, agent, benchmark, *, model=None, agent_release=None, admission_id=None, concurrency=None, priority=None, task_ids=None, "
         "slice_str=None, dataset=None, dataset_version=None, "
         "label=None, lambda_function=None, provider=None, agent_kwargs=None, secrets=None, service_headers=None, "
         "ignore_custom_services=False, project=None, monitoring=None"

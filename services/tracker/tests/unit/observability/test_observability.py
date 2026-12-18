@@ -6,6 +6,8 @@ from typing import Any
 from unittest.mock import MagicMock, Mock
 
 import pytest
+import sentry_sdk.scope as sentry_scope
+from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 from sentry_sdk import metrics as sentry_metrics
 from tenacity import RetryCallState, Retrying
@@ -478,3 +480,24 @@ async def test_configure_tracing_propagates_trace_context_on_aiohttp_requests(mo
 
     assert received[0] is not None
     assert received[0].split("-")[1] == format(span.get_span_context().trace_id, "032x")
+
+
+@pytest.mark.description("Injecting Sentry trace headers into many requests registers no Sentry event processors.")
+def test_sentry_propagator_inject_registers_no_event_processors(monkeypatch: pytest.MonkeyPatch) -> None:
+    span_context = trace.SpanContext(trace_id=1, span_id=2, is_remote=False)
+    sentry_span = Mock(
+        to_traceparent=Mock(return_value="trace-parent"),
+        containing_transaction=Mock(get_baggage=Mock(return_value=Mock(serialize=Mock(return_value="baggage")))),
+    )
+    monkeypatch.setattr(
+        tracing_module.SentrySpanProcessor, "otel_span_map", {trace.format_span_id(span_context.span_id): sentry_span}
+    )
+    context = trace.set_span_in_context(trace.NonRecordingSpan(span_context))
+    processors_before = len(sentry_scope.global_event_processors)
+    carriers: list[dict[str, str]] = [{} for _ in range(50)]
+
+    for carrier in carriers:
+        tracing_module._SentryPropagator().inject(carrier, context)  # pyright: ignore[reportPrivateUsage]
+
+    assert carriers == [{"sentry-trace": "trace-parent", "baggage": "baggage"}] * 50
+    assert len(sentry_scope.global_event_processors) == processors_before

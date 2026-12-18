@@ -7,8 +7,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from tracker.api.parsing import parse_csv
 from tracker.auth.identity import get_current_org
 from tracker.database.models import Org
-from tracker.domain import TaskStatus
+from tracker.domain import count_finished_tasks
 from tracker.repositories.benchmark import BenchmarkRepositoryDependency
+from tracker.repositories.model_budget import ModelBudgetRepositoryDependency
+from tracker.services.results import run_admission_waits
 from tracker.types import BenchmarkStatusEntry, BenchmarkStatusResponse
 
 router = APIRouter(prefix="/benchmarks")
@@ -21,6 +23,7 @@ router = APIRouter(prefix="/benchmarks")
 )
 def get_benchmarks_status(
     repository: BenchmarkRepositoryDependency,
+    policies: ModelBudgetRepositoryDependency,
     ids: str = Query(default=""),
     org: Org = Depends(get_current_org),
 ) -> BenchmarkStatusResponse:
@@ -32,7 +35,9 @@ def get_benchmarks_status(
         return BenchmarkStatusResponse(entries=[])
 
     benchmarks = repository.list_by_ids(org.id, parsed_ids)
-    counts_by_benchmark_id = repository.task_state_counts([benchmark.id for benchmark in benchmarks])
+    benchmark_ids = [benchmark.id for benchmark in benchmarks]
+    counts_by_benchmark_id = repository.task_state_counts(benchmark_ids)
+    waiting = run_admission_waits(benchmarks, repository, policies)
 
     entries: list[BenchmarkStatusEntry] = []
     for benchmark in benchmarks:
@@ -47,12 +52,9 @@ def get_benchmarks_status(
                 executor_artifact_digest=benchmark.executor_artifact_digest,
                 executor_protocol_version=benchmark.executor_protocol_version,
                 total_tasks=sum(counts.values()),
-                finished_tasks=(
-                    counts.get(TaskStatus.FINISHED, 0)
-                    + counts.get(TaskStatus.ERROR, 0)
-                    + counts.get(TaskStatus.STOPPED, 0)
-                ),
+                finished_tasks=count_finished_tasks(counts),
                 task_state_counts={status.value: count for status, count in counts.items()},
+                admission_wait_reason=waiting.get(benchmark.id, (0, None))[1],
             )
         )
 

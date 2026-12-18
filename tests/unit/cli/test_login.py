@@ -187,6 +187,20 @@ def test_org_list_refreshes_a_token_missing_a_listed_organization(requests: list
 
 
 @pytest.mark.description(
+    "`login` warns that `VALKYRIE_URL` picks its Tracker over the default profile, unless `--profile` picks it."
+)
+@pytest.mark.parametrize(("args", "warned"), [([], True), (["--profile", TRACKER], False)], ids=["env", "flag"])
+def test_login_says_when_valkyrie_url_overrides_the_default(
+    requests: list[httpx.Request], args: list[str], warned: bool
+) -> None:
+    result = CliRunner().invoke(cli, [*args, "login"])
+
+    assert result.exit_code == 0, result.output
+    warning = f"VALKYRIE_URL is set, so this signs in to {TRACKER}. Unset it to use the default profile."
+    assert (warning in result.stderr) == warned
+
+
+@pytest.mark.description(
     "A login is saved for the Tracker it was made on, and an access key in the environment is used as `x-api-key`."
 )
 def test_login_is_saved_per_tracker(requests: list[httpx.Request], monkeypatch: pytest.MonkeyPatch) -> None:

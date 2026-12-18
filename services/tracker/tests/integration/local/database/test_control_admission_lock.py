@@ -1,8 +1,8 @@
 import threading
 import time
-from datetime import UTC, datetime
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -13,6 +13,7 @@ from sqlalchemy.engine import Engine
 from sqlmodel import Session
 
 from tests.factories import make_benchmark, make_task
+from tracker.clients import model_budget as budget_client
 from tracker.database.models import (
     ExecutorDispatch,
     ExecutorDispatchKind,
@@ -21,23 +22,23 @@ from tracker.database.models import (
     Org,
     Task,
 )
-from tracker.domain import TaskStatus
 from tracker.database.session import get_session
+from tracker.domain import TaskStatus
 from tracker.executor import dispatch_recovery
 from tracker.executor.control_app import app as control_app
 from tracker.executor.control_store import invocation_digest
+from tracker.executor.release_control import (
+    create_executor_dispatch,
+    get_executor_admission,
+    pin_benchmark_to_release,
+    register_release,
+    share_executor_admission,
+)
 from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.repositories.executor_dispatch import ExecutorDispatchRepository
 from tracker.repositories.scheduler import SchedulerRepository
 from tracker.scheduler import coordinator
-from tracker.executor.release_control import (
-    create_executor_dispatch,
-    get_executor_admission,
-    share_executor_admission,
-    pin_benchmark_to_release,
-    register_release,
-)
-from tracker.types import AgentContractRequest
+from tracker.types import AgentContractRequest, ModelBudgetBinding, ModelBudgetDispatchScope
 
 
 @pytest.fixture
@@ -89,7 +90,7 @@ def _call(client: TestClient, ref: tuple[str, str, str], operation: str) -> int:
     body: dict[str, object] = {"ref": identity}
     if operation == "read_run_state":
         body |= {"tracked_task_ids": [], "create_missing_tasks": False}
-    elif operation == "monitor_tasks":
+    elif operation in ("monitor_tasks", "sweep_exit"):
         body |= {"task_ids": ["task-1"]}
     elif operation == "finish_dispatch":
         body |= {"succeeded": True}
@@ -229,6 +230,105 @@ def test_maintenance_writer_still_fences_control_requests(
         finally:
             maintenance.commit()
         assert call.result(timeout=10) == 200
+
+
+@pytest.mark.description(
+    "Run-state policy lookup leaves maintenance, run, and dispatch locks free before task creation."
+)
+def test_run_state_policy_fetch_does_not_hold_control_locks(
+    postgres_session: Session, postgres_engine: Engine, control_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ((benchmark_id, dispatch_id, key),) = _running_dispatches(postgres_session, 1)
+    benchmark = BenchmarkRepository(postgres_session).lock_by_id(UUID(benchmark_id))
+    dispatch = ExecutorDispatchRepository(postgres_session).lock(UUID(dispatch_id))
+    assert dispatch is not None
+    model_key = f"model-{dispatch_id}"
+    benchmark.arguments = benchmark.arguments.model_copy(update={"use_default_concurrency": True, "concurrency": 7})
+    dispatch.model_budget_scope = ModelBudgetDispatchScope(
+        selected_model=model_key,
+        agent_model=None,
+        inference_settings_attested=True,
+        binding=ModelBudgetBinding(
+            model_key=model_key, workload_key="workload", gateway_source="dev", gateway_minter_id=uuid4(), managed=True
+        ),
+    )
+    postgres_session.commit()
+    monkeypatch.setattr(budget_client, "budget_configured", lambda: True)
+    lookups: list[str] = []
+
+    def policy(requested_key: str) -> budget_client.PolicyResolution:
+        with Session(postgres_engine) as policy_observer:
+            policy_observer.connection().execute(text("SET LOCAL lock_timeout = '200ms'"))
+            get_executor_admission(policy_observer, for_update=True)
+            BenchmarkRepository(policy_observer).lock_by_id(UUID(benchmark_id))
+            ExecutorDispatchRepository(policy_observer).lock(UUID(dispatch_id))
+        lookups.append(requested_key)
+        return budget_client.PolicyResolution(enabled=True, quota_members=(model_key,), policy_revision=1)
+
+    monkeypatch.setattr(budget_client, "lookup_policy", policy)
+
+    response = control_client.post(
+        "/executor-control/v1/read_run_state",
+        headers={"X-Executor-Dispatch-ID": dispatch_id, "Authorization": f"Bearer {key}"},
+        json={
+            "ref": {"benchmark_id": benchmark_id, "dispatch_id": dispatch_id},
+            "tracked_task_ids": ["task-2"],
+            "create_missing_tasks": True,
+        },
+    )
+
+    assert response.status_code == 200
+    snapshot = response.json()
+    assert lookups == [model_key]
+    assert snapshot["concurrency"] == max(1, len(snapshot["tasks"]))
+
+
+@pytest.mark.description("A sibling policy lookup during exit cleanup leaves the run and admission locks free.")
+def test_sweep_exit_preflights_sibling_policy(
+    postgres_session: Session, postgres_engine: Engine, control_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ((benchmark_id, dispatch_id, key),) = _running_dispatches(postgres_session, 1)
+    repository = ExecutorDispatchRepository(postgres_session)
+    dispatch = repository.get(UUID(dispatch_id))
+    assert dispatch is not None
+    benchmark = BenchmarkRepository(postgres_session).lock_by_id(UUID(benchmark_id))
+    (task,) = BenchmarkRepository(postgres_session).list_tasks(benchmark.org_id, benchmark.id)
+    task.started_at = dispatch.created_at
+    task.status = TaskStatus.BUILDING
+    task_row_id = task.id
+    release = postgres_session.get(ExecutorRelease, dispatch.executor_release_id)
+    assert release is not None
+    sibling = create_executor_dispatch(UUID(benchmark_id), release, ExecutorDispatchKind.START, dispatch_id=uuid4())
+    model_key = f"model-{sibling.id}"
+    sibling.model_budget_scope = ModelBudgetDispatchScope(
+        selected_model=model_key,
+        agent_model=None,
+        inference_settings_attested=True,
+        binding=ModelBudgetBinding(
+            model_key=model_key, workload_key="workload", gateway_source="dev", gateway_minter_id=uuid4(), managed=True
+        ),
+    )
+    postgres_session.add(sibling)
+    postgres_session.commit()
+    monkeypatch.setattr(budget_client, "BUDGET_URL", "https://budget.test")
+    monkeypatch.setattr(budget_client, "BUDGET_SERVICE_TOKEN", "test-token")
+    monkeypatch.setattr(budget_client, "TRACKER_ID", "test-tracker")
+
+    def policy(requested_key: str) -> budget_client.PolicyResolution:
+        with Session(postgres_engine) as observer:
+            observer.connection().execute(text("SET LOCAL lock_timeout = '200ms'"))
+            get_executor_admission(observer, for_update=True)
+            BenchmarkRepository(observer).lock_by_id(UUID(benchmark_id))
+
+        return budget_client.PolicyResolution(enabled=True, quota_members=(requested_key,), policy_revision=1)
+
+    monkeypatch.setattr(budget_client, "lookup_policy", policy)
+
+    status = _call(control_client, (benchmark_id, dispatch_id, key), "sweep_exit")
+
+    assert status == 200
+    task = postgres_session.get(Task, task_row_id, populate_existing=True)
+    assert task is not None and task.status == TaskStatus.ERROR
 
 
 @pytest.mark.description("An in-flight control request blocks a maintenance writer until the request finishes.")

@@ -1,3 +1,4 @@
+import os
 import re
 from typing import Protocol, TypeAlias
 from uuid import UUID
@@ -13,7 +14,14 @@ from tracker.exceptions import InvalidSandboxConfigurationError, SecretConfigura
 JsonScalar: TypeAlias = str | int | float | bool | None
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 SecretValue: TypeAlias = JsonValue
-TENANT_SECRET_ROOT = "valkyrie/tenants/"
+GA_TENANT_SECRET_ROOT = "valkyrie/tenants/"
+TENANT_SECRET_ROOT = os.environ.get("TENANT_SECRET_ROOT", GA_TENANT_SECRET_ROOT)
+
+
+def stage_secret_name(name: str) -> str:
+    if not name.startswith(GA_TENANT_SECRET_ROOT):
+        return name
+    return f"{TENANT_SECRET_ROOT}{name.removeprefix(GA_TENANT_SECRET_ROOT)}"
 
 
 def secret_display_name(name: str) -> str:

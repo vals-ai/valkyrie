@@ -20,6 +20,7 @@ from tests.factories import make_benchmark, make_task
 from tracker.database.models import Org, RemoteGraderGrant, RemoteGraderRegistration, TaskStatus
 from tracker.domain import FailureCategory
 from tracker.executor.control_protocol import AttemptRef
+from tracker.executor.control_queue import task_attempt_id
 from tracker.executor.control_runs import RunControl
 from tracker.executor.control_tasks import TaskControl, TaskFailure, TaskFailureRequest, TaskMutationRequest
 from tracker.repositories.remote_grader import RemoteGraderRepository
@@ -63,7 +64,8 @@ async def test_remote_grader_identity_and_pickup_stop_contention(
         session.commit()
         run_id = benchmark.id
         first_task_id, second_task_id = first_task.id, second_task.id
-        first_attempt, second_attempt = grants.attempt_id_for(first_task), grants.attempt_id_for(second_task)
+        first_attempt = task_attempt_id(first_task.id, first_task.started_at)
+        second_attempt = task_attempt_id(second_task.id, second_task.started_at)
 
     with Session(postgres_engine) as issuer_session:
         first_grant = grants.issue_remote_grader_grant(
@@ -256,6 +258,7 @@ async def test_native_terminal_registration_cutoff(
     remote_grader_app: FastAPI,
     monkeypatch: pytest.MonkeyPatch,
     bound_controls: Callable[..., dict[str, object]],
+    wait_for_database_lock: Callable[[], None],
     terminal_owner: str,
 ) -> None:
     monkeypatch.setattr(remote_api, "secret_store", lambda org: ProjectSecret())
@@ -287,7 +290,7 @@ async def test_native_terminal_registration_cutoff(
             issuer_session,
             benchmark_id=benchmark.id,
             task_row_id=task.id,
-            attempt_id=grants.attempt_id_for(task),
+            attempt_id=task_attempt_id(task.id, task.started_at),
             worker_service="vcb",
             gateway_secret_ref=reference,
         )
@@ -301,18 +304,12 @@ async def test_native_terminal_registration_cutoff(
     }
     closure_entered = threading.Event()
     release_closure = threading.Event()
-    registration_entered = threading.Event()
     original_close = RemoteGraderRepository.close_attempt
-    original_lock = RemoteGraderRepository.lock_grant_by_digest
 
     def pause_closure(self: RemoteGraderRepository, task_row_id: UUID, attempt_id: str) -> None:
         original_close(self, task_row_id, attempt_id)
         closure_entered.set()
         assert release_closure.wait(10)
-
-    def observe_registration(self: RemoteGraderRepository, token_digest: str) -> RemoteGraderGrant | None:
-        registration_entered.set()
-        return original_lock(self, token_digest)
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://tracker"
@@ -350,14 +347,13 @@ async def test_native_terminal_registration_cutoff(
                         issuer_session,
                         benchmark_id=benchmark.id,
                         task_row_id=task.id,
-                        attempt_id=grants.attempt_id_for(task),
+                        attempt_id=task_attempt_id(task.id, task.started_at),
                         worker_service="vcb",
                         gateway_secret_ref=reference,
                     )
                     == authorization
                 )
         monkeypatch.setattr(RemoteGraderRepository, "close_attempt", pause_closure)
-        monkeypatch.setattr(RemoteGraderRepository, "lock_grant_by_digest", observe_registration)
 
         async def terminal() -> None:
             if terminal_owner == "transition":
@@ -406,7 +402,7 @@ async def test_native_terminal_registration_cutoff(
                     json={"authorization": authorization, **new_job, **scope},
                 )
             )
-            assert await asyncio.to_thread(registration_entered.wait, 10)
+            await asyncio.to_thread(wait_for_database_lock)
             assert not pending_registration.done()
         finally:
             release_closure.set()

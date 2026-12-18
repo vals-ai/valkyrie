@@ -6,12 +6,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
+from uuid import UUID
 
 import httpx
 import pytest
 from benchmark_service import DockerProviderConfig, ImageSource, Resources, SandboxCreatedData
 from benchmark_service.remote_grading import RemoteGradingAuthorization
-from benchmark_service.sandbox import SandboxProviderConfig
+from benchmark_service.sandbox import SandboxProviderConfig, SandboxRejectedError
+from benchmark_service.sandbox.daytona import DaytonaSandboxProvider
 from benchmark_service.schemas import ChildEgress, EgressPolicy, RetrieveTaskResponse, SetupTaskResponse
 from sqlmodel import Session, col, select
 
@@ -43,7 +45,8 @@ from tracker.external_service_gateway import (
     ScopedAccountingSnapshot,
 )
 from tracker.runtime.services import RuntimeServices
-from tracker.executor.control_tasks import TaskControl
+from tracker.executor.control_tasks import DirectAdmissionResponse, SandboxLink, TaskControl
+from tracker.sandbox import create_sandbox
 from tracker.services.tasks import steps as task_steps
 
 
@@ -231,6 +234,98 @@ async def _run(
 @pytest.mark.description("Each step is prepared, run by the agent and graded before the next begins.")
 @pytest.mark.usefixtures("process_benchmark_env")
 class TestSteps:
+    @pytest.mark.description("A stepped task passes the requested runtime witness to sandbox creation.")
+    async def test_stepped_build_requests_runtime_witness(
+        self,
+        stepped: StepStarter,
+        contract: AgentContractRequest,
+        database_session: Session,
+        bound_controls: Any,
+        runtime_services: RuntimeServices,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        run = stepped(_response("one"), [_grade(1.0)])
+        admit = TaskControl.admit
+        links: list[SandboxLink] = []
+        request, task_row, benchmark_id, control = create_task_environment(contract, database_session, bound_controls)
+        granted_phases: list[UUID] = []
+
+        async def admit_with_witness(control: TaskControl, *args: Any, **kwargs: Any) -> DirectAdmissionResponse:
+            response = await admit(control, *args, **kwargs)
+            assert response.phase is not None
+            granted_phases.append(response.phase.token)
+            response.phase = response.phase.model_copy(update={"runtime_witness": True})
+
+            return response
+
+        @asynccontextmanager
+        async def capture_sandbox(
+            *args: Any, sandbox_link: SandboxLink, **kwargs: Any
+        ) -> AsyncGenerator[AsyncMock, None]:
+            links.append(sandbox_link)
+            async with _sandbox(*args, **kwargs) as sandbox:
+                yield sandbox
+
+        monkeypatch.setattr(TaskControl, "admit", admit_with_witness)
+        monkeypatch.setattr("tracker.services.tasks.execute.create_sandbox", capture_sandbox)
+
+        result = await run_process_task(request, task_row, benchmark_id, runtime_services, control, service=run.service)
+
+        (link,) = links
+        (granted_phase,) = granted_phases
+        assert result["task_0"] is not None
+        assert link.task_row_id == task_row.id
+        assert link.build_phase is not None and link.build_phase.runtime_witness
+        assert link.build_phase.token == granted_phase
+
+    @pytest.mark.description("Only a replacement refused before allocation reports its build unstarted.")
+    @pytest.mark.parametrize(
+        ("replacement", "creation_rejected", "reports_unstarted"),
+        [(True, True, True), (False, True, False), (True, False, False)],
+    )
+    async def test_rejected_build_reports_unstarted_only_for_confirmed_replacement(
+        self,
+        stepped: StepStarter,
+        contract: AgentContractRequest,
+        database_session: Session,
+        bound_controls: Any,
+        runtime_services: RuntimeServices,
+        monkeypatch: pytest.MonkeyPatch,
+        replacement: bool,
+        creation_rejected: bool,
+        reports_unstarted: bool,
+    ) -> None:
+        run = stepped(_response("one"), [])
+        request, task_row, benchmark_id, control = create_task_environment(contract, database_session, bound_controls)
+        admit = control.admit
+        phase_tokens: list[UUID] = []
+
+        async def admit_build(*args: Any, **kwargs: Any) -> DirectAdmissionResponse:
+            response = await admit(*args, **kwargs)
+            assert response.phase is not None
+            response.phase = response.phase.model_copy(update={"replacement": replacement})
+            phase_tokens.append(response.phase.token)
+            return response
+
+        error = SandboxRejectedError("creation refused")
+        error.creation_rejected = creation_rejected
+        report_unstarted = AsyncMock(wraps=control.report_build_unstarted)
+        monkeypatch.setattr(control, "admit", admit_build)
+        monkeypatch.setattr(control, "report_build_unstarted", report_unstarted)
+        monkeypatch.setattr(DaytonaSandboxProvider, "create_sandbox", AsyncMock(side_effect=error))
+        monkeypatch.setattr("tracker.services.tasks.execute.create_sandbox", create_sandbox)
+
+        result = await run_process_task(request, task_row, benchmark_id, runtime_services, control, service=run.service)
+
+        database_session.refresh(task_row)
+        assert result == {"task_0": None}
+        assert task_row.status == TaskStatus.ERROR
+        if reports_unstarted:
+            report_unstarted.assert_awaited_once()
+            assert report_unstarted.await_args_list[0].args[1].token == phase_tokens[0]
+        else:
+            report_unstarted.assert_not_awaited()
+
     @pytest.mark.description("Step policy events identify the step and phase even when local Docker skips enforcement.")
     @pytest.mark.parametrize("local_docker", [False, True])
     async def test_step_policy_events(

@@ -5,7 +5,7 @@
 Valkyrie runs reproducible evaluations of AI agents at scale. Guides, the CLI reference and the Python SDK reference are at [docs.valkyrie.vals.ai](https://docs.valkyrie.vals.ai/introduction/what-is-valkyrie).
 
 <p align="center">
-  <img src="docs/images/valk-tui.gif" alt="valk tui showing a run's tasks, errors first, next to the highlighted task's log" width="720">
+  <img src="docs/images/valk-tui.gif" alt="valk tui starting a run with autocomplete, inspecting task logs, trace, submission, grouped errors, and the command palette" width="720">
 </p>
 
 Use the same `valk` commands on hosted infrastructure or on your machine:
@@ -47,11 +47,12 @@ This runs Claude Code on one Terminal-Bench task in a Modal sandbox. You need [u
 
 The [quickstart guide](https://docs.valkyrie.vals.ai/get-started/quickstart) explains each step, including how to join an existing organization.
 
-## Browse runs in the terminal
+## Browse and manage runs in the terminal
 
-`valk tui` lists your organization's runs with live status, so everyone signed in to the same organization sees the same runs. Open one to see its tasks, errors first, next to the highlighted task's log.
+`valk tui` lists your organization's runs with live status, so everyone signed in to the same organization sees the same runs. Open one to inspect its tasks, errors first, across live Logs, Trace, Submission, and Detail tabs.
 
-- `/` filters the list, `e` groups a run's errors by message, and `s` picks how far back the list goes.
+- `N` starts a run with autocomplete, `R` retries, and `X` stops with a confirmation prompt and undo window.
+- `:` opens the command palette, `/` filters lists, `e` groups errors by message, and `s` picks the time window.
 - `y` copies the matching `valk` command, to run yourself or hand to an agent.
 
 ## Where to go next

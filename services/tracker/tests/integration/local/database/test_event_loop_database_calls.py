@@ -11,8 +11,10 @@ from sqlalchemy.engine import Engine
 from sqlmodel import Session
 
 from tests.factories import make_benchmark
+from tests.integration.local.database.conftest import budget_binding
 from tracker.database.models import Benchmark, Org
 from tracker.repositories.benchmark import BenchmarkRepository
+from tracker.repositories.model_budget import ModelBudgetRepository
 import tracker.services.results as results_module
 from tracker.services.results import stream_benchmark_results
 
@@ -64,6 +66,7 @@ async def test_result_stream_reads_database_off_the_event_loop(
 @pytest.mark.description(
     "Open result streams share one database read per poll, whichever runs they watch, and stop polling once closed."
 )
+@pytest.mark.usefixtures("budget_service")
 async def test_result_streams_share_one_database_read_per_poll(
     postgres_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -71,8 +74,12 @@ async def test_result_streams_share_one_database_read_per_poll(
         org = Org(name="shared-poll", storage_key="bucket")
         session.add(org)
         session.commit()
-        first_run = make_benchmark(name="first-run", org_id=org.id, session=session)
+        first_run = make_benchmark(name="first-run", org_id=org.id, model="enabled-model", session=session)
         second_run = make_benchmark(name="second-run", org_id=org.id, session=session)
+        first_run.arguments = first_run.arguments.model_copy(update={"use_default_concurrency": True})
+        first_run.model_budget_binding = budget_binding("enabled-model")
+        ModelBudgetRepository(session).remember({"enabled-model"}, True)
+        session.commit()
 
     checkouts = 0
 
@@ -80,7 +87,19 @@ async def test_result_streams_share_one_database_read_per_poll(
         nonlocal checkouts
         checkouts += 1
 
-    monkeypatch.setattr(results_module, "RESULT_POLL_INTERVAL", 0.5)
+    poll_waiting = asyncio.Event()
+    poll_gate = asyncio.Event()
+    original_sleep = asyncio.sleep
+
+    async def gated_poll_sleep(seconds: float) -> None:
+        if seconds != results_module.RESULT_POLL_INTERVAL:
+            await original_sleep(seconds)
+            return
+        poll_waiting.set()
+        await poll_gate.wait()
+        poll_gate.clear()
+
+    monkeypatch.setattr(results_module.asyncio, "sleep", gated_poll_sleep)
     event.listen(postgres_engine, "checkout", count_checkout)
     watched = [first_run.id, first_run.id, second_run.id]
     streams = [
@@ -90,18 +109,28 @@ async def test_result_streams_share_one_database_read_per_poll(
     try:
         for stream in streams:
             await anext(stream)
+        await asyncio.wait_for(poll_waiting.wait(), timeout=2)
         initial_checkouts = checkouts
-        polled = [json.loads((await anext(stream)).removeprefix("data: ")) for stream in streams]
+        poll_waiting.clear()
+        poll_gate.set()
+        polled = [
+            json.loads((await asyncio.wait_for(anext(stream), timeout=2)).removeprefix("data: ")) for stream in streams
+        ]
+        await asyncio.wait_for(poll_waiting.wait(), timeout=2)
         poll_checkouts = checkouts - initial_checkouts
     finally:
         for stream in streams:
             await stream.aclose()
     closed_checkouts = checkouts
-    await asyncio.sleep(1.5)
+    poll_waiting.clear()
+    poll_gate.set()
+    await original_sleep(0.05)
 
     assert initial_checkouts == len(watched)
     assert poll_checkouts == 1
     assert [update["benchmark_id"] for update in polled] == [str(run_id) for run_id in watched]
+    assert not poll_waiting.is_set()
+    assert [update["details"]["model_budget_uncapped"] for update in polled] == [True, True, False]
     assert checkouts == closed_checkouts
 
 

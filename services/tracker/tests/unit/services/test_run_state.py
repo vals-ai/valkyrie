@@ -271,6 +271,7 @@ class TestRunState:
             "- A run with errored tasks can be resumed."
         )
     )
+    @pytest.mark.usefixtures("verify_requested_task_ids")
     def test_resume_benchmark(
         self,
         example_benchmark_object: Benchmark,

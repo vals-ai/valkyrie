@@ -70,7 +70,7 @@ def tasks(
             "Task": one_line(task.task_id),
             "Status": task.status.value,
             "Category": task.failure_category.value if task.failure_category else "",
-            "Error": one_line(task.error_message or ""),
+            "Reason": one_line(task.error_message or task.admission_wait_reason or ""),
             "Started": short_local_time(task.started_at),
             "Last log": f"{ago(task.last_log_at, now, compact=True)} ago" if task.last_log_at else "-",
             "Finished": short_local_time(task.finished_at) if task.finished_at else "-",
@@ -79,7 +79,7 @@ def tasks(
     ]
     format_table(
         rows,
-        ["Task", "Status", "Category", "Error", "Started", "Last log", "Finished"],
+        ["Task", "Status", "Category", "Reason", "Started", "Last log", "Finished"],
         total_count=response.total_count,
         item_name="task",
     )

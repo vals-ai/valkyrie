@@ -1,3 +1,5 @@
+import json
+from hashlib import sha256
 from uuid import uuid4
 
 import pytest
@@ -28,3 +30,26 @@ def test_launch_keeps_unset_fields_and_digest_ignores_key_order() -> None:
     assert cell.request.project is None
     assert cell.request.contract.model == "model-a"
     assert request.digest == reordered.digest
+
+
+@pytest.mark.description("Legacy launch digests replay with their original cap, even when the SDK default is omitted.")
+@pytest.mark.parametrize(("concurrency", "stored_cap"), [(None, 5), (5, 5), (6, 6)])
+def test_legacy_launch_digest_replays_with_original_concurrency(concurrency: int | None, stored_cap: int) -> None:
+    request = RunGroupLaunchRequest.model_validate(
+        {
+            "launch_id": uuid4(),
+            "run": {
+                "benchmark_name": "hello",
+                "contract": {"name": "agent", "install_cmd": "true", "run_cmd": "true"},
+                **({"concurrency": concurrency} if concurrency is not None else {}),
+            },
+        }
+    )
+    stored = request.model_dump(mode="json")
+    stored["run"]["concurrency"] = stored_cap
+    legacy_digest = sha256(json.dumps(stored, sort_keys=True).encode()).hexdigest()
+
+    replay = request.replay(legacy_digest)
+    assert replay is not None
+    assert replay.run.concurrency == stored_cap
+    assert not replay.run.concurrency_was_omitted

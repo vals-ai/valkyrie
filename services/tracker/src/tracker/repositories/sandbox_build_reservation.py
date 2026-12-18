@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, NamedTuple
 from uuid import UUID
 
 from fastapi import Depends
@@ -9,6 +9,15 @@ from sqlmodel import Session, col, select
 
 from tracker.database.models import Benchmark, BenchmarkStatus, SandboxBuildReservation, Task, TaskStatus
 from tracker.database.session import get_session
+
+
+class BuildReservationOwner(NamedTuple):
+    task_row_id: UUID
+    attempt_started_at: datetime
+    executor_dispatch_id: UUID | None
+    accepted_at: datetime | None
+    phase_dispatch_id: UUID | None
+    phase_token: UUID | None
 
 
 class SandboxBuildReservationRepository:
@@ -36,12 +45,20 @@ class SandboxBuildReservationRepository:
             .with_for_update()
         ).first()
 
-    def active_task_ids(self, task_row_ids: Sequence[UUID]) -> Sequence[UUID]:
-        return self._session.exec(
-            select(SandboxBuildReservation.task_row_id)
+    def active_owners_for_tasks(self, task_row_ids: Sequence[UUID]) -> Sequence[BuildReservationOwner]:
+        rows = self._session.exec(
+            select(
+                col(SandboxBuildReservation.task_row_id),
+                col(SandboxBuildReservation.attempt_started_at),
+                col(SandboxBuildReservation.executor_dispatch_id),
+                col(SandboxBuildReservation.accepted_at),
+                col(SandboxBuildReservation.phase_dispatch_id),
+                col(SandboxBuildReservation.phase_token),
+            )
             .where(col(SandboxBuildReservation.task_row_id).in_(task_row_ids))
             .where(col(SandboxBuildReservation.released_at).is_(None))
         ).all()
+        return [BuildReservationOwner(*row) for row in rows]
 
     def save(self, reservation: SandboxBuildReservation) -> None:
         self._session.add(reservation)

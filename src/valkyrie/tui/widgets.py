@@ -56,27 +56,54 @@ def run_status(status: BenchmarkStatus) -> Text:
     return Text(glyph, style=color)
 
 
-def progress_bar(counts: Mapping[str, int], total: int, width: int) -> Text:
+_PARTIAL_BLOCKS = ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")
+
+
+def progress_bar(counts: Mapping[str, int], total: int, width: int, *, compact: bool = False) -> Text:
     bar = Text()
+    if width <= 0:
+        return bar
     used = 0
+    if compact:
+        for statuses, role in BAR_SEGMENTS:
+            color = getattr(palette(), role)
+            count = sum(counts.get(status.value, 0) for status in statuses)
+            cells = round(width * count / total) if total else 0
+            cells = min(cells, width - used)
+            bar.append("━" * cells, style=color)
+            used += cells
+        bar.append("━" * (width - used), style=palette().track)
+        return bar
     for statuses, role in BAR_SEGMENTS:
         color = getattr(palette(), role)
         count = sum(counts.get(status.value, 0) for status in statuses)
-        cells = round(width * count / total) if total else 0
-        cells = min(cells, width - used)
-        bar.append("━" * cells, style=color)
-        used += cells
-    bar.append("━" * (width - used), style=palette().track)
+        if not count or not total or used >= width:
+            continue
+        exact = width * count / total
+        whole = min(int(exact), width - used)
+        if whole:
+            bar.append("█" * whole, style=color)
+            used += whole
+        remainder = int((exact - whole) * 8)
+        if remainder > 0 and used < width:
+            bar.append(_PARTIAL_BLOCKS[remainder], style=f"{color} on {palette().track}")
+            used += 1
+        elif whole == 0 and count > 0 and used < width:
+            bar.append("▎", style=f"{color} on {palette().track}")
+            used += 1
+    if used < width:
+        bar.append("░" * (width - used), style=palette().track)
     return bar
 
 
 def keys_text(*pairs: tuple[str, str]) -> Text:
+    colors = palette()
     text = Text()
     for index, (key, description) in enumerate(pairs):
         if index:
-            text.append("   ")
-        text.append(key, style=f"bold {palette().accent}")
-        text.append(f" {description}", style=palette().muted)
+            text.append("  ")
+        text.append(f" {key} ", style=f"bold {colors.accent} on {colors.panel}")
+        text.append(f" {description}", style=colors.muted)
     return text
 
 
@@ -92,7 +119,7 @@ class TopBar(Widget):
         self.environment = environment
 
     def on_click(self, event: events.Click) -> None:
-        start = len("valkyrie  ")
+        start = len("◆ valkyrie  ")
         if start <= event.x < start + len(self.environment.name) + 2:
             self.post_message(self.BadgeClicked())
 
@@ -101,7 +128,14 @@ class TopBar(Widget):
         colors = palette()
         badge_style = f"bold {colors.background} on {colors.warning}" if name == "fake" else f"bold #FFFFFF on {BRAND}"
         trail = [(text, getattr(colors, role)) for text, role in self.trail]
-        left = Text.assemble(("valkyrie", f"bold {colors.accent}"), "  ", (f" {name} ", badge_style), "  ", *trail)
+        left = Text.assemble(
+            ("◆ ", colors.accent),
+            ("valkyrie", f"bold {colors.text}"),
+            "  ",
+            (f" {name} ", badge_style),
+            "  ",
+            *trail,
+        )
         status = Text(self.status[0], style=getattr(colors, self.status[1]))
         gap = max(self.content_size.width - left.cell_len - status.cell_len, 1)
         return left + Text(" " * gap) + status

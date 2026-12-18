@@ -12,7 +12,7 @@ import click
 from valkyrie.display import terminal_safe
 
 if TYPE_CHECKING:
-    from valkyrie.sdk import SessionAuth, ValkyrieClient
+    from valkyrie.sdk import LoginSession, SessionAuth, ValkyrieClient
 
 Result = TypeVar("Result")
 
@@ -72,6 +72,24 @@ def call(operation: Callable[[ValkyrieClient], Awaitable[Result]], auth: Session
         if isinstance(error, ValueError) and not _rejected_by_sdk(error):
             raise
         raise Failure(terminal_safe(str(error), preserve_newlines=True)) from error
+
+
+def saved_login(message: str) -> LoginSession:
+    from valkyrie.cli.display import Failure, command
+    from valkyrie.sdk import LoginSession, ValkyrieConfig
+
+    session = LoginSession.load(ValkyrieConfig().url)
+    if session is None:
+        raise Failure(message, hint=command("login"))
+    return session
+
+
+def call_as_login(
+    operation: Callable[[ValkyrieClient], Awaitable[Result]], *, missing_login: str = "Sign in to use this command."
+) -> Result:
+    from valkyrie.sdk import SessionAuth
+
+    return call(operation, auth=SessionAuth(saved_login(missing_login)))
 
 
 def _hint(status_code: int, message: str) -> str | None:

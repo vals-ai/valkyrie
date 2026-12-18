@@ -27,6 +27,7 @@ from tracker.clients.projects import ProjectServiceClient, UnavailableAwareTrans
 from tracker.config import DESCOPE_ORG_ADMIN_ROLE, PLATFORM_ADMIN_PERMISSION
 from tracker.exceptions import ProjectNameTakenError, SecretNotFoundError
 import tracker.repositories.project as project_repository
+from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.repositories.executor_release import ExecutorReleaseRepository
 from tracker.repositories import project as project_repository_module
 from tracker.repositories.project import ProjectRepository
@@ -2335,20 +2336,27 @@ def test_admitted_start_reads_the_project_service_before_the_admission_lock(
     router_bench: Project,
 ) -> None:
     events = _record_service_calls_and_admission_locks(monkeypatch, router_bench)
+    lock_admission = BenchmarkRepository.lock_admission
+
+    def record_run_lock(repository: BenchmarkRepository, benchmark_id: UUID) -> None:
+        events.append("lock")
+        lock_admission(repository, benchmark_id)
+
+    monkeypatch.setattr(BenchmarkRepository, "lock_admission", record_run_lock)
     request = RunExecutionRequest.model_validate(_start_request(contract, None) | {"admission_id": str(uuid4())})
     benchmark = Benchmark(
         org_id=TEST_ORG_ID, name="swebench", arguments=AWSBenchmarkArguments(contract=contract, concurrency=1)
     )
 
     _ = main_module._commit_start(
-        database_session.get_bind(),
-        benchmark.model_dump_json(),
-        request.model_copy(update={"priority": 0}),
-        uuid4(),
-        ["task_0"],
-        None,
-        {"request_id": "admitted-start", "trace_headers": {}},
-        (),
+        bind=database_session.get_bind(),
+        benchmark_json=benchmark.model_dump_json(),
+        request=request.model_copy(update={"priority": 0}),
+        dispatch_id=uuid4(),
+        task_ids=["task_0"],
+        queue_pool_id=None,
+        telemetry_context={"request_id": "admitted-start", "trace_headers": {}},
+        issued_keys=(),
         project_id=router_bench.id,
         selected_project_gateway_root=False,
     )

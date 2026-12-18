@@ -16,6 +16,7 @@ from benchmark_service.client import BenchmarkServiceClient
 from benchmark_service.schemas import DatasetVersion
 from pydantic import (
     AfterValidator,
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -207,6 +208,49 @@ class AgentExecutionAttempt(BaseModel):
     final_evaluation: dict[str, Any] | None = None
 
 
+class ModelBudgetBinding(BaseModel):
+    model_key: str | None
+    workload_key: str
+    gateway_source: Literal["dev", "prod"] | None
+    gateway_minter_id: UUID | None
+    managed: bool = False
+
+
+class ModelBudgetDispatchScope(BaseModel):
+    selected_model: str | None
+    agent_model: str | None
+    inference_settings_attested: bool
+    binding: ModelBudgetBinding | None
+
+
+class ModelBudgetGrantHandoff(BaseModel):
+    dispatch_id: UUID
+    valid_until: AwareDatetime
+    verified: bool
+    phase_delivery: UUID | Literal["open", "sealed", "unstarted"]
+    first_build: bool = Field(default=False, exclude_if=lambda first: not first)
+
+
+class ModelBudgetGrantBinding(BaseModel):
+    attempt_id: str
+    model_key: str
+    workload_key: str
+    gateway_source: Literal["dev", "prod"]
+    gateway_minter_id: str
+    handoff: ModelBudgetGrantHandoff
+    runtime_witness_generation: int | None = None
+    pending_replacement: UUID | None = Field(default=None, exclude_if=lambda phase: phase is None)
+    shed_stop_pending: bool = Field(default=False, exclude_if=lambda pending: not pending)
+
+
+class DaytonaCreateMarker(BaseModel):
+    attempt_id: str
+    grant_generation: int
+    state: Literal["offered", "begun", "settled", "tainted"]
+    phase_token: UUID | None = None
+    sandbox_id: str | None = None
+
+
 MAX_RUN_CONCURRENCY = 2**31 - 1
 DEFAULT_RUN_CONCURRENCY = 5
 
@@ -224,6 +268,7 @@ class _BenchmarkArguments(BaseModel):
     contract: AgentContractRequest
     agent_attempts: list[AgentExecutionAttempt] = Field(default_factory=list, exclude_if=lambda attempts: not attempts)
     concurrency: StoredRunConcurrency
+    use_default_concurrency: bool = Field(default=False, exclude=True)
     priority: int | None = Field(default=None, exclude=True, strict=True, ge=0, le=4)
     queue_pool_id: str | None = Field(default=None, exclude=True)
     selected_project_gateway_secret_ref: str | None = Field(default=None, exclude=True)
@@ -341,8 +386,18 @@ def _serialize_required_utc(value: datetime) -> str:
 UTCDateTime = Annotated[datetime, PlainSerializer(_serialize_required_utc, return_type=str)]
 
 
+class RunBudgetStatus(BaseModel):
+    used_tpm: int | None
+    admission_limit_tpm: int | None
+    holding_tasks: int
+    waiting_tasks: int
+
+
 class BenchmarkDetails(BaseModel):
     status: BenchmarkStatus
+    model_budget_uncapped: bool = False
+    admission_wait_reason: str | None = None
+    budget: RunBudgetStatus | None = None
     started_at: datetime
     total_tasks: int
     finished_tasks: int
@@ -867,6 +922,13 @@ class StartBenchmarkRequest(FetchBenchmarkTasksRequest):
         description="Whose keys the run's model calls use: `vals` for the project's Gateway key, or `own` for the org's saved keys.",
     )
 
+    @property
+    def concurrency_was_omitted(self) -> bool:
+        return "concurrency" not in self.model_fields_set
+
+    def execution_payload(self) -> dict[str, Any]:
+        return self.model_dump(exclude={"concurrency"} if self.concurrency_was_omitted else None)
+
     @model_validator(mode="after")
     def validate_run_source(self) -> "StartBenchmarkRequest":
         if self.dataset_ref is None:
@@ -967,6 +1029,7 @@ class StartBenchmarkResponse(BaseModel):
     agent_name: str
     benchmark_id: UUID
     concurrency: int
+    model_budget_uncapped: bool = False
     started_at: datetime
     task_count: int
     dataset_version: DatasetVersion | None = None
@@ -1349,6 +1412,7 @@ class BenchmarkStatusEntry(BaseModel):
     executor_protocol_version: str | None = None
     finished_tasks: int
     task_state_counts: dict[str, int] = Field(default_factory=dict)
+    admission_wait_reason: str | None = None
 
     @field_serializer("finished_at")
     def _serialize_dt(self, value: datetime | None) -> str | None:
@@ -1380,6 +1444,7 @@ class SingleBenchmarkResponse(BaseModel):
     started_by_email: str | None = None
     final_score: float | None = None
     error_message: str | None = None
+    admission_wait_reason: str | None = None
     cloudwatch_url: str | None = None
     s3_bucket_url: str | None = None
     storage_bucket: str | None = None
@@ -1404,6 +1469,7 @@ class TaskSummary(BaseModel):
     last_log_at: datetime | None = None
     error_message: str | None = None
     failure_category: FailureCategory | None = None
+    admission_wait_reason: str | None = None
     reward: float | None = Field(default=None, description="Headline reward from a finished task's latest evaluation.")
 
     @field_serializer("started_at")
@@ -1474,6 +1540,7 @@ class SingleTaskResponse(BaseModel):
     last_log_at: datetime | None = None
     error_message: str | None
     failure_category: FailureCategory | None = None
+    admission_wait_reason: str | None = None
     evaluation_result: dict[str, Any] | None
     agent_caused_exit_reason: str | None
     task_breakdown: TaskBreakdown | None = None
@@ -1665,6 +1732,7 @@ class SchedulerOverviewResponse(BaseModel):
 
 
 MAX_LAUNCH_RUNS = 200
+_LEGACY_GROUP_SDK_CONCURRENCY = 5
 
 
 class LaunchBenchmark(BaseModel):
@@ -1708,7 +1776,18 @@ class RunGroupLaunchRequest(BaseModel):
 
     @property
     def digest(self) -> str:
-        return sha256(json.dumps(self.model_dump(mode="json"), sort_keys=True).encode()).hexdigest()
+        payload = (self.model_dump(mode="json"), not self.run.concurrency_was_omitted)
+        return f"v2:{sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()}"
+
+    def replay(self, digest: str) -> Self | None:
+        if digest.startswith("v2:"):
+            return self if digest == self.digest else None
+        request = self
+        if self.run.concurrency_was_omitted:
+            run = self.run.model_copy(update={"concurrency": _LEGACY_GROUP_SDK_CONCURRENCY})
+            request = self.model_copy(update={"run": run})
+        legacy_digest = sha256(json.dumps(request.model_dump(mode="json"), sort_keys=True).encode()).hexdigest()
+        return request if digest == legacy_digest else None
 
     def cells(self, project: str | None) -> list[LaunchCell]:
         base = self.run.model_dump(exclude_unset=True)

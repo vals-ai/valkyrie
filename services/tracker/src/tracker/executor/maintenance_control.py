@@ -5,12 +5,13 @@ from sqlmodel import Session
 
 from executor_protocol import ExecutorDispatchStatus
 from tracker.domain import BenchmarkStatus, TaskStatus
+from tracker.executor.control_queue import task_attempt_id
 from tracker.executor.release_control import ReleaseControlError, get_executor_admission
 from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.repositories.executor_dispatch import ExecutorDispatchRepository
-from tracker.remote_grader import attempt_id_for
-from tracker.repositories.remote_grader import RemoteGraderRepository
 from tracker.repositories.executor_release import ExecutorReleaseRepository
+from tracker.repositories.remote_grader import RemoteGraderRepository
+from tracker.services.model_budgets.delivery import retire_unaccepted_grant
 
 
 class MaintenanceOwnershipError(ReleaseControlError):
@@ -45,8 +46,9 @@ def begin_maintenance(session: Session, *, target_sha: str) -> MaintenanceStopSu
         (TaskStatus.PENDING, TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
     )
     for task in tasks:
+        retire_unaccepted_grant(session, task)
         task.status = TaskStatus.STOPPED
-        RemoteGraderRepository(session).close_attempt(task.id, attempt_id_for(task))
+        RemoteGraderRepository(session).close_attempt(task.id, task_attempt_id(task.id, task.started_at))
         benchmark_repository.save(task)
     dispatches = ExecutorDispatchRepository(session).lock_active()
     for dispatch in dispatches:

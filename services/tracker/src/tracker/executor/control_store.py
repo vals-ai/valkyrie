@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -19,6 +20,7 @@ from tracker.database.models import (
 from tracker.exceptions import ExecutionAuthorityRevoked
 from tracker.executor.control_protocol import MAINTENANCE_ADMISSION_PAUSED, DispatchRef, PhaseRef
 from tracker.repositories.executor_dispatch import ExecutorDispatchRepository
+from tracker.services.model_budgets.delivery import grant_handoff_pending
 
 ResponseT = TypeVar("ResponseT", bound=BaseModel)
 
@@ -38,6 +40,16 @@ def park_new_build_admission(admission: ExecutorAdmission) -> None:
 
 def dispatch_storage_time(value: datetime) -> datetime:
     return value.astimezone(UTC).replace(tzinfo=None)
+
+
+def dispatch_is_live(dispatch: ExecutorDispatch, clock_timestamp: Callable[[], datetime]) -> bool:
+    return dispatch.status == ExecutorDispatchStatus.RUNNING and (
+        dispatch.ecs_task_arn is not None
+        or (
+            dispatch.lease_expires_at is not None
+            and dispatch.lease_expires_at > dispatch_storage_time(clock_timestamp())
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -87,21 +99,25 @@ def require_dispatch_owner(
     shared: bool = False,
 ) -> ExecutorDispatch:
     repository = ExecutorDispatchRepository(session)
-    dispatch = repository.lock(dispatch_id, shared=shared) if lock else repository.get(dispatch_id)
+    dispatch = repository.lock(dispatch_id, shared=shared) if lock else repository.get_current(dispatch_id)
     if dispatch is None:
         raise HTTPException(status_code=403)
     require_invocation_key(dispatch.invocation_key_digest, invocation_key)
-    if require_live and (
-        dispatch.status != ExecutorDispatchStatus.RUNNING
-        or (
-            dispatch.ecs_task_arn is None
-            and (
-                dispatch.lease_expires_at is None
-                or dispatch.lease_expires_at <= dispatch_storage_time(repository.clock_timestamp())
-            )
-        )
-    ):
+    if require_live and not dispatch_is_live(dispatch, repository.clock_timestamp):
         raise ExecutionAuthorityRevoked("Dispatch authority expired")
+    return dispatch
+
+
+def preview_dispatch_owner(
+    session: Session, invocation: Invocation, ref: DispatchRef, *, live: bool = True
+) -> ExecutorDispatch:
+    if invocation.dispatch_id != ref.dispatch_id:
+        raise HTTPException(status_code=403)
+    dispatch = require_dispatch_owner(
+        session, ref.dispatch_id, invocation.invocation_key, lock=False, require_live=live
+    )
+    if dispatch.benchmark_id != ref.benchmark_id:
+        raise HTTPException(status_code=403)
     return dispatch
 
 
@@ -115,6 +131,7 @@ def require_task_phase_owner(
     if (
         getattr(task, f"{scope}_phase_dispatch_id") != dispatch_id
         or getattr(task, f"{scope}_phase_token") != phase_ref.token
+        or (scope == "build" and grant_handoff_pending(task))
     ):
         raise ExecutionAuthorityRevoked("Task phase authority changed")
 

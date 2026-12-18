@@ -46,7 +46,7 @@ Screen.-narrow #preview {
 
 #summary {
     height: auto;
-    padding: 0 2;
+    padding: 0 2 1 2;
     margin-top: 1;
 }
 
@@ -86,8 +86,22 @@ TaskLog {
     scrollbar-size-vertical: 1;
 }
 
-#detail {
+#detail,
+#trace,
+#submission {
     padding: 0 1;
+}
+
+#undo-bar {
+    display: none;
+    height: 1;
+    padding: 0 2;
+    background: $panel;
+    border-left: thick $warning;
+}
+
+#undo-bar.-active {
+    display: block;
 }
 
 KeyBar {
@@ -168,9 +182,25 @@ KeysScreen {
     border-subtitle-color: $text-muted;
 }
 
-MenuScreen {
+LoginScreen {
     align: center middle;
     background: $background 60%;
+}
+
+#login {
+    width: auto;
+    max-width: 80%;
+    height: auto;
+    padding: 1 2;
+    border: round $border;
+    border-title-color: $accent;
+    border-title-style: bold;
+    border-subtitle-color: $text-muted;
+}
+
+MenuScreen {
+    align: center middle;
+    background: $background 80%;
 }
 
 #menu {
@@ -182,5 +212,220 @@ MenuScreen {
     border-title-color: $accent;
     border-title-style: bold;
     border-subtitle-color: $text-muted;
+}
+
+CommandPaletteScreen {
+    align: center top;
+    background: $background 80%;
+}
+
+#palette {
+    width: 82;
+    max-width: 92%;
+    height: auto;
+    max-height: 20;
+    margin-top: 3;
+    padding: 0 1 1 1;
+    background: $background;
+    border: round $border;
+    border-title-color: $accent;
+    border-title-style: bold;
+    border-subtitle-color: $text-muted;
+}
+
+#palette-input-row {
+    height: 1;
+    background: $surface;
+    margin-bottom: 1;
+}
+
+#palette-prompt {
+    width: 2;
+    padding-left: 1;
+    color: $accent;
+    text-style: bold;
+}
+
+#palette-input {
+    height: 1;
+    border: none;
+    padding: 0 1;
+    background: $surface;
+}
+
+#palette-list {
+    height: auto;
+    max-height: 14;
+    border: none;
+    padding: 0;
+    background: $background;
+}
+
+ConfirmModal {
+    align: center middle;
+    background: $background 80%;
+}
+
+#confirm-modal {
+    width: 78;
+    max-width: 90%;
+    height: auto;
+    padding: 1 3;
+    background: $background;
+    border: round $border;
+    border-title-color: $accent;
+    border-title-style: bold;
+    border-subtitle-color: $text-muted;
+}
+
+#confirm-modal.-destructive {
+    border: round $error;
+    border-title-color: $error;
+}
+
+#confirm-message {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#confirm-cmd {
+    height: auto;
+    padding: 0 2;
+    margin-bottom: 1;
+    background: $surface;
+    border-left: thick $accent;
+}
+
+#confirm-modal.-destructive #confirm-cmd {
+    border-left: thick $error;
+}
+
+#confirm-buttons {
+    height: 1;
+    align-horizontal: right;
+}
+
+#confirm-buttons Button {
+    margin-left: 2;
+    min-width: 10;
+}
+
+StartRunModal {
+    align: center middle;
+    background: $background 80%;
+}
+
+#start-modal {
+    width: 96;
+    max-width: 92%;
+    height: auto;
+    padding: 1 3;
+    background: $background;
+    border: round $border;
+    border-title-color: $accent;
+    border-title-style: bold;
+    border-subtitle-color: $text-muted;
+}
+
+.form-pair {
+    height: auto;
+    margin-bottom: 1;
+}
+
+.form-field {
+    width: 1fr;
+    height: auto;
+}
+
+.form-field-right {
+    margin-left: 4;
+}
+
+.form-label {
+    height: 1;
+    color: $text-muted;
+    text-style: bold;
+}
+
+.form-field Input {
+    width: 1fr;
+    height: 2;
+    border: none;
+    border-bottom: solid $border;
+    background: transparent;
+    padding: 0;
+}
+
+.form-field Input:focus {
+    border: none;
+    border-bottom: solid $accent;
+    background: $surface;
+}
+
+#start-brand {
+    height: 1;
+    margin-bottom: 1;
+}
+
+#start-suggest {
+    display: none;
+    height: auto;
+    max-height: 8;
+    margin-bottom: 1;
+    padding: 0 1;
+    border: round $border;
+    border-title-color: $accent;
+    border-title-style: bold;
+    border-subtitle-color: $text-muted;
+    background: $surface;
+}
+
+#start-more-toggle {
+    height: 1;
+    width: auto;
+    min-width: 0;
+    margin-bottom: 1;
+    padding: 0;
+    border: none;
+    background: transparent;
+}
+
+#start-more-toggle:hover,
+#start-more-toggle:focus {
+    background: $surface;
+}
+
+#start-advanced {
+    display: none;
+    height: auto;
+}
+
+#start-advanced.-open {
+    display: block;
+}
+
+#start-error {
+    display: none;
+    height: auto;
+    margin-bottom: 1;
+}
+
+#start-cmd {
+    height: auto;
+    padding: 0 2;
+    margin-top: 1;
+    background: $surface;
+    border-left: thick $accent;
+}
+
+#start-buttons {
+    height: 1;
+    margin-top: 1;
+    align-horizontal: right;
+}
+
+#start-buttons Button {
+    margin-left: 2;
+    min-width: 12;
 }
 

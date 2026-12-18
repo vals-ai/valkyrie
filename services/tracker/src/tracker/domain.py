@@ -1,4 +1,26 @@
+from collections.abc import Mapping
 from enum import Enum
+
+
+class BudgetWaitReason(str, Enum):
+    PENDING = "pending"
+    UNREACHABLE = "unreachable"
+    MISCONFIGURED = "misconfigured"
+    QUOTA = "quota"
+    HISTORY = "history"
+
+    @property
+    def label(self) -> str:
+        return _BUDGET_WAIT_LABELS[self]
+
+
+_BUDGET_WAIT_LABELS = {
+    BudgetWaitReason.PENDING: "waiting for Model Budget admission",
+    BudgetWaitReason.UNREACHABLE: "model budget unreachable",
+    BudgetWaitReason.MISCONFIGURED: "model budget misconfigured",
+    BudgetWaitReason.QUOTA: "waiting for room on the quota",
+    BudgetWaitReason.HISTORY: "no eligible benchmark history before this attempt",
+}
 
 
 class TaskStatus(str, Enum):
@@ -9,6 +31,19 @@ class TaskStatus(str, Enum):
     STOPPED = "STOPPED"
     FINISHED = "FINISHED"
     ERROR = "ERROR"
+
+
+RUNNABLE_TASK_STATUSES = (TaskStatus.PENDING, TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
+
+
+def budget_wait_label(status: TaskStatus, code: str | None) -> str | None:
+    if code is None or status not in (TaskStatus.PENDING, TaskStatus.BUILDING):
+        return None
+    return BudgetWaitReason(code).label
+
+
+def count_finished_tasks(counts: Mapping[TaskStatus, int]) -> int:
+    return sum(counts.get(status, 0) for status in (TaskStatus.FINISHED, TaskStatus.ERROR, TaskStatus.STOPPED))
 
 
 class BenchmarkStatus(str, Enum):

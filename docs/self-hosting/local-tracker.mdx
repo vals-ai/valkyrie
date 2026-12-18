@@ -5,23 +5,17 @@ description: "Run the Tracker and its database on your machine, with sandboxes o
 
 A local Tracker runs entirely on your machine, and the CLI uses it as soon as you select its profile. It keeps run state in a PostgreSQL container, writes artifacts and logs to a local folder, and starts sandboxes on Docker, Daytona, or Modal.
 
-You need Docker with Compose, Make, and `uv`.
+You need Docker with Compose and `uv`.
 
 ## Start the Tracker
 
-1. Install the CLI, then get the code and install its dependencies:
+1. Install the CLI:
 
    ```bash
    uv tool install valkyrie-cli
-
-   git clone https://github.com/vals-ai/Valkyrie.git
-
-   cd Valkyrie
-
-   make install
    ```
 
-2. Start the Tracker in the foreground:
+2. Start the Tracker in the foreground. The first start pulls the Tracker images for your CLI version.
 
    ```bash
    valk tracker start
@@ -42,9 +36,9 @@ Every `valk` command now talks to your local Tracker and works the same way it d
 
 ## Add secrets
 
-A Docker run whose agent declares no secrets needs no setup. For a model key or a Daytona or Modal account, put the values in `.env` at the repository root:
+A Docker run whose agent declares no secrets needs no setup. For a model key or a Daytona or Modal account, put the values in `~/.local/share/valkyrie/tracker/.env`:
 
-```env .env
+```env ~/.local/share/valkyrie/tracker/.env
 OPENAI_API_KEY=OPENAI_KEY
 
 DAYTONA_API_KEY=API_KEY
@@ -57,7 +51,7 @@ MODAL_TOKEN_SECRET=TOKEN_SECRET
 
 Replace *`OPENAI_KEY`* with a secret your agent declares, *`API_KEY`* with your Daytona API key, and *`TOKEN_ID`* and *`TOKEN_SECRET`* with your Modal token. Keep only the lines you use.
 
-Restart the Tracker. It reads `.env` at the repository root and prints its path at startup.
+Restart the Tracker. It prints the file's path at startup, under `$XDG_DATA_HOME` when that is set.
 
 - A task sees only the selected provider's settings and the variables its agent declares.
 - Valkyrie saves the file's path with the run, never its values.
@@ -65,11 +59,27 @@ Restart the Tracker. It reads `.env` at the repository root and prints its path 
 
 ## Start a run
 
+To check the setup without a model key, download the example task and run its own solution:
+
+```bash
+curl -sL https://github.com/vals-ai/Valkyrie/archive/refs/heads/prod.tar.gz \
+  | tar xz --strip-components=1 valkyrie-prod/examples/hello
+
+valk run start --agent oracle --dataset ./examples/hello --provider docker --follow
+```
+
+- The run should finish with a score of 100%.
+- `--dataset` takes any folder of [task folders](/benchmarks/datasets#lay-out-the-task-folders).
+
+To run your own agent instead, push it first:
+
 ```bash
 valk agent push ./my-agent
 
-valk run start --agent my-agent --benchmark my-benchmark --provider docker
+valk run start --agent my-agent --dataset ./tasks --provider docker
 ```
+
+- The Tracker reads `--dataset` folders only from your home directory.
 
 - Runs use `daytona` unless you pass `--provider` or set a [default provider](/get-started/sandbox-providers#choose-the-provider-for-a-run).
 - The Tracker serves artifacts over HTTP, so the CLI doesn't need access to `data_root`.
@@ -81,8 +91,10 @@ valk run start --agent my-agent --benchmark my-benchmark --provider docker
 - **Your own service**, on your machine or at any URL: run it [without authentication](/benchmarks/authentication#require-a-credential), then save its URL.
 
   ```bash
-  valk benchmark service set my-benchmark http://127.0.0.1:8001
+  valk benchmark service set my-benchmark http://host.docker.internal:8001
   ```
+
+- The Tracker runs in a container, so it reaches services on your machine at `host.docker.internal`. From a checkout, use `127.0.0.1` instead.
 
 ## Docker sandboxes
 
@@ -94,10 +106,10 @@ Docker runs each task in a container on the daemon that the Tracker and your ben
 
 ## Stop and restart
 
-- To stop the Tracker, press Ctrl+C or send it `SIGTERM`. Running tasks stop and their Docker containers are removed.
-- The database containers keep running, so a restart is quick. To stop them too, without deleting data, run `make local-stop`.
+- To stop the Tracker, press Ctrl+C or send it `SIGTERM`. Running tasks stop, and the Tracker, its databases, and the task containers stop too.
+- Runs, artifacts, and logs stay in Docker volumes, so the next `valk tracker start` picks them up.
 - When the Tracker restarts, tasks it was running are marked as errors. To run them again, run `valk run retry RUN_ID`, where *`RUN_ID`* is the run's ID.
-- The Tracker keeps its keys in `.local/executor.keys`. Don't delete that file while you still need existing runs.
+- The Tracker keeps its keys in `~/.local/share/valkyrie/tracker/executor.keys`. Don't delete that file while you still need existing runs.
 
 ## Reset local state
 
@@ -110,16 +122,28 @@ This deletes every local run, its files, and the Tracker's keys.
 Stop the Tracker, then run:
 
 ```bash
-make local-reset
+docker compose -p valkyrie-local down -v
+
+rm ~/.local/share/valkyrie/tracker/executor.keys
 ```
+
+## Run from a checkout
+
+Inside a Valkyrie checkout, `valk tracker start` runs the Tracker from source instead of the published images.
+
+- Run `make install` at the repository root first.
+- Secrets come from `.env` at the repository root, and keys from `.local/executor.keys`.
+- To use another configuration file, pass `--config`.
+- Ctrl+C leaves the database containers running. To stop them, run `make local-stop`.
+- To delete local state, run `make local-reset`.
 
 ## Settings
 
 | Setting | Where | Effect |
 | --- | --- | --- |
-| `data_root` | `--config` file | Folder for artifacts and logs |
-| `secrets_file` | `--config` file | File the provider settings and agent secrets come from. Defaults to `.env` beside the config file when it exists |
-| `secrets_manager_region` | `--config` file | Reads named secrets from AWS Secrets Manager in this Region instead of `secrets_file`, with the AWS credentials in the Tracker's environment |
+| `data_root` | Checkout `--config` file | Folder for artifacts and logs |
+| `secrets_file` | Checkout `--config` file | File the provider settings and agent secrets come from. Defaults to `.env` beside the config file when it exists |
+| `secrets_manager_region` | Checkout `--config` file | Reads named secrets from AWS Secrets Manager in this Region instead of `secrets_file`, with the AWS credentials in the Tracker's environment |
 | `BENCHMARK_SERVICE_BASE_URL` | Tracker environment | Domain of the hosted benchmark services |
 | `PROJECT_SERVICE_TOKEN` | Tracker and project service environment | Token the Tracker sends to the project service. Defaults to `local-project-token` |
 
@@ -139,4 +163,5 @@ With `secrets_manager_region`, map each provider to its secret with `valk provid
 | `The secrets file has no value for KEY` | Add `KEY` to `.env`, then run `valk run retry RUN_ID`. |
 | `Agent secrets cannot read sandbox provider settings` | Remove `DAYTONA_*` and `MODAL_TOKEN_*` names from the agent contract. |
 | `Snapshot quota exceeded` | Delete unused snapshots in your Daytona organization. |
+| `` `docker` is not installed. `` | Install Docker with Compose, then start the Tracker again. |
 | `Tracker dependencies not found` | Run `make install` from the checkout root. |

@@ -78,6 +78,7 @@ def regrade_run(
                 "task_ids": tasks.task_ids,
                 "slice_str": None,
                 "concurrency": source.arguments.concurrency if concurrency is None else concurrency,
+                "use_default_concurrency": concurrency is None and source.arguments.use_default_concurrency,
                 "lambda_function": None,
                 "regraded_from_run_id": source.id,
                 "agent_attempts": [],

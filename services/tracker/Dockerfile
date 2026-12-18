@@ -53,3 +53,7 @@ COPY --from=source /app /app
 COPY --from=build-base /bin/uv /bin/uv
 COPY services/tracker/health_probe.py /app/health_probe.py
 EXPOSE 8000
+
+FROM server AS local
+COPY --from=docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx

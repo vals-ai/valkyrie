@@ -25,7 +25,7 @@ from tracker.database.models import (
     Org,
     Task,
 )
-from tracker.domain import TaskStatus
+from tracker.domain import TaskStatus, budget_wait_label
 from tracker.database.session import database_call, get_session
 from tracker.repositories.benchmark import BenchmarkRepository, BenchmarkRepositoryDependency
 from tracker.types import (
@@ -100,6 +100,7 @@ def get_single_task(
         last_log_at=task.last_log_at,
         error_message=error[0] if error else None,
         failure_category=error[1] if error else None,
+        admission_wait_reason=budget_wait_label(task.status, task.admission_wait_reason),
         evaluation_result=eval_row.result if eval_row else None,
         agent_caused_exit_reason=(
             eval_row.agent_caused_exit_reason.value if eval_row and eval_row.agent_caused_exit_reason else None

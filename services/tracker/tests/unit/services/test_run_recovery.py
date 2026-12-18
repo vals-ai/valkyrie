@@ -20,10 +20,12 @@ from sqlalchemy import event
 from sqlmodel import Session, col, select
 
 import main as main_module
+import tracker.services.runs.stop as run_control_module
+import tracker.services.sandboxes as sandbox_teardown_module
+from executor_protocol import SUPPORTED_PROTOCOL_VERSION, ExecutorDispatchStatus
 from main import app
-from executor_protocol import ExecutorDispatchStatus, SUPPORTED_PROTOCOL_VERSION
-from tests.project_service import MockProjectRoutes
 from tests.factories import make_benchmark, make_error_result, make_evaluation_result
+from tests.project_service import MockProjectRoutes
 from tests.unit.services.task_execution_support import (
     MockLauncher,
     make_retrieve_task_response,
@@ -34,27 +36,28 @@ from tracker.auth.identity import RequestIdentity, get_current_org
 from tracker.aws.resolver import deployment_aws_runtime
 from tracker.aws.runtime import AWSResources, AWSRuntime
 from tracker.aws.services import CloudRuntimeFactory
+from tracker.clients import model_budget as budget_client
 from tracker.clients.benchmark_service import create_benchmark_service_client
-from tracker.runtime.services import RuntimeServices
-from tracker.executor.control_queue import queue_pool_id, reserved_queue_pool_id
+from tracker.clients.model_budget import PolicyResolution
+from tracker.clients.model_gateway.tenant import GatewayRegistry
 from tracker.database.models import (
-    RunAccessKey,
     Benchmark,
     ErrorResult,
     EvaluationResult,
-    Project,
-    RunProject,
     ExecutorAdmission,
     ExecutorDispatch,
     ExecutorDispatchPayload,
     ExecutorRelease,
     FinalEvaluation,
     Org,
+    Project,
+    RunAccessKey,
+    RunProject,
+    SandboxBuildReservation,
     SandboxRecord,
     Task,
     TaskBreakdown,
 )
-from tracker.types import AgentContractRequest
 from tracker.database.session import get_session
 from tracker.domain import (
     AgentCausedExitReason,
@@ -66,22 +69,35 @@ from tracker.domain import (
     SpendType,
     TaskStatus,
 )
-from tracker.executor.dispatch_payload import SealedPayload, open_payload
 from tracker.exceptions import ExecutionAuthorityRevoked, LambdaError, S3Error
 from tracker.executor.control_protocol import FinishDispatchRequest, FinishDispatchResponse, TaskRef
+from tracker.executor.control_queue import queue_pool_id, reserved_queue_pool_id
 from tracker.executor.control_tasks import TaskControl, TaskFailure, TaskFailureRequest, TaskMutationRequest
-from tracker.executor.release_control import ReleaseControlError, promote_release
-from tracker.secret_access import tenant_secret_prefix
-from tracker.types import ManagedExecutionContext, OrgContext, RunExecutionRequest, StartBenchmarkRequest
-import tracker.services.runs.stop as run_control_module
-import tracker.services.sandboxes as sandbox_teardown_module
-from tracker.services.tasks.execute import ResizableLimiter, TaskMonitor, TrackedTask, TrackedTaskStatus
-from tracker.services.tasks.execute import process_task, task_attempt_id
-from tracker.services.runs.stop import initiate_stop_benchmark
-from tracker.services.runs.retry import reset_to_in_progress_status
-from tracker.services.sandboxes import force_stop_sandboxes, stop_sandbox
+from tracker.executor.dispatch_payload import SealedPayload, open_payload
+from tracker.executor.release_control import ReleaseControlError, lock_executor_admission, promote_release
+from tracker.runtime.services import RuntimeServices
+from tracker.secret_access import PROJECT_SERVICE_GATEWAY_SECRET_PREFIX, tenant_secret_prefix
+from tracker.services.benchmarks import fetch_benchmark_row, start_benchmark_request_to_benchmark
+from tracker.services.runs.retry import RetryState, prepare_retry_state, reset_to_in_progress_status
 from tracker.services.runs.start import process_benchmark
-from tracker.services.benchmarks import start_benchmark_request_to_benchmark
+from tracker.services.runs.stop import initiate_stop_benchmark
+from tracker.services.sandboxes import force_stop_sandboxes, stop_sandbox
+from tracker.services.tasks.execute import (
+    ResizableLimiter,
+    TaskMonitor,
+    TrackedTask,
+    TrackedTaskStatus,
+    process_task,
+    task_attempt_id,
+)
+from tracker.types import (
+    AgentContractRequest,
+    ManagedExecutionContext,
+    ModelBudgetBinding,
+    OrgContext,
+    RunExecutionRequest,
+    StartBenchmarkRequest,
+)
 
 UTC = ZoneInfo("UTC")
 _NEVER_RELEASED = 1_000_000
@@ -193,6 +209,7 @@ class MockSubsetSandboxProvider:
             sandbox = Mock()
             sandbox.id = f"sandbox-{task_id}"
             sandbox.name = task_id
+            sandbox.labels = {"Task": task_id}
             self.sandboxes_by_task[task_id] = sandbox
 
     async def list_sandboxes(self, query: SandboxQuery) -> AsyncGenerator[Mock, None]:
@@ -211,6 +228,12 @@ class MockSubsetSandboxProvider:
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.close()
+
+
+class MockLabelDeletingSandboxProvider(MockSubsetSandboxProvider):
+    async def delete_sandboxes(self, labels: dict[str, str]) -> None:
+        async for sandbox in self.list_sandboxes(SandboxQuery(labels=labels)):
+            await self.delete_sandbox(sandbox.id)
 
 
 class MockReleasingSandboxProvider:
@@ -261,6 +284,19 @@ class TestRunRecovery:
             start_benchmark_request=request,
         ).model_dump(mode="json")
 
+    def _locked_retry_state(
+        self,
+        benchmark: Benchmark,
+        session: Session,
+        *,
+        retry: bool,
+        rerun_task_ids: list[str],
+    ) -> RetryState:
+        with session.no_autoflush:
+            lock_executor_admission(session)
+        benchmark_row = fetch_benchmark_row(benchmark.id, session, self._test_org, for_update=True)
+        return prepare_retry_state(benchmark_row, session, retry, rerun_task_ids, self._test_org, for_update=True)
+
     @pytest.mark.description(
         "A manually retried task returns to `PENDING` with a later `started_at` than its previous attempt."
     )
@@ -289,8 +325,6 @@ class TestRunRecovery:
         )
         database_session.add_all([benchmark, task])
         database_session.commit()
-        benchmark_service = AsyncMock(spec=BenchmarkServiceClient)
-        benchmark_service.verify_task_ids.return_value = VerifyTaskIdsResponse(task_ids=["task_0"])
 
         def unchanged_attempt_time(_timezone: object) -> datetime:
             return _ORIGINAL_ATTEMPT_AT
@@ -303,10 +337,9 @@ class TestRunRecovery:
         reset_to_in_progress_status(
             benchmark_row=benchmark,
             session=database_session,
+            current_state=self._locked_retry_state(benchmark, database_session, retry=False, rerun_task_ids=[]),
             verified_task_ids=["task_0"],
-            retry=False,
             retry_mode=RetryMode.AUTO,
-            rerun_task_ids=[],
             org=self._test_org,
         )
 
@@ -862,10 +895,9 @@ class TestRunRecovery:
         verified_task_ids = reset_to_in_progress_status(
             benchmark_row=benchmark_row,
             session=database_session,
+            current_state=self._locked_retry_state(benchmark_row, database_session, retry=False, rerun_task_ids=[]),
             verified_task_ids=pending_task_ids,
-            retry=False,
             retry_mode=RetryMode.AUTO,
-            rerun_task_ids=[],
             org=self._test_org,
         )
         database_session.commit()
@@ -887,9 +919,7 @@ class TestRunRecovery:
         assert len(captured_lambda_payloads) == 1
         assert captured_lambda_payloads[0]["benchmark_name"] == "swebench"
 
-    @pytest.mark.description(
-        "A reset task is verified again and keeps or clears `eval_resume_state` depending on its status."
-    )
+    @pytest.mark.description("A reset task keeps or clears `eval_resume_state` according to the retry mode.")
     @pytest.mark.parametrize(
         ("retry_mode", "eval_resume_state", "expected_status", "expected_state"),
         [
@@ -911,7 +941,6 @@ class TestRunRecovery:
         expected_state: dict[str, str] | None,
         example_benchmark_object: Benchmark,
         database_session: Session,
-        monkeypatch: MonkeyPatch,
     ) -> None:
         benchmark_row = example_benchmark_object
         benchmark_row.status = BenchmarkStatus.STOPPED
@@ -926,18 +955,12 @@ class TestRunRecovery:
         database_session.add(task_row)
         database_session.commit()
 
-        async def _mock_request_verify_task_ids(*_args: Any, **_kwargs: Any) -> VerifyTaskIdsResponse:
-            return VerifyTaskIdsResponse(task_ids=[task_row.task_id])
-
-        monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _mock_request_verify_task_ids)
-
         verified_task_ids = reset_to_in_progress_status(
             benchmark_row=benchmark_row,
             session=database_session,
+            current_state=self._locked_retry_state(benchmark_row, database_session, retry=False, rerun_task_ids=[]),
             verified_task_ids=[task_row.task_id],
-            retry=False,
             retry_mode=retry_mode,
-            rerun_task_ids=[],
             org=self._test_org,
         )
         database_session.commit()
@@ -960,7 +983,6 @@ class TestRunRecovery:
         self,
         example_benchmark_object: Benchmark,
         database_session: Session,
-        monkeypatch: MonkeyPatch,
     ) -> None:
         benchmark_row = example_benchmark_object
         benchmark_row.status = BenchmarkStatus.STOPPED
@@ -1007,20 +1029,14 @@ class TestRunRecovery:
             database_session.add(result_row)
         database_session.commit()
 
-        async def _mock_request_verify_task_ids(
-            *_args: Any, task_ids: list[str], **_kwargs: Any
-        ) -> VerifyTaskIdsResponse:
-            return VerifyTaskIdsResponse(task_ids=task_ids)
-
-        monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _mock_request_verify_task_ids)
-
         verified_task_ids = reset_to_in_progress_status(
             benchmark_row=benchmark_row,
             session=database_session,
+            current_state=self._locked_retry_state(
+                benchmark_row, database_session, retry=True, rerun_task_ids=["task_error", "task_result"]
+            ),
             verified_task_ids=["task_error", "task_result"],
-            retry=True,
             retry_mode=RetryMode.AUTO,
-            rerun_task_ids=["task_error", "task_result"],
             org=self._test_org,
         )
 
@@ -1159,7 +1175,7 @@ class TestRunRecovery:
         assert task_result["attempts"] == 2
         assert [entry["result"] for entry in task_result["history"]] == [{"score": 0.5}]
 
-    @pytest.mark.description("rerun_task_ids that don't have a row yet become fresh PENDING rows.")
+    @pytest.mark.description("Resuming a stopped run creates pending rows for task IDs without a stored row.")
     @pytest.mark.usefixtures("process_benchmark_env")
     async def test_reset_lazily_creates_rows_for_unregistered_task_ids(
         self,
@@ -1177,10 +1193,11 @@ class TestRunRecovery:
         verified_task_ids = reset_to_in_progress_status(
             benchmark_row=benchmark_row,
             session=database_session,
+            current_state=self._locked_retry_state(
+                benchmark_row, database_session, retry=False, rerun_task_ids=["task_1", "task_2"]
+            ),
             verified_task_ids=["task_0", "task_1", "task_2"],
-            retry=False,
             retry_mode=RetryMode.AUTO,
-            rerun_task_ids=["task_1", "task_2"],
             org=self._test_org,
         )
 
@@ -1198,7 +1215,7 @@ class TestRunRecovery:
 
     @pytest.mark.description(
         (
-            "Explicit retry task ids on errored runs must not pull in every ERROR task.\n"
+            "Retrying an errored run by task ID resets only the requested tasks.\n"
             "\n"
             "Test cases:\n"
             "- Terminal ERROR retry with --task-ids resets only the requested error task.\n"
@@ -1225,10 +1242,11 @@ class TestRunRecovery:
         verified_task_ids = reset_to_in_progress_status(
             benchmark_row=benchmark_row,
             session=database_session,
+            current_state=self._locked_retry_state(
+                benchmark_row, database_session, retry=True, rerun_task_ids=["task_requested"]
+            ),
             verified_task_ids=["task_requested"],
-            retry=True,
             retry_mode=RetryMode.AUTO,
-            rerun_task_ids=["task_requested"],
             org=self._test_org,
         )
 
@@ -1241,7 +1259,7 @@ class TestRunRecovery:
 
     @pytest.mark.description(
         (
-            "Resuming a finished run must clear its old score before recomputing all tasks.\n"
+            "Resuming a finished run clears its old score and scores all completed tasks after the new work finishes.\n"
             "\n"
             "Test cases:\n"
             "- Reset removes the stale final evaluation while new work is pending.\n"
@@ -1294,28 +1312,27 @@ class TestRunRecovery:
             )
         database_session.commit()
 
-        final_score_calls: list[set[str]] = []
-
-        async def _capturing_final_score(
+        async def score_completed_tasks(
             *_args: Any, evaluation_results: dict[str, Any], **_kwargs: Any
         ) -> FinalScoreResponse:
             tasks_evaluated = list(evaluation_results.keys())
-            final_score_calls.append(set(tasks_evaluated))
+
             return FinalScoreResponse(
                 tasks_evaluated=tasks_evaluated,
                 final_score=len(tasks_evaluated),
                 metadata={"resolved_tasks": tasks_evaluated, "unresolved_tasks": []},
             )
 
-        monkeypatch.setattr(BenchmarkServiceClient, "final_score", _capturing_final_score)
+        monkeypatch.setattr(BenchmarkServiceClient, "final_score", score_completed_tasks)
 
         verified_task_ids = reset_to_in_progress_status(
             benchmark_row=benchmark_row,
             session=database_session,
+            current_state=self._locked_retry_state(
+                benchmark_row, database_session, retry=False, rerun_task_ids=[new_task_id]
+            ),
             verified_task_ids=[new_task_id],
-            retry=False,
             retry_mode=RetryMode.AUTO,
-            rerun_task_ids=[new_task_id],
             org=self._test_org,
         )
         database_session.commit()
@@ -1345,9 +1362,9 @@ class TestRunRecovery:
         }
         assert task_statuses[new_task_id] == TaskStatus.FINISHED
 
-        assert final_score_calls == [{"task_0", "task_1", new_task_id}]
         assert benchmark_row.final_evaluation is not None
         assert benchmark_row.final_evaluation.final_score == 3.0
+        assert set(benchmark_row.final_evaluation.properties["resolved_tasks"]) == {*existing_task_ids, new_task_id}
 
     @pytest.mark.description("A resumed evaluation success replaces a duplicate error.")
     async def test_resumed_evaluation_success_supersedes_duplicate_error(
@@ -1922,6 +1939,7 @@ class TestRunRecovery:
     @pytest.mark.description("Retry and resume upload the agent bundle before queueing and keep the saved contract.")
     @pytest.mark.parametrize("agent_exists", [True, False])
     @pytest.mark.parametrize("org_id", [TEST_ORG_ID, UUID("00000000-0000-0000-0000-000000000002")])
+    @pytest.mark.usefixtures("verify_requested_task_ids")
     async def test_retry_or_resume_updates_agent_before_dispatch(
         self,
         example_benchmark_object: Benchmark,
@@ -2077,6 +2095,7 @@ class TestRunRecovery:
     @pytest.mark.description(
         "A failed bundle copy after admission fails the dispatch instead of running the old agent."
     )
+    @pytest.mark.usefixtures("verify_requested_task_ids")
     async def test_retry_or_resume_fails_the_admitted_dispatch_when_agent_refresh_fails(
         self,
         example_benchmark_object: Benchmark,
@@ -2131,12 +2150,16 @@ class TestRunRecovery:
             "OPENAI_API_KEY": "openai-secret",
         }
         database_session.add(benchmark_row)
+        database_session.add(
+            Task(org_id=TEST_ORG_ID, task_id="task_0", benchmark=benchmark_row.id, status=TaskStatus.STOPPED)
+        )
         database_session.commit()
 
-        def _mock_reset_to_in_progress_status(*_args: Any, **_kwargs: Any) -> list[str]:
-            return ["task_0"]
-
-        monkeypatch.setattr("main.reset_to_in_progress_status", _mock_reset_to_in_progress_status)
+        monkeypatch.setattr(
+            BenchmarkServiceClient,
+            "verify_task_ids",
+            AsyncMock(return_value=VerifyTaskIdsResponse(task_ids=["task_0"])),
+        )
 
         response = client.post(
             f"/retry-or-resume-benchmark/{benchmark_row.id}",
@@ -2162,15 +2185,25 @@ class TestRunRecovery:
         assert benchmark_row.arguments.contract.secrets == admitted_request["contract"]["secrets"]
 
     @pytest.mark.description(
-        "Retry and resume of a retagged project-key run dispatch with the newest project's Gateway key."
+        "Retry and resume use the retagged project's key and keep managed attempts bound to the verified primary model."
     )
-    @pytest.mark.parametrize("saved_gateway", [False, True])
-    @pytest.mark.parametrize("active_without_tasks", [False, True])
+    @pytest.mark.parametrize(
+        ("saved_gateway", "recovery"),
+        [
+            ("none", "agent"),
+            ("none", "running-no-tasks"),
+            ("unmanaged", "agent"),
+            ("unmanaged", "running-no-tasks"),
+            ("managed", "agent"),
+            ("managed", "checkpoint"),
+            ("managed-disabled", "agent"),
+        ],
+    )
     @pytest.mark.parametrize("retry", [True, False], ids=["retry", "resume"])
     async def test_recovery_rebinds_project_gateway_key_after_retag(
         self,
-        saved_gateway: bool,
-        active_without_tasks: bool,
+        saved_gateway: str,
+        recovery: str,
         retry: bool,
         example_benchmark_object: Benchmark,
         database_session: Session,
@@ -2179,19 +2212,37 @@ class TestRunRecovery:
         project_service: MockProjectRoutes,
     ) -> None:
         monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "automatic")
+        active_without_tasks = recovery == "running-no-tasks"
+        model = "provider/model"
+        gateway_url = "https://gateway.test"
+        gateway_token = "mgwk_retagged"
+        prefix = tenant_secret_prefix(TEST_ORG_ID) + PROJECT_SERVICE_GATEWAY_SECRET_PREFIX
+        original_minter, current_minter = uuid4(), uuid4()
+        original_ref, current_ref = f"{prefix}{original_minter}", f"{prefix}{current_minter}"
+        managed = saved_gateway == "managed"
+        policy = Mock(return_value=PolicyResolution(enabled=managed, quota_members=()))
         org = database_session.get(Org, TEST_ORG_ID)
         assert org is not None
         org.name = "vals.ai"
         benchmark = example_benchmark_object
         benchmark.status = BenchmarkStatus.IN_PROGRESS if active_without_tasks else BenchmarkStatus.STOPPED
         saved_secrets = {"EXISTING_API_KEY": "existing-secret"}
-        if saved_gateway:
-            benchmark.arguments.selected_project_gateway_secret_ref = (
-                f"{tenant_secret_prefix(TEST_ORG_ID)}model-gateway-original-key"
-            )
-            saved_secrets.update(
-                MODEL_GATEWAY_URL=f"{tenant_secret_prefix(TEST_ORG_ID)}model-gateway-original-url",
-                MODEL_GATEWAY_API_KEY=f"{tenant_secret_prefix(TEST_ORG_ID)}model-gateway-original-key",
+        if saved_gateway != "none":
+            benchmark.arguments.selected_project_gateway_secret_ref = original_ref
+            saved_secrets.update(MODEL_GATEWAY_URL=original_ref, MODEL_GATEWAY_API_KEY=original_ref)
+        if managed or saved_gateway == "managed-disabled":
+            monkeypatch.setattr(budget_client, "lookup_policy", policy)
+            monkeypatch.setattr(budget_client, "budget_configured", lambda: True)
+            monkeypatch.setattr(budget_client, "TRUSTED_GATEWAY_URL", gateway_url)
+            monkeypatch.setattr(budget_client, "GATEWAY_SOURCE", "dev")
+            benchmark.arguments.contract.model = model
+            benchmark.arguments.contract.inference_settings_attested = True
+            benchmark.model_budget_binding = ModelBudgetBinding(
+                model_key=model,
+                workload_key="saved-workload",
+                gateway_source="dev",
+                gateway_minter_id=original_minter,
+                managed=True,
             )
         benchmark.arguments.contract.secrets = saved_secrets
         original_project = Project(org_id=org.id, handle="original", name="Original", spend_type=SpendType.INTERNAL)
@@ -2201,7 +2252,13 @@ class TestRunRecovery:
         database_session.flush()
         if not active_without_tasks:
             database_session.add(
-                Task(org_id=org.id, benchmark=benchmark.id, task_id="task_0", status=TaskStatus.STOPPED)
+                Task(
+                    org_id=org.id,
+                    benchmark=benchmark.id,
+                    task_id="task_0",
+                    status=TaskStatus.STOPPED,
+                    eval_resume_state={"job_id": "saved-checkpoint"} if recovery == "checkpoint" else None,
+                )
             )
         database_session.add_all(
             [
@@ -2210,7 +2267,6 @@ class TestRunRecovery:
             ]
         )
         database_session.commit()
-        current_ref = f"{tenant_secret_prefix(TEST_ORG_ID)}model-gateway-retagged-key"
         admission_locks: list[ExecutorAdmission] = []
         lock_admission = main_module.lock_executor_admission
 
@@ -2218,18 +2274,48 @@ class TestRunRecovery:
             admission_locks.append(lock_admission(session))
             return admission_locks[-1]
 
-        def collect_key(*_args: object) -> dict[str, str]:
+        def collect_key(_bind: object, project: Project, _org: Org, _store: object) -> dict[str, str]:
             assert admission_locks == [], "collected the Gateway key under the admission lock"
-            return {"MODEL_GATEWAY_URL": current_ref, "MODEL_GATEWAY_API_KEY": current_ref}
+            ref = current_ref if project.id == current_project.id else original_ref
 
-        prepare = Mock(side_effect=collect_key)
-        monkeypatch.setattr(main_module, "prepare_project_gateway_key", prepare)
+            return {"MODEL_GATEWAY_URL": ref, "MODEL_GATEWAY_API_KEY": ref}
+
+        monkeypatch.setattr(main_module, "prepare_project_gateway_key", collect_key)
         monkeypatch.setattr(main_module, "lock_executor_admission", record_lock)
+        store = Mock(
+            get=AsyncMock(return_value={"MODEL_GATEWAY_URL": gateway_url, "MODEL_GATEWAY_API_KEY": gateway_token})
+        )
+        monkeypatch.setattr(main_module, "secret_store", Mock(return_value=store))
+        registry_response = GatewayRegistry.model_validate(
+            {
+                "models": {
+                    model: {
+                        "provider_name": "provider",
+                        "full_key": model,
+                        "properties": {},
+                        "metadata": {"deprecated": False},
+                    }
+                }
+            }
+        )
+
+        async def read_registry(url: str, token: str, *, fresh: bool = False) -> GatewayRegistry | None:
+            assert admission_locks == [], "verified the Gateway model under the admission lock"
+            if saved_gateway == "managed" and (url, token, fresh) == (gateway_url, gateway_token, True):
+                return registry_response
+
+            return None
+
+        monkeypatch.setattr("tracker.services.gateway.tokens.gateway_registry", read_registry)
         monkeypatch.setattr(
             BenchmarkServiceClient,
             "verify_task_ids",
             AsyncMock(return_value=VerifyTaskIdsResponse(task_ids=["task_0"])),
         )
+        if recovery == "checkpoint":
+            monkeypatch.setattr(
+                main_module.SchedulerRepository, "try_task_evaluation_transaction_lock", lambda *_: True
+            )
 
         response = client.post(
             f"/retry-or-resume-benchmark/{benchmark.id}?retry={str(retry).lower()}",
@@ -2237,7 +2323,7 @@ class TestRunRecovery:
                 "secrets": {
                     "MODEL_GATEWAY_URL": "other-tenant/foreign-url",
                     "MODEL_GATEWAY_API_KEY": "other-tenant/foreign-key",
-                    "EXISTING_API_KEY": "rotated-secret",
+                    **({} if managed else {"EXISTING_API_KEY": "rotated-secret"}),
                 }
             }
             if retry
@@ -2245,8 +2331,8 @@ class TestRunRecovery:
         )
 
         assert response.status_code == 200, response.text
-        expected_secrets = saved_secrets | ({"EXISTING_API_KEY": "rotated-secret"} if retry else {})
-        rebound = saved_gateway and not active_without_tasks
+        expected_secrets = saved_secrets | ({"EXISTING_API_KEY": "rotated-secret"} if retry and not managed else {})
+        rebound = saved_gateway != "none" and not active_without_tasks
         if rebound:
             expected_secrets |= {"MODEL_GATEWAY_URL": current_ref, "MODEL_GATEWAY_API_KEY": current_ref}
         database_session.expire_all()
@@ -2254,12 +2340,30 @@ class TestRunRecovery:
         assert stored is not None
         assert stored.arguments.contract.secrets == expected_secrets
         assert stored.arguments.selected_project_gateway_secret_ref == expected_secrets.get("MODEL_GATEWAY_API_KEY")
-        assert [call.args[1].id for call in prepare.call_args_list] == ([current_project.id] if rebound else [])
         if active_without_tasks:
             assert mock_launcher.queued_calls == []
         else:
             queued_request = mock_launcher.queued_calls[0]["execution_context_json"]["start_benchmark_request"]
             assert queued_request["contract"]["secrets"] == expected_secrets
+            if recovery == "checkpoint":
+                stored_task = database_session.exec(select(Task).where(Task.benchmark == benchmark.id)).one()
+                assert stored_task.status == TaskStatus.EVALUATING
+                assert stored.model_budget_binding is not None
+                assert stored.model_budget_binding.gateway_minter_id is None
+            if managed and recovery == "agent":
+                dispatch_id = UUID(mock_launcher.queued_calls[0]["executor_dispatch_id"])
+                dispatch = database_session.get(ExecutorDispatch, dispatch_id)
+                assert dispatch is not None and dispatch.model_budget_scope is not None
+                expected_binding = ModelBudgetBinding(
+                    model_key=model,
+                    workload_key="saved-workload",
+                    gateway_source="dev",
+                    gateway_minter_id=current_minter,
+                    managed=True,
+                )
+                assert stored.model_budget_binding == dispatch.model_budget_scope.binding == expected_binding
+                stored_task = database_session.exec(select(Task).where(Task.benchmark == benchmark.id)).one()
+                assert stored_task.model_budget_dispatch_id == dispatch_id
 
     @pytest.mark.description(
         "Recovery refuses with 409 when a retag commits after it collected the key and before it locks the run."
@@ -2278,7 +2382,8 @@ class TestRunRecovery:
         org.name = "vals.ai"
         benchmark = example_benchmark_object
         benchmark.status = BenchmarkStatus.STOPPED
-        original_ref = f"{tenant_secret_prefix(TEST_ORG_ID)}model-gateway-{uuid4()}"
+        prefix = tenant_secret_prefix(TEST_ORG_ID) + PROJECT_SERVICE_GATEWAY_SECRET_PREFIX
+        original_ref = f"{prefix}{uuid4()}"
         benchmark.arguments.contract.secrets = {
             "MODEL_GATEWAY_URL": original_ref,
             "MODEL_GATEWAY_API_KEY": original_ref,
@@ -2290,8 +2395,12 @@ class TestRunRecovery:
         database_session.add_all([org, benchmark])
         database_session.flush()
         database_session.add(RunProject(benchmark_id=benchmark.id, project_id=first.id))
+        task = Task(org_id=org.id, benchmark=benchmark.id, task_id="task_0", status=TaskStatus.STOPPED)
+        database_session.add(task)
         database_session.commit()
-        new_ref = f"{tenant_secret_prefix(TEST_ORG_ID)}model-gateway-{uuid4()}"
+        database_session.refresh(task)
+        task_row_id, started_at = task.id, task.started_at
+        new_ref = f"{prefix}{uuid4()}"
         prepare = Mock(return_value={"MODEL_GATEWAY_URL": new_ref, "MODEL_GATEWAY_API_KEY": new_ref})
         lock_admission = main_module.lock_executor_admission
         run_id = benchmark.id
@@ -2305,7 +2414,12 @@ class TestRunRecovery:
         monkeypatch.setitem(app.dependency_overrides, main_module.get_current_starter, lambda: RequestIdentity(org=org))
         monkeypatch.setattr(main_module, "prepare_project_gateway_key", prepare)
         monkeypatch.setattr(main_module, "lock_executor_admission", retag_before_lock)
-        monkeypatch.setattr(main_module, "reset_to_in_progress_status", lambda *_args, **_kwargs: ["task_0"])
+        monkeypatch.setattr("tracker.aws.s3.S3ObjectStore.delete", AsyncMock())
+        monkeypatch.setattr(
+            BenchmarkServiceClient,
+            "verify_task_ids",
+            AsyncMock(return_value=VerifyTaskIdsResponse(task_ids=["task_0"])),
+        )
 
         response = client.post(f"/retry-or-resume-benchmark/{benchmark.id}?retry=true")
 
@@ -2317,6 +2431,9 @@ class TestRunRecovery:
         assert stored.status == BenchmarkStatus.STOPPED
         assert stored.arguments.contract.secrets["MODEL_GATEWAY_API_KEY"] == original_ref
         assert stored.arguments.selected_project_gateway_secret_ref == original_ref
+        stored_task = database_session.get(Task, task_row_id)
+        assert stored_task is not None
+        assert (stored_task.status, stored_task.started_at) == (TaskStatus.STOPPED, started_at)
         assert [call.args[1].id for call in prepare.call_args_list] == [first.id]
         assert mock_launcher.queued_calls == []
 
@@ -2337,7 +2454,7 @@ class TestRunRecovery:
         org.name = "vals.ai"
         benchmark = example_benchmark_object
         benchmark.status = BenchmarkStatus.IN_PROGRESS
-        original_ref = f"{tenant_secret_prefix(TEST_ORG_ID)}model-gateway-{uuid4()}"
+        original_ref = f"{tenant_secret_prefix(TEST_ORG_ID)}{PROJECT_SERVICE_GATEWAY_SECRET_PREFIX}{uuid4()}"
         benchmark.arguments.contract.secrets = {
             "MODEL_GATEWAY_URL": original_ref,
             "MODEL_GATEWAY_API_KEY": original_ref,
@@ -2806,7 +2923,7 @@ class TestRunRecovery:
 
     @pytest.mark.description("Resuming a queued running run dispatches a safe scheduler context.")
     @pytest.mark.parametrize(
-        ("task_specs", "expected_status", "expected_task_ids"),
+        ("task_specs", "expected_status", "expected_task_ids", "unaccepted_grant"),
         [
             pytest.param(
                 [
@@ -2817,7 +2934,15 @@ class TestRunRecovery:
                 ],
                 200,
                 ["pending", "building", "resumable-evaluation"],
+                False,
                 id="recoverable",
+            ),
+            pytest.param(
+                [("building", TaskStatus.BUILDING, None, 1)],
+                200,
+                ["building"],
+                True,
+                id="unaccepted-grant",
             ),
             pytest.param(
                 [
@@ -2826,6 +2951,7 @@ class TestRunRecovery:
                 ],
                 409,
                 None,
+                False,
                 id="unsafe-active",
             ),
             pytest.param(
@@ -2835,6 +2961,7 @@ class TestRunRecovery:
                 ],
                 200,
                 [],
+                False,
                 id="finalization-only",
             ),
         ],
@@ -2848,6 +2975,7 @@ class TestRunRecovery:
         task_specs: list[tuple[str, TaskStatus, dict[str, str] | None, int]],
         expected_status: int,
         expected_task_ids: list[str] | None,
+        unaccepted_grant: bool,
     ) -> None:
         database_session = control_postgres_session
         _bind_tracker_api(database_session, monkeypatch, mock_launcher)
@@ -2870,6 +2998,22 @@ class TestRunRecovery:
         ]
         database_session.add(benchmark_row)
         database_session.add_all(task_rows)
+        if unaccepted_grant:
+            task = task_rows[0]
+            database_session.flush()
+            database_session.add(
+                SandboxBuildReservation(
+                    task_row_id=task.id,
+                    attempt_started_at=task.started_at,
+                    pool_id=str(benchmark_row.arguments.queue_pool_id),
+                    target_id="target",
+                    sandbox_class="sysbox",
+                    requested_vcpu=1,
+                    requested_memory=1,
+                    requested_disk=1,
+                    requested_gpu=0,
+                )
+            )
         database_session.commit()
         database_session.expire_all()
         original_states = {
@@ -2877,7 +3021,7 @@ class TestRunRecovery:
             for task_row in database_session.exec(select(Task).where(Task.benchmark == benchmark_row.id)).all()
         }
 
-        async def _unexpected_reset(*_args: Any, **_kwargs: Any) -> list[str]:
+        def _unexpected_reset(*_args: Any, **_kwargs: Any) -> list[str]:
             raise AssertionError("queued recovery should not reset task attempts")
 
         monkeypatch.setattr("main.reset_to_in_progress_status", _unexpected_reset)
@@ -2914,6 +3058,12 @@ class TestRunRecovery:
             for task_row in persisted_tasks:
                 if task_row.status == TaskStatus.EVALUATING and task_row.eval_resume_state is not None:
                     assert task_row.started_at == dispatch.created_at
+                elif unaccepted_grant:
+                    old_started_at = original_states[task_row.task_id][1]
+                    assert task_row.status == TaskStatus.PENDING
+                    assert task_row.started_at > old_started_at
+                    prior_grant = database_session.get(SandboxBuildReservation, (task_row.id, old_started_at))
+                    assert prior_grant is not None and prior_grant.released_at is not None
                 else:
                     assert persisted_states[task_row.task_id] == original_states[task_row.task_id]
 
@@ -4695,27 +4845,27 @@ def test_stop_rejects_malformed_attempt_guards(
 @pytest.mark.description("A guarded force stop keeps a replacement sandbox.")
 async def test_guarded_force_stop_preserves_replacement_sandbox(
     example_benchmark_object: Benchmark,
-    monkeypatch: MonkeyPatch,
 ) -> None:
     benchmark = example_benchmark_object
-    provider = MockSubsetSandboxProvider(["task"])
+    provider = MockLabelDeletingSandboxProvider(["task"])
     original = provider.sandboxes_by_task["task"]
     runtime = cast(
         RuntimeServices,
         SimpleNamespace(
-            get_sandbox_provider_config=AsyncMock(return_value=SimpleNamespace(create_provider=lambda: provider))
+            get_sandbox_provider_config=AsyncMock(
+                return_value=SimpleNamespace(type="daytona", create_provider=lambda: provider)
+            )
         ),
     )
     captured = await sandbox_teardown_module.capture_stop_sandboxes(benchmark, runtime, ["task"])
-    replacement = Mock(id="new-attempt-sandbox")
+    replacement = Mock(id="new-attempt-sandbox", labels={"Task": "task"})
+    replacement.name = "task"
     provider.sandboxes_by_task["task"] = replacement
-    stop = AsyncMock()
-    monkeypatch.setattr(sandbox_teardown_module, "stop_sandbox", stop)
     org = Org(id=benchmark.org_id, name="default")
 
     await force_stop_sandboxes(benchmark, runtime, org, task_ids=["task"], sandboxes=captured)
 
-    stop.assert_awaited_once_with(original, provider, org)
+    assert provider.deleted_sandbox_ids == [original.id]
     assert captured == [original]
 
 
@@ -4840,10 +4990,18 @@ async def test_strict_force_stop_requires_provider_delete_acknowledgment(
     runtime = cast(
         RuntimeServices,
         SimpleNamespace(
-            get_sandbox_provider_config=AsyncMock(return_value=SimpleNamespace(create_provider=lambda: provider))
+            get_sandbox_provider_config=AsyncMock(
+                return_value=SimpleNamespace(type="daytona", create_provider=lambda: provider)
+            )
         ),
     )
-    monkeypatch.setattr(sandbox_teardown_module, "delete_sandbox", AsyncMock(return_value=accepted))
+    if not accepted:
+
+        async def refuse_delete(_sandbox_id: str) -> None:
+            raise RuntimeError("provider refused deletion")
+
+        monkeypatch.setattr(provider, "delete_sandbox", refuse_delete)
+    monkeypatch.setattr(sandbox_teardown_module, "FORCE_STOP_RETRY_DELAY_S", 0)
     org = Org(id=benchmark.org_id, name="default")
     if accepted:
         await force_stop_sandboxes(
@@ -4854,6 +5012,64 @@ async def test_strict_force_stop_requires_provider_delete_acknowledgment(
             await force_stop_sandboxes(
                 benchmark, runtime, org, sandboxes=list(provider.sandboxes_by_task.values()), strict=True
             )
+
+
+@pytest.mark.description("A shed checks recorded sandboxes even when the provider listing hides them during deletion.")
+@pytest.mark.parametrize("state", ["creating", "destroying", "destroyed", "v2_destroying"])
+async def test_shed_checks_recorded_sandbox_state(
+    example_benchmark_postgres_object: Benchmark,
+    control_postgres_session: Session,
+    monkeypatch: MonkeyPatch,
+    state: str,
+) -> None:
+    benchmark = example_benchmark_postgres_object
+    control_postgres_session.add(benchmark)
+    provider_type = "daytona_v2" if state == "v2_destroying" else "daytona"
+
+    control_postgres_session.add(
+        SandboxRecord(provider=provider_type, sandbox_id="replacement", benchmark_id=benchmark.id, attempt_id="new")
+    )
+    control_postgres_session.commit()
+    monkeypatch.setattr(sandbox_teardown_module, "engine", control_postgres_session.bind)
+    monkeypatch.setattr(sandbox_teardown_module, "FORCE_STOP_RETRY_DELAY_S", 0)
+    provider = MockReleasingSandboxProvider(0)
+    lookup = AsyncMock(
+        return_value=Mock(id="shed", state="destroyed" if state == "creating" else state, has_ended=False)
+    )
+    if state == "v2_destroying":
+        lookup.side_effect = [lookup.return_value, *[SandboxNotFoundError("state=destroying")] * 3]
+
+        async def terminate_sandbox(sandbox_id: str) -> None:
+            await lookup(sandbox_id)
+            await provider.delete_sandbox(sandbox_id)
+            await lookup(sandbox_id)
+
+        monkeypatch.setattr(provider, "terminate_sandbox", terminate_sandbox, raising=False)
+    monkeypatch.setattr(provider, "get_sandbox", lookup, raising=False)
+    runtime = cast(
+        RuntimeServices,
+        SimpleNamespace(
+            get_sandbox_provider_config=AsyncMock(
+                return_value=SimpleNamespace(type=provider_type, create_provider=lambda: provider)
+            )
+        ),
+    )
+    org = Org(id=benchmark.org_id, name="default")
+    if state == "creating":
+        with pytest.raises(sandbox_teardown_module.ForceStopError):
+            await force_stop_sandboxes(benchmark, runtime, org, strict=True, attempts={"task": "old"})
+
+    control_postgres_session.add(
+        SandboxRecord(provider=provider_type, sandbox_id="shed", benchmark_id=benchmark.id, attempt_id="old")
+    )
+    control_postgres_session.commit()
+
+    if state in ("destroying", "v2_destroying"):
+        with pytest.raises(sandbox_teardown_module.ForceStopError):
+            await force_stop_sandboxes(benchmark, runtime, org, strict=True, attempts={"task": "old"})
+    else:
+        await force_stop_sandboxes(benchmark, runtime, org, strict=True, attempts={"task": "old"})
+    assert provider.deleted_sandbox_ids == ["shed"]
 
 
 @pytest.mark.description("A strict capture raises a provider failure.")

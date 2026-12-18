@@ -15,9 +15,9 @@ from tracker.api.secrets import secret_store
 from tracker.config import AUTH_REQUIRED
 from tracker.database.models import RemoteGraderGrant, RemoteGraderRegistration, TaskStatus
 from tracker.database.session import get_session
+from tracker.executor.control_queue import task_attempt_id
 from tracker.logging import get_logger
 from tracker.outbound_security import validate_custom_service_destination, validate_service_url_syntax
-from tracker.remote_grader import attempt_id_for
 from tracker.remote_grader_crypt import decrypt_grader_token, encrypt_grader_token
 from tracker.repositories.remote_grader import RemoteGraderRepository
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
@@ -127,7 +127,7 @@ def _register(
         if (
             grant.closed_at is not None
             or task is None
-            or attempt_id_for(task) != grant.attempt_id
+            or task_attempt_id(task.id, task.started_at) != grant.attempt_id
             or task.status not in (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
         ):
             raise HTTPException(status_code=409, detail="Tracker attempt is closed to new registrations")
@@ -193,13 +193,21 @@ def _pickup(
         url, api_key = _root(repository, grant, loop)
         task = repository.get_task(grant.task_row_id)
         assert task is not None
+        binding = task.model_budget_grant_binding
+        usage_attempt_id = grant.attempt_id
+        if (
+            binding is not None
+            and binding.handoff.verified
+            and task_attempt_id(task.id, task.started_at) == grant.attempt_id
+        ):
+            usage_attempt_id = binding.attempt_id
         issued = asyncio.run_coroutine_threadsafe(
             mint_gateway_lease(
                 url,
                 api_key,
                 run_id=str(task.benchmark),
                 task_id=task.task_id,
-                attempt_id=grant.attempt_id,
+                attempt_id=usage_attempt_id,
                 allowed_models=registration.allowed_models,
                 identity={**grant.identity, "model_role": "judge"},
                 egress="*",

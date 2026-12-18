@@ -44,9 +44,10 @@ class QueuePoolAdvisoryLock:
 
 
 class PostgresAdvisoryLock:
-    def __init__(self, engine: Engine, *, resource_id: str) -> None:
+    def __init__(self, engine: Engine, *, resource_id: str, acquisition_fence: str | None = None) -> None:
         self._engine = engine
         self._lock_key = advisory_lock_key(resource_id)
+        self._acquisition_fence = advisory_lock_key(acquisition_fence) if acquisition_fence is not None else None
         self._connection: Connection | None = None
 
     @property
@@ -101,6 +102,14 @@ class PostgresAdvisoryLock:
     def _try_acquire(self) -> bool:
         connection = self._engine.connect()
         try:
+            if (
+                self._acquisition_fence is not None
+                and not connection.execute(
+                    text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": self._acquisition_fence}
+                ).scalar_one()
+            ):
+                connection.close()
+                return False
             acquired = bool(
                 connection.execute(
                     text("SELECT pg_try_advisory_lock(:lock_key)"),

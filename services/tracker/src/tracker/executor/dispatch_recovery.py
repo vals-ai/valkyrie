@@ -22,6 +22,7 @@ from tracker.executor.dispatch_control import (
     REQUEUED_AWAITING_LAUNCH,
     DispatchStop,
     fail_unlisted_pending_tasks,
+    preflight_dispatch_policies,
     record_dispatch_failure,
     requeue_stopped_dispatch,
     unowned_pending_task_ids,
@@ -149,7 +150,10 @@ def _reconcile_stopped_tasks(session: Session) -> int:
             ):
                 recovered += 1
         if failures:
+            states = preflight_dispatch_policies(session, {dispatch.benchmark_id for _, dispatch, _ in failures})
             share_executor_admission(session)
+        else:
+            states = {}
         for task_arn, dispatch, details in failures:
             message, error_type = _STOPPED_TASK_FAILURES[dispatch.status]
             if dispatch.status == ExecutorDispatchStatus.RUNNING:
@@ -158,6 +162,7 @@ def _reconcile_stopped_tasks(session: Session) -> int:
                     benchmark_id=dispatch.benchmark_id,
                     dispatch_id=dispatch.id,
                     task_ids=dispatch.assigned_task_ids or [],
+                    states=states,
                     stopped_task_arn=task_arn,
                     error_message=f"{message}: {details}",
                     error_type=error_type,
@@ -173,6 +178,7 @@ def _reconcile_stopped_tasks(session: Session) -> int:
                 benchmark_id=dispatch.benchmark_id,
                 dispatch_id=dispatch.id,
                 task_ids=dispatch.assigned_task_ids or [],
+                states=states,
                 error_message=f"{message}: {details}",
                 producer="executor_dispatch",
                 operation="dispatch_reconciliation",
@@ -228,13 +234,16 @@ def _launch_requeued_dispatches(session: Session) -> int:
 def _reconcile_expired_dispatches(session: Session) -> int:
     repository = ExecutorDispatchRepository(session)
     now = repository.now()
-    expired = repository.list_expired(now)
+    expired = [ExecutorDispatch.model_validate(row.model_dump()) for row in repository.list_expired(now)]
+    states = preflight_dispatch_policies(session, {dispatch.benchmark_id for dispatch in expired})
+    share_executor_admission(session)
     return sum(
         record_dispatch_failure(
             session,
             benchmark_id=dispatch.benchmark_id,
             dispatch_id=dispatch.id,
             task_ids=dispatch.assigned_task_ids or [],
+            states=states,
             error_message="Executor dispatch did not claim or renew its local lease before the deadline",
             producer="executor_dispatch",
             operation="dispatch_reconciliation",
@@ -260,7 +269,9 @@ def recover_unowned_pending_tasks() -> None:
 
 
 def recover_unowned_pending_tasks_in(session: Session) -> None:
-    for benchmark in BenchmarkRepository(session).list_in_progress_with_pending_tasks():
+    benchmarks = BenchmarkRepository(session).list_in_progress_with_pending_tasks()
+    benchmark_ids = {benchmark.id for benchmark in benchmarks}
+    for benchmark in benchmarks:
         failed = fail_unlisted_pending_tasks(session, benchmark)
         session.commit()
         if failed:
@@ -271,7 +282,10 @@ def recover_unowned_pending_tasks_in(session: Session) -> None:
                 ", ".join(failed),
                 extra={"event": "pending_tasks_without_executor_failed", "benchmark_id": str(benchmark.id)},
             )
-        if task_ids := unowned_pending_task_ids(session, benchmark):
+
+    states = preflight_dispatch_policies(session, benchmark_ids)
+    for benchmark in benchmarks:
+        if task_ids := unowned_pending_task_ids(session, benchmark, states):
             _logger.warning(
                 "Run %s has %d PENDING task(s) that no active executor dispatch will run: %s",
                 benchmark.id,
@@ -285,10 +299,11 @@ def recover_interrupted_local_dispatches() -> int:
     with Session(engine) as session:
         scheduler = SchedulerRepository(session)
         dispatches = [
-            dispatch
+            ExecutorDispatch.model_validate(dispatch.model_dump())
             for dispatch in ExecutorDispatchRepository(session).list_active()
             if dispatch.executor_artifact_uri.startswith("source:///")
         ]
+        states = preflight_dispatch_policies(session, {dispatch.benchmark_id for dispatch in dispatches})
         for dispatch in dispatches:
             scheduler.handoff_dispatch_phases(dispatch.id)
         recovered = sum(
@@ -297,6 +312,7 @@ def recover_interrupted_local_dispatches() -> int:
                 benchmark_id=dispatch.benchmark_id,
                 dispatch_id=dispatch.id,
                 task_ids=dispatch.assigned_task_ids or [],
+                states=states,
                 error_message="Local Tracker stopped before the run finished",
                 producer="executor_dispatch",
                 operation="dispatch_reconciliation",
@@ -316,15 +332,15 @@ def reconcile_dispatches_once() -> int:
     with Session(engine) as session:
         ExecutorDispatchRepository(session).delete_terminal_payloads()
         session.commit()
-    with Session(engine) as session:
-        recovered = 0
-        try:
+    recovered = 0
+    try:
+        with Session(engine) as session:
             if os.environ["EXECUTOR_LAUNCHER"] == "ecs":
                 recovered += _launch_requeued_dispatches(session)
                 recovered += _reconcile_stopped_tasks(session)
                 session.commit()
-        finally:
-            share_executor_admission(session)
+    finally:
+        with Session(engine) as session:
             recovered += _reconcile_expired_dispatches(session)
             session.commit()
     return recovered

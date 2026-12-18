@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from valkyrie.sdk.models import (
@@ -22,12 +23,13 @@ from valkyrie.sdk.models import (
     FetchBenchmarkResponse,
     LogEvent,
     SingleTaskResponse,
+    TaskArtifactsResponse,
     TasksResponse,
     TaskStatus,
     TaskSummary,
 )
 
-from valkyrie.tui.source import ACTIVE_TASKS, FINAL_STATUSES, TASK_PAGE_LIMIT, TRIAGE_ORDER, Environment
+from valkyrie.tui.source import ACTIVE_TASKS, FINAL_STATUSES, TASK_PAGE_LIMIT, TRIAGE_ORDER, Environment, TaskTrace
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -213,6 +215,12 @@ class FakeSource:
             for number in range(1, 6)
         ]
 
+    async def agents(self) -> list[str]:
+        return sorted({run.row.agent_name for run in self._runs} | {"openhands", "codex-cli", "swe-agent"})
+
+    async def benchmarks(self) -> list[str]:
+        return sorted({run.row.name for run in self._runs} | {"terminal-bench", "swebench-verified", "aider-polyglot"})
+
     async def watch_run(self, run_id: UUID) -> AsyncIterator[FetchBenchmarkResponse]:
         run = self._run(run_id)
         last: FetchBenchmarkResponse | None = None
@@ -237,11 +245,236 @@ class FakeSource:
         run = self._run(run_id)
         task = self._task(run, task_id)
         summary = self._summary(run, task)
-        evaluation = {"resolved": task.resolved} if task.status == TaskStatus.FINISHED else None
+        evaluation = self._evaluation(run, task) if task.status == TaskStatus.FINISHED else None
         exit_reason = "exit_code_1" if task.error and task.error[0] == FailureCategory.AGENT else None
         return SingleTaskResponse(
             **summary.model_dump(), evaluation_result=evaluation, agent_caused_exit_reason=exit_reason
         )
+
+    async def trajectory(self, run_id: UUID, task_id: str) -> TaskTrace | None:
+        self._advance()
+        run = self._run(run_id)
+        task = self._task(run, task_id)
+        if task.status in (TaskStatus.PENDING, TaskStatus.BUILDING):
+            return None
+        rng = random.Random(f"trace:{run.row.id}/{task.task_id}")
+        count = rng.randint(4, 10)
+        if task.status == TaskStatus.IN_PROGRESS:
+            count = max(2, count // 2)
+        steps: list[dict[str, Any]] = []
+        total_prompt = 0
+        total_completion = 0
+        for index in range(1, count + 1):
+            path = rng.choice(PATHS)
+            test = rng.choice(TESTS)
+            symbol = rng.choice(SYMBOLS)
+            prompt_tokens = rng.randint(1200, 4800)
+            completion_tokens = rng.randint(180, 900)
+            total_prompt += prompt_tokens
+            total_completion += completion_tokens
+            timestamp = (task.started_at + timedelta(seconds=55 + index * 18)).isoformat()
+            if index == 1:
+                step = {
+                    "step_id": index,
+                    "source": "agent",
+                    "timestamp": timestamp,
+                    "model_name": run.row.model or "default",
+                    "reasoning_content": f"Inspecting {path} to locate {symbol} handling on empty inputs.",
+                    "message": f"Reading {path} and searching callers of {symbol}.",
+                    "tool_calls": [
+                        {"tool_call_id": f"tc_{index}", "function_name": "read_file", "arguments": {"path": path}}
+                    ],
+                    "observation": {
+                        "results": [
+                            {
+                                "source_call_id": f"tc_{index}",
+                                "content": f"def {symbol}(value):\n    return value.strip()",
+                            }
+                        ]
+                    },
+                    "metrics": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+                }
+            elif index == count and task.status == TaskStatus.FINISHED:
+                step = {
+                    "step_id": index,
+                    "source": "agent",
+                    "timestamp": timestamp,
+                    "model_name": run.row.model or "default",
+                    "message": f"All tests in {test} pass. Submitting patch.",
+                    "tool_calls": [
+                        {
+                            "tool_call_id": f"tc_{index}",
+                            "function_name": "bash",
+                            "arguments": {"command": f"pytest {test} -q"},
+                        }
+                    ],
+                    "observation": {"results": [{"source_call_id": f"tc_{index}", "content": "3 passed in 0.42s"}]},
+                    "metrics": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+                }
+            else:
+                step = {
+                    "step_id": index,
+                    "source": "agent",
+                    "timestamp": timestamp,
+                    "model_name": run.row.model or "default",
+                    "message": f"Updating {path} and running {test}.",
+                    "tool_calls": [
+                        {
+                            "tool_call_id": f"tc_{index}",
+                            "function_name": "edit_file",
+                            "arguments": {"path": path, "symbol": symbol},
+                        }
+                    ],
+                    "observation": {"results": [{"source_call_id": f"tc_{index}", "content": "Applied edit cleanly."}]},
+                    "metrics": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+                }
+            steps.append(step)
+        return TaskTrace(
+            path=f"{task.task_id}/atif/trajectory.json",
+            steps=steps,
+            final_metrics={
+                "total_steps": len(steps),
+                "total_prompt_tokens": total_prompt,
+                "total_completion_tokens": total_completion,
+                "total_cost_usd": round((total_prompt * 0.000003) + (total_completion * 0.000015), 4),
+            },
+            agent={"name": run.row.agent_name, "model_name": run.row.model or ""},
+        )
+
+    async def task_artifacts(self, run_id: UUID, task_id: str) -> TaskArtifactsResponse | None:
+        run = self._run(run_id)
+        task = self._task(run, task_id)
+        if task.status == TaskStatus.PENDING:
+            return None
+        return TaskArtifactsResponse(
+            cloudwatch_url=f"https://logs.example.com/runs/{run.row.id}/tasks/{task.task_id}",
+            agent_output_url=None,
+            agent_output_expires_in=None,
+            agent_output_zip_url=f"https://artifacts.example.com/{run.row.id}/{task.task_id}/agent_output.zip",
+            agent_output_zip_expires_in=3600,
+        )
+
+    async def start_run(
+        self,
+        *,
+        benchmark: str,
+        agent: str,
+        model: str | None = None,
+        provider: str | None = None,
+        concurrency: int = 5,
+        dataset: str | None = None,
+        label: str | None = None,
+    ) -> BenchmarkTableRow:
+        now = self._clock()
+        run_id = uuid5(NAMESPACE_URL, f"fake-start/{benchmark}/{agent}/{now.isoformat()}/{len(self._runs)}")
+        rng = random.Random(str(run_id))
+        ids = _task_ids(benchmark, 12, rng)
+        tasks = [
+            _Task(task_id, TaskStatus.BUILDING if index < min(concurrency, 2) else TaskStatus.PENDING, now)
+            for index, task_id in enumerate(ids)
+        ]
+        row = BenchmarkTableRow(
+            id=run_id,
+            name=benchmark,
+            agent_name=agent,
+            model=model or None,
+            started_at=now,
+            finished_at=None,
+            status=BenchmarkStatus.IN_PROGRESS,
+            total_tasks=len(tasks),
+            finished_tasks=0,
+            task_state_counts={},
+            started_by_email="operator@vals.ai",
+            label=label or (f"dataset:{dataset}" if dataset else None),
+        )
+        created = _Run(row, tasks, concurrency=max(concurrency, 1))
+        self._runs.insert(0, created)
+        return self._row(created)
+
+    async def stop_run(self, run_id: UUID, *, force: bool = False, task_ids: Sequence[str] | None = None) -> str:
+        now = self._clock()
+        run = self._run(run_id)
+        if task_ids:
+            targets = set(task_ids)
+            stopped = 0
+            for task in run.tasks:
+                if task.task_id in targets and task.status in (*ACTIVE_TASKS, TaskStatus.PENDING):
+                    task.status = TaskStatus.STOPPED
+                    task.finished_at = now
+                    stopped += 1
+            return f"Stopped {stopped} task(s)"
+        for task in run.tasks:
+            if task.status in (*ACTIVE_TASKS, TaskStatus.PENDING):
+                task.status = TaskStatus.STOPPED
+                task.finished_at = now
+        run.row = run.row.model_copy(
+            update={
+                "status": BenchmarkStatus.STOPPED if force else BenchmarkStatus.STOPPING,
+                "finished_at": now if force else None,
+            }
+        )
+        return "Force stopped run" if force else "Stopping run"
+
+    async def retry_run(
+        self, run_id: UUID, *, task_ids: Sequence[str] | None = None, from_scratch: bool = False
+    ) -> str:
+        now = self._clock()
+        run = self._run(run_id)
+        targets = set(task_ids) if task_ids else None
+        retried = 0
+        for task in run.tasks:
+            should_retry = (
+                task.task_id in targets
+                if targets is not None
+                else task.status in (TaskStatus.ERROR, TaskStatus.STOPPED)
+            )
+            if should_retry:
+                task.status = TaskStatus.BUILDING if retried < run.concurrency else TaskStatus.PENDING
+                task.started_at = now
+                task.finished_at = None
+                task.error = None
+                retried += 1
+        if retried:
+            run.row = run.row.model_copy(update={"status": BenchmarkStatus.IN_PROGRESS, "finished_at": None})
+        return f"Queued {retried} task(s) for retry" + (" (from scratch)" if from_scratch else "")
+
+    async def resume_run(self, run_id: UUID, *, task_ids: Sequence[str] | None = None) -> str:
+        now = self._clock()
+        run = self._run(run_id)
+        targets = set(task_ids) if task_ids else None
+        resumed = 0
+        for task in run.tasks:
+            should_resume = (
+                task.task_id in targets
+                if targets is not None
+                else task.status in (TaskStatus.STOPPED, TaskStatus.PENDING)
+            )
+            if should_resume:
+                task.status = TaskStatus.BUILDING if resumed < run.concurrency else TaskStatus.PENDING
+                task.started_at = now
+                task.finished_at = None
+                resumed += 1
+        if resumed:
+            run.row = run.row.model_copy(update={"status": BenchmarkStatus.IN_PROGRESS, "finished_at": None})
+        return f"Resumed {resumed} task(s)"
+
+    def _evaluation(self, run: _Run, task: _Task) -> dict[str, object]:
+        reward = 1.0 if task.resolved else 0.0
+        output = (
+            "===== test session starts =====\ncollected 14 items\n14 passed in 1.24s\n"
+            if task.resolved
+            else "===== test session starts =====\nFAILED tests/test_query.py::test_empty_input - AssertionError\n2 failed, 12 passed in 1.48s\n"
+        )
+        return {
+            "resolved": task.resolved,
+            "rewards": {"reward": reward},
+            "verifier_result": {
+                "rewards": {"reward": reward},
+                "exit_code": 0 if task.resolved else 1,
+                "output": output,
+            },
+            "metadata": {"verifier_exit_code": 0 if task.resolved else 1, "verifier_output": output},
+        }
 
     async def fetch_logs(self, run_id: UUID, task_id: str) -> list[LogEvent]:
         self._advance()

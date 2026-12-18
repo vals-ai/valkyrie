@@ -628,6 +628,22 @@
     "destination": "/reference/sdk/benchmarks#artifacts"
   },
   {
+    "source": "/reference/sdk/budget/list",
+    "destination": "/reference/sdk/budget#list"
+  },
+  {
+    "source": "/reference/sdk/budget/show",
+    "destination": "/reference/sdk/budget#show"
+  },
+  {
+    "source": "/reference/sdk/budget/update",
+    "destination": "/reference/sdk/budget#update"
+  },
+  {
+    "source": "/reference/sdk/budget/reset",
+    "destination": "/reference/sdk/budget#reset"
+  },
+  {
     "source": "/reference/sdk/agents/list",
     "destination": "/reference/sdk/agents#list"
   },

@@ -18,6 +18,7 @@ from valkyrie.sdk.resources.account import AccountResource
 from valkyrie.sdk.resources.agents import AgentsResource
 from valkyrie.sdk.resources.artifacts import ArtifactsResource
 from valkyrie.sdk.resources.benchmarks import BenchmarksResource
+from valkyrie.sdk.resources.budget import BudgetResource
 from valkyrie.sdk.resources.costs import CostsResource
 from valkyrie.sdk.resources.datasets import BenchmarkDefinitionsResource, DatasetsResource
 from valkyrie.sdk.resources.logs import LogsResource
@@ -63,6 +64,7 @@ class ValkyrieClient:
         self.groups = GroupsResource(self)
         self.logs = LogsResource(self)
         self.benchmarks = BenchmarksResource(self)
+        self.budget = BudgetResource(self)
         self.agents = AgentsResource(self)
         self.artifacts = ArtifactsResource(self)
         self.services = BenchmarkServicesResource(self)

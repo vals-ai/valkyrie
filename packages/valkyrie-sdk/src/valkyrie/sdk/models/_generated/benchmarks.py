@@ -45,6 +45,7 @@ class BenchmarkStatusEntry(ResponseModel):
     executor_protocol_version: str | None = None
     finished_tasks: int
     task_state_counts: dict[str, int] = {}
+    admission_wait_reason: str | None = None
 
 
 class BenchmarkStatusResponse(ResponseModel):
@@ -73,6 +74,7 @@ class SingleBenchmarkResponse(ResponseModel):
     started_by_email: str | None = None
     final_score: float | None = None
     error_message: str | None = None
+    admission_wait_reason: str | None = None
     cloudwatch_url: str | None = None
     s3_bucket_url: str | None = None
     storage_bucket: str | None = None
@@ -89,6 +91,7 @@ class SingleTaskResponse(ResponseModel):
     last_log_at: UTCDateTime | None = None
     error_message: str | None
     failure_category: runs.FailureCategory | None = None
+    admission_wait_reason: str | None = None
     evaluation_result: dict[str, Any] | None
     agent_caused_exit_reason: str | None
     task_breakdown: TaskBreakdown | None = None
@@ -105,6 +108,7 @@ class TaskSummary(ResponseModel):
     last_log_at: UTCDateTime | None = None
     error_message: str | None = None
     failure_category: runs.FailureCategory | None = None
+    admission_wait_reason: str | None = None
     reward: Annotated[
         float | None,
         Field(description="Headline reward from a finished task's latest evaluation."),

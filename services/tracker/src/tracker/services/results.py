@@ -1,8 +1,9 @@
 import asyncio
-from asyncio import CancelledError
 import base64
 import binascii
 import json
+from asyncio import CancelledError
+from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -20,35 +21,50 @@ from tracker.database.models import (
     Benchmark,
     Org,
 )
-from tracker.domain import BenchmarkStatus, TaskStatus
 from tracker.database.session import database_call
-from tracker.repositories.benchmark import BenchmarkRepository, FinishedEvaluationRow
-from tracker.repositories.fuzzy import fuzzy_matches_term, fuzzy_terms
-from tracker.repositories.project import ProjectRepository
+from tracker.domain import BenchmarkStatus, TaskStatus, count_finished_tasks
 from tracker.logging import get_logger
 from tracker.observability.sentry import capture_exception
+from tracker.repositories.benchmark import BenchmarkRepository, FinishedEvaluationRow
+from tracker.repositories.fuzzy import fuzzy_matches_term, fuzzy_terms
+from tracker.repositories.model_budget import ModelBudgetRepository
+from tracker.repositories.project import ProjectRepository
 from tracker.services.datasets.ref import HostedDataset
+from tracker.services.model_budgets.policy import (
+    confirmed_budget_controls_concurrency,
+    quota_pause_label,
+    run_budget_model,
+    run_budget_policy,
+)
 from tracker.types import (
     AverageTaskBreakdown,
     BenchmarkDetails,
     BenchmarkTableRow,
     FetchBenchmarkResponse,
     FetchBenchmarksRequest,
+    RunBudgetStatus,
 )
 
 logger = get_logger(__name__)
 PROJECT_HANDLE_TIMEOUT = httpx.Timeout(2)
 
 
-_FINISHED_STATUSES = (TaskStatus.FINISHED, TaskStatus.ERROR, TaskStatus.STOPPED)
-
-
-def benchmark_details(benchmark_row: Benchmark, breakdown: dict[TaskStatus, int]) -> BenchmarkDetails:
+def benchmark_details(
+    benchmark_row: Benchmark,
+    breakdown: dict[TaskStatus, int],
+    *,
+    model_budget_uncapped: bool,
+    admission_wait_reason: str | None,
+    budget: RunBudgetStatus | None,
+) -> BenchmarkDetails:
     return BenchmarkDetails(
         status=benchmark_row.status,
+        model_budget_uncapped=model_budget_uncapped,
+        admission_wait_reason=admission_wait_reason,
+        budget=budget,
         started_at=benchmark_row.started_at,
         total_tasks=sum(breakdown.values()),
-        finished_tasks=sum(breakdown.get(status, 0) for status in _FINISHED_STATUSES),
+        finished_tasks=count_finished_tasks(breakdown),
         task_breakdown=breakdown,
         docent_reading_status=benchmark_row.docent_reading_status,
         docent_reading_url=benchmark_row.docent_reading_url,
@@ -60,11 +76,21 @@ def benchmark_response(
     breakdown: dict[TaskStatus, int],
     s3_bucket_url: str,
     storage_bucket: str | None,
+    *,
+    model_budget_uncapped: bool,
+    admission_wait_reason: str | None,
+    budget: RunBudgetStatus | None,
 ) -> FetchBenchmarkResponse:
     return FetchBenchmarkResponse(
         benchmark_name=benchmark_row.name,
         benchmark_id=benchmark_row.id,
-        details=benchmark_details(benchmark_row, breakdown),
+        details=benchmark_details(
+            benchmark_row,
+            breakdown,
+            model_budget_uncapped=model_budget_uncapped,
+            admission_wait_reason=admission_wait_reason,
+            budget=budget,
+        ),
         s3_bucket_url=s3_bucket_url,
         storage_bucket=storage_bucket,
         label=benchmark_row.label,
@@ -87,8 +113,59 @@ def fetch_benchmark_response(
     s3_bucket_url: str,
     storage_bucket: str | None,
 ) -> FetchBenchmarkResponse:
-    breakdown = BenchmarkRepository(session).task_state_counts([benchmark_row.id]).get(benchmark_row.id, {})
-    return benchmark_response(benchmark_row, breakdown, s3_bucket_url, storage_bucket)
+    repository = BenchmarkRepository(session)
+    breakdown = repository.task_state_counts([benchmark_row.id]).get(benchmark_row.id, {})
+    policies = ModelBudgetRepository(session)
+    waits = run_admission_waits([benchmark_row], repository, policies)
+    response = benchmark_response(
+        benchmark_row,
+        breakdown,
+        s3_bucket_url,
+        storage_bucket,
+        model_budget_uncapped=confirmed_budget_controls_concurrency(benchmark_row, policies),
+        admission_wait_reason=waits[benchmark_row.id][1] if benchmark_row.id in waits else None,
+        budget=None,
+    )
+    session.commit()
+    return response
+
+
+def run_admission_waits(
+    runs: Sequence[Benchmark], benchmarks: BenchmarkRepository, policies: ModelBudgetRepository
+) -> dict[UUID, tuple[int, str]]:
+    waits = benchmarks.admission_waits([run.id for run in runs])
+    models = {
+        run.id: model
+        for run in runs
+        if run.status not in FINISHED_BENCHMARK_STATUSES and (model := run_budget_model(run)) is not None
+    }
+    pauses = policies.quota_pauses(set(models.values())) if models else {}
+    for run_id, model in models.items():
+        if model in pauses:
+            waits[run_id] = (waits.get(run_id, (0, ""))[0], quota_pause_label(pauses[model]))
+    return waits
+
+
+def _run_budget_statuses(runs: Sequence[Benchmark], waits: dict[UUID, tuple[int, str]]) -> dict[UUID, RunBudgetStatus]:
+    models: dict[str, list[UUID]] = defaultdict(list)
+    for run in runs:
+        if run.status not in FINISHED_BENCHMARK_STATUSES and (model := run_budget_model(run)) is not None:
+            models[model].append(run.id)
+    enabled = {
+        run_id: policy
+        for model, run_ids in models.items()
+        if (policy := run_budget_policy(model, tuple(run_ids))) is not None
+        for run_id in run_ids
+    }
+    return {
+        run_id: RunBudgetStatus(
+            used_tpm=policy.used_tpm,
+            admission_limit_tpm=policy.admission_limit_tpm,
+            holding_tasks=policy.holding_tasks.get(run_id, 0),
+            waiting_tasks=waits[run_id][0] if run_id in waits else 0,
+        )
+        for run_id, policy in enabled.items()
+    }
 
 
 def _fetch_result_histories(
@@ -182,16 +259,28 @@ def fetch_average_task_breakdown(benchmark_id: UUID, session: Session, org_id: U
 
 RESULT_POLL_INTERVAL = 5
 
-_RunSnapshot = dict[UUID, tuple[Benchmark, dict[TaskStatus, int]]]
+_RunSnapshot = dict[UUID, tuple[Benchmark, dict[TaskStatus, int], bool, str | None, RunBudgetStatus | None]]
 
 
 def _read_runs(bind: Engine | Connection | None, benchmark_ids: Sequence[UUID]) -> _RunSnapshot:
     with Session(bind=bind) as session:
         repository = BenchmarkRepository(session)
         breakdowns = repository.task_state_counts(benchmark_ids)
-        return {
-            row.id: (row, breakdowns.get(row.id, {})) for row in repository.list_with_final_evaluation(benchmark_ids)
-        }
+        rows = repository.list_with_final_evaluation(benchmark_ids)
+        policies = ModelBudgetRepository(session)
+        waits = run_admission_waits(rows, repository, policies)
+        concurrency = {row.id: confirmed_budget_controls_concurrency(row, policies) for row in rows}
+    budgets = _run_budget_statuses(rows, waits)
+    return {
+        row.id: (
+            row,
+            breakdowns.get(row.id, {}),
+            concurrency[row.id],
+            waits[row.id][1] if row.id in waits else None,
+            budgets.get(row.id),
+        )
+        for row in rows
+    }
 
 
 class _ResultPoller:
@@ -254,8 +343,16 @@ async def stream_benchmark_results(
         run = snapshot.get(benchmark_id)
         if run is None or run[0].org_id != org_id:
             return f"{EVENT_ERROR} {json.dumps({'error': 'Run not found'})}\n\n", True
-        benchmark_row, breakdown = run
-        response = benchmark_response(benchmark_row, breakdown, s3_bucket_url, storage_bucket)
+        benchmark_row, breakdown, model_budget_uncapped, admission_wait_reason, budget = run
+        response = benchmark_response(
+            benchmark_row,
+            breakdown,
+            s3_bucket_url,
+            storage_bucket,
+            model_budget_uncapped=model_budget_uncapped,
+            admission_wait_reason=admission_wait_reason,
+            budget=budget,
+        )
         data = f"{DATA_PREFIX} {response.model_dump_json()}\n\n"
         if benchmark_row.status in FINISHED_BENCHMARK_STATUSES:
             return data + EVENT_COMPLETE, True
@@ -412,7 +509,7 @@ def build_benchmark_table_rows(
                 finished_at=b.finished_at,
                 status=b.status,
                 total_tasks=sum(counts.values()),
-                finished_tasks=sum(counts.get(status, 0) for status in _FINISHED_STATUSES),
+                finished_tasks=count_finished_tasks(counts),
                 task_state_counts={k.value: v for k, v in counts.items()},
                 final_score=b.final_evaluation.final_score if b.final_evaluation else None,
                 group_id=b.group_id,

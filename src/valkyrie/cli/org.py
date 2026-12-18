@@ -1,39 +1,18 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, TypeVar
-
 import click
 
-from valkyrie.cli.client import call
-from valkyrie.cli.display import emit, format_table, json_option, Failure, command
+from valkyrie.cli.client import call, call_as_login, saved_login
+from valkyrie.cli.display import emit, format_table, json_option
 from valkyrie.cli.login import refresh_for_new_organizations, show_organizations
 
-if TYPE_CHECKING:
-    from valkyrie.sdk import LoginSession, ValkyrieClient
-
-Result = TypeVar("Result")
-
-
-def _saved_login() -> LoginSession:
-    from valkyrie.sdk import LoginSession, ValkyrieConfig
-
-    session = LoginSession.load(ValkyrieConfig().url)
-    if session is None:
-        raise Failure("Organizations are managed with your login.", hint=command("login"))
-    return session
-
-
-def _as_login(operation: Callable[[ValkyrieClient], Awaitable[Result]]) -> Result:
-    from valkyrie.sdk import SessionAuth
-
-    return call(operation, auth=SessionAuth(_saved_login()))
+_MISSING_LOGIN = "Organizations are managed with your login."
 
 
 def _switch_organization(organization: str) -> None:
     from valkyrie.sdk import LoginSession, SessionAuth
 
-    session = _saved_login()
+    session = saved_login(_MISSING_LOGIN)
     switched = session.model_copy(update={"tenant": organization, "expires_at": 0.0})
     switched.save()
     try:
@@ -56,8 +35,10 @@ def org() -> None:
 )
 @json_option()
 def org_list(output_format: str) -> None:
-    session = _saved_login()
-    listing = _as_login(lambda client: client.account.organizations())
+    from valkyrie.sdk import SessionAuth
+
+    session = saved_login(_MISSING_LOGIN)
+    listing = call(lambda client: client.account.organizations(), auth=SessionAuth(session))
     refresh_for_new_organizations(session, listing)
     if not emit(listing, output_format):
         show_organizations(listing)
@@ -75,7 +56,9 @@ def org_list(output_format: str) -> None:
 @click.option("--name", "display_name", help="Display name. Defaults to the organization ID.")
 @json_option()
 def org_create(organization: str, display_name: str | None, output_format: str) -> None:
-    created = _as_login(lambda client: client.account.create_organization(organization, name=display_name))
+    created = call_as_login(
+        lambda client: client.account.create_organization(organization, name=display_name), missing_login=_MISSING_LOGIN
+    )
     _switch_organization(created.id)
     if emit(created, output_format):
         return
@@ -96,7 +79,7 @@ def org_use(organization: str, output_format: str) -> None:
 @click.argument("email")
 @json_option()
 def org_invite(email: str, output_format: str) -> None:
-    invited = _as_login(lambda client: client.account.invite(email))
+    invited = call_as_login(lambda client: client.account.invite(email), missing_login=_MISSING_LOGIN)
     if emit(invited, output_format):
         return
     click.echo(
@@ -110,7 +93,7 @@ def org_invite(email: str, output_format: str) -> None:
 @click.argument("organization")
 @json_option()
 def org_accept(organization: str, output_format: str) -> None:
-    _as_login(lambda client: client.account.accept_invitation(organization))
+    call_as_login(lambda client: client.account.accept_invitation(organization), missing_login=_MISSING_LOGIN)
     _switch_organization(organization)
     if emit({"organization": organization, "joined": True}, output_format):
         return
@@ -121,7 +104,7 @@ def org_accept(organization: str, output_format: str) -> None:
 @click.argument("organization")
 @json_option()
 def org_decline(organization: str, output_format: str) -> None:
-    _as_login(lambda client: client.account.decline_invitation(organization))
+    call_as_login(lambda client: client.account.decline_invitation(organization), missing_login=_MISSING_LOGIN)
     if emit({"declined": organization}, output_format):
         return
     click.echo(f"Declined the invitation to {organization}.", err=True)
@@ -130,7 +113,7 @@ def org_decline(organization: str, output_format: str) -> None:
 @org.command("members", help="List the members and pending invitations of your current organization.")
 @json_option()
 def org_members(output_format: str) -> None:
-    response = _as_login(lambda client: client.account.members())
+    response = call_as_login(lambda client: client.account.members(), missing_login=_MISSING_LOGIN)
     if emit(response, output_format):
         return
     rows = [
@@ -151,7 +134,7 @@ def org_members(output_format: str) -> None:
 @click.argument("email")
 @json_option()
 def org_remove(email: str, output_format: str) -> None:
-    _as_login(lambda client: client.account.remove_member(email))
+    call_as_login(lambda client: client.account.remove_member(email), missing_login=_MISSING_LOGIN)
     if emit({"removed": email}, output_format):
         return
     click.echo(f"Removed {email}.", err=True)

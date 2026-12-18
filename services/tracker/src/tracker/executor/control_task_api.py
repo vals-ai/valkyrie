@@ -1,38 +1,37 @@
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlmodel import Session
 
 from tracker.database.models import (
     Benchmark,
+    EgressProxyPolicy,
     ErrorResult,
+    EvaluationResult,
     ExecutorAdmission,
     ExecutorDispatch,
-    EgressProxyPolicy,
-    EvaluationResult,
     Task,
     TaskBreakdown,
 )
 from tracker.database.session import get_session
-from tracker.domain import AgentCausedExitReason, TaskStatus
+from tracker.domain import AgentCausedExitReason, BenchmarkStatus, TaskStatus
 from tracker.exceptions import ExecutionAuthorityRevoked
-from tracker.executor.control_queue import queued_sandbox_name
 from tracker.executor.control_protocol import AttemptRef, DispatchRef, PhaseRef, TaskRef
+from tracker.executor.control_queue import task_attempt_id
 from tracker.executor.control_store import (
     Invocation,
-    complete_response,
     authenticated_invocation,
-    park_new_build_admission,
+    complete_response,
+    preview_dispatch_owner,
     require_dispatch_owner,
     require_task_phase_owner,
     verify_invocation,
 )
 from tracker.executor.control_tasks import (
     BenchmarkState,
+    DirectAdmissionRequest,
     DirectAdmissionResponse,
-    SourceRejectionRequest,
-    SourceRejectionResponse,
     EgressGrantRequest,
     EgressGrantResponse,
     EgressRevokeRequest,
@@ -41,10 +40,14 @@ from tracker.executor.control_tasks import (
     RemoteGraderGrantResponse,
     SandboxCostRequest,
     SandboxLinkRequest,
+    SourceRejectionRequest,
+    SourceRejectionResponse,
     TaskAccountingRequest,
     TaskBreakdownRequest,
+    TaskBuildUnstartedRequest,
     TaskDeadlineResponse,
     TaskDecision,
+    TaskDeliveryInterruptedRequest,
     TaskEvaluationRequest,
     TaskEvaluationResponse,
     TaskFailureRequest,
@@ -58,16 +61,56 @@ from tracker.executor.control_tasks import (
     TaskSearchCostsRequest,
     TaskState,
 )
+from tracker.executor.dispatch_control import (
+    dispatch_can_grant_attempt,
+    owns_task_attempt,
+    require_task_attempt_owner,
+    task_failure_dispatch_id,
+)
 from tracker.executor.native_output import clear_native_output, publish_native_output
 from tracker.executor.release_control import MaintenanceModeError, share_executor_admission
-from tracker.secret_access import selected_project_gateway_reference
-from tracker.remote_grader import attempt_id_for, issue_remote_grader_grant
+from tracker.remote_grader import issue_remote_grader_grant
 from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.repositories.cost import CostRepository
 from tracker.repositories.egress_policy import EgressPolicyRepository
+from tracker.repositories.model_budget import ModelBudgetRepository
 from tracker.repositories.remote_grader import RemoteGraderRepository
-from tracker.services.gateway.tokens import GATEWAY_TOKEN_TTL_SECONDS
+from tracker.repositories.sandbox_build_reservation import SandboxBuildReservationRepository
+from tracker.repositories.scheduler import SchedulerRepository
 from tracker.search_cost import search_cost_source_id
+from tracker.secret_access import selected_project_gateway_reference
+from tracker.services.gateway.tokens import GATEWAY_TOKEN_TTL_SECONDS
+from tracker.services.model_budgets.admission import (
+    attempt_identity,
+    mark_budget_wait,
+    reserve_permission,
+)
+from tracker.services.model_budgets.daytona import begin_daytona_create, taint_daytona_create
+from tracker.services.model_budgets.delivery import (
+    GrantDelivery,
+    begin_unmanaged_direct_phase,
+    finish_grant_delivery,
+    grant_handoff_pending,
+    matching_grant_binding,
+    model_budget_build_has_runtime,
+    record_attempt_finish,
+    record_direct_grant,
+    record_interrupted_delivery,
+    record_unstarted_build,
+    retire_unaccepted_grant,
+    stopped_replacement,
+    verify_grant_handoff,
+)
+from tracker.services.model_budgets.policy import (
+    BudgetState,
+    budget_controls_concurrency,
+    budget_scope_wait,
+    fence_budget_off,
+    preflight_dispatch,
+    scope_budget_keys,
+    snapshot_scope_budget_state,
+)
+from tracker.services.model_budgets.runtime import record_build_sandbox, runtime_witness_requested
 
 router = APIRouter(prefix="/executor-control/v1")
 _TASK_WALL_SECONDS = GATEWAY_TOKEN_TTL_SECONDS - 2 * 60 * 60
@@ -120,19 +163,60 @@ def _task(session: Session, benchmark: Benchmark, ref: TaskRef) -> Task:
     return task
 
 
-def _state(task: Task) -> TaskState:
+def _state(task: Task, *, runtime_started: bool) -> TaskState:
+    binding = task.model_budget_grant_binding
+    pending = grant_handoff_pending(task)
+    awaiting_build = task.status == TaskStatus.BUILDING and binding is not None and not runtime_started
+    hide_build_phase = pending or awaiting_build
+    direct_predecessor = task.model_budget_direct_grant_token
+    if pending or (awaiting_build and task.build_phase_token is not None):
+        direct_predecessor = None
+    elif task.build_phase_token is not None:
+        direct_predecessor = task.build_phase_token
     return TaskState(
         id=task.id,
         org_id=task.org_id,
         task_id=task.task_id,
         benchmark=task.benchmark,
         started_at=task.started_at,
-        status=task.status,
+        status=TaskStatus.PENDING if awaiting_build and (pending or task.build_phase_token is None) else task.status,
         eval_resume_state=task.eval_resume_state,
         credited_wall_deadline_at=task.credited_wall_deadline_at,
-        build_phase=PhaseRef(token=task.build_phase_token) if task.build_phase_token else None,
+        build_phase=PhaseRef(token=task.build_phase_token) if task.build_phase_token and not hide_build_phase else None,
         evaluation_phase=PhaseRef(token=task.evaluation_phase_token) if task.evaluation_phase_token else None,
+        direct_grant_token=direct_predecessor,
+        budget_attempt_id=binding.attempt_id if binding is not None and not pending else None,
     )
+
+
+def _owns_direct_handoff(dispatch: ExecutorDispatch, task: Task) -> bool:
+    return (
+        task.build_phase_dispatch_id == dispatch.id
+        and matching_grant_binding(task, dispatch.id) is not None
+        and owns_task_attempt(dispatch.id, task)
+    )
+
+
+def _reported_concurrency(
+    benchmark: Benchmark, dispatch: ExecutorDispatch, repository: BenchmarkRepository, states: dict[str, BudgetState]
+) -> int:
+    if not benchmark.arguments.use_default_concurrency:
+        return benchmark.arguments.concurrency
+    if budget_controls_concurrency(benchmark, snapshot_scope_budget_state(dispatch.model_budget_scope, states)):
+        return max(1, repository.count_tasks(benchmark.org_id, benchmark.id))
+    return benchmark.arguments.concurrency
+
+
+def _preflight_default_concurrency(
+    session: Session, invocation: Invocation, ref: DispatchRef, *, queued_only: bool = False
+) -> dict[str, BudgetState]:
+    dispatch = preview_dispatch_owner(session, invocation, ref)
+    benchmark = BenchmarkRepository(session).get_by_id(ref.benchmark_id)
+    if benchmark is None or not benchmark.arguments.use_default_concurrency:
+        return {}
+    if queued_only and benchmark.arguments.queue_pool_id is None:
+        return {}
+    return preflight_dispatch(session, dispatch)
 
 
 @router.post(
@@ -145,27 +229,33 @@ def read_task(
     invocation: Invocation = Depends(authenticated_invocation),
     session: Session = Depends(get_session),
 ) -> TaskReadResponse:
-    benchmark = _owner(session, invocation, body.ref, shared=True)
+    states = _preflight_default_concurrency(session, invocation, body.ref)
+    benchmark, _, dispatch = _owned_dispatch(session, invocation, body.ref, live=True, admission=False, shared=True)
     task = _task(session, benchmark, body.task)
-    return complete_response(
-        session,
-        TaskReadResponse(
-            task=_state(task).model_copy(
-                update={
-                    "auto_retries": BenchmarkRepository(session).count_auto_retries(task.id),
-                    "last_run_causes": BenchmarkRepository(session).last_run_failure_causes(benchmark, task.task_id),
-                }
-            ),
-            benchmark=BenchmarkState(
-                name=benchmark.name,
-                started_by_email=benchmark.started_by_email,
-                selected_project_gateway_secret_ref=benchmark.arguments.selected_project_gateway_secret_ref,
-                status=benchmark.status,
-                concurrency=benchmark.arguments.concurrency,
-                contract_name=benchmark.arguments.contract.name,
-            ),
+    repository = BenchmarkRepository(session)
+    runtime_started = model_budget_build_has_runtime(task)
+    response = TaskReadResponse(
+        task=_state(task, runtime_started=runtime_started).model_copy(
+            update={
+                "auto_retries": repository.count_auto_retries(task.id),
+                "last_run_causes": repository.last_run_failure_causes(benchmark, task.task_id),
+            }
+        ),
+        pending_direct_grant_token=task.model_budget_direct_grant_token
+        if task.status == TaskStatus.BUILDING
+        and (grant_handoff_pending(task) or (task.build_phase_token is not None and not runtime_started))
+        and _owns_direct_handoff(dispatch, task)
+        else None,
+        benchmark=BenchmarkState(
+            name=benchmark.name,
+            started_by_email=benchmark.started_by_email,
+            selected_project_gateway_secret_ref=benchmark.arguments.selected_project_gateway_secret_ref,
+            status=benchmark.status,
+            concurrency=_reported_concurrency(benchmark, dispatch, repository, states),
+            contract_name=benchmark.arguments.contract.name,
         ),
     )
+    return complete_response(session, response)
 
 
 @router.post(
@@ -178,6 +268,7 @@ def monitor_tasks(
     invocation: Invocation = Depends(authenticated_invocation),
     session: Session = Depends(get_session),
 ) -> TaskMonitorResponse:
+    states = _preflight_default_concurrency(session, invocation, body.ref)
     benchmark, _, dispatch = _owned_dispatch(
         session, invocation, body.ref, live=True, admission=False, lock=bool(body.last_logs), shared=True
     )
@@ -194,23 +285,129 @@ def monitor_tasks(
         for entry in reports:
             ref = entry.attempt
             task = locked.get(ref.task_row_id)
-            if task is not None and (task.org_id, task.task_id, task.started_at) == (
-                ref.org_id,
-                ref.task_id,
-                ref.started_at,
+            if (
+                task is None
+                or (task.org_id, task.task_id, task.started_at) != (ref.org_id, ref.task_id, ref.started_at)
+                or not owns_task_attempt(dispatch.id, task)
             ):
-                if task.last_log_at is None or entry.last_log_at > task.last_log_at:
-                    task.last_log_at = entry.last_log_at
+                continue
+            if task.last_log_at is None or entry.last_log_at > task.last_log_at:
+                task.last_log_at = entry.last_log_at
     tasks = repository.list_tasks_by_id_for_benchmark(benchmark.id, body.task_ids) if body.task_ids else []
     response = TaskMonitorResponse(
         benchmark_status=benchmark.status,
-        concurrency=benchmark.arguments.concurrency,
-        tasks={task.task_id: _state(task) for task in tasks},
+        concurrency=_reported_concurrency(benchmark, dispatch, repository, states),
+        tasks={task.task_id: _state(task, runtime_started=model_budget_build_has_runtime(task)) for task in tasks},
     )
     if body.last_logs:
         session.commit()
         return response
     return complete_response(session, response)
+
+
+def _begin_direct_phase(
+    benchmark: Benchmark, task: Task, *, new_build_phase: bool, worker_supports_witness: bool
+) -> PhaseRef:
+    token = task.build_phase_token
+    assert token is not None
+    if benchmark.arguments.sandbox_provider != "daytona":
+        runtime_witness = runtime_witness_requested(benchmark, task)
+    elif benchmark.arguments.queue_pool_id is None and new_build_phase:
+        runtime_witness = begin_daytona_create(task, token, worker_supports_witness=worker_supports_witness)
+    else:
+        taint_daytona_create(task, token)
+        runtime_witness = False
+    return PhaseRef(token=token, runtime_witness=runtime_witness)
+
+
+def _finish_direct_handoff(
+    session: Session,
+    invocation: Invocation,
+    body: DirectAdmissionRequest,
+    benchmark: Benchmark,
+    dispatch: ExecutorDispatch,
+    task: Task,
+    grant_token: UUID,
+    generation: int,
+) -> DirectAdmissionResponse:
+    if benchmark.status != BenchmarkStatus.IN_PROGRESS:
+        return complete_response(session, DirectAdmissionResponse(admitted=None, phase=None))
+    if (
+        not _owns_direct_handoff(dispatch, task)
+        or task.model_budget_direct_grant_token != grant_token
+        or task.model_budget_grant_generation != generation
+    ):
+        raise ExecutionAuthorityRevoked("Task build phase authority changed")
+    pending = grant_handoff_pending(task)
+    token = task.build_phase_token
+
+    def lock_current_task() -> Task | None:
+        current_benchmark, _, current_dispatch = _owned_dispatch(
+            session, invocation, body.ref, live=True, admission=False
+        )
+        current = _task(session, current_benchmark, body.attempt)
+        if current_benchmark.status != BenchmarkStatus.IN_PROGRESS or (
+            token is not None and current.build_phase_token is None
+        ):
+            return None
+        if (
+            not _owns_direct_handoff(current_dispatch, current)
+            or current.model_budget_direct_grant_token != grant_token
+            or current.model_budget_grant_generation != generation
+            or (token is not None and current.build_phase_token != token)
+        ):
+            raise ExecutionAuthorityRevoked("Task build phase authority changed")
+        return current
+
+    if pending:
+        if task.status != TaskStatus.BUILDING:
+            return complete_response(session, DirectAdmissionResponse(admitted=None, phase=None))
+
+        verified = verify_grant_handoff(
+            session,
+            task,
+            dispatch.id,
+            database_now=SchedulerRepository(session).database_now,
+            lock_current_task=lock_current_task,
+        )
+        if verified is None:
+            current = lock_current_task()
+            if current is None:
+                return complete_response(session, DirectAdmissionResponse(admitted=None, phase=None))
+            pending = grant_handoff_pending(current)
+            if pending:
+                return complete_response(session, DirectAdmissionResponse(admitted=False, phase=None))
+        elif not verified:
+            session.commit()
+            return complete_response(session, DirectAdmissionResponse(admitted=False, phase=None))
+        else:
+            task.build_phase_token = uuid4()
+    token = task.build_phase_token
+    if token is None:
+        return complete_response(session, DirectAdmissionResponse(admitted=None, phase=None))
+    delivery = finish_grant_delivery(
+        session,
+        benchmark,
+        task,
+        body.ref.dispatch_id,
+        generation,
+        token,
+        delivery_id=body.delivery_id,
+        new_phase=pending,
+        daytona_first_create=benchmark.arguments.queue_pool_id is None and body.daytona_first_create_witness,
+        lock_current_task=lock_current_task,
+        database_now=SchedulerRepository(session).database_now,
+    )
+    if isinstance(delivery, PhaseRef):
+        return complete_response(session, DirectAdmissionResponse(admitted=True, phase=delivery))
+    return complete_response(
+        session,
+        DirectAdmissionResponse(
+            admitted=False if delivery == GrantDelivery.WAIT else None,
+            phase=None,
+            confirm_unstarted=delivery == GrantDelivery.CONFIRM_UNSTARTED,
+        ),
+    )
 
 
 @router.post(
@@ -219,33 +416,186 @@ def monitor_tasks(
     description="Admit an owned direct task when run capacity and build admission allow it.",
 )
 def admit_direct_task(
-    body: TaskEvaluationRequest,
+    body: DirectAdmissionRequest,
     invocation: Invocation = Depends(authenticated_invocation),
     session: Session = Depends(get_session),
 ) -> DirectAdmissionResponse:
-    benchmark = _owner(session, invocation, body.ref, admission=True)
+    states = preflight_dispatch(session, preview_dispatch_owner(session, invocation, body.ref))
+    benchmark, _, dispatch = _owned_dispatch(session, invocation, body.ref, live=True, admission=True)
     task = _task(session, benchmark, body.attempt)
+    if stopped_replacement(task, dispatch.id, body.delivery_id):
+        return complete_response(session, DirectAdmissionResponse(admitted=None, phase=None, confirm_unstarted=True))
+    last_token = task.model_budget_direct_grant_token
+    if grant_handoff_pending(task) or (
+        last_token is not None and body.grant_token == last_token and task.build_phase_token is not None
+    ):
+        if last_token is None or body.grant_token != last_token:
+            raise ExecutionAuthorityRevoked("Task build phase authority changed")
+        generation = task.model_budget_grant_generation
+        assert generation is not None
+        return _finish_direct_handoff(session, invocation, body, benchmark, dispatch, task, last_token, generation)
+    scope = dispatch.model_budget_scope
+    state = snapshot_scope_budget_state(scope, states)
+    fresh_retry = task.status in (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING) and (
+        (last_token is None and task.build_phase_token is not None)
+        or (last_token is not None and body.grant_token not in (None, last_token))
+    )
+    if (task.status == TaskStatus.PENDING or fresh_retry) and (reason := budget_scope_wait(state)):
+        mark_budget_wait(task, reason)
+        session.commit()
+        return complete_response(session, DirectAdmissionResponse(admitted=False, phase=None))
+    if not dispatch_can_grant_attempt(dispatch, task, budget_state=state):
+        raise ExecutionAuthorityRevoked("Task grant dispatch changed")
     if task.status in (TaskStatus.STOPPED, TaskStatus.FINISHED, TaskStatus.ERROR):
         return complete_response(session, DirectAdmissionResponse(admitted=None, phase=None))
-    if task.build_phase_token is None:
-        park_new_build_admission(share_executor_admission(session))
-    if task.status == TaskStatus.PENDING:
-        active = BenchmarkRepository(session).count_tasks(
-            task.org_id, benchmark.id, (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
-        )
-        if active >= benchmark.arguments.concurrency:
-            return complete_response(session, DirectAdmissionResponse(admitted=False, phase=None))
-    if task.build_phase_dispatch_id not in (None, body.ref.dispatch_id):
+    managed = state is BudgetState.ON
+    if managed and benchmark.status != BenchmarkStatus.IN_PROGRESS:
+        return complete_response(session, DirectAdmissionResponse(admitted=None, phase=None))
+    daytona = benchmark.arguments.sandbox_provider == "daytona"
+    unpooled = benchmark.arguments.queue_pool_id is None
+    if task.status != TaskStatus.EVALUATING and task.build_phase_dispatch_id not in (None, body.ref.dispatch_id):
         raise ExecutionAuthorityRevoked("Task build phase authority changed")
+    grant_token = body.grant_token if managed else None
+
+    def wait_for_slot() -> DirectAdmissionResponse:
+        if task.admission_wait_reason is not None:
+            mark_budget_wait(task, None)
+            session.commit()
+        return complete_response(session, DirectAdmissionResponse(admitted=False, phase=None))
+
+    def at_capacity() -> bool:
+        if task.status != TaskStatus.PENDING or budget_controls_concurrency(benchmark, state):
+            return False
+        return (
+            BenchmarkRepository(session).count_tasks(
+                task.org_id, benchmark.id, (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
+            )
+            >= benchmark.arguments.concurrency
+        )
+
+    if managed and grant_token is None:
+        if task.status == TaskStatus.PENDING:
+            return wait_for_slot()
+        return complete_response(session, DirectAdmissionResponse(admitted=False, phase=None))
+    previous_token = body.previous_phase.token if body.previous_phase is not None else None
+    predecessor = task.build_phase_token if managed and task.build_phase_token is not None else last_token
+    if grant_token is not None:
+        if last_token == grant_token:
+            return complete_response(session, DirectAdmissionResponse(admitted=None, phase=None))
+        if predecessor != previous_token:
+            raise ExecutionAuthorityRevoked("Task build phase authority changed")
+    if at_capacity():
+        return wait_for_slot()
+    if grant_token is not None:
+        attempt = attempt_identity(scope, task, body.attempt.started_at)
+
+        def lock_current_task() -> Task | None:
+            nonlocal benchmark, dispatch, task
+            benchmark, _, dispatch = _owned_dispatch(session, invocation, body.ref, live=True, admission=True)
+            task = _task(session, benchmark, body.attempt)
+            if (
+                benchmark.status != BenchmarkStatus.IN_PROGRESS
+                or dispatch.model_budget_scope != scope
+                or not dispatch_can_grant_attempt(dispatch, task, budget_state=state)
+                or task.status in (TaskStatus.STOPPED, TaskStatus.FINISHED, TaskStatus.ERROR)
+                or at_capacity()
+            ):
+                return None
+            return task
+
+        confirmation = reserve_permission(
+            session,
+            task,
+            attempt,
+            dispatch.id,
+            database_now=SchedulerRepository(session).database_now,
+            lock_current_task=lock_current_task,
+        )
+        if confirmation is None:
+            if (
+                benchmark.status == BenchmarkStatus.IN_PROGRESS
+                and _owns_direct_handoff(dispatch, task)
+                and task.model_budget_direct_grant_token == grant_token
+            ):
+                generation = task.model_budget_grant_generation
+                assert generation is not None
+                return _finish_direct_handoff(
+                    session, invocation, body, benchmark, dispatch, task, grant_token, generation
+                )
+            admitted = (
+                False if benchmark.status == BenchmarkStatus.IN_PROGRESS and task.status == TaskStatus.PENDING else None
+            )
+            session.commit()
+            return complete_response(session, DirectAdmissionResponse(admitted=admitted, phase=None))
+        if isinstance(confirmation, str):
+            mark_budget_wait(task, confirmation)
+            session.commit()
+            return complete_response(session, DirectAdmissionResponse(admitted=False, phase=None))
+        first_phase = (
+            unpooled
+            and task.status == TaskStatus.PENDING
+            and task.build_phase_token is None
+            and task.model_budget_direct_grant_token is None
+        )
+        if not SchedulerRepository(session).claim_direct_build(task.id, confirmation):
+            return wait_for_slot()
+        generation = record_direct_grant(
+            task, attempt, dispatch.id, grant_token, confirmation, daytona=daytona, first_phase=first_phase
+        )
+        BenchmarkRepository(session).save(task)
+        session.commit()
+        benchmark, _, dispatch = _owned_dispatch(session, invocation, body.ref, live=True, admission=True)
+        task = _task(session, benchmark, body.attempt)
+        return _finish_direct_handoff(session, invocation, body, benchmark, dispatch, task, grant_token, generation)
+    if state is BudgetState.OFF and not fence_budget_off(session, scope_budget_keys(scope)):
+        return complete_response(session, DirectAdmissionResponse(admitted=False, phase=None))
+    if task.status == TaskStatus.PENDING:
+        mark_budget_wait(task, None)
+    binding = task.model_budget_grant_binding
+    new_build_phase = task.build_phase_token is None or (
+        binding is not None and previous_token == task.build_phase_token
+    )
+    if not new_build_phase and binding is not None and binding.handoff.phase_delivery == "unstarted":
+        return complete_response(session, DirectAdmissionResponse(admitted=None, phase=None))
     task.status = TaskStatus.BUILDING
-    if task.build_phase_token is None:
+    if new_build_phase:
         task.build_phase_token = uuid4()
         task.build_phase_dispatch_id = body.ref.dispatch_id
+    phase = _begin_direct_phase(
+        benchmark, task, new_build_phase=new_build_phase, worker_supports_witness=body.daytona_first_create_witness
+    )
+    phase.replacement = begin_unmanaged_direct_phase(task, dispatch.id, phase.token, body.delivery_id, new_build_phase)
     BenchmarkRepository(session).save(task)
     session.commit()
-    return complete_response(
-        session, DirectAdmissionResponse(admitted=True, phase=PhaseRef(token=task.build_phase_token))
-    )
+    return complete_response(session, DirectAdmissionResponse(admitted=True, phase=phase))
+
+
+@router.post(
+    "/report_build_unstarted",
+    response_model=TaskDecision,
+    description="Report that an interrupted build never entered sandbox creation.",
+)
+def report_build_unstarted(
+    body: TaskBuildUnstartedRequest | TaskDeliveryInterruptedRequest,
+    invocation: Invocation = Depends(authenticated_invocation),
+    session: Session = Depends(get_session),
+) -> TaskDecision:
+    benchmark = _owner(session, invocation, body.ref, live=False)
+    try:
+        task = _task(session, benchmark, body.attempt)
+    except ExecutionAuthorityRevoked:
+        return complete_response(session, TaskDecision(accepted=False))
+    if isinstance(body, TaskDeliveryInterruptedRequest):
+        accepted = record_interrupted_delivery(session, task, body.ref.dispatch_id, body.delivery_id)
+    else:
+        accepted = (
+            task.build_phase_dispatch_id == body.ref.dispatch_id
+            and task.build_phase_token == body.phase.token
+            and record_unstarted_build(task, body.ref.dispatch_id)
+        )
+    if accepted:
+        session.commit()
+    return complete_response(session, TaskDecision(accepted=accepted))
 
 
 @router.post(
@@ -258,8 +608,11 @@ def transition_task(
     invocation: Invocation = Depends(authenticated_invocation),
     session: Session = Depends(get_session),
 ) -> TaskDecision:
-    benchmark = _owner(session, invocation, body.ref)
+    benchmark, _, dispatch = _owned_dispatch(session, invocation, body.ref, live=True, admission=False)
     task = _task(session, benchmark, body.attempt)
+    require_task_attempt_owner(body.ref.dispatch_id, task)
+    if grant_handoff_pending(task) and body.to_status != TaskStatus.STOPPED:
+        return complete_response(session, TaskDecision(accepted=False))
     expected = body.expected_status
     allowed = (
         task.status in expected
@@ -270,11 +623,14 @@ def transition_task(
     )
     if not allowed:
         return complete_response(session, TaskDecision(accepted=False))
-    if body.to_status in (TaskStatus.FINISHED, TaskStatus.ERROR, TaskStatus.STOPPED):
-        RemoteGraderRepository(session).close_attempt(task.id, attempt_id_for(task))
+    terminal = body.to_status in (TaskStatus.FINISHED, TaskStatus.ERROR, TaskStatus.STOPPED)
+    if terminal:
+        RemoteGraderRepository(session).close_attempt(task.id, task_attempt_id(task.id, task.started_at))
     task.status = body.to_status
     if body.to_status in (TaskStatus.FINISHED, TaskStatus.ERROR):
         task.finished_at = datetime.now(UTC)
+    if body.to_status == TaskStatus.FINISHED:
+        record_attempt_finish(session, task, body.attempt.started_at, benchmark.name, dispatch.model_budget_scope)
     if body.to_status in (TaskStatus.PENDING, TaskStatus.EVALUATING, TaskStatus.STOPPED):
         task.build_phase_dispatch_id = None
         task.build_phase_token = None
@@ -298,6 +654,7 @@ def ensure_task_deadline(
 ) -> TaskDeadlineResponse:
     benchmark = _owner(session, invocation, body.ref, shared=True)
     task = _task(session, benchmark, body.attempt)
+    require_task_attempt_owner(body.ref.dispatch_id, task)
     if task.status == TaskStatus.STOPPED:
         raise ExecutionAuthorityRevoked("Task stopped")
     if task.credited_wall_deadline_at is None:
@@ -353,16 +710,60 @@ def claim_task_evaluation(
     invocation: Invocation = Depends(authenticated_invocation),
     session: Session = Depends(get_session),
 ) -> TaskEvaluationResponse:
-    benchmark = _owner(session, invocation, body.ref, shared=True)
+    return _claim_task_evaluation(body, invocation, session, checkpoint_preclaim=False)
+
+
+@router.post(
+    "/try_claim_task_evaluation",
+    response_model=TaskEvaluationResponse,
+    description="Claim a queued evaluation checkpoint when the run has capacity.",
+)
+def try_claim_task_evaluation(
+    body: TaskEvaluationRequest,
+    invocation: Invocation = Depends(authenticated_invocation),
+    session: Session = Depends(get_session),
+) -> TaskEvaluationResponse:
+    return _claim_task_evaluation(body, invocation, session, checkpoint_preclaim=True)
+
+
+def _claim_task_evaluation(
+    body: TaskEvaluationRequest, invocation: Invocation, session: Session, *, checkpoint_preclaim: bool
+) -> TaskEvaluationResponse:
+    states = (
+        _preflight_default_concurrency(session, invocation, body.ref, queued_only=True) if checkpoint_preclaim else {}
+    )
+    benchmark, _, dispatch = _owned_dispatch(
+        session, invocation, body.ref, live=True, admission=False, shared=not checkpoint_preclaim
+    )
     task = _task(session, benchmark, body.attempt)
     if task.status != TaskStatus.EVALUATING:
         return complete_response(session, TaskEvaluationResponse(phase=None, resume_state=None))
-    if task.evaluation_phase_dispatch_id not in (None, body.ref.dispatch_id):
-        raise ExecutionAuthorityRevoked("Task evaluation phase authority changed")
+    require_task_attempt_owner(body.ref.dispatch_id, task)
+    if checkpoint_preclaim and (
+        benchmark.arguments.queue_pool_id is None
+        or benchmark.status != BenchmarkStatus.IN_PROGRESS
+        or task.eval_resume_state is None
+    ):
+        return complete_response(session, TaskEvaluationResponse(phase=None, resume_state=None))
     if task.evaluation_phase_token is None:
+        repository = BenchmarkRepository(session)
+        if checkpoint_preclaim:
+            state = snapshot_scope_budget_state(dispatch.model_budget_scope, states)
+            bound_during_outage = (
+                state is BudgetState.UNREACHABLE
+                and benchmark.arguments.use_default_concurrency
+                and matching_grant_binding(task, dispatch.id) is not None
+            )
+            if (
+                not budget_controls_concurrency(benchmark, state)
+                and not bound_during_outage
+                and repository.count_occupied_queued_slots(task.org_id, benchmark.id) >= benchmark.arguments.concurrency
+            ):
+                return complete_response(session, TaskEvaluationResponse(phase=None, resume_state=None))
         task.evaluation_phase_token = uuid4()
         task.evaluation_phase_dispatch_id = body.ref.dispatch_id
-        BenchmarkRepository(session).save(task)
+        task.build_phase_dispatch_id = None
+        repository.save(task)
         session.commit()
     return complete_response(
         session,
@@ -382,6 +783,7 @@ def write_task_breakdown(
 ) -> TaskDecision:
     benchmark = _owner(session, invocation, body.ref, shared=True)
     task = _task(session, benchmark, body.attempt)
+    require_task_attempt_owner(body.ref.dispatch_id, task)
     if task.status != TaskStatus.IN_PROGRESS:
         return complete_response(session, TaskDecision(accepted=False))
     repository = BenchmarkRepository(session)
@@ -392,7 +794,6 @@ def write_task_breakdown(
     breakdown.sandbox_build_duration = body.sandbox_build_duration
     breakdown.agent_run_duration = body.agent_run_duration
     task.status = TaskStatus.EVALUATING
-    task.build_phase_dispatch_id = None
     task.build_phase_token = None
     repository.save(task)
     session.commit()
@@ -446,7 +847,7 @@ def write_task_search_costs(
 ) -> TaskDecision:
     benchmark = _owner(session, invocation, body.ref, shared=True)
     task = _task(session, benchmark, body.attempt)
-    attempt_id = queued_sandbox_name(task.id, task.started_at).removeprefix("queued-")
+    attempt_id = task_attempt_id(task.id, task.started_at)
     if body.rollout:
         attempt_id = f"{attempt_id}:rollout-{body.rollout}"
     CostRepository(session).add_search_costs(
@@ -469,7 +870,7 @@ def finish_task_evaluation(
     invocation: Invocation = Depends(authenticated_invocation),
     session: Session = Depends(get_session),
 ) -> TaskDecision:
-    benchmark = _owner(session, invocation, body.ref)
+    benchmark, _, dispatch = _owned_dispatch(session, invocation, body.ref, live=True, admission=False)
     task = _task(session, benchmark, body.attempt)
     require_task_phase_owner(body.ref.dispatch_id, body.phase, scope="evaluation", task=task)
     if task.status not in (TaskStatus.EVALUATING, TaskStatus.ERROR):
@@ -496,7 +897,8 @@ def finish_task_evaluation(
     task.finished_at = datetime.now(UTC)
     task.evaluation_phase_dispatch_id = None
     task.evaluation_phase_token = None
-    RemoteGraderRepository(session).close_attempt(task.id, attempt_id_for(task))
+    RemoteGraderRepository(session).close_attempt(task.id, task_attempt_id(task.id, task.started_at))
+    record_attempt_finish(session, task, body.attempt.started_at, benchmark.name, dispatch.model_budget_scope)
     repository.save(task)
     session.commit()
     return complete_response(session, TaskDecision(accepted=True))
@@ -518,8 +920,13 @@ def fail_task(
         body.expected_status is not None and task.status != body.expected_status
     ):
         return complete_response(session, TaskDecision(accepted=False))
-    if task.status == TaskStatus.EVALUATING and task.evaluation_phase_dispatch_id not in (None, body.ref.dispatch_id):
-        raise ExecutionAuthorityRevoked("Task evaluation phase authority changed")
+    owner_id = task_failure_dispatch_id(task)
+    if owner_id is None and task.status == TaskStatus.BUILDING:
+        reservation = SandboxBuildReservationRepository(session).lock_attempt(task.id, task.started_at)
+        if reservation is not None:
+            owner_id = reservation.executor_dispatch_id
+    if owner_id not in (None, body.ref.dispatch_id):
+        raise ExecutionAuthorityRevoked("Task attempt authority changed")
     retain_evaluation_phase = (
         task.status == TaskStatus.EVALUATING
         and task.evaluation_phase_dispatch_id == body.ref.dispatch_id
@@ -543,10 +950,11 @@ def fail_task(
             retry_scheduled=body.retry_scheduled,
             failed_attempt_number=body.failed_attempt_number,
             sandbox_source=failure.sandbox_source,
-            attempt_id=attempt_id_for(task),
+            attempt_id=task_attempt_id(task.id, task.started_at),
         )
     )
     if not body.retry_scheduled:
+        retire_unaccepted_grant(session, task)
         task.status = TaskStatus.ERROR
         task.finished_at = datetime.now(UTC)
         task.build_phase_dispatch_id = None
@@ -554,7 +962,7 @@ def fail_task(
         if not retain_evaluation_phase:
             task.evaluation_phase_dispatch_id = None
             task.evaluation_phase_token = None
-        RemoteGraderRepository(session).close_attempt(task.id, attempt_id_for(task))
+        RemoteGraderRepository(session).close_attempt(task.id, task_attempt_id(task.id, task.started_at))
         repository.save(task)
     session.commit()
     return complete_response(session, TaskDecision(accepted=True))
@@ -572,7 +980,8 @@ def publish_output(
 ) -> TaskDecision:
     benchmark = _owner(session, invocation, body.ref, shared=True)
     task = _task(session, benchmark, body.attempt)
-    if task.status not in (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS):
+    require_task_attempt_owner(body.ref.dispatch_id, task)
+    if task.status not in (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS) or grant_handoff_pending(task):
         return complete_response(session, TaskDecision(accepted=False))
     publish_native_output(session, task, body.descriptor)
     session.commit()
@@ -604,12 +1013,24 @@ def record_link(
     invocation: Invocation = Depends(authenticated_invocation),
     session: Session = Depends(get_session),
 ) -> TaskDecision:
-    benchmark = _owner(session, invocation, body.ref, live=False, shared=True)
-    if body.benchmark_id != benchmark.id:
+    if body.benchmark_id != body.ref.benchmark_id:
         raise HTTPException(status_code=403)
+    benchmark, _, dispatch = _owned_dispatch(session, invocation, body.ref, live=False, admission=False, shared=True)
     BenchmarkRepository(session).record_sandbox_link(
         body.provider, body.sandbox_id, body.benchmark_id, body.seen_at or datetime.now(UTC), body.attempt_id
     )
+    if body.task_row_id is not None and body.build_phase is not None and body.attempt_id is not None:
+        record_build_sandbox(
+            ModelBudgetRepository(session),
+            SandboxBuildReservationRepository(session),
+            benchmark,
+            dispatch,
+            body.task_row_id,
+            body.build_phase,
+            body.attempt_id,
+            body.provider,
+            body.sandbox_id,
+        )
     session.commit()
     return complete_response(session, TaskDecision(accepted=True))
 
@@ -652,7 +1073,13 @@ def issue_remote_grader_grant_control(
     if dispatch.assigned_task_ids is None or body.attempt.task_id not in dispatch.assigned_task_ids:
         raise HTTPException(status_code=403)
     task = _task(session, benchmark, body.attempt)
-    if body.ref.dispatch_id not in (task.build_phase_dispatch_id, task.evaluation_phase_dispatch_id):
+    if grant_handoff_pending(task) or not (
+        (
+            task.build_phase_dispatch_id == dispatch.id
+            and (task.status == TaskStatus.IN_PROGRESS or task.build_phase_token is not None)
+        )
+        or (task.evaluation_phase_dispatch_id == dispatch.id and task.evaluation_phase_token is not None)
+    ):
         raise HTTPException(status_code=403)
     repository = RemoteGraderRepository(session)
     org = repository.get_org(benchmark.org_id)
@@ -670,7 +1097,7 @@ def issue_remote_grader_grant_control(
         session,
         benchmark_id=benchmark.id,
         task_row_id=task.id,
-        attempt_id=attempt_id_for(task),
+        attempt_id=task_attempt_id(task.id, task.started_at),
         worker_service=body.worker_service,
         gateway_secret_ref=gateway_secret_ref,
     )
@@ -691,6 +1118,8 @@ def grant_egress_policy(
     task = BenchmarkRepository(session).get_task_by_id(body.task_row_id)
     if task is not None and task.benchmark != benchmark.id:
         raise HTTPException(status_code=403)
+    if task is not None and grant_handoff_pending(task):
+        return complete_response(session, EgressGrantResponse(accepted=False))
     accepted = EgressPolicyRepository(session).grant(
         benchmark.id,
         body.task_row_id,

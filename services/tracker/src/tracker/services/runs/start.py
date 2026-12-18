@@ -183,12 +183,16 @@ async def _commit_run_error(run_control: RunControl, failure: RunFailure, benchm
     return decision.committed
 
 
+class _TaskAttemptChanged(ExecutionAuthorityRevoked):
+    pass
+
+
 async def _read_task(control: TaskControl, row: RunTaskState) -> TaskReadResponse:
     response = await control.read(
         TaskRef(org_id=row.ref.org_id, task_row_id=row.ref.task_row_id, task_id=row.ref.task_id)
     )
     if response.task.started_at != row.ref.started_at:
-        raise ExecutionAuthorityRevoked("Task attempt changed before execution")
+        raise _TaskAttemptChanged("Task attempt changed before execution")
     return response
 
 
@@ -251,17 +255,21 @@ async def _run_queued_tasks(
     task_control: TaskControl,
     record_cancellation: Callable[[dict[UUID, datetime]], None],
 ) -> None:
-    owned_ids = {row.ref.task_row_id for row in task_rows}
+    owned_ids = {row.ref.task_row_id: row.ref.task_id for row in task_rows}
     local_runners: dict[UUID, tuple[datetime, asyncio.Task[dict[str, dict[str, Any] | None]]]] = {}
-    retired_evaluation_ids: set[UUID] = set()
+    retired_evaluations: dict[UUID, datetime] = {}
     tracked: dict[str, TrackedTask] = {}
     coordinator_done = asyncio.Event()
     monitor = TaskMonitor(tracked, None, control=task_control, coordinator_done=coordinator_done)
     monitor_task = asyncio.create_task(monitor.track_tasks())
     cancellation_attempts: dict[UUID, datetime] | None = None
 
-    async def launch(row: RunTaskState) -> None:
-        response = await _read_task(task_control, row)
+    async def launch(row: RunTaskState) -> bool:
+        try:
+            response = await _read_task(task_control, row)
+        except _TaskAttemptChanged:
+            return False
+        task_control.clear_invalidation(row.ref.task_row_id)
         task = response.task
         tracked_task = _tracked_task(
             response,
@@ -277,96 +285,136 @@ async def _run_queued_tasks(
         )
         tracked[row.ref.task_id] = tracked_task
         local_runners[row.ref.task_row_id] = (row.ref.started_at, asyncio.create_task(tracked_task.run(None, task)))
+        return True
 
     next_recovery = 0.0
+    reserved_queue = is_reserved_queue_pool_id(context.pool_id)
     try:
         while True:
             now = asyncio.get_running_loop().time()
-            if now >= next_recovery and not is_reserved_queue_pool_id(context.pool_id):
+            if now >= next_recovery and not reserved_queue:
                 await recover_queued_pool(context)
                 next_recovery = now + _POOL_RECOVERY_INTERVAL_SECONDS
-            completed: set[UUID] = set()
-            for row_id, (_attempt, runner) in list(local_runners.items()):
-                if runner.done():
-                    await runner
-                    del local_runners[row_id]
-                    completed.add(row_id)
             snapshot = await run_control.read_run_state([row.ref.task_id for row in task_rows])
             if not snapshot.authority_current:
                 raise ExecutionAuthorityRevoked("Executor dispatch authority changed")
             all_rows = snapshot.tasks
             current_rows = [row for row in all_rows if row.ref.task_row_id in owned_ids]
             current = {row.ref.task_row_id: row for row in current_rows}
-            retired_evaluation_ids.update(
-                row_id
-                for row_id in completed
-                if row_id in current
-                and current[row_id].status == TaskStatus.EVALUATING
-                and current[row_id].eval_resume_state is not None
-            )
-            active_ids = {
-                row_id
-                for row_id, (attempt, _runner) in local_runners.items()
-                if row_id in current and current[row_id].ref.started_at == attempt
-            }
-            used_slots = sum(
-                row.status in (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS)
-                or (
-                    row.status == TaskStatus.EVALUATING
-                    and (
-                        row.eval_resume_state is None
-                        or row.ref.task_row_id not in owned_ids
-                        or row.ref.task_row_id in active_ids
-                    )
-                )
-                for row in all_rows
-            )
-            available = max(snapshot.concurrency - used_slots, 0)
+            revoked_runners: set[UUID] = set()
+            for row_id, (attempt, runner) in list(local_runners.items()):
+                row = current.get(row_id)
+                still_current = row is not None and row.ref.started_at == attempt and row.actionable_status is not None
+                if not runner.done():
+                    if not still_current:
+                        task_control.invalidate(row_id)
+                        task_id = owned_ids[row_id]
+                        tracked[task_id].cancel(f"Task {task_id} attempt is no longer current")
+                    continue
+                try:
+                    await runner
+                except ExecutionAuthorityRevoked:
+                    if still_current:
+                        revoked_runners.add(row_id)
+                else:
+                    if still_current and row.status == TaskStatus.EVALUATING and row.eval_resume_state is not None:
+                        retired_evaluations[row_id] = attempt
+                del local_runners[row_id]
             if snapshot.status in _TERMINAL:
                 break
-            if snapshot.status == BenchmarkStatus.IN_PROGRESS and available:
+            if snapshot.status == BenchmarkStatus.IN_PROGRESS:
+                sandbox_available_slots = 0
+                if not reserved_queue:
+                    active_ids = {
+                        row_id
+                        for row_id, (attempt, _runner) in local_runners.items()
+                        if row_id in current and current[row_id].ref.started_at == attempt
+                    }
+                    sandbox_used_slots = sum(
+                        row.status in (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS)
+                        or (
+                            row.status == TaskStatus.EVALUATING
+                            and (
+                                row.eval_resume_state is None
+                                or row.ref.task_row_id not in owned_ids
+                                or row.actionable_status is None
+                                or row.ref.task_row_id in active_ids
+                            )
+                        )
+                        for row in all_rows
+                    )
+                    sandbox_available_slots = max(snapshot.concurrency - sandbox_used_slots, 0)
+                for row in current_rows:
+                    if (
+                        row.status == TaskStatus.BUILDING
+                        and row.actionable_status == TaskStatus.PENDING
+                        and row.ref.task_row_id not in local_runners
+                        and row.ref.task_row_id not in revoked_runners
+                        and not context.control.replay_declined(row.ref)
+                    ):
+                        await launch(row)
+                checkpoint_slots = snapshot.concurrency - sum(
+                    row.status in (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS)
+                    or (
+                        row.status == TaskStatus.EVALUATING
+                        and (row.evaluation_claimed or row.eval_resume_state is None)
+                    )
+                    for row in all_rows
+                )
                 candidates = sorted(
                     (
                         row
                         for row in current_rows
-                        if row.status == TaskStatus.EVALUATING
+                        if row.actionable_status == TaskStatus.EVALUATING
                         and row.eval_resume_state is not None
                         and row.ref.task_row_id not in local_runners
-                        and row.ref.task_row_id not in retired_evaluation_ids
+                        and row.ref.task_row_id not in revoked_runners
+                        and retired_evaluations.get(row.ref.task_row_id) != row.ref.started_at
+                        and (row.evaluation_claimed or checkpoint_slots > 0)
                     ),
                     key=lambda row: (row.ref.started_at, row.ref.task_row_id),
                 )
-                for row in candidates[:available]:
-                    await launch(row)
-                available -= min(len(candidates), available)
-            pending_contenders = sum(
-                row_id in current
-                and current[row_id].status == TaskStatus.PENDING
-                and current[row_id].ref.started_at == attempt
-                for row_id, (attempt, _runner) in local_runners.items()
-            )
-            reserved_queue = is_reserved_queue_pool_id(context.pool_id)
-            budget = min(available, _SANDBOX_CREATION_CAP) - pending_contenders
-            if (reserved_queue or budget > 0) and snapshot.status == BenchmarkStatus.IN_PROGRESS:
-                reserved_ids = set(snapshot.reserved_task_ids)
-                pending = sorted(
-                    (
-                        row
-                        for row in current_rows
-                        if row.status == TaskStatus.PENDING
-                        and row.ref.task_row_id not in local_runners
-                        and row.ref.task_row_id not in reserved_ids
-                    ),
-                    key=lambda row: (row.ref.started_at, row.ref.task_row_id),
-                )
-                for row in pending if reserved_queue else pending[:budget]:
-                    await launch(row)
+                for row in candidates:
+                    if not row.evaluation_claimed and checkpoint_slots <= 0:
+                        continue
+                    try:
+                        claim = await task_control.preclaim_evaluation(row.ref)
+                    except ExecutionAuthorityRevoked:
+                        continue
+                    if claim.phase is not None and await launch(row):
+                        if not row.evaluation_claimed:
+                            checkpoint_slots -= 1
+                        sandbox_available_slots = max(sandbox_available_slots - 1, 0)
+                pending_limit = None
+                if not reserved_queue:
+                    pending_contenders = sum(
+                        row_id in current
+                        and current[row_id].status == TaskStatus.PENDING
+                        and current[row_id].ref.started_at == attempt
+                        for row_id, (attempt, _runner) in local_runners.items()
+                    )
+                    pending_limit = max(min(sandbox_available_slots, _SANDBOX_CREATION_CAP) - pending_contenders, 0)
+                if pending_limit != 0:
+                    reserved_ids = set(snapshot.reserved_task_ids)
+                    pending = sorted(
+                        (
+                            row
+                            for row in current_rows
+                            if row.status == row.actionable_status == TaskStatus.PENDING
+                            and row.ref.task_row_id not in local_runners
+                            and row.ref.task_row_id not in revoked_runners
+                            and row.ref.task_row_id not in reserved_ids
+                        ),
+                        key=lambda row: (row.ref.started_at, row.ref.task_row_id),
+                    )
+                    for row in pending[:pending_limit]:
+                        await launch(row)
             actionable = any(
-                row.status in (TaskStatus.PENDING, TaskStatus.BUILDING)
+                row.actionable_status in (TaskStatus.PENDING, TaskStatus.BUILDING)
                 or (
-                    row.status == TaskStatus.EVALUATING
+                    row.actionable_status == TaskStatus.EVALUATING
                     and row.eval_resume_state is not None
-                    and row.ref.task_row_id not in retired_evaluation_ids
+                    and retired_evaluations.get(row.ref.task_row_id) != row.ref.started_at
                 )
                 for row in current_rows
             )

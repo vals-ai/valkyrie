@@ -8,6 +8,7 @@ from sqlmodel import Session
 
 from tracker import config
 from tracker.aws.dataset_upload_storage import upload_cors_rule, upload_lifecycle_rules
+from tracker.aws.principal_guard import policy_guard, principal_guard
 from tracker.aws.tags import ORG_ID_TAG
 from tracker.database.models import Org
 from tracker.repositories.organization import OrganizationRepository
@@ -20,6 +21,15 @@ if TYPE_CHECKING:
 
 _TENANT_SLUG_TAG = "valkyrie:tenant-slug"
 _TENANT_PREFIX_TAG = "valkyrie:tenant-prefix"
+_TENANT_DATA_ACTIONS = [
+    "s3:GetObject",
+    "s3:GetObjectVersion",
+    "s3:ListBucket",
+    "s3:ListBucketVersions",
+    "s3:PutObject",
+    "s3:DeleteObject",
+    "s3:DeleteObjectVersion",
+]
 
 
 class TenantBucketError(RuntimeError):
@@ -82,7 +92,7 @@ def _tag_org_id(s3: "S3Client", bucket: str, org: Org, account_id: str) -> None:
     )
 
 
-def _enforce_https(s3: "S3Client", bucket: str, account_id: str) -> None:
+def _ensure_bucket_policy(s3: "S3Client", bucket: str, account_id: str) -> None:
     try:
         policy: dict[str, object] = json.loads(
             s3.get_bucket_policy(Bucket=bucket, ExpectedBucketOwner=account_id)["Policy"]
@@ -98,20 +108,31 @@ def _enforce_https(s3: "S3Client", bucket: str, account_id: str) -> None:
         if isinstance(statements, list)
         else [cast("dict[str, object]", statements)]
     )
-    bucket_arn = f"arn:aws:s3:::{bucket}"
-    deny = {
+    bucket_resources = [f"arn:aws:s3:::{bucket}", f"arn:aws:s3:::{bucket}/*"]
+    https = {
         "Sid": "DenyInsecureTransport",
         "Effect": "Deny",
         "Principal": "*",
         "Action": "s3:*",
-        "Resource": [bucket_arn, f"{bucket_arn}/*"],
+        "Resource": bucket_resources,
         "Condition": {"Bool": {"aws:SecureTransport": "false"}},
     }
-    if deny in existing:
+    guard = principal_guard(
+        _TENANT_DATA_ACTIONS,
+        bucket_resources,
+        principals=config.TENANT_BUCKET_PRINCIPALS or config.TENANT_DATA_PRINCIPALS,
+    )
+    policy_changes = policy_guard(["s3:PutBucketPolicy", "s3:DeleteBucketPolicy"], [bucket_resources[0]])
+    guards = [statement for statement in (guard, policy_changes) if statement is not None]
+    guard_sids = {statement["Sid"] for statement in guards}
+    kept = [statement for statement in existing if statement.get("Sid") not in guard_sids]
+    if https in kept and len(kept) + len(guards) == len(existing) and all(item in existing for item in guards):
         return
-    if any(statement.get("Sid") == deny["Sid"] for statement in existing):
-        raise TenantBucketError(f"The organization bucket {bucket} has a conflicting HTTPS policy statement")
-    policy["Statement"] = [*existing, deny]
+
+    if https not in kept and any(statement.get("Sid") == https["Sid"] for statement in kept):
+        raise TenantBucketError(f"The organization bucket {bucket} has a conflicting policy statement")
+
+    policy["Statement"] = [*kept, *([] if https in kept else [https]), *guards]
     s3.put_bucket_policy(Bucket=bucket, ExpectedBucketOwner=account_id, Policy=json.dumps(policy))
 
 
@@ -174,7 +195,23 @@ def _create_bucket(bucket: str, org: Org) -> None:
                 if error.response.get("Error", {}).get("Code") != "BucketAlreadyOwnedByYou":
                     raise
             _ensure_org_tag(s3, bucket, org, account_id)
-        _enforce_https(s3, bucket, account_id)
+        _ensure_bucket_policy(s3, bucket, account_id)
+        if config.TENANT_DATA_KMS_KEY_ID:
+            s3.put_bucket_encryption(
+                Bucket=bucket,
+                ExpectedBucketOwner=account_id,
+                ServerSideEncryptionConfiguration={
+                    "Rules": [
+                        {
+                            "ApplyServerSideEncryptionByDefault": {
+                                "SSEAlgorithm": "aws:kms",
+                                "KMSMasterKeyID": config.TENANT_DATA_KMS_KEY_ID,
+                            },
+                            "BucketKeyEnabled": True,
+                        }
+                    ]
+                },
+            )
 
         s3.put_bucket_versioning(
             Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}, ExpectedBucketOwner=account_id

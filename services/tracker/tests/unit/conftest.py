@@ -7,6 +7,8 @@ from types import ModuleType
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
+import httpx
+import pytest
 from benchmark_service.client import BenchmarkServiceClient
 from benchmark_service.schemas import (
     FinalScoreResponse,
@@ -16,11 +18,12 @@ from benchmark_service.schemas import (
     VerifyTaskIdsResponse,
     VersionResponse,
 )
-import pytest
 from sqlalchemy import event
 from sqlmodel import Session, SQLModel, create_engine
 from tenacity import wait_none
 
+import tracker.auth.descope as auth_descope
+import tracker.auth.keys as auth_keys
 from executor_protocol import SUPPORTED_PROTOCOL_VERSION
 from tests.unit.services.task_execution_support import (
     MockLauncher,
@@ -28,34 +31,74 @@ from tests.unit.services.task_execution_support import (
     make_retrieve_task_response,
 )
 from tests.utils import TEST_ORG_ID, add_sqlite_btrim, inline_database_calls_in
-import tracker.auth.descope as auth_descope
-import tracker.auth.keys as auth_keys
 from tracker import sandbox as sandbox_module
 from tracker.auth.identity import RequestIdentity, get_current_org, get_current_runner, get_current_starter
+from tracker.aws.runtime import AWSRuntime
+from tracker.aws.services import CloudRuntimeFactory
+from tracker.clients import model_budget as budget_client
 from tracker.database.models import (
+    Benchmark,
     ExecutorAdmission,
     ExecutorDispatch,
     ExecutorDispatchPayload,
     ExecutorRelease,
     ExecutorReleaseStatus,
+    ModelBudgetPolicyState,
     Org,
     OrgProviderSecret,
 )
 from tracker.database.session import get_session
 from tracker.executor.dispatch_payload import SealedPayload, open_payload
-from tracker.aws.runtime import AWSRuntime
-from tracker.aws.services import CloudRuntimeFactory
+from tracker.repositories.membership import MembershipRepository, MembershipSnapshot
 from tracker.runtime.services import RuntimeServices
-from tracker.services.tasks.execute import TaskMonitor
-from tracker.repositories.membership import MembershipSnapshot
-from tracker.repositories.membership import MembershipRepository
 from tracker.services import memberships
+from tracker.services.model_budgets import binding as budget_binding
+from tracker.services.model_budgets import policy as budget_policy
+from tracker.services.tasks.execute import TaskMonitor
 
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 os.environ.setdefault("AWS_ACCESS_KEY_ID", "test")
 os.environ.setdefault("AWS_SECRET_ACCESS_KEY", "test")
 
 from main import app
+
+
+@pytest.fixture
+def configured_model_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(budget_client, "BUDGET_URL", "https://budget.test")
+    monkeypatch.setattr(budget_client, "BUDGET_SERVICE_TOKEN", "test-token")
+    monkeypatch.setattr(budget_client, "TRACKER_ID", "tracker")
+    monkeypatch.setattr(budget_client, "GATEWAY_SOURCE", "dev")
+    monkeypatch.setattr(budget_policy, "_policy_cache", {})
+
+    def unexpected_request(_url: str, **_kwargs: object) -> httpx.Response:
+        pytest.fail("Unexpected Model Budget HTTP request")
+
+    monkeypatch.setattr(httpx, "post", unexpected_request)
+
+
+@pytest.fixture
+def budget_paced_run(
+    request: pytest.FixtureRequest,
+    database_session: Session,
+    example_benchmark_object: Benchmark,
+    configured_model_budget: None,
+) -> tuple[Benchmark, bool]:
+    _ = configured_model_budget
+    enabled = bool(request.param)
+    benchmark = example_benchmark_object
+    model = "budget-model"
+    benchmark.model_budget_binding = budget_binding.workload_binding(benchmark, model, None, managed=True)
+    benchmark.arguments = benchmark.arguments.model_copy(
+        update={
+            "use_default_concurrency": True,
+            "contract": benchmark.arguments.contract.model_copy(update={"model": model}),
+        }
+    )
+    database_session.add_all([benchmark, ModelBudgetPolicyState(model_key=model, enabled=enabled)])
+    database_session.commit()
+
+    return benchmark, enabled
 
 
 @pytest.fixture(autouse=True)
@@ -311,6 +354,15 @@ def mock_launcher(monkeypatch: pytest.MonkeyPatch, database_session: Session) ->
     return launcher
 
 
+async def _verify_requested_task_ids(*_args: Any, task_ids: list[str], **_kwargs: Any) -> VerifyTaskIdsResponse:
+    return VerifyTaskIdsResponse(task_ids=task_ids)
+
+
+@pytest.fixture
+def verify_requested_task_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_requested_task_ids)
+
+
 @pytest.fixture
 def process_benchmark_env(monkeypatch: pytest.MonkeyPatch) -> None:
     sandbox_count = 0
@@ -337,15 +389,12 @@ def process_benchmark_env(monkeypatch: pytest.MonkeyPatch) -> None:
             metadata={"resolved_tasks": [], "unresolved_tasks": tasks_evaluated},
         )
 
-    async def _mock_verify_task_ids(*_args: Any, task_ids: list[str], **_kwargs: Any) -> VerifyTaskIdsResponse:
-        return VerifyTaskIdsResponse(task_ids=task_ids)
-
     monkeypatch.setattr(TaskMonitor, "_TRACK_INTERVAL", 0)
     monkeypatch.setattr("tracker.services.tasks.execute.create_sandbox", _mock_create_sandbox)
     monkeypatch.setattr(BenchmarkServiceClient, "retrieve_task", _mock_retrieve_task)
     monkeypatch.setattr(BenchmarkServiceClient, "evaluate_instance", _mock_evaluate_instance)
     monkeypatch.setattr(BenchmarkServiceClient, "final_score", _mock_final_score)
-    monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _mock_verify_task_ids)
+    monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_requested_task_ids)
     monkeypatch.setattr("tracker.aws.services.dry_run_lambda", AsyncMock())
 
 

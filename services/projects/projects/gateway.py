@@ -19,11 +19,21 @@ from projects.spend_upstreams import read_response
 
 if TYPE_CHECKING:
     from mypy_boto3_secretsmanager import SecretsManagerClient
+    from mypy_boto3_secretsmanager.type_defs import TagTypeDef
 
 MACHINE_PATH = "/admin/managed-auth/machine"
 LIMIT_EXCEEDED_PATH = MACHINE_PATH + "/projects/{}/limit-exceeded"
 LIMIT_EXCEEDED_TIMEOUT = httpx.Timeout(20.0, connect=2.0)
 ORG_ID_TAG = "valkyrie:org-id"
+TENANT_SECRET_ROOT = os.environ.get("TENANT_SECRET_ROOT", "valkyrie/tenants/")
+TENANT_DATA_KMS_KEY_ID = os.environ.get("TENANT_DATA_KMS_KEY_ID") or None
+TENANT_DATA_PRINCIPALS = tuple(
+    principal.strip() for principal in os.environ.get("TENANT_DATA_PRINCIPALS", "").split(",") if principal.strip()
+)
+AWS_DEPLOYMENT_ACCOUNT_ID = os.environ.get("AWS_DEPLOYMENT_ACCOUNT_ID")
+PRINCIPAL_GUARD_SID = "DenyOtherStagePrincipals"
+POLICY_GUARD_SID = "DenyOtherStagePolicyChanges"
+SECRET_POLICY_ACTIONS = ["secretsmanager:PutResourcePolicy", "secretsmanager:DeleteResourcePolicy"]
 TIMEOUT_SECONDS = 5.0
 BUDGET_TIMEOUT_SECONDS = 10.0
 ANOTHER_VERIFIER = "Key is active with another verifier"
@@ -51,11 +61,11 @@ class VerifierOutcome(StrEnum):
 
 
 def secret_name(org_id: UUID, key_id: UUID) -> str:
-    return f"valkyrie/tenants/{org_id}/projects/gateway-keys/{key_id}"
+    return f"{TENANT_SECRET_ROOT}{org_id}/projects/gateway-keys/{key_id}"
 
 
 def tracker_copy_name(org_id: UUID, key_id: UUID) -> str:
-    return f"valkyrie/tenants/{org_id}/model-gateway-{key_id}"
+    return f"{TENANT_SECRET_ROOT}{org_id}/model-gateway-{key_id}"
 
 
 def new_secret() -> str:
@@ -199,19 +209,51 @@ class GatewayClient:
         _ = response.raise_for_status()
 
 
+def _deny_others(sid: str, actions: list[str], principals: tuple[str, ...]) -> dict[str, object]:
+    return {
+        "Sid": sid,
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": actions,
+        "Resource": ["*"],
+        "Condition": {
+            "ArnNotLike": {"aws:PrincipalArn": list(principals)},
+            "BoolIfExists": {"aws:PrincipalIsAWSService": "false"},
+        },
+    }
+
+
 class SecretStore:
     def __init__(self, client: "SecretsManagerClient", gateway_url: str) -> None:
         self._client = client
         self._gateway_url = gateway_url
 
     def keep_first(self, name: str, org_id: UUID, secret: str) -> str:
+        tags: list[TagTypeDef] = [{"Key": ORG_ID_TAG, "Value": str(org_id)}]
         try:
-            _ = self._client.create_secret(
-                Name=name, SecretString=self._value(secret), Tags=[{"Key": ORG_ID_TAG, "Value": str(org_id)}]
-            )
+            if TENANT_DATA_KMS_KEY_ID:
+                _ = self._client.create_secret(
+                    Name=name, SecretString=self._value(secret), Tags=tags, KmsKeyId=TENANT_DATA_KMS_KEY_ID
+                )
+            else:
+                _ = self._client.create_secret(Name=name, SecretString=self._value(secret), Tags=tags)
         except self._client.exceptions.ResourceExistsException:
-            return self._read(name)
+            secret = self._read(name)
+        self._guard(name)
         return secret
+
+    def _guard(self, name: str) -> None:
+        if not TENANT_DATA_PRINCIPALS:
+            return
+
+        root = (f"arn:aws:iam::{AWS_DEPLOYMENT_ACCOUNT_ID}:root",) if AWS_DEPLOYMENT_ACCOUNT_ID else ()
+        statements = [
+            _deny_others(PRINCIPAL_GUARD_SID, ["secretsmanager:GetSecretValue"], TENANT_DATA_PRINCIPALS),
+            _deny_others(POLICY_GUARD_SID, SECRET_POLICY_ACTIONS, (*TENANT_DATA_PRINCIPALS, *root)),
+        ]
+        _ = self._client.put_resource_policy(
+            SecretId=name, ResourcePolicy=json.dumps({"Version": "2012-10-17", "Statement": statements})
+        )
 
     def get(self, name: str) -> str | None:
         try:

@@ -21,7 +21,9 @@ from tracker.types import FinalViewResponse
 class RunTaskState(BaseModel):
     ref: AttemptRef
     status: TaskStatus
+    actionable_status: TaskStatus | None
     eval_resume_state: dict[str, Any] | None
+    evaluation_claimed: bool
 
 
 class RunSnapshot(BaseModel):

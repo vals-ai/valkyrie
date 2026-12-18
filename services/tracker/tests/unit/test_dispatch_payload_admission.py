@@ -1,9 +1,11 @@
+import asyncio
 import io
 from hashlib import sha256
 from collections.abc import AsyncIterator
 import json
 import zipfile
 from pathlib import Path
+from threading import Event
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
@@ -13,8 +15,9 @@ from benchmark_service.client import BenchmarkServiceClient, BenchmarkServiceErr
 from benchmark_service.schemas import MonitoringRequirementsResponse, VerifyTaskIdsResponse
 from botocore.exceptions import ClientError
 from tracker.exceptions import S3Error
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 from sqlmodel import Session, select
 
 import main
@@ -37,6 +40,7 @@ from tracker.database.models import (
     Task,
     UserBenchmarkService,
 )
+from tracker.database.session import database_call
 from tracker.domain import SpendType
 from tracker.domain import BenchmarkStatus, TaskStatus
 from tracker.executor.dispatch_payload import SealedPayload, open_payload
@@ -133,6 +137,47 @@ def _start_request(contract: AgentContractRequest) -> StartBenchmarkRequest:
         sandbox_provider="daytona",
         sandbox_provider_secret_name="provider-secret",
     )
+
+
+@pytest.mark.description("Cancelling start leaves the request session open until the admission precheck finishes.")
+async def test_cancelled_start_waits_for_admission_precheck(
+    monkeypatch: pytest.MonkeyPatch, database_session: Session
+) -> None:
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = Event()
+
+    def check(*_args: object) -> None:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=5)
+
+    monkeypatch.setattr(main, "database_call", database_call)
+    request = _start_request(
+        AgentContractRequest(
+            name="example", agent_release=AgentReleaseSelection(reference="A1", archive_sha256="a" * 64)
+        )
+    )
+    request.admission_id = UUID(int=1)
+    runner = RequestIdentity(org=Org(id=TEST_ORG_ID, name="test"))
+    bind = database_session.get_bind()
+    event.listen(bind, "before_cursor_execute", check)
+    try:
+        start = asyncio.create_task(
+            main._start_run(Request({"type": "http"}), request, [], database_session, runner, None)
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            start.cancel()
+            checkpoint = asyncio.Event()
+            loop.call_soon(checkpoint.set)
+            await checkpoint.wait()
+            assert not start.done()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await start
+    finally:
+        event.remove(bind, "before_cursor_execute", check)
 
 
 @pytest.mark.description("Managed start and resume emit a v3 payload with no credentials.")

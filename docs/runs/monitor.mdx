@@ -23,6 +23,8 @@ This prints the run's details, then its progress until the run finishes.
 - Press **Control+C** to stop watching. The run keeps going.
 - Without `--follow`, `run show` prints one snapshot. `--json` prints the SDK's
   `RunSnapshot`: the run and its launch metadata.
+- While following an active managed run, updates show live quota usage when Budget is available.
+- A one-time snapshot reads Tracker's stored state and wait reason without contacting Budget.
 - CLI snapshots omit saved agent configuration and agent secret references. Use the SDK to read
   the full launch metadata when you need it.
 
@@ -141,6 +143,30 @@ JSON output is the SDK model the command reads, here `FetchBenchmarksResponse`. 
 aren't finite numbers are `null`.
 
 JSON output fetches every matching run automatically. Add `--limit N` to cap the number of runs.
+
+## Find out why tasks are waiting
+
+To see a waiting reason for the run or for individual tasks, use its run ID:
+
+```bash
+valkyrie run show RUN_ID
+
+valkyrie run tasks RUN_ID
+```
+
+- **Waiting for room on the quota:** pending tasks wait for shared model capacity or pacing room.
+- **Waiting for Model Budget admission:** pending tasks await an admission decision.
+- **No eligible benchmark history before this attempt:** the task waits for earlier benchmark history without pausing the shared model quota.
+- **Model Budget unreachable:** pending tasks can proceed once Budget or its usage meter recovers.
+- **Model Budget quota paused:** the run shows a reason such as missing meter, registry, or estimator data.
+- **Model Budget misconfigured:** ask your operator to check the model's settings.
+
+Tracker retries a waiting task automatically. If it is at the head of a shared sandbox queue, later tasks in that queue wait too, even if they use another model.
+
+A fresh task estimate above the full admission budget fails the task instead of leaving it waiting.
+A task in a seeded benchmark with no eligible startup history also fails.
+
+Use `valkyrie run errors RUN_ID` to see those errors.
 
 ## Inspect the priority queue
 

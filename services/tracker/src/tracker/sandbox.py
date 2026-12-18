@@ -13,7 +13,7 @@ import uuid
 from asyncio import Semaphore
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import AbstractContextManager, aclosing, asynccontextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import PurePosixPath
@@ -45,6 +45,7 @@ from benchmark_service import (
 )
 from benchmark_service.sandbox import SandboxCommandError as ProviderSandboxCommandError
 from benchmark_service.sandbox.created import AnnouncedSandboxProvider, sandbox_created_scope
+from benchmark_service.sandbox.daytona_v2 import DaytonaV2SandboxProvider
 from benchmark_service.sandbox import SandboxError as ProviderSandboxError
 from benchmark_service.sandbox import SandboxRejectedError as ProviderSandboxRejectedError
 from benchmark_service.sandbox import UnsupportedSandboxConfigError
@@ -216,6 +217,7 @@ def get_contract_path(contract_name: str) -> PurePosixPath:
 @dataclass
 class SandboxCreationState:
     cleanup_pending: bool
+    create_entered: bool = False
 
 
 SandboxDeleteInitiator = Literal["create_cancelled", "force_stop", "orphan_cleanup", "task_teardown"]
@@ -229,13 +231,24 @@ def audit_sandbox_delete(
     outcome: SandboxDeleteOutcome,
     error: str | None = None,
 ) -> None:
-    labels = sandbox.labels or {}
+    _audit_sandbox_delete(sandbox.id, sandbox.name, sandbox.labels or {}, initiated_by, org_id, outcome, error)
+
+
+def _audit_sandbox_delete(
+    sandbox_id: str,
+    sandbox_name: str,
+    labels: Mapping[str, str],
+    initiated_by: SandboxDeleteInitiator,
+    org_id: str | None,
+    outcome: SandboxDeleteOutcome,
+    error: str | None = None,
+) -> None:
     logger.info(
         "sandbox.delete",
         extra={
             "event": LogEvent.SANDBOX_DELETE,
-            "sandbox_id": sandbox.id,
-            "sandbox_name": sandbox.name,
+            "sandbox_id": sandbox_id,
+            "sandbox_name": sandbox_name,
             "benchmark_id": labels.get("Id"),
             "benchmark_name": labels.get("Benchmark"),
             "task_id": labels.get("Task"),
@@ -285,6 +298,32 @@ async def delete_sandbox(
     else:
         audit_sandbox_delete(sandbox, initiated_by, org_id, "deleted")
         return True
+
+
+async def terminate_daytona_v2_sandbox(
+    provider: DaytonaV2SandboxProvider,
+    sandbox_id: str,
+    sandbox_name: str,
+    labels: Mapping[str, str],
+    org_id: str,
+) -> bool:
+    def audit(outcome: SandboxDeleteOutcome, error: str | None = None) -> None:
+        _audit_sandbox_delete(sandbox_id, sandbox_name, labels, "force_stop", org_id, outcome, error)
+
+    try:
+        outcome = await provider.terminate_sandbox(sandbox_id)
+    except asyncio.CancelledError:
+        audit("cancelled")
+        raise
+    except ProviderSandboxError as e:
+        audit("failed", f"{type(e).__name__}: {e}")
+        raise
+    except Exception as e:
+        audit("failed", f"{type(e).__name__}: {e}")
+        logger.error("Unexpected error deleting sandbox %s: %s: %s", sandbox_name, type(e).__name__, e, exc_info=e)
+        return False
+    audit(outcome)
+    return True
 
 
 def _shell_literal(value: str, quote: str | None) -> str:
@@ -463,6 +502,13 @@ async def _create_sandbox(
     return sandbox
 
 
+def _creation_link(link: SandboxLink) -> SandboxLink:
+    phase = link.build_phase
+    if phase is not None and phase.replacement:
+        return replace(link, build_phase=phase.model_copy(update={"runtime_witness": False}))
+    return replace(link, task_row_id=None, build_phase=None)
+
+
 def _record_announced(
     link: SandboxLink | None, record_sandbox: Callable[[SandboxLink, str], Awaitable[None]]
 ) -> AbstractContextManager[None]:
@@ -470,9 +516,7 @@ def _record_announced(
         return nullcontext()
 
     async def announce(provider: AnnouncedSandboxProvider, sandbox_id: str) -> None:
-        await record_sandbox(
-            SandboxLink(benchmark_id=link.benchmark_id, provider=provider, attempt_id=link.attempt_id), sandbox_id
-        )
+        await record_sandbox(replace(_creation_link(link), provider=provider), sandbox_id)
 
     return sandbox_created_scope(announce)
 
@@ -517,6 +561,7 @@ async def create_sandbox(
             start = time.monotonic()
             creation_state.cleanup_pending = True
             with _record_announced(sandbox_link, record_sandbox):
+                creation_state.create_entered = True
                 creation_task = asyncio.create_task(
                     _create_sandbox(
                         provider,
@@ -537,7 +582,7 @@ async def create_sandbox(
                 async def settle_creation() -> None:
                     sandbox = await creation_task
                     if sandbox_link is not None:
-                        await record_sandbox(sandbox_link, sandbox.id)
+                        await record_sandbox(_creation_link(sandbox_link), sandbox.id)
                     if await delete_sandbox(sandbox, provider, initiated_by="create_cancelled"):
                         creation_state.cleanup_pending = False
 
@@ -562,6 +607,15 @@ async def create_sandbox(
     except SandboxSetupError:
         raise
     except Exception as e:
+        if (
+            isinstance(e, ProviderSandboxRejectedError)
+            and e.creation_rejected
+            and sandbox_link is not None
+            and sandbox_link.build_phase is not None
+            and (sandbox_link.build_phase.replacement or sandbox_link.provider == "daytona_v2")
+        ):
+            creation_state.create_entered = False
+            creation_state.cleanup_pending = False
         incr("valkyrie.sandbox.create.errors", tags={"error_class": type(e).__name__})
         logger.warning(
             "Sandbox %s creation failed: %s: %s",
@@ -578,7 +632,6 @@ async def create_sandbox(
         tags={"image": _metric_source_name(source)},
     )
     set_sandbox_context(sandbox, image=source_name)
-
     try:
         if sandbox_link is not None:
             link_write = asyncio.ensure_future(record_sandbox(sandbox_link, sandbox.id))
@@ -593,7 +646,7 @@ async def create_sandbox(
         raise
     finally:
 
-        async def cleanup() -> None:
+        async def delete_task_sandbox() -> None:
             try:
                 if await delete_sandbox(sandbox, provider, initiated_by="task_teardown"):
                     creation_state.cleanup_pending = False
@@ -601,7 +654,7 @@ async def create_sandbox(
             except ProviderSandboxError:
                 pass
 
-        await finish_cleanup(asyncio.create_task(cleanup()))
+        await finish_cleanup(asyncio.create_task(delete_task_sandbox()))
 
 
 @retry(

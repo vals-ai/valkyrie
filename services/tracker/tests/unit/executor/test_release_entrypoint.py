@@ -3,18 +3,25 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from uuid import uuid4
 
+import httpx
 import pytest
 from botocore.exceptions import ClientError
 from pydantic import ValidationError
 from pytest import MonkeyPatch
 from sqlmodel import Session
 
-from tracker.executor import release_entrypoint
+from tracker.clients import model_budget as budget_client
 from tracker.database import session as tracker_session
-from tracker.database.models import ExecutorAdmission, ExecutorRelease
-from tracker.domain import ExecutorReleaseStatus
+from tracker.database.models import Benchmark, ExecutorAdmission, ExecutorRelease, Task
+from tracker.domain import BenchmarkStatus, ExecutorReleaseStatus, TaskStatus
+from tracker.executor import release_entrypoint
 from tracker.executor.release_control import get_executor_admission
+from tracker.repositories.model_budget import ModelBudgetRepository
+from tracker.types import ModelBudgetGrantBinding, ModelBudgetGrantHandoff
 
 
 @pytest.mark.description(
@@ -229,6 +236,24 @@ def _release_arguments(monkeypatch: MonkeyPatch, *, artifact_digest: str = "a" *
     )
 
 
+@pytest.mark.description("The release entrypoint ignores environment overrides for Budget credentials.")
+def test_release_entrypoint_ignores_budget_credentials(monkeypatch: MonkeyPatch, database_session: Session) -> None:
+    _release_arguments(monkeypatch)
+    monkeypatch.setenv("MODEL_BUDGET_URL", "https://override.invalid")
+    monkeypatch.setenv("MODEL_BUDGET_TRACKER_ID", "tracker-override")
+    monkeypatch.setenv("MODEL_BUDGET_SERVICE_TOKEN", "test-token")
+    monkeypatch.setattr(release_entrypoint, "create_secrets_manager_client", FakeSecretsManager)
+    monkeypatch.setattr(tracker_session, "engine", database_session.get_bind())
+    monkeypatch.setattr(release_entrypoint, "create_ecs_client", FakeEcsRegistry)
+    monkeypatch.setattr(release_entrypoint, "create_ecr_client", FakeEcrClient)
+
+    release_entrypoint.main()
+
+    assert os.environ.get("MODEL_BUDGET_URL") is None
+    assert os.environ.get("MODEL_BUDGET_TRACKER_ID") is None
+    assert os.environ.get("MODEL_BUDGET_SERVICE_TOKEN") is None
+
+
 @pytest.mark.description("The release entrypoint uses the sealed configuration and saves the active release.")
 def test_release_entrypoint_uses_sealed_configuration_and_persists_active_release(
     monkeypatch: MonkeyPatch,
@@ -366,6 +391,57 @@ def test_maintenance_begin_drains_runner_tasks_before_finish_resumes_service(
     assert ecs.waited_for == [
         {"cluster": "arn:aws:ecs:us-east-1:123456789012:cluster/Valkyrie", "services": ["Tracker"]}
     ]
+
+
+@pytest.mark.description("Maintenance leaves committed Budget holds for the next complete snapshot to release.")
+def test_maintenance_leaves_committed_budget_hold_for_snapshot(
+    monkeypatch: MonkeyPatch,
+    control_postgres_session: Session,
+    example_benchmark_object: Benchmark,
+) -> None:
+    benchmark = example_benchmark_object
+    benchmark.status = BenchmarkStatus.IN_PROGRESS
+    control_postgres_session.add(benchmark)
+    control_postgres_session.add(
+        Task(
+            benchmark=benchmark.id,
+            org_id=benchmark.org_id,
+            task_id="task",
+            status=TaskStatus.IN_PROGRESS,
+            model_budget_grant_generation=1,
+            model_budget_grant_binding=ModelBudgetGrantBinding(
+                attempt_id="attempt",
+                model_key="provider/model",
+                workload_key="workload",
+                gateway_source="dev",
+                gateway_minter_id="minter",
+                handoff=ModelBudgetGrantHandoff(
+                    dispatch_id=uuid4(), valid_until=datetime.now(UTC), verified=True, phase_delivery="sealed"
+                ),
+            ),
+        )
+    )
+    control_postgres_session.commit()
+
+    posted: list[tuple[str, Mapping[str, object]]] = []
+
+    def post_tracker(path: str, body: Mapping[str, object]) -> httpx.Response:
+        posted.append((path, body))
+        return httpx.Response(200)
+
+    _release_arguments(monkeypatch)
+    sys.argv = sys.argv[:11] + ["maintenance-begin", "b" * 40]
+    monkeypatch.setattr(release_entrypoint, "create_secrets_manager_client", FakeSecretsManager)
+    monkeypatch.setattr(release_entrypoint, "create_ecs_client", FakeEcsClient)
+    monkeypatch.setattr(release_entrypoint.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(tracker_session, "engine", control_postgres_session.get_bind())
+    monkeypatch.setattr(budget_client, "post_tracker", post_tracker)
+
+    assert ModelBudgetRepository(control_postgres_session).claim_attempts()
+    release_entrypoint.main()
+
+    assert posted == []
+    assert ModelBudgetRepository(control_postgres_session).claim_attempts() == []
 
 
 @pytest.mark.description(

@@ -40,6 +40,7 @@ _HIDDEN_STATUSES = frozenset({401, 403, 404})
 class StaffAccessResponse(BaseModel):
     staff: bool
     email: str | None
+    url: str | None = None
 
 
 class LatencySummary(BaseModel):
@@ -510,7 +511,7 @@ def _users(names: dict[UUID, str], runs: list[FleetRun], costs: list[FleetCost])
     description="Return whether the signed-in login may open the Valkyrie staff admin page.",
 )
 def staff_access(login: StaffLogin) -> StaffAccessResponse:
-    return StaffAccessResponse(staff=True, email=login.email if login else None)
+    return StaffAccessResponse(staff=True, email=login.email if login else None, url=config.ADMIN_URL)
 
 
 @router.post(
@@ -520,7 +521,7 @@ def staff_access(login: StaffLogin) -> StaffAccessResponse:
     description="Return whether the signed-in login may make staff admin changes. Write checks such as the request origin apply.",
 )
 def change_staff_access(login: StaffLogin) -> StaffAccessResponse:
-    return StaffAccessResponse(staff=True, email=login.email if login else None)
+    return StaffAccessResponse(staff=True, email=login.email if login else None, url=config.ADMIN_URL)
 
 
 @router.get(

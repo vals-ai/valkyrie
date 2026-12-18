@@ -48,6 +48,7 @@ from tracker.executor.control_queue import QueueControl
 from tracker.executor.control_runs import RunControl
 from tracker.executor.control_store import invocation_digest
 from tracker.executor.control_tasks import TaskControl
+from tracker.repositories.advisory_lock import advisory_lock_key
 from tracker.repositories import project as project_repository
 
 if TYPE_CHECKING:
@@ -83,9 +84,14 @@ def sqlite_schema() -> Generator[sqlite3.Connection, None, None]:
 
 @pytest.fixture(scope="function")
 def database_session(sqlite_schema: sqlite3.Connection) -> Generator[Session, None, None]:
+    def policy_fence(key: int) -> None:
+        assert key == advisory_lock_key("model-budget-policy-state")
+
     def connect() -> sqlite3.Connection:
         connection = sqlite3.connect(":memory:", check_same_thread=False)
         sqlite_schema.backup(connection)
+        connection.create_function("pg_advisory_xact_lock", 1, policy_fence)
+        connection.create_function("pg_advisory_xact_lock_shared", 1, policy_fence)
         return connection
 
     test_engine = create_engine("sqlite://", creator=connect, poolclass=StaticPool)
@@ -97,6 +103,7 @@ def database_session(sqlite_schema: sqlite3.Connection) -> Generator[Session, No
         cursor.close()
 
     event.listen(test_engine, "connect", add_sqlite_btrim)
+
     SQLModel.metadata.create_all(test_engine)
 
     try:

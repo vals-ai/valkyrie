@@ -24,7 +24,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from testcontainers.postgres import PostgresContainer
 
 import tracker.config as tracker_config
-from tracker.local import config as tracker_local_config
+from tests.factories import make_benchmark, make_task
 from tests.project_service import MockProjectRoutes
 from executor_protocol import ExecutorDispatchStatus
 from tracker.database.models import (
@@ -38,9 +38,15 @@ from tracker.database.models import (
     Task,
 )
 from tracker.domain import BenchmarkStatus, ExecutorDispatchKind, SpendType, TaskStatus
+from tracker.local import config as tracker_local_config
 from tracker.local.resources import LocalResources
-from tracker.types import AgentContractRequest, AWSBenchmarkArguments, LocalBenchmarkArguments
+from tracker.types import (
+    AgentContractRequest,
+    AWSBenchmarkArguments,
+    LocalBenchmarkArguments,
+)
 from tracker.repositories.project import ProjectRepository
+from tracker.repositories.model_budget import ModelBudgetRepository
 from tracker.repositories.benchmark_definition import BenchmarkDefinitionRepository
 from tracker.repositories.dataset import DatasetRepository
 from tracker.repositories.dataset_upload import DatasetUploadRepository
@@ -111,7 +117,7 @@ def test_access_key_listing_and_revocation_migrations_round_trip(migration_datab
     engine = create_engine(migration_database_url)
     try:
         before = _schema_snapshot(engine)
-        result = _run_alembic(migration_database_url, "upgrade", "head")
+        result = _run_alembic(migration_database_url, "upgrade", "d47b6c8e012f")
         assert result.returncode == 0, result.stderr
         assert "access_key_listing" in inspect(engine).get_table_names()
         assert inspect(engine).get_pk_constraint("accesskeyrevocation")["constrained_columns"] == ["key_id"]
@@ -335,6 +341,78 @@ def test_migration_graph_has_single_head() -> None:
 
     assert len(heads) == 1, f"Expected one Alembic head, found {heads}"
     assert scripts.get_revision(_CONTROL_BOUNDARY_REVISION) is not None
+
+
+@pytest.mark.description(
+    "The Budget migration persists policy, deduplicates attempt finishes, and restores the prior schema on rollback."
+)
+def test_model_budget_migration_round_trip(migration_database_url: str) -> None:
+    scripts = ScriptDirectory.from_config(Config(str(_ALEMBIC_INI)))
+    revision = scripts.get_revision("fe62ad0c91b4")
+    assert revision is not None
+    predecessor = revision.down_revision
+    assert isinstance(predecessor, str)
+    upgrade = _run_alembic(migration_database_url, "upgrade", predecessor)
+    assert upgrade.returncode == 0, upgrade.stderr
+    engine = create_engine(migration_database_url)
+    before = _schema_snapshot(engine)
+    upgrade = _run_alembic(migration_database_url, "upgrade", revision.revision)
+    assert upgrade.returncode == 0, upgrade.stderr
+    inspector = inspect(engine)
+    assert "model_budget_admission_candidate" not in inspector.get_table_names()
+    dispatch_column = next(
+        column for column in inspector.get_columns("task") if column["name"] == "model_budget_dispatch_id"
+    )
+    assert dispatch_column["nullable"]
+    assert all(
+        "model_budget_dispatch_id" not in key["constrained_columns"] for key in inspector.get_foreign_keys("task")
+    )
+    with Session(engine) as session:
+        org = Org(name="budget-migration")
+        session.add(org)
+        session.flush()
+        run = make_benchmark(org_id=org.id)
+        session.execute(
+            text(
+                "INSERT INTO benchmark (id, org_id, name, started_at, status, arguments) "
+                "VALUES (:id, :org_id, :name, :started_at, CAST(:status AS benchmarkstatus), CAST(:arguments AS json))"
+            ),
+            {
+                "id": run.id,
+                "org_id": run.org_id,
+                "name": run.name,
+                "started_at": run.started_at,
+                "status": run.status.value,
+                "arguments": run.arguments.model_dump_json(),
+            },
+        )
+        task = make_task(run, "candidate")
+        session.add(task)
+        session.flush()
+        repository = ModelBudgetRepository(session)
+        repository.remember({"enabled-model"}, True, revision=1)
+        task_id = task.id
+        run_id = run.id
+        finished_at = datetime(2026, 1, 1, tzinfo=UTC)
+        repository.record_finish(task_id, "attempt", finished_at)
+        repository.record_finish(task_id, "attempt", finished_at + timedelta(seconds=1))
+        session.commit()
+
+    with Session(engine) as session:
+        repository = ModelBudgetRepository(session)
+        assert repository.known_enabled("enabled-model")
+        [(row_id, finish)] = repository.pending_finishes()
+        assert (row_id, finish.run_id, finish.task_id, finish.attempt_id, finish.task_finished_at) == (
+            task_id,
+            str(run_id),
+            "candidate",
+            "attempt",
+            finished_at,
+        )
+    downgrade = _run_alembic(migration_database_url, "downgrade", predecessor)
+    assert downgrade.returncode == 0, downgrade.stderr
+    assert _schema_snapshot(engine) == before
+    engine.dispose()
 
 
 @pytest.mark.description(

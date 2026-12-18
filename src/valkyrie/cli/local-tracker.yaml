@@ -1,0 +1,88 @@
+name: valkyrie-local
+
+x-postgres-health: &postgres-health
+  interval: 2s
+  timeout: 3s
+  retries: 30
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: tracker
+      POSTGRES_PASSWORD: tracker
+      POSTGRES_DB: tracker
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      <<: *postgres-health
+      test: ["CMD-SHELL", "pg_isready -U tracker -d tracker"]
+
+  projects-postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: projects
+      POSTGRES_PASSWORD: projects
+      POSTGRES_DB: projects
+    volumes:
+      - projects:/var/lib/postgresql/data
+    healthcheck:
+      <<: *postgres-health
+      test: ["CMD-SHELL", "pg_isready -U projects -d projects"]
+
+  projects:
+    image: ${VALKYRIE_PROJECTS_IMAGE:?}
+    command: ["sh", "-c", "alembic upgrade head && exec uvicorn projects.main:app --host 0.0.0.0 --port 8000"]
+    environment:
+      DATABASE_URL: postgresql://projects:projects@projects-postgres:5432/projects
+      PROJECT_SERVICE_TOKEN: local-project-token
+    depends_on:
+      projects-postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  tracker:
+    image: ${VALKYRIE_TRACKER_IMAGE:?}
+    stop_grace_period: 60s
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        alembic upgrade head
+        uvicorn tracker.executor.control_app:app --host 127.0.0.1 --port 8002 --no-access-log &
+        exec python -m tracker.serve --config /config/local-server.yaml --host 0.0.0.0
+    ports:
+      - "127.0.0.1:8000:8000"
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    environment:
+      DATABASE_URL: postgresql://tracker:tracker@postgres:5432/tracker
+      EXECUTOR_BOOTSTRAP_KEY: ${EXECUTOR_BOOTSTRAP_KEY:?}
+      EXECUTOR_PAYLOAD_LOCAL_KEY: ${EXECUTOR_PAYLOAD_LOCAL_KEY:?}
+      EXECUTOR_LAUNCHER: local
+      EXECUTOR_CONTROL_URL: http://127.0.0.1:8002
+      PROJECT_SERVICE_URL: http://projects:8000
+      PROJECT_SERVICE_TOKEN: local-project-token
+      BENCHMARK_SERVICE_BASE_URL: ${BENCHMARK_SERVICE_BASE_URL:-}
+      AWS_REGION: ""
+      REMOTE_GRADER_KMS_KEY_ID: ""
+    volumes:
+      - ${VALKYRIE_LOCAL_HOME:?}:/config:ro
+      - data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${HOME:?}:${HOME:?}:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      projects:
+        condition: service_healthy
+
+volumes:
+  postgres:
+  projects:
+  data:

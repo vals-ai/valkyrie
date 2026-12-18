@@ -11,8 +11,9 @@ from tracker.database.models import Org
 from tracker.domain import RetryMode, TaskStatus
 from tracker.executor.control_protocol import AttemptRef
 from tracker.executor.control_tasks import TaskControl
+from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.runtime.task_logs import TaskLogBuffer
-from tracker.services.runs.retry import reset_to_in_progress_status
+from tracker.services.runs.retry import prepare_retry_state, reset_to_in_progress_status
 
 
 @pytest.mark.description(
@@ -51,7 +52,10 @@ async def test_report_task_last_log(
     session.commit()
     org = session.get(Org, task.org_id)
     assert org is not None
-    reset_to_in_progress_status(benchmark, session, True, RetryMode.FROM_SCRATCH, [task.task_id], org, [task.task_id])
+    benchmark = BenchmarkRepository(session).lock(org.id, benchmark.id)
+    assert benchmark is not None
+    state = prepare_retry_state(benchmark, session, True, [task.task_id], org, for_update=True)
+    reset_to_in_progress_status(benchmark, session, state, RetryMode.FROM_SCRATCH, org, [task.task_id])
     session.commit()
     session.refresh(task)
     assert task.started_at > attempt.started_at

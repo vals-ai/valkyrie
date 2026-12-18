@@ -14,7 +14,7 @@ from tracker.database.models import (
     Task,
 )
 from tracker.types import AgentContractRequest, AWSBenchmarkArguments
-from tracker.domain import BenchmarkStatus, TaskStatus
+from tracker.domain import BenchmarkStatus, BudgetWaitReason, TaskStatus
 
 _client = TestClient(app)
 _RESULTS_RUN_ID = UUID("22222222-2222-4222-8222-222222222222")
@@ -89,11 +89,12 @@ class TestBenchmarkStatusQueries:
 
     @pytest.mark.description(
         (
-            "Status polling must count stopped tasks as complete alongside finished and errored tasks.\n"
+            "Run status reports task progress and admission waits.\n"
             "\n"
             "Test cases:\n"
             "- Three terminal states contribute to finished progress while an active task does not.\n"
-            "- Invalid UUID tokens are ignored without hiding the valid benchmark."
+            "- Invalid UUID tokens are ignored without hiding the valid run.\n"
+            "- An active task waiting for quota reports its wait reason on the run."
         )
     )
     def test_benchmarks_status_counts_all_terminal_tasks(
@@ -117,6 +118,13 @@ class TestBenchmarkStatusQueries:
                 Task(org_id=TEST_ORG_ID, task_id="error", benchmark=benchmark_id, status=TaskStatus.ERROR),
                 Task(org_id=TEST_ORG_ID, task_id="stopped", benchmark=benchmark_id, status=TaskStatus.STOPPED),
                 Task(org_id=TEST_ORG_ID, task_id="running", benchmark=benchmark_id, status=TaskStatus.IN_PROGRESS),
+                Task(
+                    org_id=TEST_ORG_ID,
+                    task_id="waiting",
+                    benchmark=benchmark_id,
+                    status=TaskStatus.PENDING,
+                    admission_wait_reason=BudgetWaitReason.QUOTA,
+                ),
             ]
         )
         database_session.commit()
@@ -133,8 +141,9 @@ class TestBenchmarkStatusQueries:
                 "current_execution_release_id": None,
                 "executor_artifact_digest": None,
                 "executor_protocol_version": None,
-                "total_tasks": 4,
+                "total_tasks": 5,
                 "finished_tasks": 3,
-                "task_state_counts": {"FINISHED": 1, "ERROR": 1, "STOPPED": 1, "IN_PROGRESS": 1},
+                "task_state_counts": {"FINISHED": 1, "ERROR": 1, "STOPPED": 1, "IN_PROGRESS": 1, "PENDING": 1},
+                "admission_wait_reason": BudgetWaitReason.QUOTA.label,
             }
         ]

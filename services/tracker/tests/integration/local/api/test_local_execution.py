@@ -1,63 +1,56 @@
 import asyncio
-import json
 import io
+import json
 import tarfile
 import threading
+from collections.abc import AsyncIterable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from collections.abc import AsyncIterable
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from benchmark_service import ResourceCapacity, SandboxCapacity
 from benchmark_service.client import BenchmarkServiceClient
+from benchmark_service.sandbox import DockerProviderConfig
 from benchmark_service.schemas import VerifyTaskIdsResponse, VersionResponse
 from botocore.exceptions import ClientError
-from executor_protocol import ExecutorDispatchStatus, SUPPORTED_PROTOCOL_VERSION
 from fastapi.testclient import TestClient
 from sqlmodel import Session, col, select
 
 import main as main_module
 import tracker.repositories.project as project_repository_module
 import tracker.services.runs.limits as run_limits_module
+from executor_protocol import SUPPORTED_PROTOCOL_VERSION, ExecutorDispatchStatus
+from tests.factories import make_benchmark, make_error_result, make_task
+from tests.integration.local.conftest import BudgetPolicyServer
 from tests.project_service import MockProjectRoutes
-from tests.factories import make_error_result
 from tests.unit.datasets.support import FakeSandbox, store_archive, zip_bytes
 from tests.utils import TEST_ORG_ID
-from tracker.clients.dataset_tasks import DatasetTaskService
-from tracker.services.datasets.source import ArchiveSource, LocalFolderSource
-from tracker.services.datasets.image_config import ImageConfig
-from tracker.services.datasets.grading import REWARD_TEXT_PATH
-from tracker.runtime.artifacts import task_artifact_key
-from benchmark_service.sandbox import DockerProviderConfig
 from tracker.api import dependencies as run_dependencies
-from tracker.clients.projects import ProjectServiceClient
-from tracker.repositories.benchmark_definition import BenchmarkDefinitionRepository
-from tracker.repositories.dataset import DatasetRepository
-from tracker.repositories.dataset_version import DatasetVersionRepository
-from tracker.repositories.executor_release import ExecutorReleaseRepository
-from tracker.repositories.provider_secret import ProviderSecretRepository
-from tracker.repositories.run_group import RunGroupRepository
-from tracker.clients.model_gateway import machine
-from tracker.exceptions import GatewayUnavailableError
-from tracker.services.datasets.artifacts import SAVED_ARTIFACTS_RUN
-from tracker.services.datasets.ref import HostedDataset
 from tracker.auth.identity import RequestIdentity
+from tracker.aws import clients as aws_clients
 from tracker.aws.clients import AWSClientProvider
 from tracker.aws.runtime import AWSResources, AWSRuntime
-from tracker.aws import clients as aws_clients
-from tracker.executor import launcher
+from tracker.aws.secrets import SecretsManagerStore
+from tracker.clients import model_budget as budget_client
+from tracker.clients.dataset_tasks import DatasetTaskService
+from tracker.clients.model_gateway import machine
+from tracker.clients.projects import ProjectServiceClient
 from tracker.database.models import (
     DEFAULT_ORG_NAME,
     Benchmark,
+    ErrorResult,
     ExecutorAdmission,
     ExecutorDispatch,
     ExecutorDispatchPayload,
     ExecutorRelease,
-    ErrorResult,
+    FinalEvaluation,
     Org,
     PhaseDuration,
     Project,
@@ -65,24 +58,46 @@ from tracker.database.models import (
     RunProject,
     Task,
 )
-from tracker.database.models import FinalEvaluation
-from tracker.domain import FailurePhase, SpendType, TaskStatus
-from tracker.domain import BenchmarkStatus, ExecutorReleaseStatus
-from tracker.services.cost_reports import COST_REPORT_TOKEN_HEADER, cost_report_token_hash
-from tracker.services.runs.limits import OrgRunLimitsCache
-from tracker.types import AWSBenchmarkArguments, AgentContractRequest, NewRunGroupRequest, StartBenchmarkRequest
-from tracker.local.runtime import LocalRuntimeFactory
-from tracker.aws.secrets import SecretsManagerStore
-from tracker.exceptions import SecretsError
+from tracker.domain import BenchmarkStatus, ExecutorReleaseStatus, FailureCategory, FailurePhase, SpendType, TaskStatus
+from tracker.exceptions import ExecutionAuthorityRevoked, GatewayUnavailableError, SecretsError
+from tracker.executor import launcher
+from tracker.executor.control_protocol import AttemptRef, PhaseRef
+from tracker.executor.control_queue import QueueControl, QueueDemand, queue_pool_id, reserved_queue_pool_id
+from tracker.executor.control_runs import RunControl
+from tracker.executor.control_tasks import TaskBreakdownRequest, TaskControl, TaskFailure, TaskFailureRequest
 from tracker.executor.dependencies import get_execution_runtime
 from tracker.executor.dispatch_payload import SealedPayload, open_payload
 from tracker.local import config as local_config
 from tracker.local.resources import LocalResources
-from tracker.services.runs import attempts as attempts_module
-from tracker.services.tasks.attempts import keep_replaced_attempts
-from tracker.services.tasks.execute import task_attempt_id
+from tracker.local.runtime import LocalRuntimeFactory
+from tracker.repositories.benchmark_definition import BenchmarkDefinitionRepository
+from tracker.repositories.dataset import DatasetRepository
+from tracker.repositories.dataset_version import DatasetVersionRepository
+from tracker.repositories.executor_release import ExecutorReleaseRepository
+from tracker.repositories.provider_secret import ProviderSecretRepository
+from tracker.repositories.run_group import RunGroupRepository
+from tracker.repositories.scheduler import SchedulerRepository
+from tracker.scheduler.admissions import grant_prepared_tasks
+from tracker.runtime.artifacts import task_artifact_key
 from tracker.runtime.services import RuntimeServices
 from tracker.secret_access import tenant_secret_prefix
+from tracker.services.cost_reports import COST_REPORT_TOKEN_HEADER, cost_report_token_hash
+from tracker.services.datasets.artifacts import SAVED_ARTIFACTS_RUN
+from tracker.services.datasets.grading import REWARD_TEXT_PATH
+from tracker.services.datasets.image_config import ImageConfig
+from tracker.services.datasets.ref import HostedDataset
+from tracker.services.datasets.source import ArchiveSource, LocalFolderSource
+from tracker.services.runs import attempts as attempts_module
+from tracker.services.runs.limits import OrgRunLimitsCache
+from tracker.services.tasks.attempts import keep_replaced_attempts
+from tracker.services.tasks.execute import task_attempt_id
+from tracker.types import (
+    AgentContractRequest,
+    AWSBenchmarkArguments,
+    ModelBudgetDispatchScope,
+    NewRunGroupRequest,
+    StartBenchmarkRequest,
+)
 
 ORG = Org(id=TEST_ORG_ID, name=DEFAULT_ORG_NAME)
 PROVIDER_SETTINGS = {
@@ -1321,6 +1336,257 @@ async def test_retry_keeps_failed_attempt_result_and_error_in_local_storage(
     assert [entry["path"] for entry in current.json()["artifacts"]] == ["task-1/vals_format/result.json"]
 
 
+@dataclass(frozen=True)
+class _QueuedTask:
+    session: Session
+    task: Task
+    attempt: AttemptRef
+    pool_id: str
+    owner: dict[str, object]
+    other: dict[str, object]
+
+    @property
+    def owner_queue(self) -> QueueControl:
+        return cast(QueueControl, self.owner["queue_control"])
+
+    def offer_grant(self) -> None:
+        capacity = SandboxCapacity(
+            cpu=ResourceCapacity(total=8, used=0),
+            memory=ResourceCapacity(total=16, used=0),
+            disk=ResourceCapacity(total=24, used=0),
+        )
+        scheduler = SchedulerRepository(self.session)
+        assert (
+            grant_prepared_tasks(
+                self.session,
+                self.pool_id,
+                {("region-a", "sysbox"): capacity},
+                scheduler.database_now(),
+                1,
+                lambda *_: pytest.fail(),
+                {},
+                claim_limit=lambda: 1,
+                can_start=lambda _: True,
+            )
+            == 1
+        )
+        self.session.commit()
+
+    async def accept_grant(self) -> PhaseRef:
+        phase = (await self.owner_queue.accept(self.pool_id, self.attempt)).phase
+        assert phase is not None
+        return phase
+
+    async def fail(self, worker: dict[str, object], expected_status: TaskStatus | None) -> bool:
+        control = cast(TaskControl, worker["task_control"])
+        return await control.fail(
+            TaskFailureRequest(
+                ref=control.ref,
+                attempt=self.attempt,
+                failure=TaskFailure(
+                    message="Task execution failed",
+                    producer="tracker",
+                    operation="execute_task",
+                    error_type="RuntimeError",
+                    category=FailureCategory.INFRASTRUCTURE,
+                    cause_code=None,
+                    phase=None,
+                    transient=None,
+                ),
+                expected_status=expected_status,
+                retry_scheduled=False,
+                failed_attempt_number=None,
+            )
+        )
+
+    async def cancel(self, worker: dict[str, object]) -> bool:
+        control = cast(RunControl, worker["run_control"])
+        response = await control.record_cancellation(
+            {self.attempt.task_row_id: self.attempt.started_at}, [self.attempt.task_id]
+        )
+        return response.committed
+
+    def assert_failed(self, category: FailureCategory) -> None:
+        self.session.refresh(self.task)
+        assert self.task.status == TaskStatus.ERROR
+        result = self.session.exec(select(ErrorResult).where(ErrorResult.task == self.task.id)).one()
+        assert result.category == category
+
+
+@pytest.fixture
+def queued_task_factory(
+    control_postgres_session: Session,
+    bound_controls: Callable[..., dict[str, object]],
+) -> Callable[[str], _QueuedTask]:
+    session = control_postgres_session
+
+    def create(pool_id: str) -> _QueuedTask:
+        benchmark = make_benchmark()
+        benchmark.arguments = benchmark.arguments.model_copy(update={"queue_pool_id": pool_id, "priority": 3})
+        task = make_task(benchmark, "task-1")
+        session.add_all([benchmark, task])
+        owner = bound_controls(benchmark, session=session)
+        other = bound_controls(benchmark, session=session)
+        session.refresh(task)
+        attempt = AttemptRef(org_id=task.org_id, task_row_id=task.id, task_id=task.task_id, started_at=task.started_at)
+        return _QueuedTask(session, task, attempt, pool_id, owner, other)
+
+    return create
+
+
+@pytest.fixture
+def budget_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(budget_client, "BUDGET_URL", "")
+
+
+@pytest.fixture
+async def prepared_queue_task(queued_task_factory: Callable[[str], _QueuedTask], budget_disabled: None) -> _QueuedTask:
+    pool_id = reserved_queue_pool_id(queue_pool_id("test-task-disposition"))
+    queued = queued_task_factory(pool_id)
+    demand = QueueDemand(target_id="region-a", sandbox_class="sysbox", vcpu=1, memory=2, disk=3, gpu=0)
+    await queued.owner_queue.prepare(pool_id, queued.attempt, demand, ready=True, grading_demand=None)
+    return queued
+
+
+@pytest.mark.description(
+    "A direct admission resolves a cold Budget policy before locking the admission fence and task."
+)
+async def test_direct_admission_preflights_cold_policy(
+    budget_task: tuple[Task, TaskControl],
+    budget_policy_server: BudgetPolicyServer,
+    probe_budget_locks: Callable[[UUID], None],
+) -> None:
+    task, control = budget_task
+    budget_policy_server.before_resolve = partial(probe_budget_locks, task.id)
+
+    response = await control.admit(
+        AttemptRef(org_id=task.org_id, task_row_id=task.id, task_id=task.task_id, started_at=task.started_at)
+    )
+
+    assert response.admitted is False
+    assert budget_policy_server.locks_were_free is True
+
+
+@pytest.mark.description(
+    "Queue eligibility uses a cold Budget policy to lift the default run cap without locking admission."
+)
+async def test_queue_eligibility_uses_cold_policy(
+    queued_task_factory: Callable[[str], _QueuedTask],
+    budget_scope: ModelBudgetDispatchScope,
+    budget_policy_server: BudgetPolicyServer,
+    probe_budget_locks: Callable[[UUID], None],
+) -> None:
+    queued = queued_task_factory(queue_pool_id("queue-policy"))
+    benchmark = queued.session.get(Benchmark, queued.task.benchmark)
+    assert benchmark is not None
+    benchmark.arguments = benchmark.arguments.model_copy(update={"use_default_concurrency": True})
+    queued.session.add(make_task(benchmark, "active", status=TaskStatus.IN_PROGRESS))
+    queued.session.commit()
+    assert await queued.owner_queue.eligibility(queued.pool_id, queued.attempt) is False
+
+    dispatch = queued.session.get(ExecutorDispatch, UUID(str(queued.owner["executor_dispatch_id"])))
+    assert dispatch is not None
+    dispatch.model_budget_scope = budget_scope
+    queued.session.commit()
+    budget_policy_server.before_resolve = partial(probe_budget_locks, queued.attempt.task_row_id)
+
+    assert await queued.owner_queue.eligibility(queued.pool_id, queued.attempt) is True
+    assert budget_policy_server.locks_were_free is True
+
+
+@pytest.mark.description("A sibling worker can report failure before a prepared task receives a queue grant.")
+async def test_pre_grant_task_failure_is_recorded(prepared_queue_task: _QueuedTask) -> None:
+    queued = prepared_queue_task
+    assert await queued.fail(queued.other, TaskStatus.PENDING)
+    queued.assert_failed(FailureCategory.INFRASTRUCTURE)
+
+
+@pytest.mark.description("Only the dispatch offered a queue grant can accept it and receive a build phase.")
+async def test_only_offered_dispatch_can_accept_grant(prepared_queue_task: _QueuedTask) -> None:
+    queued = prepared_queue_task
+    queued.offer_grant()
+
+    other_queue = cast(QueueControl, queued.other["queue_control"])
+    assert (await other_queue.accept(queued.pool_id, queued.attempt)).phase is None
+    await queued.accept_grant()
+
+
+@pytest.mark.description("A sibling dispatch cannot fail a queue task whose build is offered, aborted, or finished.")
+@pytest.mark.parametrize("stage", ["offered", "aborted", "running"])
+async def test_reserved_build_grant_rejects_competing_failure(prepared_queue_task: _QueuedTask, stage: str) -> None:
+    queued = prepared_queue_task
+    queued.offer_grant()
+    expected_status = TaskStatus.BUILDING
+    if stage != "offered":
+        phase = await queued.accept_grant()
+        if stage == "aborted":
+            assert not (await queued.owner_queue.build("queue-abort", queued.pool_id, queued.attempt, phase)).started
+            scheduler = SchedulerRepository(queued.session)
+            scheduler.purge_released_reservations(queued.pool_id, scheduler.database_now() + timedelta(hours=1))
+            queued.session.commit()
+        elif stage == "running":
+            assert (await queued.owner_queue.build("queue-finish", queued.pool_id, queued.attempt, phase)).started
+            assert not await queued.fail(queued.other, TaskStatus.BUILDING)
+            expected_status = TaskStatus.IN_PROGRESS
+
+    with pytest.raises(ExecutionAuthorityRevoked):
+        await queued.fail(queued.other, None)
+    assert await queued.fail(queued.owner, expected_status)
+    queued.assert_failed(FailureCategory.INFRASTRUCTURE)
+
+
+@pytest.mark.description("After build completion, only the build owner can record runtime cancellation.")
+async def test_reserved_build_grant_rejects_competing_cancellation(prepared_queue_task: _QueuedTask) -> None:
+    queued = prepared_queue_task
+    queued.offer_grant()
+    phase = await queued.accept_grant()
+    assert not await queued.cancel(queued.owner)
+    assert (await queued.owner_queue.build("queue-finish", queued.pool_id, queued.attempt, phase)).started
+    assert not await queued.cancel(queued.other)
+    assert await queued.cancel(queued.owner)
+    queued.assert_failed(FailureCategory.CANCELLED)
+
+
+@pytest.mark.description("The current generator owns disposition until a new worker claims evaluation.")
+async def test_reserved_build_grant_rejects_competing_evaluation_disposition(prepared_queue_task: _QueuedTask) -> None:
+    queued = prepared_queue_task
+    queued.offer_grant()
+    phase = await queued.accept_grant()
+    assert (await queued.owner_queue.build("queue-finish", queued.pool_id, queued.attempt, phase)).started
+
+    generator = cast(TaskControl, queued.owner["task_control"])
+    assert await generator.breakdown(
+        TaskBreakdownRequest(ref=generator.ref, attempt=queued.attempt, sandbox_build_duration=1, agent_run_duration=2)
+    )
+    with pytest.raises(ExecutionAuthorityRevoked):
+        await queued.fail(queued.other, None)
+    assert not await queued.cancel(queued.other)
+
+    evaluator = cast(TaskControl, queued.other["task_control"])
+    assert (await evaluator.evaluation(queued.attempt)).phase is not None
+    with pytest.raises(ExecutionAuthorityRevoked):
+        await queued.fail(queued.owner, None)
+    assert await queued.fail(queued.other, TaskStatus.EVALUATING)
+    queued.assert_failed(FailureCategory.INFRASTRUCTURE)
+
+
+@pytest.mark.description("An aborted legacy queue phase keeps failure ownership without allowing a new build claim.")
+@pytest.mark.usefixtures("budget_disabled")
+async def test_legacy_queue_abort_rejects_competing_failure(queued_task_factory: Callable[[str], _QueuedTask]) -> None:
+    queued = queued_task_factory(queue_pool_id("test-task-disposition"))
+
+    phase = (await queued.owner_queue.claim(queued.pool_id, queued.attempt)).phase
+
+    assert phase is not None
+    assert not (await queued.owner_queue.build("queue-abort", queued.pool_id, queued.attempt, phase)).started
+    assert (await queued.owner_queue.claim(queued.pool_id, queued.attempt)).phase is None
+
+    with pytest.raises(ExecutionAuthorityRevoked):
+        await queued.fail(queued.other, None)
+    assert await queued.fail(queued.owner, TaskStatus.BUILDING)
+    queued.assert_failed(FailureCategory.INFRASTRUCTURE)
+
+
 @pytest.mark.description(
     "A group launch starts a run per model and repeat, pairs repeats into variants, skips the model spend lookup, and its replay starts nothing new."
 )
@@ -1335,19 +1601,26 @@ def test_group_launch_creates_variants_and_replays_idempotently(
     )
     body = NewRunGroupRequest(
         name="sweep", launch_id=uuid4(), run=run, models=["model-a", "model-b"], repeats=2
-    ).model_dump(mode="json")
+    ).model_dump(mode="json", exclude={"run": {"concurrency"}})
     monkeypatch.setattr(machine, "run_sums", AsyncMock(side_effect=GatewayUnavailableError("down")))
 
     first = local_tracker.post("/run-groups", json=body)
     replay = local_tracker.post("/run-groups", json=body)
     changed = local_tracker.post("/run-groups", json={**body, "repeats": 3})
+    changed_concurrency = local_tracker.post(
+        "/run-groups", json={**body, "run": {**body["run"], "concurrency": run.concurrency}}
+    )
 
     assert first.status_code == 200, first.text
     assert (first.json()["group"]["model_spend_available"], machine.run_sums.await_count) == (False, 0)
     group_id = first.json()["group"]["id"]
     assert [launched["outcome"] for launched in first.json()["runs"]] == ["started"] * 4
+    for launched in first.json()["runs"]:
+        benchmark = control_postgres_session.get(Benchmark, UUID(launched["run_id"]))
+        assert benchmark is not None and benchmark.arguments.use_default_concurrency
     assert [launched["outcome"] for launched in replay.json()["runs"]] == ["existing"] * 4
     assert changed.status_code == 409
+    assert changed_concurrency.status_code == 409
     detail = local_tracker.get(f"/run-groups/{group_id}").json()
     assert (detail["error_count"], detail["long_running_count"]) == (0, 0)
     assert sorted((variant["model"], len(variant["runs"])) for variant in detail["variants"]) == [

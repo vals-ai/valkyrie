@@ -7,7 +7,7 @@ from tests.factories import make_benchmark, make_task
 from tracker.database.models import ErrorResult, Org
 from tracker.domain import FailureCategory, RetryMode, TaskStatus
 from tracker.repositories.benchmark import BenchmarkRepository
-from tracker.services.runs.retry import reset_to_in_progress_status
+from tracker.services.runs.retry import prepare_retry_state, reset_to_in_progress_status
 
 
 @pytest.mark.description(
@@ -38,7 +38,10 @@ def test_manual_retry_starts_a_fresh_auto_retry_budget(
     org = session.get(Org, task.org_id)
     assert org is not None
 
-    reset_to_in_progress_status(benchmark, session, True, retry_mode, [task.task_id], org, [task.task_id])
+    benchmark = repository.lock(org.id, benchmark.id)
+    assert benchmark is not None
+    state = prepare_retry_state(benchmark, session, True, [task.task_id], org, for_update=True)
+    reset_to_in_progress_status(benchmark, session, state, retry_mode, org, [task.task_id])
     session.commit()
 
     assert repository.count_auto_retries(task.id) == 0

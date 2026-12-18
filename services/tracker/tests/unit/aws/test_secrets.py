@@ -3,11 +3,14 @@ from datetime import UTC, datetime
 from collections.abc import AsyncIterator
 from typing import Any, cast
 
+import json
+
 import pytest
 from botocore.exceptions import BotoCoreError, ClientError, EndpointConnectionError
 from botocore.session import get_session
 from botocore.validate import ParamValidator
 
+from tracker import config
 from tracker.aws.clients import AWSClientProvider
 from tracker.aws.secrets import ListedSecret, SecretBeingDeletedError, SecretsManagerStore
 from tracker.exceptions import (
@@ -82,6 +85,9 @@ class FakeAsyncSecretsManagerClient:
 
     async def tag_resource(self, **params: Any) -> dict[str, Any]:
         return self._call("TagResource", params)
+
+    async def put_resource_policy(self, **params: Any) -> dict[str, Any]:
+        return self._call("PutResourcePolicy", params)
 
     async def delete_secret(self, **params: Any) -> dict[str, Any]:
         return self._call("DeleteSecret", params)
@@ -470,6 +476,38 @@ async def test_put_creates_the_secret_or_replaces_its_value(
     await _store(client).put(_NAME, "value", tags={"valkyrie:org-id": "org"}, created_by=created_by)
 
     assert client.calls == calls
+
+
+@pytest.mark.description(
+    "A stage with its own data key encrypts each saved secret with it and locks reads and policy changes to its principals."
+)
+@pytest.mark.parametrize("create_error", [None, "ResourceExistsException"], ids=["new", "existing"])
+async def test_put_locks_the_secret_to_the_stage_principals(
+    monkeypatch: pytest.MonkeyPatch, create_error: str | None
+) -> None:
+    monkeypatch.setattr(config, "TENANT_DATA_PRINCIPALS", ("arn:aws:iam::123456789012:role/*-smith",))
+    monkeypatch.setattr(config, "AWS_DEPLOYMENT_ACCOUNT_ID", "123456789012")
+    monkeypatch.setattr(
+        config, "TENANT_DATA_KMS_KEY_ID", "arn:aws:kms:us-east-1:123456789012:alias/valkyrie-smith-data"
+    )
+    client = FakeAsyncSecretsManagerClient(
+        errors={"CreateSecret": _client_error(create_error, "CreateSecret")} if create_error else {}
+    )
+
+    await _store(client).put(_NAME, "value", tags={"valkyrie:org-id": "org"})
+
+    assert client.calls[0][1]["KmsKeyId"] == "arn:aws:kms:us-east-1:123456789012:alias/valkyrie-smith-data"
+    operation, params = client.calls[-1]
+    assert operation == "PutResourcePolicy"
+    assert params["SecretId"] == _NAME
+    statement, policy_changes = json.loads(params["ResourcePolicy"])["Statement"]
+    assert statement["Effect"] == "Deny"
+    assert statement["Action"] == ["secretsmanager:GetSecretValue"]
+    assert statement["Condition"]["ArnNotLike"] == {"aws:PrincipalArn": ["arn:aws:iam::123456789012:role/*-smith"]}
+    assert policy_changes["Action"] == ["secretsmanager:PutResourcePolicy", "secretsmanager:DeleteResourcePolicy"]
+    assert policy_changes["Condition"]["ArnNotLike"] == {
+        "aws:PrincipalArn": ["arn:aws:iam::123456789012:role/*-smith", "arn:aws:iam::123456789012:root"]
+    }
 
 
 @pytest.mark.description("A denied creator tag still saves the secret.")

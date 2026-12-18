@@ -5,15 +5,11 @@ from uuid import UUID
 from fastapi import HTTPException
 from sqlmodel import Session
 
-from tracker.database.models import BenchmarkStatus, RemoteGraderGrant, Task, TaskStatus
-from tracker.executor.control_queue import queued_sandbox_name
+from tracker.database.models import BenchmarkStatus, RemoteGraderGrant, TaskStatus
+from tracker.executor.control_queue import task_attempt_id
 from tracker.remote_grader_services import WORKER_SERVICE_FOR_BENCHMARK
 from tracker.remote_grader_crypt import decrypt_grader_token, encrypt_grader_token
 from tracker.repositories.remote_grader import RemoteGraderRepository
-
-
-def attempt_id_for(task: Task) -> str:
-    return queued_sandbox_name(task.id, task.started_at).removeprefix("queued-")
 
 
 def issue_remote_grader_grant(
@@ -33,7 +29,7 @@ def issue_remote_grader_grant(
         or WORKER_SERVICE_FOR_BENCHMARK.get(benchmark.name) != worker_service
         or task.benchmark != benchmark.id
         or task.org_id != benchmark.org_id
-        or attempt_id_for(task) != attempt_id
+        or task_attempt_id(task.id, task.started_at) != attempt_id
         or task.status not in (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
         or benchmark.status != BenchmarkStatus.IN_PROGRESS
     ):

@@ -11,7 +11,7 @@ This page documents all 10 public types in the `Benchmarks` family in source ord
 
 Lightweight status and task counts for one run.
 
-Benchmarks model · 10 fields
+Benchmarks model · 11 fields
 
 **Fields**
 
@@ -53,6 +53,10 @@ Benchmarks model · 10 fields
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"task_state_counts"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · dict[str, int] · default: <code>{"{}"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"admission_wait_reason"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · str | None · default: <code>{"None"}</code></span></div>
 </div>
 
 ---
@@ -109,7 +113,7 @@ Benchmarks model · 6 fields
 
 Hosted run detail used by benchmark inspection views.
 
-Benchmarks model · 20 fields
+Benchmarks model · 21 fields
 
 **Fields**
 
@@ -182,6 +186,10 @@ Benchmarks model · 20 fields
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"admission_wait_reason"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · str | None · default: <code>{"None"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"cloudwatch_url"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · str | None · default: <code>{"None"}</code></span></div>
 </div>
 
@@ -199,7 +207,7 @@ Benchmarks model · 20 fields
 
 Detailed state and evaluation output for one task.
 
-Benchmarks model · 11 fields
+Benchmarks model · 12 fields
 
 **Fields**
 
@@ -233,6 +241,10 @@ Benchmarks model · 11 fields
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"failure_category"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <a href="/reference/sdk/models/runs#failure-category"><code>FailureCategory</code></a> | None · default: <code>{"None"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"admission_wait_reason"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · str | None · default: <code>{"None"}</code></span></div>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
@@ -398,7 +410,7 @@ Benchmarks model · 5 fields
 
 Summary information for one task in a paginated run.
 
-Benchmarks model · 9 fields
+Benchmarks model · 10 fields
 
 **Fields**
 
@@ -432,6 +444,10 @@ Benchmarks model · 9 fields
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"failure_category"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <a href="/reference/sdk/models/runs#failure-category"><code>FailureCategory</code></a> | None · default: <code>{"None"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"admission_wait_reason"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · str | None · default: <code>{"None"}</code></span></div>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">

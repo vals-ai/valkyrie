@@ -14,15 +14,15 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import UUID, uuid4
 
 import httpx
-from cachetools import TTLCache
 import pytest
-from botocore.exceptions import ClientError
 from benchmark_service.client import (
     BenchmarkServiceClient,
     BenchmarkServiceError,
     BenchmarkServiceUnauthenticatedError,
 )
 from benchmark_service.schemas import DatasetVersion, FinalScoreResponse, VerifyTaskIdsResponse
+from botocore.exceptions import ClientError
+from cachetools import TTLCache
 from dateutil.parser import isoparse
 from descope.exceptions import AuthException
 from fastapi.testclient import TestClient
@@ -33,9 +33,7 @@ import main as main_module
 import tracker.auth.descope as auth_descope
 import tracker.auth.identity as auth_identity
 import tracker.services.gateway.tokens as tokens
-from tracker.clients.model_gateway import tenant
-from tracker import config
-from executor_protocol import SUPPORTED_PROTOCOL_VERSION
+from executor_protocol import SUPPORTED_PROTOCOL_VERSION, ExecutorDispatchStatus
 from main import (
     app,
     benchmark_service_error_handler,
@@ -43,44 +41,44 @@ from main import (
     secret_not_found_handler,
     tracker_service_error_handler,
 )
+from tests.project_service import MockProjectRoutes
 from tests.storage_lifecycle_support import MemoryS3
 from tests.utils import TEST_ORG_ID, FakeAccessKeys, async_iterator
+from tracker import config
 from tracker.auth.identity import RequestIdentity, get_current_identity, get_current_org, get_current_runner
 from tracker.aws.clients import AWSClientProvider
 from tracker.aws.cloudwatch_logs import CloudWatchBenchmarkLogSink
 from tracker.aws.runtime import AWSResources, AWSRuntime
 from tracker.aws.s3 import S3ObjectStore, s3_owner_arguments, upload_to_s3
+from tracker.aws.secrets import SecretBeingDeletedError, SecretsManagerStore
 from tracker.aws.services import CloudRuntimeFactory
-from tracker.aws.secrets import SecretsManagerStore
-from tracker.local.resources import LocalResources
-from tracker.local.storage import FilesystemObjectStore
-from tracker.runtime.logs import TaskLogLine
-from tracker.runtime.storage import ObjectStore, StoredObject, StoredObjectCopy
+from tracker.clients.model_gateway import tenant
 from tracker.database.models import (
     Benchmark,
     BenchmarkServiceWake,
+    ErrorResult,
+    EvaluationResult,
     ExecutorAdmission,
     ExecutorDispatch,
     ExecutorDispatchPayload,
     ExecutorRelease,
-    RunAccessKey,
-    ErrorResult,
-    EvaluationResult,
+    FinalEvaluation,
     Org,
     OrgProviderSecret,
+    Project,
+    RunAccessKey,
     Task,
+    TaskBreakdown,
     UserBenchmarkService,
     UserDefaultProvider,
 )
-from tracker.database.models import FinalEvaluation, TaskBreakdown
 from tracker.database.session import get_session
-from executor_protocol import ExecutorDispatchStatus
-from tracker.types import LocalBenchmarkArguments, AgentContractRequest, AWSBenchmarkArguments
 from tracker.domain import (
     BenchmarkStatus,
     DocentReadingStatus,
     ExecutorDispatchKind,
     ExecutorReleaseStatus,
+    SpendType,
     TaskStatus,
 )
 from tracker.exceptions import (
@@ -92,21 +90,27 @@ from tracker.exceptions import (
     SecretsError,
     TrackerServiceError,
 )
-from tracker.aws.secrets import SecretBeingDeletedError
 from tracker.executor.launcher import DefinitiveLaunchFailure
-from tracker.scheduler import service_capacity
+from tracker.local.resources import LocalResources
+from tracker.local.storage import FilesystemObjectStore
 from tracker.runtime.artifacts import copy_agent_to_benchmark as copy_agent_artifact_to_benchmark
-from tracker.types import (
-    BenchmarkTableRow,
-    FetchBenchmarksRequest,
-    FinalViewResponse,
-    RunExecutionRequest,
-    StartBenchmarkRequest,
-)
+from tracker.runtime.logs import TaskLogLine
+from tracker.runtime.storage import ObjectStore, StoredObject, StoredObjectCopy
+from tracker.scheduler import service_capacity
+from tracker.services.benchmarks import update_benchmark_concurrency
 from tracker.services.runs import attempts as attempts_module
 from tracker.services.tasks.attempts import keep_replaced_attempts
 from tracker.services.tasks.execute import task_attempt_id
-from tracker.services.benchmarks import update_benchmark_concurrency
+from tracker.types import (
+    AgentContractRequest,
+    AWSBenchmarkArguments,
+    BenchmarkTableRow,
+    FetchBenchmarksRequest,
+    FinalViewResponse,
+    LocalBenchmarkArguments,
+    RunExecutionRequest,
+    StartBenchmarkRequest,
+)
 
 pytestmark = pytest.mark.usefixtures("mapped_providers", "active_executor_release")
 client = TestClient(app)
@@ -289,6 +293,79 @@ class TestNoStartRoleHTTP:
 
 @pytest.mark.description("Tracker API route behavior and error responses.")
 class TestTrackerAPI:
+    @pytest.mark.description("A Gateway outage blocks submission only when Budget is enabled for the model.")
+    @pytest.mark.parametrize("enabled", [False, True])
+    @pytest.mark.parametrize("secrets_unavailable", [False, True])
+    async def test_start_retries_when_project_gateway_registry_is_unavailable(
+        self,
+        monkeypatch: MonkeyPatch,
+        database_session: Session,
+        project_service: MockProjectRoutes,
+        secrets_unavailable: bool,
+        enabled: bool,
+    ) -> None:
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr(
+                "dummy/contract.yaml", "name: dummy\ninstall_cmd: 'true'\nrun_cmd: 'echo {problem_statement_path}'\n"
+            )
+        monkeypatch.setattr(S3ObjectStore, "get_bytes", AsyncMock(return_value=archive.getvalue()))
+        project = Project(org_id=TEST_ORG_ID, handle="budget", name="Budget", spend_type=SpendType.INTERNAL)
+        project_service.seed(project)
+        reference = (
+            main_module.tenant_secret_prefix(TEST_ORG_ID)
+            + main_module.PROJECT_SERVICE_GATEWAY_SECRET_PREFIX
+            + str(uuid4())
+        )
+        monkeypatch.setattr(main_module, "selects_project_gateway_key", lambda _org: True)
+        monkeypatch.setattr(
+            main_module,
+            "prepare_project_gateway_key",
+            lambda *_: {"MODEL_GATEWAY_URL": reference, "MODEL_GATEWAY_API_KEY": reference},
+        )
+        gateway = "https://gateway.test"
+        monkeypatch.setattr(main_module.budget_client, "budget_configured", lambda: True)
+        monkeypatch.setattr(main_module.budget_client, "TRUSTED_GATEWAY_URL", gateway)
+        monkeypatch.setattr(
+            main_module.budget_policy,
+            "model_budget_state",
+            lambda model, _session: (
+                main_module.budget_policy.BudgetState.ON
+                if model == "openai/gpt-4o" and enabled
+                else main_module.budget_policy.BudgetState.OFF
+            ),
+        )
+        monkeypatch.setattr(
+            main_module,
+            "resolve_secrets",
+            AsyncMock(
+                return_value={"MODEL_GATEWAY_API_KEY": "mgwk_test", "MODEL_GATEWAY_URL": gateway},
+                side_effect=TimeoutError("unavailable") if secrets_unavailable else None,
+            ),
+        )
+        registry = AsyncMock(return_value=None)
+        monkeypatch.setattr(tokens, "gateway_registry", registry)
+
+        response = client.post(
+            "/start-benchmark",
+            json=_start_body(
+                AgentContractRequest(name="dummy", model="openai/gpt-4o"),
+                project=project.handle,
+                sandbox_provider="daytona",
+                sandbox_provider_secret_name="provider-secret",
+            ),
+        )
+
+        if enabled:
+            assert response.status_code == 503, response.text
+            assert ("credentials unavailable" if secrets_unavailable else "registry unavailable") in response.json()[
+                "detail"
+            ]
+            assert database_session.exec(select(Benchmark)).all() == []
+        else:
+            assert response.status_code == 200, response.text
+            assert len(database_session.exec(select(Benchmark)).all()) == 1
+
     @pytest.mark.description(
         "Gateway model validation uses org secrets, rejects invalid run configuration, and tolerates registry failures."
     )
@@ -423,6 +500,10 @@ class TestTrackerAPI:
             assert registry_requests[0].url.host == ("shared-gateway.test" if local else "gateway.test")
         runs = database_session.exec(select(Benchmark)).all()
         assert len(runs) == (1 if expected_status == 200 else 0)
+        if runs:
+            binding = runs[0].model_budget_binding
+            assert binding is not None
+            assert not binding.managed
         if expected_status == 400:
             detail = response.json()["detail"]
             assert "Valkyrie" in detail
@@ -1169,6 +1250,31 @@ class TestTrackerAPI:
         assert self._task_statuses(database_session, example_benchmark_object) == statuses_before
         force_stop.assert_not_awaited()
 
+    @pytest.mark.description("Shed sets a cap above the default only when the last confirmed Budget policy is enabled.")
+    @pytest.mark.parametrize(
+        ("budget_paced_run", "expected_status"), [(True, 200), (False, 400)], indirect=["budget_paced_run"]
+    )
+    def test_shed_uses_confirmed_budget_policy(
+        self,
+        database_session: Session,
+        budget_paced_run: tuple[Benchmark, bool],
+        expected_status: int,
+    ) -> None:
+        benchmark, _ = budget_paced_run
+        self._add_shed_tasks(database_session, benchmark)
+        new_cap = benchmark.arguments.concurrency + 1
+
+        response = client.post(f"/benchmarks/{benchmark.id}/shed", json={"concurrency": new_cap})
+
+        assert response.status_code == expected_status, response.text
+        database_session.refresh(benchmark)
+        if expected_status == 200:
+            assert response.json()["task_ids"] == []
+            assert benchmark.arguments.concurrency == new_cap
+            assert not benchmark.arguments.use_default_concurrency
+        else:
+            assert benchmark.arguments.use_default_concurrency
+
     @pytest.mark.description("Shedding cannot raise the limit or apply to an inactive run.")
     @pytest.mark.parametrize(
         ("status", "concurrency", "expected_status"),
@@ -1739,6 +1845,8 @@ class TestTrackerAPI:
         benchmark_row = database_session.get(Benchmark, UUID(json_response["benchmark_id"]))
         assert benchmark_row
 
+        assert benchmark_row.model_budget_binding is not None
+        assert not benchmark_row.model_budget_binding.managed
         assert benchmark_row.arguments.model_copy(update={"agent_attempts": []}) == AWSBenchmarkArguments(
             properties=AWSResources(
                 region="us-east-1",
@@ -2441,6 +2549,28 @@ class TestTrackerAPI:
         queued_request = mock_launcher.queued_calls[0]["execution_context_json"]["start_benchmark_request"]
         assert queued_request["sandbox_provider"] == "modal"
         assert queued_request["sandbox_provider_secret_name"] == "ModalSecrets"
+
+    @pytest.mark.description(
+        "Run status shows the last confirmed Budget pacing without requesting live Budget details."
+    )
+    @pytest.mark.parametrize("budget_paced_run", [True, False], indirect=True)
+    def test_fetch_benchmark_shows_confirmed_budget_pacing(
+        self,
+        budget_paced_run: tuple[Benchmark, bool],
+        monkeypatch: MonkeyPatch,
+    ) -> None:
+        benchmark, enabled = budget_paced_run
+
+        def unexpected_budget_request(*_args: object, **_kwargs: object) -> httpx.Response:
+            pytest.fail("Ordinary run fetch must not contact Budget")
+
+        monkeypatch.setattr(httpx, "post", unexpected_budget_request)
+
+        response = client.get("/fetch-benchmark", params={"benchmark_id": str(benchmark.id)})
+
+        assert response.status_code == 200, response.text
+        assert response.json()["details"]["model_budget_uncapped"] is enabled
+        assert response.json()["details"]["budget"] is None
 
     @pytest.mark.description(
         (

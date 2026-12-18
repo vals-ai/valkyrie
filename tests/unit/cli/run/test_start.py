@@ -43,7 +43,9 @@ _GOOGLE_REPORT = {
 }
 
 
-def _started(run_id: UUID, project: Mapping[str, object] | None = None) -> httpx.Response:
+def _started(
+    run_id: UUID, project: Mapping[str, object] | None = None, *, model_budget_uncapped: bool = False
+) -> httpx.Response:
     return httpx.Response(
         200,
         json={
@@ -51,6 +53,7 @@ def _started(run_id: UUID, project: Mapping[str, object] | None = None) -> httpx
             "agent_name": "remote-agent",
             "benchmark_id": str(run_id),
             "concurrency": 5,
+            "model_budget_uncapped": model_budget_uncapped,
             "started_at": datetime(2026, 7, 15, 12, 0, tzinfo=timezone.utc).isoformat(),
             "task_count": 2,
             "cloudwatch_url": f"https://cloudwatch.example/{run_id}",
@@ -91,7 +94,7 @@ def test_single_start_sends_the_agent_by_name_and_prints_next_steps(tracker: Moc
 
     assert result.exit_code == 0, result.output
     (body,) = _start_bodies(tracker)
-    assert body["concurrency"] == 5
+    assert "concurrency" not in body
     contract = body["contract"]
     assert (contract["name"], contract["model"], contract["run_cmd"]) == ("remote-agent", "anthropic/claude-opus-5", "")
     assert (contract["kwargs"], contract["secrets"]) == ({"variant": "max"}, {"API_KEY": "custom-secret"})
@@ -102,6 +105,16 @@ def test_single_start_sends_the_agent_by_name_and_prints_next_steps(tracker: Moc
         assert json.loads(result.stdout) == {"run_ids": [str(_FIRST_RUN_ID)]}
         assert "Run ID" in result.stderr
         assert "Dataset version changed." in result.stderr
+
+
+@pytest.mark.description("A Model Budget run with no explicit cap shows uncapped concurrency after starting.")
+def test_start_shows_uncapped_budget_concurrency(tracker: MockTracker) -> None:
+    tracker.reply("POST", "/start-benchmark", _started(_FIRST_RUN_ID, model_budget_uncapped=True))
+
+    result = _invoke()
+
+    assert result.exit_code == 0, result.output
+    assert "Max concurrency uncapped (Model Budget)" in " ".join(result.output.split())
 
 
 @pytest.mark.description("A task range reaches the Tracker unchanged for both hosted and benchmark service datasets.")
@@ -198,6 +211,7 @@ def test_counted_start_launches_one_group_and_replays_the_same_launch(tracker: M
     assert not tracker.requested("POST", "/start-benchmark")
     assert (launch["name"], launch["models"], launch["repeats"]) == ("remote-agent on swebench", ["a", "b"], 2)
     assert launch["run"]["label"] == "stable"
+    assert "concurrency" not in launch["run"]
     assert launch["run"]["contract"]["kwargs"] == {"temperature": "1"}
     assert f"valkyrie group show {_GROUP_ID}" in result.output
     assert "quota exceeded" in result.output
@@ -208,11 +222,12 @@ def test_counted_start_launches_one_group_and_replays_the_same_launch(tracker: M
 def test_start_with_a_group_adds_runs_to_it(tracker: MockTracker) -> None:
     tracker.reply("POST", f"/run-groups/{_GROUP_ID}/runs", _launched("started"))
 
-    result = _invoke("--group", str(_GROUP_ID))
+    result = _invoke("--group", str(_GROUP_ID), "--concurrency", "4")
 
     assert result.exit_code == 0, result.output
     (request,) = tracker.requested("POST", f"/run-groups/{_GROUP_ID}/runs")
     assert "name" not in json.loads(request.content)
+    assert json.loads(request.content)["run"]["concurrency"] == 4
 
 
 @pytest.mark.description(

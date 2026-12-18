@@ -1,11 +1,12 @@
 import asyncio
+from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from threading import Event
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
@@ -21,8 +22,13 @@ from benchmark_service import (
 from benchmark_service.client import BenchmarkServiceClient
 from sqlalchemy import NullPool, create_engine, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlmodel import Session, select
 
+import tracker.services.runs.start as run_orchestration
+import tracker.services.tasks.execute as task_execution
+from tracker.database.session import create_budget_cycle_engine
+from tests.integration.local.database.conftest import BudgetCycle, bind_budget_dispatch
 from tests.integration.local.database.test_scheduler import (
     _ATTEMPT,
     _CAPACITY,
@@ -32,7 +38,6 @@ from tests.integration.local.database.test_scheduler import (
     MockProvider,
     _build_lock_is_free,
     _candidate_count,
-    _context as _scheduler_context,
     _prepare,
     _reservation_count,
     _reserve,
@@ -45,8 +50,12 @@ from tests.integration.local.database.test_scheduler import (
     _update_task,
 )
 from tests.integration.local.database.test_scheduler import (
+    _context as _scheduler_context,
+)
+from tests.integration.local.database.test_scheduler import (
     executed_sql as executed_sql,
 )
+from tracker.clients import model_budget as budget_client
 from tracker.database.models import (
     Benchmark,
     ExecutorDispatch,
@@ -58,6 +67,7 @@ from tracker.database.models import (
     Task,
     TaskStatus,
 )
+from tracker.domain import BudgetWaitReason
 from tracker.executor.control_protocol import AttemptRef, PhaseRef
 from tracker.executor.control_queue import (
     QueueControl,
@@ -73,12 +83,12 @@ from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.repositories.executor_release import ExecutorReleaseRepository
 from tracker.repositories.sandbox_build_reservation import SandboxBuildReservationRepository
 from tracker.repositories.scheduler import SchedulerRepository
+from tracker.scheduler.admissions import grant_prepared_tasks, retire_abandoned_builds, retire_expired_grants
 from tracker.runtime.services import RuntimeServices
 from tracker.sandbox import SandboxCreationState
-from tracker.types import OrgContext
 from tracker.scheduler import admission, coordinator, store
-import tracker.services.runs.start as run_orchestration
-import tracker.services.tasks.execute as task_execution
+from tracker.services.model_budgets import policy as budget_policy
+from tracker.types import OrgContext
 
 
 async def _until(predicate: Callable[[], bool]) -> None:
@@ -95,11 +105,16 @@ def _grant(
     limit: int = 10,
     read_at: datetime | None = None,
 ) -> int:
-    granted = SchedulerRepository(session).grant_prepared_tasks(
+    granted = grant_prepared_tasks(
+        session,
         pool_id,
         capacities if capacities is not None else {("region-a", "sysbox"): _CAPACITY},
         read_at if read_at is not None else SchedulerRepository(session).database_now(),
         limit,
+        lambda *_: pytest.fail(),
+        {},
+        claim_limit=lambda: limit,
+        can_start=lambda _: True,
     )
     session.commit()
     return granted
@@ -256,8 +271,16 @@ def test_batch_grants_preserve_payloads_and_session_state_atomically(
         loaded_tasks = [session.get(Task, task.id) for task in tasks]
         prepared = session.exec(select(SandboxAdmissionCandidate)).all()
         assert (
-            SchedulerRepository(session).grant_prepared_tasks(
-                pool_id, {("region-a", "sysbox"): _CAPACITY}, SchedulerRepository(session).database_now(), 3
+            grant_prepared_tasks(
+                session,
+                pool_id,
+                {("region-a", "sysbox"): _CAPACITY},
+                SchedulerRepository(session).database_now(),
+                3,
+                lambda *_: pytest.fail(),
+                {},
+                claim_limit=lambda: 3,
+                can_start=lambda _: True,
             )
             == 3
         )
@@ -1164,7 +1187,7 @@ async def test_worker_never_creates_from_invalid_durable_grant(
                 async with pool_lock as acquired:
                     assert acquired
                     with Session(pool_lock.connection) as session:
-                        SchedulerRepository(session).expire_unaccepted_grants(context.pool_id)
+                        retire_expired_grants(session, context.pool_id)
                         session.commit()
                 fresh = _task(postgres_engine, task)
                 assert fresh.status == TaskStatus.PENDING
@@ -1258,12 +1281,10 @@ async def test_expiry_keeps_exact_attempt_requeue_recoverable(
         async with pool_lock as acquired:
             assert acquired
             with Session(pool_lock.connection) as session:
-                SchedulerRepository(session).expire_unaccepted_grants(context.pool_id)
+                retire_expired_grants(session, context.pool_id)
                 session.commit()
                 if worker_holds_lock:
-                    SchedulerRepository(session).reset_abandoned_builds(
-                        context.pool_id, SchedulerRepository(session).database_now()
-                    )
+                    retire_abandoned_builds(session, context.pool_id, SchedulerRepository(session).database_now())
                     session.commit()
 
         if worker_holds_lock:
@@ -1282,7 +1303,7 @@ async def test_expiry_keeps_exact_attempt_requeue_recoverable(
         async with pool_lock as acquired:
             assert acquired
             with Session(pool_lock.connection) as session:
-                SchedulerRepository(session).expire_unaccepted_grants(context.pool_id)
+                retire_expired_grants(session, context.pool_id)
                 session.commit()
 
     fresh = _task(postgres_engine, task)
@@ -1312,7 +1333,7 @@ async def test_expiry_rollback_preserves_both_grant_and_building_attempt(
     async with pool_lock as acquired:
         assert acquired
         with Session(pool_lock.connection) as session:
-            SchedulerRepository(session).expire_unaccepted_grants(pool_id)
+            retire_expired_grants(session, pool_id)
             requeued = session.get(Task, task.id)
             assert requeued is not None and requeued.status == TaskStatus.PENDING
             session.rollback()
@@ -1342,7 +1363,7 @@ def test_expiry_skips_task_held_by_late_accept(postgres_engine: Engine, postgres
         with Session(postgres_engine) as session:
             session.execute(text("SET LOCAL lock_timeout = '2s'"))
             ExecutorReleaseRepository(session).shared_admission()
-            SchedulerRepository(session).expire_unaccepted_grants(pool_id)
+            retire_expired_grants(session, pool_id)
             session.commit()
 
     with Session(postgres_engine) as control, ThreadPoolExecutor(max_workers=1) as pool:
@@ -1376,7 +1397,7 @@ async def test_expiry_preserves_accepted_builds_and_superseded_attempts(
     assert _grant(postgres_session, context.pool_id) == 1
     if current_state == "accepted":
         attempt = AttemptRef(org_id=task.org_id, task_row_id=task.id, task_id=task.task_id, started_at=task.started_at)
-        assert await context.control.accept(context.pool_id, attempt) is not None
+        assert (await context.control.accept(context.pool_id, attempt)).phase is not None
         current_attempt = task.started_at
     else:
         current_attempt = task.started_at + timedelta(seconds=1)
@@ -1390,7 +1411,7 @@ async def test_expiry_preserves_accepted_builds_and_superseded_attempts(
     async with pool_lock as acquired:
         assert acquired
         with Session(pool_lock.connection) as session:
-            SchedulerRepository(session).expire_unaccepted_grants(context.pool_id)
+            retire_expired_grants(session, context.pool_id)
             session.commit()
 
     unchanged = _task(postgres_engine, task)
@@ -1591,6 +1612,84 @@ async def test_slow_accepted_orphan_cleanup_does_not_block_new_grants(
                 finish_cleanup.set()
                 active.cancel()
                 await asyncio.gather(active, return_exceptions=True)
+
+
+@pytest.mark.description(
+    "A stalled policy holds the known-enabled queue head but preserves legacy scheduling for unknown models."
+)
+@pytest.mark.parametrize("known_enabled", [True, False])
+@pytest.mark.usefixtures("budget_service")
+async def test_reserved_grants_bound_policy_preflight(
+    postgres_engine: Engine,
+    postgres_session: Session,
+    bound_controls: Callable[..., dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+    budget_cycle: BudgetCycle,
+    known_enabled: bool,
+) -> None:
+    provider_pool_id = f"daytona:{uuid4()}"
+    pool_id = _pool_id(provider_pool_id)
+    org, run, (slow,) = _run(postgres_session, pool_id, [("slow", TaskStatus.PENDING, _ATTEMPT)], priority=0)
+    _, fast_run, (fast,) = _run(postgres_session, pool_id, [("fast", TaskStatus.PENDING, _ATTEMPT)])
+    slow_model, fast_model = f"a-{uuid4()}", f"z-{uuid4()}"
+    for benchmark, task, key in ((run, slow, slow_model), (fast_run, fast, fast_model)):
+        _prepare(postgres_session, pool_id, task, dispatch_id=bind_budget_dispatch(postgres_session, benchmark, key).id)
+    postgres_session.commit()
+
+    if known_enabled:
+        monkeypatch.setattr(
+            budget_client,
+            "lookup_policy",
+            lambda *_: budget_client.PolicyResolution(enabled=True, quota_members=(slow_model,)),
+        )
+        with Session(postgres_engine) as previous_process:
+            budget_policy.resolve_budget_policy_state(slow_model, previous_process)
+        with budget_policy._policy_cache_lock:
+            budget_policy._policy_cache.pop(slow_model, None)
+
+    context = _context(bound_controls, postgres_session, run, provider_pool_id, [])
+    owner = _owner(postgres_engine, context, org, run)
+    cache = coordinator.CapacityCache(context.provider, postgres_engine)
+    release_policy = Event()
+    policy_started = Event()
+    policy_finished = Event()
+    monkeypatch.setattr(coordinator, "_POLICY_PREFLIGHT_SECONDS", 0.5, raising=False)
+
+    def lookup(model: str) -> budget_client.PolicyResolution:
+        if model == slow_model:
+            policy_started.set()
+            try:
+                assert release_policy.wait(10)
+            finally:
+                policy_finished.set()
+        return budget_client.PolicyResolution(enabled=model == slow_model, quota_members=(model,))
+
+    monkeypatch.setattr(budget_client, "lookup_policy", lookup)
+
+    models: list[object] = []
+
+    def decide(candidate: Mapping[str, object]) -> Mapping[str, object]:
+        models.append(candidate["model_key"])
+
+        return {"admitted": True, "valid_for": "PT30S"}
+
+    budget_cycle(decide)
+    lock = _pool_lock(postgres_engine, pool_id)
+    async with lock as acquired:
+        assert acquired
+        polling = asyncio.create_task(owner.admit(lock.connection, _pool_context(context, postgres_engine), cache))
+        try:
+            assert await asyncio.to_thread(policy_started.wait, 5)
+            assert await asyncio.wait_for(asyncio.shield(polling), timeout=3) == (0 if known_enabled else 2)
+            assert _task(postgres_engine, fast).status == (TaskStatus.PENDING if known_enabled else TaskStatus.BUILDING)
+            assert models == []
+            stalled = _task(postgres_engine, slow)
+            assert stalled.status == (TaskStatus.PENDING if known_enabled else TaskStatus.BUILDING)
+            assert stalled.admission_wait_reason == (BudgetWaitReason.UNREACHABLE if known_enabled else None)
+        finally:
+            release_policy.set()
+            await polling
+            assert await asyncio.to_thread(policy_finished.wait, 5)
 
 
 @pytest.mark.description("Unreadable capacity defers grants until the provider recovers.")
@@ -2158,6 +2257,142 @@ async def test_scheduler_stops_cleanly_after_leader_connection_drops(
         await scheduler.stop()
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("dispatch_status", "lease_offset", "should_release"),
+    [
+        (ExecutorDispatchStatus.FAILED, timedelta(seconds=-5), True),
+        (ExecutorDispatchStatus.FAILED, None, True),
+        (ExecutorDispatchStatus.FAILED, timedelta(minutes=5), False),
+        (ExecutorDispatchStatus.FINISHED, timedelta(seconds=-5), True),
+        (ExecutorDispatchStatus.RUNNING, timedelta(seconds=-5), False),
+    ],
+)
+@pytest.mark.description(
+    "Reconciliation hands off accepted build reservations owned by terminal local dispatches only once their lease has expired."
+)
+async def test_reconcile_hands_off_terminal_local_dispatch_reservations(
+    postgres_engine: Engine,
+    postgres_session: Session,
+    bound_controls: Callable[..., dict[str, object]],
+    dispatch_status: ExecutorDispatchStatus,
+    lease_offset: timedelta | None,
+    should_release: bool,
+) -> None:
+    provider_pool_id = f"daytona:{uuid4()}"
+    pool_id = _pool_id(provider_pool_id)
+    org, benchmark, (task,) = _run(postgres_session, pool_id, [("task-0", TaskStatus.PENDING, _ATTEMPT)])
+    dispatch = postgres_session.exec(
+        select(ExecutorDispatch).where(ExecutorDispatch.benchmark_id == benchmark.id)
+    ).one()
+    dispatch.ecs_task_arn = None
+    postgres_session.add(dispatch)
+    postgres_session.commit()
+
+    context = _context(bound_controls, postgres_session, benchmark, provider_pool_id, [])
+    _prepare(postgres_session, pool_id, task)
+    assert _grant(postgres_session, pool_id) == 1
+    assert SchedulerRepository(postgres_session).accept_grant(task.id, task.started_at, dispatch.id)
+    reservation = SandboxBuildReservationRepository(postgres_session).lock_active(task.id, task.started_at)
+    assert reservation is not None
+    reservation.phase_dispatch_id = dispatch.id
+    reservation.phase_token = uuid4()
+    SandboxBuildReservationRepository(postgres_session).save(reservation)
+    now = SchedulerRepository(postgres_session).database_now().astimezone(UTC).replace(tzinfo=None)
+    dispatch.status = dispatch_status
+    dispatch.lease_expires_at = None if lease_offset is None else now + lease_offset
+    postgres_session.add(dispatch)
+    postgres_session.commit()
+
+    await coordinator._reconcile_abandoned_reservations(_pool_context(context, postgres_engine))
+
+    with Session(postgres_engine) as verification:
+        reloaded = verification.get(SandboxBuildReservation, (task.id, task.started_at))
+        assert reloaded is not None
+        assert (reloaded.released_at is not None) is should_release
+        assert (reloaded.phase_dispatch_id is None) is should_release
+
+
+@pytest.mark.description("Losing leadership signals cancellation of the outgoing Budget renewal.")
+async def test_scheduler_cancels_budget_renewal_on_leadership_loss(
+    postgres_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = Event()
+    cancelled = Event()
+    unblock = Event()
+    scheduler = coordinator.SharedPoolScheduler(postgres_engine, interval_seconds=0.01)
+
+    def renew(stop: Event, _still_leading: Callable[[], bool], *, deadline: float) -> None:
+        started.set()
+        if stop.wait(5):
+            cancelled.set()
+        else:
+            unblock.wait(5)
+
+    monkeypatch.setattr(coordinator, "budget_configured", lambda: True)
+    monkeypatch.setattr(coordinator, "read_pool_references", lambda _: [])
+    monkeypatch.setattr(scheduler, "_run_budget_admission_cycle", renew)
+    scheduler.start()
+    try:
+        await _until(started.is_set)
+        monkeypatch.setattr(scheduler._leader, "_try_acquire", lambda: False)
+        _terminate_leader(postgres_engine)
+        await _until(cancelled.is_set)
+    finally:
+        unblock.set()
+        await scheduler.stop()
+
+
+@pytest.mark.description("A Budget cycle fails when its only database connection is already checked out.")
+def test_budget_cycle_limits_database_checkout(postgres_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = create_budget_cycle_engine(postgres_engine.url)
+    monkeypatch.setattr(coordinator, "budget_cycle_engine", engine)
+    monkeypatch.setattr(coordinator, "next_budget_claim_sequence", lambda: 1)
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(text("SHOW statement_timeout")).scalar_one() == "2s"
+            assert connection.execute(text("SHOW lock_timeout")).scalar_one() == "1s"
+            assert connection.execute(text("SHOW idle_in_transaction_session_timeout")).scalar_one() == "2s"
+            with pytest.raises(PoolTimeout, match="connection timed out, timeout 1.00"):
+                coordinator.SharedPoolScheduler()._run_budget_admission_cycle()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.description("Budget renews again while pool discovery is blocked.")
+async def test_scheduler_renews_while_pool_discovery_is_blocked(
+    postgres_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    discovery = Event()
+    unblock = Event()
+    renewed_during_discovery = Event()
+    scheduler = coordinator.SharedPoolScheduler(postgres_engine, interval_seconds=0.01)
+
+    def discover(_engine: Engine) -> list[coordinator.PoolReference]:
+        discovery.set()
+        unblock.wait(5)
+        return []
+
+    renewals = 0
+
+    def renew(_stop: Event, still_leading: Callable[[], bool], *, deadline: float) -> None:
+        nonlocal renewals
+        assert still_leading()
+        renewals += 1
+        if renewals >= 2 and discovery.is_set():
+            renewed_during_discovery.set()
+
+    monkeypatch.setattr(coordinator, "budget_configured", lambda: True)
+    monkeypatch.setattr(coordinator, "read_pool_references", discover)
+    monkeypatch.setattr(coordinator, "_LEASE_RENEW_SECONDS", 0.01)
+    monkeypatch.setattr(scheduler, "_run_budget_admission_cycle", renew)
+    scheduler.start()
+    try:
+        await _until(renewed_during_discovery.is_set)
+    finally:
+        unblock.set()
+        await scheduler.stop()
 
 
 def _terminate_leader(engine: Engine) -> None:

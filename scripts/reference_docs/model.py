@@ -110,6 +110,7 @@ RESOURCE_CARDS = {
     "RunsResource": ("Runs", "play", "starting, inspecting, streaming, controlling, and retrying runs"),
     "GroupsResource": ("Run groups", "layers", "launching run groups, reading their rollups, and acting on their runs"),
     "BenchmarksResource": ("Benchmarks", "flask-conical", "retrieving benchmark status, tasks, and artifacts"),
+    "BudgetResource": ("Budget", "gauge", "managing model admission policies and shared quotas"),
     "AgentsResource": ("Agents", "package", "installing, uploading, listing, downloading, and removing agent bundles"),
     "BenchmarkServicesResource": (
         "Benchmark services",

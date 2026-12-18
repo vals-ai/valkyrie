@@ -131,6 +131,7 @@ def _version(ctx: click.Context, param: click.Parameter, value: bool) -> None:
         "tui": ("valkyrie.cli.tui:tui", "Browse runs, tasks and logs in a terminal UI."),
         "completion": ("valkyrie.cli.completion:completion", "Print a shell completion script."),
     },
+    hidden_commands={"budget": "valkyrie.cli.budget:budget"},
     help="Run agents against benchmarks and manage their runs.",
 )
 @click.option(

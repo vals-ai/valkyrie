@@ -6,37 +6,45 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, NamedTuple, cast
 from uuid import UUID
 
+from fastapi import Depends
 from sqlalchemy import JSON, ColumnElement, String, case, label, literal, text, tuple_, type_coerce, union_all
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import aliased, selectinload
-from fastapi import Depends
 from sqlmodel import Session, SQLModel, asc, col, desc, func, or_, select, update
 from sqlmodel.sql.expression import Select, SelectOfScalar
 
-from tracker.database.session import get_session
-from tracker.repositories.fuzzy import fuzzy_column_match, fuzzy_terms, session_dialect
-from tracker.repositories.cost import later_of
-from tracker.repositories.advisory_lock import advisory_lock_key
 from tracker.database.models import (
     AgentCausedExitReason,
-    TaskBreakdown,
     Benchmark,
     BenchmarkStatus,
-    ExecutorDispatch,
-    ExecutorDispatchStatus,
     ErrorResult,
     EvaluationResult,
+    ExecutorDispatch,
+    ExecutorDispatchStatus,
     FailureCategory,
     FinalEvaluation,
     RunGroup,
     RunProject,
+    SandboxBuildReservation,
     SandboxRecord,
     Task,
+    TaskBreakdown,
     TaskStatus,
 )
-from tracker.domain import ACCOUNT_REJECTION_SOURCE, SANDBOX_REJECTED_CAUSE, failure_cause_key
+from tracker.database.session import get_session
+from tracker.domain import (
+    ACCOUNT_REJECTION_SOURCE,
+    RUNNABLE_TASK_STATUSES,
+    SANDBOX_REJECTED_CAUSE,
+    BudgetWaitReason,
+    failure_cause_key,
+)
+from tracker.executor.control_queue import is_reserved_queue_pool_id
+from tracker.repositories.advisory_lock import advisory_lock_key
+from tracker.repositories.cost import later_of
+from tracker.repositories.fuzzy import fuzzy_column_match, fuzzy_terms, session_dialect
 from tracker.types import BenchmarkFilters, Order, TaskErrorEvent
 
 
@@ -50,6 +58,11 @@ class RunProjectChange(NamedTuple):
     updated_at: datetime
     started_at: datetime
     finished_at: datetime | None
+
+
+class BudgetTaskCounts(NamedTuple):
+    running_tasks: int
+    held_tasks: int
 
 
 class RunFact(NamedTuple):
@@ -121,10 +134,16 @@ _STATUS_SORT_PRIORITY = case(
 )
 
 
+_ARGUMENTS = type_coerce(col(Benchmark.arguments), JSON)
+_BUDGET_WAIT_BY_PRIORITY = (
+    BudgetWaitReason.PENDING,
+    BudgetWaitReason.HISTORY,
+    BudgetWaitReason.QUOTA,
+    BudgetWaitReason.MISCONFIGURED,
+    BudgetWaitReason.UNREACHABLE,
+)
+_BUDGET_WAIT_PRIORITY = {reason.value: rank for rank, reason in enumerate(_BUDGET_WAIT_BY_PRIORITY)}
 _SHOWN_DATASET = col(Benchmark.shown_dataset)
-
-
-_RUNNABLE_TASK_STATUSES = (TaskStatus.PENDING, TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
 
 
 FinishedEvaluationRow = tuple[
@@ -158,6 +177,62 @@ class BenchmarkRepository:
     def get(self, org_id: UUID, benchmark_id: UUID) -> Benchmark | None:
         benchmark = self._session.get(Benchmark, benchmark_id)
         return benchmark if benchmark is not None and benchmark.org_id == org_id else None
+
+    def admission_waits(self, benchmark_ids: Sequence[UUID]) -> dict[UUID, tuple[int, str]]:
+        return {
+            run_id: (waiting_count, _BUDGET_WAIT_BY_PRIORITY[cast(int, rank)].label)
+            for run_id, waiting_count, rank in self._session.exec(
+                select(
+                    col(Task.benchmark),
+                    func.count(),
+                    func.max(case(_BUDGET_WAIT_PRIORITY, value=col(Task.admission_wait_reason))),
+                )
+                .where(
+                    col(Task.benchmark).in_(benchmark_ids),
+                    col(Task.status).in_((TaskStatus.PENDING, TaskStatus.BUILDING)),
+                    col(Task.admission_wait_reason).is_not(None),
+                )
+                .group_by(col(Task.benchmark))
+            ).all()
+            if rank is not None
+        }
+
+    def budget_task_counts(self, quota_members: Sequence[str]) -> BudgetTaskCounts:
+        contract = _ARGUMENTS["contract"]
+        running_statuses = (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
+        running, held = self._session.exec(
+            select(
+                func.count().filter(col(Task.status).in_(running_statuses)),
+                func.count().filter(
+                    col(Task.status) == TaskStatus.PENDING, col(Task.admission_wait_reason).is_not(None)
+                ),
+            )
+            .select_from(Task)
+            .join(Benchmark, col(Task.benchmark) == col(Benchmark.id))
+            .where(col(Task.status).in_((*running_statuses, TaskStatus.PENDING)))
+            .where(
+                contract["model"].as_string().in_(quota_members)
+                | contract["kwargs"]["model"].as_string().in_(quota_members)
+            )
+        ).one()
+        return BudgetTaskCounts(running_tasks=running, held_tasks=held)
+
+    def clear_capped_budget_waits(self, benchmark: Benchmark) -> None:
+        if benchmark.queue_pool_id is None or not is_reserved_queue_pool_id(benchmark.queue_pool_id):
+            return
+        if (
+            self.count_tasks(
+                benchmark.org_id, benchmark.id, (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
+            )
+            < benchmark.arguments.concurrency
+        ):
+            return
+        self._session.exec(
+            update(Task)
+            .where(col(Task.benchmark) == benchmark.id)
+            .where(col(Task.status) == TaskStatus.PENDING, col(Task.admission_wait_reason).is_not(None))
+            .values(admission_wait_reason=None)
+        )
 
     def get_for_creator(self, org_id: UUID, benchmark_id: UUID, creator: str) -> Benchmark | None:
         benchmark = self.get(org_id, benchmark_id)
@@ -864,12 +939,26 @@ class BenchmarkRepository:
             .limit(1)
         ).first()
 
-    def count_tasks(self, org_id: UUID, benchmark_id: UUID, statuses: Sequence[TaskStatus]) -> int:
+    def count_tasks(self, org_id: UUID, benchmark_id: UUID, statuses: Sequence[TaskStatus] | None = None) -> int:
+        query = select(func.count(col(Task.id))).where(col(Task.benchmark) == benchmark_id, col(Task.org_id) == org_id)
+        if statuses is not None:
+            query = query.where(col(Task.status).in_(statuses))
+        return self._session.exec(query).one()
+
+    def count_occupied_queued_slots(self, org_id: UUID, benchmark_id: UUID) -> int:
         return self._session.exec(
             select(func.count(col(Task.id)))
-            .where(col(Task.benchmark) == benchmark_id)
-            .where(col(Task.org_id) == org_id)
-            .where(col(Task.status).in_(statuses))
+            .where(col(Task.benchmark) == benchmark_id, col(Task.org_id) == org_id)
+            .where(
+                col(Task.status).in_((TaskStatus.BUILDING, TaskStatus.IN_PROGRESS))
+                | (
+                    (col(Task.status) == TaskStatus.EVALUATING)
+                    & (
+                        col(Task.evaluation_phase_token).is_not(None)
+                        | func.nullif(sa_cast(col(Task.eval_resume_state), String), "null").is_(None)
+                    )
+                )
+            )
         ).one()
 
     def has_tasks(self, org_id: UUID, benchmark_id: UUID, statuses: Sequence[TaskStatus]) -> bool:
@@ -892,6 +981,7 @@ class BenchmarkRepository:
         task_ids: Sequence[str] | None = None,
         row_ids: Sequence[UUID] | None = None,
         statuses: Sequence[TaskStatus] | None = None,
+        shed_stop_pending: bool = False,
     ) -> Sequence[Task]:
         query = select(Task).where(col(Task.benchmark) == benchmark_id).where(col(Task.org_id) == org_id)
         if task_ids is not None:
@@ -900,6 +990,9 @@ class BenchmarkRepository:
             query = query.where(col(Task.id).in_(row_ids))
         if statuses is not None:
             query = query.where(col(Task.status).in_(statuses))
+        if shed_stop_pending:
+            binding = type_coerce(col(Task.model_budget_grant_binding), JSON)
+            query = query.where(binding["shed_stop_pending"].as_boolean().is_(True))
         return self._session.exec(
             query.order_by(col(Task.started_at), col(Task.id))
             .with_for_update()
@@ -1043,16 +1136,31 @@ class BenchmarkRepository:
         return self._session.exec(task_update.values(**values)).rowcount > 0
 
     def lock_runnable_tasks(
-        self, benchmark: Benchmark, task_ids: Sequence[str], dispatch_created_at: datetime
-    ) -> Sequence[Task]:
+        self, benchmark: Benchmark, task_ids: Sequence[str], dispatch: ExecutorDispatch, *, enforce_model_budget: bool
+    ) -> Sequence[tuple[Task, UUID | None]]:
+        attempt_scope = or_(
+            col(Task.started_at) <= dispatch.created_at,
+            col(Task.status).in_((TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING))
+            & (col(Task.build_phase_dispatch_id) == dispatch.id),
+            (col(Task.status) == TaskStatus.EVALUATING) & (col(Task.evaluation_phase_dispatch_id) == dispatch.id),
+            col(SandboxBuildReservation.executor_dispatch_id) == dispatch.id,
+        )
+        if enforce_model_budget:
+            attempt_scope = or_(attempt_scope, col(Task.model_budget_dispatch_id) == dispatch.id)
         return self._session.exec(
-            select(Task)
+            select(Task, col(SandboxBuildReservation.executor_dispatch_id))
+            .outerjoin(
+                SandboxBuildReservation,
+                (col(Task.status) == TaskStatus.BUILDING)
+                & (col(SandboxBuildReservation.task_row_id) == col(Task.id))
+                & (col(SandboxBuildReservation.attempt_started_at) == col(Task.started_at)),
+            )
             .where(col(Task.benchmark) == benchmark.id)
             .where(col(Task.org_id) == benchmark.org_id)
             .where(col(Task.task_id).in_(task_ids))
-            .where(col(Task.status).in_(_RUNNABLE_TASK_STATUSES))
-            .where(col(Task.started_at) <= dispatch_created_at)
-            .with_for_update()
+            .where(col(Task.status).in_(RUNNABLE_TASK_STATUSES))
+            .where(attempt_scope)
+            .with_for_update(of=Task)
         ).all()
 
     def pending_tasks(self, benchmark: Benchmark) -> Sequence[Task]:
@@ -1167,6 +1275,13 @@ class BenchmarkRepository:
     def add_tasks(self, org_id: UUID, benchmark_id: UUID, task_ids: Sequence[str]) -> None:
         self._session.add_all(Task(org_id=org_id, benchmark=benchmark_id, task_id=task_id) for task_id in task_ids)
 
+    def assign_model_budget_dispatch(self, benchmark_id: UUID, task_ids: Sequence[str], dispatch_id: UUID) -> None:
+        self._session.exec(
+            update(Task)
+            .where(col(Task.benchmark) == benchmark_id, col(Task.task_id).in_(task_ids))
+            .values(model_budget_dispatch_id=dispatch_id)
+        )
+
     def delete_final_evaluation(self, benchmark: Benchmark) -> None:
         evaluation = benchmark.final_evaluation
         if evaluation is not None:
@@ -1214,7 +1329,7 @@ class BenchmarkRepository:
         benchmark_id: UUID,
         statuses: Sequence[TaskStatus],
         task_ids: Sequence[str] | None = None,
-    ) -> int:
+    ) -> Sequence[Task]:
         statement = (
             update(Task)
             .where(col(Task.benchmark) == benchmark_id)
@@ -1223,19 +1338,25 @@ class BenchmarkRepository:
         )
         if task_ids:
             statement = statement.where(col(Task.task_id).in_(task_ids))
-        return self._session.exec(
-            statement.values(status=TaskStatus.STOPPED, active_native_output=None, phase_started_at=func.now())
-        ).rowcount
+        return (
+            self._session.exec(
+                statement.values(status=TaskStatus.STOPPED, active_native_output=None, phase_started_at=func.now())
+                .returning(Task)
+                .execution_options(populate_existing=True)
+            )
+            .scalars()
+            .all()
+        )
 
-    def restart_evaluations(self, task_ids: Sequence[UUID], started_at: datetime) -> int:
+    def restart_evaluations(self, task_ids: Sequence[UUID], dispatch: ExecutorDispatch) -> int:
         return self._session.exec(
             update(Task)
             .where(col(Task.id).in_(task_ids))
             .where(col(Task.status) == TaskStatus.EVALUATING)
             .values(
-                started_at=started_at,
+                started_at=dispatch.created_at,
                 last_log_at=None,
-                evaluation_phase_dispatch_id=None,
+                evaluation_phase_dispatch_id=dispatch.id,
                 evaluation_phase_token=None,
             )
         ).rowcount

@@ -7,7 +7,7 @@ import json
 import tempfile
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast, overload
 from uuid import UUID, uuid4
 
 from valkyrie.sdk._sse import error_detail, server_sent_events
@@ -65,7 +65,7 @@ class RunsResource:
         model: str | None = None,
         agent_release: AgentReleaseSelection | None = None,
         admission_id: UUID | None = None,
-        concurrency: int = 5,
+        concurrency: int | None = None,
         priority: int | None = None,
         task_ids: Sequence[str] | None = None,
         slice_str: str | None = None,
@@ -91,11 +91,10 @@ class RunsResource:
         if agent_release is not None:
             contract.agent_release = agent_release
 
-        payload = StartBenchmarkRequest(
+        return StartBenchmarkRequest(
             admission_id=(admission_id or uuid4()) if contract.agent_release else admission_id,
             contract=contract,
             benchmark_name=benchmark,
-            concurrency=concurrency,
             priority=priority,
             task_ids=list(task_ids) if task_ids else None,
             slice_str=slice_str,
@@ -108,8 +107,8 @@ class RunsResource:
             ignore_custom_services=ignore_custom_services,
             project=project,
             monitoring=monitoring,
+            **start_concurrency_fields(concurrency),
         )
-        return payload
 
     async def start(
         self,
@@ -119,7 +118,7 @@ class RunsResource:
         model: str | None = None,
         agent_release: AgentReleaseSelection | None = None,
         admission_id: UUID | None = None,
-        concurrency: int = 5,
+        concurrency: int | None = None,
         priority: int | None = None,
         task_ids: Sequence[str] | None = None,
         slice_str: str | None = None,
@@ -599,10 +598,18 @@ class RunsResource:
         )
 
 
+class _StartConcurrencyFields(TypedDict, total=False):
+    concurrency: int
+
+
+def start_concurrency_fields(concurrency: int | None) -> _StartConcurrencyFields:
+    return {} if concurrency is None else {"concurrency": concurrency}
+
+
 def check_start_options(
-    concurrency: int, priority: int | None, task_ids: Sequence[str] | None, slice_str: str | None
+    concurrency: int | None, priority: int | None, task_ids: Sequence[str] | None, slice_str: str | None
 ) -> None:
-    if concurrency < 1:
+    if concurrency is not None and concurrency < 1:
         raise ValkyrieRunError("concurrency must be greater than 0")
     if priority is not None and (type(priority) is not int or priority not in range(5)):
         raise ValkyrieRunError("priority must be an integer from 0 to 4")
@@ -633,12 +640,19 @@ def normalize_contract(
     return contract.model_copy(update=updates)
 
 
+def start_exclude(payload: StartBenchmarkRequest) -> set[str]:
+    exclude = {"environment"}
+    if "concurrency" not in payload.model_fields_set:
+        exclude.add("concurrency")
+    return exclude
+
+
 async def post_start(sdk: ValkyrieClient, payload: StartBenchmarkRequest) -> StartBenchmarkResponse:
     return await sdk.request_model(
         "POST",
         "/start-benchmark",
         StartBenchmarkResponse,
-        json=payload.model_dump(mode="json", exclude={"environment"}, exclude_none=True),
+        json=payload.model_dump(mode="json", exclude=start_exclude(payload), exclude_none=True),
     )
 
 

@@ -1,17 +1,27 @@
+from dataclasses import replace
+
 from textual.theme import Theme
 
-from valkyrie.palette import DARK, PALETTES, Palette
+from valkyrie.palette import DARK, LIGHT, Palette
+
+TRANSPARENT = replace(DARK, name="valkyrie-transparent")
+THEMES = (DARK, TRANSPARENT, LIGHT)
+THEME_BY_NAME = {item.name: item for item in THEMES}
 
 
 def textual_theme(palette: Palette) -> Theme:
+    transparent = palette.name == TRANSPARENT.name
+    canvas = "ansi_default" if transparent else palette.background
+    surface = "ansi_default" if transparent else palette.surface
+    foreground = "ansi_default" if transparent else palette.text
     return Theme(
         name=palette.name,
         primary=palette.accent,
         secondary=palette.border_focus,
         accent=palette.accent,
-        foreground=palette.text,
-        background=palette.background,
-        surface=palette.surface,
+        foreground=foreground,
+        background=canvas,
+        surface=surface,
         panel=palette.panel,
         success=palette.finished,
         warning=palette.warning,
@@ -32,10 +42,10 @@ def textual_theme(palette: Palette) -> Theme:
             "scrollbar": palette.border,
             "scrollbar-hover": palette.faint,
             "scrollbar-active": palette.accent,
-            "scrollbar-background": palette.background,
-            "scrollbar-background-hover": palette.background,
-            "scrollbar-background-active": palette.background,
-            "scrollbar-corner-color": palette.background,
+            "scrollbar-background": canvas,
+            "scrollbar-background-hover": canvas,
+            "scrollbar-background-active": canvas,
+            "scrollbar-corner-color": canvas,
             "input-selection-background": f"{palette.accent} 30%",
             "screen-selection-foreground": palette.text,
         },
@@ -51,4 +61,4 @@ def palette() -> Palette:
 
 def use(name: str) -> None:
     global _active
-    _active = PALETTES[name]
+    _active = THEME_BY_NAME[name]

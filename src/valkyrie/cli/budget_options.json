@@ -1,0 +1,83 @@
+{
+  "enabled": {
+    "default": false,
+    "description": "Turn admission on or off.",
+    "title": "Enabled",
+    "type": "boolean"
+  },
+  "estimator": {
+    "default": "trained",
+    "description": "Choose the peak estimator.",
+    "maxLength": 80,
+    "pattern": "^(trained|[a-z][a-z0-9_-]*[-_]v[1-9][0-9]*)$",
+    "title": "Estimator",
+    "type": "string"
+  },
+  "running_estimator": {
+    "anyOf": [
+      {
+        "maxLength": 80,
+        "pattern": "^[a-z][a-z0-9_-]*[-_]v[1-9][0-9]*$",
+        "type": "string"
+      },
+      {
+        "type": "null"
+      }
+    ],
+    "default": null,
+    "description": "Choose the running estimator.",
+    "title": "Running Estimator"
+  },
+  "pacing_share": {
+    "default": 0.5,
+    "description": "Set the bucket capacity as a fraction of current room.",
+    "exclusiveMinimum": 0,
+    "maximum": 1,
+    "title": "Pacing Share",
+    "type": "number"
+  },
+  "pacing_refill_seconds": {
+    "default": 300,
+    "description": "Set the number of seconds to refill the pacing bucket.",
+    "exclusiveMinimum": 0,
+    "maximum": 86400,
+    "title": "Pacing Refill Seconds",
+    "type": "integer"
+  },
+  "tpm": {
+    "anyOf": [
+      {
+        "description": "Set the tokens-per-minute override.",
+        "exclusiveMinimum": 0,
+        "maximum": 9223372036854775807,
+        "type": "integer"
+      },
+      {
+        "type": "null"
+      }
+    ],
+    "default": null,
+    "title": "Tpm"
+  },
+  "target": {
+    "default": 0.7,
+    "description": "Set the target fraction of quota capacity.",
+    "exclusiveMinimum": 0,
+    "maximum": 1,
+    "title": "Target",
+    "type": "number"
+  },
+  "count_cache_reads": {
+    "anyOf": [
+      {
+        "description": "Set whether cached reads count toward the quota.",
+        "type": "boolean"
+      },
+      {
+        "type": "null"
+      }
+    ],
+    "default": null,
+    "title": "Count Cache Reads"
+  }
+}

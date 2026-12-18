@@ -1,6 +1,7 @@
 import asyncio
 import random
 import time
+from contextlib import suppress
 from typing import TypeVar
 from uuid import UUID
 
@@ -9,6 +10,7 @@ from pydantic import BaseModel
 
 from tracker.exceptions import ExecutionAuthorityRevoked
 from tracker.executor.control_protocol import AUTHORITY_REVOKED_CODE, MAINTENANCE_ADMISSION_PAUSED
+from tracker.runtime.lifecycle import finish_cleanup
 
 
 def _retry_pause(
@@ -65,6 +67,7 @@ RETRYABLE_OPERATIONS = frozenset(
         "record_sandbox_link",
         "revoke_egress_policy",
         "save_task_resume",
+        "try_claim_task_evaluation",
         "write_task_accounting",
         "write_task_search_costs",
     }
@@ -89,6 +92,8 @@ class ControlClient:
         deadline = time.monotonic() + RETRY_BUDGET_SECONDS
         while True:
             try:
+                if operation in ("admit_direct_task", "queue-accept"):
+                    return await self._send_admission(operation, request, response_type)
                 return await self.send(operation, request, response_type)
             except (httpx.TransportError, httpx.HTTPStatusError) as error:
                 pause = _retry_pause(operation, error, deadline, backoff, replayable)
@@ -97,6 +102,23 @@ class ControlClient:
                 pause = delay
                 delay = min(delay * 2, 5.0)
             await asyncio.sleep(pause)
+
+    async def _send_admission(self, operation: str, request: BaseModel, response_type: type[Response]) -> Response:
+        worker = asyncio.current_task()
+        assert worker is not None
+
+        async def send() -> Response:
+            if worker.cancelling():
+                raise asyncio.CancelledError
+            return await self.send(operation, request, response_type)
+
+        sending = asyncio.create_task(send())
+        try:
+            return await asyncio.shield(sending)
+        except asyncio.CancelledError:
+            with suppress(asyncio.CancelledError, _AdmissionPaused, httpx.HTTPError, ExecutionAuthorityRevoked):
+                await finish_cleanup(sending)
+            raise
 
     async def send(self, operation: str, request: BaseModel, response_type: type[Response]) -> Response:
         headers = {

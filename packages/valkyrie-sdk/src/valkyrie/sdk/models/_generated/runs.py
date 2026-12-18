@@ -198,6 +198,15 @@ class RunMonitoringRules(ResponseModel):
     ] = None
 
 
+class RunBudgetStatus(ResponseModel):
+    """Shared quota usage and admission counts for a run."""
+
+    used_tpm: int | None
+    admission_limit_tpm: int | None
+    holding_tasks: int
+    waiting_tasks: int
+
+
 class S3UploadResultsResponse(ResponseModel):
     """URLs returned when final results are uploaded to S3."""
 
@@ -229,6 +238,7 @@ class StartBenchmarkResponse(ResponseModel):
     agent_name: str
     benchmark_id: UUID
     concurrency: int
+    model_budget_uncapped: bool = False
     started_at: datetime
     task_count: int
     dataset_version: DatasetVersion | None = None

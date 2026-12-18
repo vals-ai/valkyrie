@@ -447,11 +447,14 @@ def test_cli_selects_and_retries_exact_agent(
     assert retried.exit_code == 0, retried.output
     inspected = cli_runner.invoke(cli, ["run", "show", str(benchmark.id), "--json"])
     assert inspected.exit_code == 0, inspected.output
-    snapshot = json.loads(inspected.output)["metadata"]["benchmark_arguments"]
+    payload = json.loads(inspected.output)
+    snapshot = payload["metadata"]["benchmark_arguments"]
     assert snapshot["contract"]["agent_release"]["reference"] == "A1"
     assert [attempt["agent_release"]["reference"] for attempt in snapshot["agent_attempts"]] == ["A1", "A1"]
-    assert "effective_configuration" not in inspected.output
-    assert "budget" not in inspected.output
+    assert "kwargs" not in snapshot["contract"]
+    assert all("effective_configuration" not in attempt for attempt in snapshot["agent_attempts"])
+    assert payload["run"]["details"]["budget"] is None
+    assert payload["run"]["details"]["model_budget_uncapped"] is False
 
     database_session.expire_all()
     benchmark = database_session.get(Benchmark, benchmark.id)

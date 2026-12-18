@@ -37,6 +37,7 @@ from valkyrie.cli.display import (
 from valkyrie.palette import STATUSES, status_label
 from valkyrie.display import terminal_safe
 from valkyrie.cli.project import describe_run_spend
+from valkyrie.cli.web import resolve_organization, run_url
 
 if TYPE_CHECKING:
     from rich.console import Group
@@ -66,6 +67,39 @@ OUTCOME_MESSAGES: dict[str, Callable[[], None]] = {
 
 def styled_status(status: BenchmarkStatus) -> str:
     return styled(status_text(status.value))
+
+
+def concurrency_text(concurrency: int | None, *, uncapped: bool) -> str | None:
+    if uncapped:
+        return "uncapped (Model Budget)"
+    return str(concurrency) if concurrency is not None else None
+
+
+def _format_tpm(value: int | None) -> str:
+    if value is None:
+        return "?"
+    for suffix, scale in (("B", 1_000_000_000), ("M", 1_000_000), ("K", 1_000)):
+        if value >= scale:
+            return f"{value / scale:.1f}".removesuffix(".0") + suffix
+    return str(value)
+
+
+def _budget_text(details: BenchmarkDetails) -> str | None:
+    budget = details.budget
+    reason = details.admission_wait_reason
+    if budget is None:
+        return (
+            terminal_safe(reason, preserve_newlines=False)
+            if reason and reason.startswith("Model Budget quota paused:")
+            else None
+        )
+    if reason == "waiting for room on the quota":
+        reason = "no room"
+    wait_reason = f" ({terminal_safe(reason, preserve_newlines=False)})" if reason else ""
+    return (
+        f"{_format_tpm(budget.used_tpm)}/{_format_tpm(budget.admission_limit_tpm)} TPM"
+        f" · {budget.holding_tasks} holding quota · {budget.waiting_tasks} waiting{wait_reason}"
+    )
 
 
 def _progress_lines(details: BenchmarkDetails) -> tuple[str, str]:
@@ -99,7 +133,12 @@ def _progress_view(details: BenchmarkDetails) -> "Group":
         ),
         Text.from_ansi(progress),
     )
-    return Group(bar, Text.from_ansi(breakdown))
+    rows = [Text.from_ansi(breakdown)]
+    if budget := _budget_text(details):
+        rows.append(Text(f"Budget: {budget}"))
+    elif details.admission_wait_reason:
+        rows.append(Text(f"Waiting: {terminal_safe(details.admission_wait_reason, preserve_newlines=False)}"))
+    return Group(bar, *rows)
 
 
 def _display_run_error(benchmark_response: FetchBenchmarkResponse) -> None:
@@ -112,6 +151,8 @@ def format_benchmark_status(
     benchmark_response: FetchBenchmarkResponse,
     spend: str | None = None,
     metadata: FetchBenchmarkMetadataResponse | None = None,
+    *,
+    organization: str | None = None,
 ) -> None:
     state = benchmark_response.details
     arguments = metadata.benchmark_arguments if metadata is not None else None
@@ -122,12 +163,16 @@ def format_benchmark_status(
         [
             ("Benchmark", benchmark_response.benchmark_name),
             ("Run ID", str(benchmark_response.benchmark_id)),
+            ("Web", run_url(benchmark_response.benchmark_id, organization=organization)),
             ("Label", benchmark_response.label),
             ("Agent", arguments.contract.name if arguments else None),
             ("Model", (arguments.contract.model or "-") if arguments else None),
             ("Dataset", (arguments.dataset or "default") if arguments else None),
             ("Started by", metadata.started_by_email if metadata else None),
-            ("Concurrency", str(arguments.concurrency) if arguments else None),
+            (
+                "Concurrency",
+                concurrency_text(arguments.concurrency if arguments else None, uncapped=state.model_budget_uncapped),
+            ),
             (
                 "Regraded",
                 f"from run {benchmark_response.regraded_from_run_id}"
@@ -149,6 +194,8 @@ def format_benchmark_status(
             ("Artifacts", benchmark_response.s3_bucket_url),
             ("Analysis", _format_docent_analysis(state, benchmark_response.benchmark_id)),
             ("Progress", progress_line),
+            ("Budget", _budget_text(state)),
+            ("Waiting", state.admission_wait_reason if state.budget is None else None),
             ("Tasks", breakdown_line),
         ],
     )
@@ -159,10 +206,16 @@ def format_benchmark_status(
 def format_run_identity(
     benchmark_response: FetchBenchmarkResponse,
     metadata: FetchBenchmarkMetadataResponse | None,
+    *,
+    organization: str | None = None,
 ) -> None:
     rows: list[tuple[str, str | None]] = [("Benchmark", benchmark_response.benchmark_name)]
     if metadata is None:
-        rows += [("Run ID", str(benchmark_response.benchmark_id)), ("Label", benchmark_response.label)]
+        rows += [
+            ("Run ID", str(benchmark_response.benchmark_id)),
+            ("Web", run_url(benchmark_response.benchmark_id, organization=organization)),
+            ("Label", benchmark_response.label),
+        ]
         rows.append(("Metadata", "unavailable"))
     else:
         arguments = metadata.benchmark_arguments
@@ -181,12 +234,21 @@ def format_run_identity(
             ("Dataset", arguments.dataset or "default"),
             ("Dataset version", version.label or version.id if version else "not pinned"),
             ("Run ID", str(benchmark_response.benchmark_id)),
+            ("Web", run_url(benchmark_response.benchmark_id, organization=organization)),
             ("Label", benchmark_response.label),
             ("Started by", metadata.started_by_email),
-            ("Max concurrency", str(arguments.concurrency)),
             ("Spend", describe_run_spend(metadata)),
         ]
-    rows.append(("Started at", local_time(benchmark_response.details.started_at)))
+    rows += [
+        (
+            "Max concurrency",
+            concurrency_text(
+                metadata.benchmark_arguments.concurrency if metadata else None,
+                uncapped=benchmark_response.details.model_budget_uncapped,
+            ),
+        ),
+        ("Started at", local_time(benchmark_response.details.started_at)),
+    ]
 
     details("Run details", rows)
 
@@ -241,14 +303,17 @@ async def stream_benchmark_status(
     snapshot = await client.runs.snapshot(benchmark_id) if show_identity else None
     initial = snapshot.run if snapshot is not None else await client.runs.fetch(benchmark_id)
     metadata = snapshot.metadata if snapshot is not None else None
+    organization = await resolve_organization(client) if show_identity else None
     if initial.details.status in TERMINAL_STATUSES:
-        format_benchmark_status(initial, describe_run_spend(metadata) if show_identity else None, metadata)
+        format_benchmark_status(
+            initial, describe_run_spend(metadata) if show_identity else None, metadata, organization=organization
+        )
         if initial.details.status == BenchmarkStatus.ERROR:
             raise click.exceptions.Exit(1)
         return
 
     if show_identity:
-        format_run_identity(initial, metadata)
+        format_run_identity(initial, metadata, organization=organization)
     echo(err=True)
     echo(("Streaming run updates (Ctrl+C to stop)...", "muted"), err=True)
     from rich.live import Live

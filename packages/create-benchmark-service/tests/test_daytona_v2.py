@@ -515,6 +515,44 @@ async def test_rate_limited_calls_are_retried(monkeypatch: pytest.MonkeyPatch) -
     assert len(client.calls) > 1
 
 
+@pytest.mark.description("A Daytona v2 HTTP 503 response is retried until it recovers or exhausts its retry budget.")
+async def test_service_unavailable_calls_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = FakeClient()
+    unavailable = error_from_response(
+        503,
+        b'{"code": "SERVICE_UNAVAILABLE", "message": "network_policy_v2_capable_runner_unavailable"}',
+        content_type="application/json",
+    )
+    attempts = 0
+
+    async def create(image: str, **kwargs: Any) -> FakeSandbox:
+        nonlocal attempts
+        attempts += 1
+        client.calls.append(("create", image, kwargs))
+        if attempts < 3:
+            raise unavailable
+        return client.sandbox
+
+    monkeypatch.setattr(client, "create", create)
+    monkeypatch.setattr(daytona_v2, "_RATE_LIMIT_SECONDS", 60)
+    provider = _provider(monkeypatch, client)
+    assert (await provider.create_sandbox(_request())).id == "sbx-1"
+    assert attempts == 3
+
+    monkeypatch.setattr(daytona_v2, "_RATE_LIMIT_SECONDS", 0.05)
+    responses = iter([httpx.Response(503), httpx.Response(200, json={})])
+    provider._http = httpx.AsyncClient(  # pyright: ignore[reportPrivateUsage]
+        base_url="https://api.daytona.com", transport=httpx.MockTransport(lambda request: next(responses))
+    )
+    assert (await provider.get_sandbox("sbx-1")).id == "sbx-1"
+
+    exhausted = FakeClient()
+    exhausted.create_error = unavailable
+    with pytest.raises(SandboxConnectionError, match="HTTP 503 SERVICE_UNAVAILABLE"):
+        await _provider(monkeypatch, exhausted).create_sandbox(_request())
+    assert len(exhausted.calls) > 1
+
+
 @pytest.mark.description(
     "An exhausted Daytona v2 concurrent VM limit names the quota and sets the capacity cause code."
 )
@@ -633,27 +671,170 @@ async def test_reserved_names_are_prefixed(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.parametrize(
-    ("error", "expected"),
+    ("error", "expected", "creation_rejected"),
     [
-        (DaytonaError("x", status_code=403, code="ORG_SUSPENDED"), SandboxAccountRejectedError),
-        (DaytonaError("x", status_code=402, code="PROJECT_BUDGET_EXCEEDED"), SandboxAccountRejectedError),
-        (DaytonaError("x", status_code=402), SandboxAccountRejectedError),
-        (DaytonaError("x", status_code=404, code="IMAGE_NOT_FOUND"), SandboxRejectedError),
-        (DaytonaError("x", status_code=404, code="SANDBOX_NOT_FOUND"), SandboxNotFoundError),
-        (DaytonaError("x", status_code=429, code="RATE_LIMITED", retry_after_seconds=0), SandboxConnectionError),
-        (DaytonaError("x", status_code=503, code="OVERLOADED"), SandboxConnectionError),
-        (daytona_v2.DaytonaConnectionError("reset"), SandboxConnectionError),
-        (DaytonaError("x", status_code=400, code="BAD_RANGE"), SandboxError),
+        (DaytonaError("x", status_code=403, code="ORG_SUSPENDED"), SandboxAccountRejectedError, False),
+        (
+            DaytonaError("x", status_code=402, code="PROJECT_BUDGET_EXCEEDED", source="DAYTONA_API"),
+            SandboxAccountRejectedError,
+            True,
+        ),
+        (DaytonaError("x", status_code=402, source="DAYTONA_API"), SandboxAccountRejectedError, False),
+        (
+            DaytonaError("x", status_code=403, code="ENTITLEMENT_REQUIRED", source="DAYTONA_API"),
+            SandboxRejectedError,
+            True,
+        ),
+        (DaytonaError("x", status_code=403, source="DAYTONA_API"), SandboxError, False),
+        (
+            DaytonaError("x", status_code=404, code="IMAGE_NOT_FOUND", source="DAYTONA_ROUTER"),
+            SandboxRejectedError,
+            False,
+        ),
+        (DaytonaError("x", status_code=404, code="SANDBOX_NOT_FOUND"), SandboxNotFoundError, False),
+        (DaytonaError("x", status_code=429, code="RATE_LIMITED", retry_after_seconds=0), SandboxConnectionError, False),
+        (DaytonaError("x", status_code=503, code="OVERLOADED"), SandboxConnectionError, False),
+        (daytona_v2.DaytonaConnectionError("reset"), SandboxConnectionError, False),
+        (DaytonaError("x", status_code=400, code="BAD_RANGE"), SandboxError, False),
     ],
 )
 async def test_create_classifies_refusals_by_code(
-    monkeypatch: pytest.MonkeyPatch, error: DaytonaError, expected: type[SandboxError]
+    monkeypatch: pytest.MonkeyPatch, error: DaytonaError, expected: type[SandboxError], creation_rejected: bool
 ) -> None:
     client = FakeClient()
     client.create_error = error
     with pytest.raises(SandboxError) as exc_info:
         await _provider(monkeypatch, client).create_sandbox(_request())
     assert type(exc_info.value) is expected
+    assert (isinstance(exc_info.value, SandboxRejectedError) and exc_info.value.creation_rejected) is creation_rejected
+
+
+@pytest.mark.parametrize("stage", ["placement", "image", "wait"])
+async def test_pre_submit_rejections_are_marked_unlike_wait_rejections(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    client = FakeClient()
+    provider = _provider(monkeypatch, client)
+
+    async def reject(*_args: object, **_kwargs: object) -> None:
+        raise DaytonaError("x", status_code=403, code="ENTITLEMENT_REQUIRED", source="DAYTONA_API")
+
+    async def reject_regions(path: str) -> httpx.Response:
+        return httpx.Response(
+            403,
+            request=provider._http.build_request("GET", path),  # pyright: ignore[reportPrivateUsage]
+            json={"code": "ENTITLEMENT_REQUIRED", "source": "DAYTONA_API"},
+        )
+
+    if stage == "placement":
+        monkeypatch.setattr(provider._http, "get", reject_regions)  # pyright: ignore[reportPrivateUsage]
+    elif stage == "image":
+        monkeypatch.setattr(client.images, "get", reject)
+    else:
+        monkeypatch.setattr(client.sandbox, "wait", reject)
+
+    with pytest.raises(SandboxRejectedError) as exc_info:
+        await provider.create_sandbox(_request())
+
+    assert exc_info.value.creation_rejected is (stage != "wait")
+    if stage == "wait":
+        assert client.deleted == ["sbx-1"]
+    else:
+        assert not client.calls
+
+
+def _sandbox_response(status: str = "running", sandbox_id: str = "sbx-1") -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": sandbox_id,
+            "name": "sandbox-1",
+            "status": status,
+            "class": "linux",
+            "region_id": "us",
+            "cpu": 1,
+            "cores_max": 1,
+            "disk_mib": 1024,
+            "memory_mib": 2048,
+            "port_map": [],
+        },
+    )
+
+
+_MISSING = httpx.Response(404, json={"code": "NOT_FOUND", "message": "not found", "source": "DAYTONA_API"})
+_ROUTE_ERROR = httpx.Response(404, text="page not found")
+
+
+@pytest.mark.description(
+    "Strict termination accepts a destroyed exact ID or Daytona API confirmation that it disappeared.\n"
+    "\n"
+    "Test cases:\n"
+    "- A sandbox that disappears before or after lookup is already gone.\n"
+    "- A route, router, or unrelated provider 404 does not confirm deletion.\n"
+    "- A successful SDK delete still requires confirmation for the same ID.\n"
+    "- A deleting or failed sandbox is not already gone."
+)
+@pytest.mark.parametrize(
+    ("responses", "outcome"),
+    [
+        pytest.param([_sandbox_response(), _MISSING], "already_gone", id="concurrent-delete"),
+        pytest.param([_MISSING], "already_gone", id="gone-before-retry"),
+        pytest.param([_ROUTE_ERROR], SandboxNotFoundError, id="route-404"),
+        pytest.param([_sandbox_response(), _ROUTE_ERROR], SandboxNotFoundError, id="delete-route-404"),
+        pytest.param(
+            [httpx.Response(404, json={**_MISSING.json(), "source": "DAYTONA_ROUTER"})],
+            SandboxNotFoundError,
+            id="router-404",
+        ),
+        pytest.param(
+            [httpx.Response(404, json={**_MISSING.json(), "code": "REGION_NOT_FOUND"})],
+            SandboxNotFoundError,
+            id="other-resource-404",
+        ),
+        pytest.param([_sandbox_response("deleted")], "already_gone", id="deleted"),
+        pytest.param([_sandbox_response("deleted", "other")], SandboxError, id="wrong-id-deleted"),
+        pytest.param([_sandbox_response("running", "other")], SandboxError, id="wrong-id-running"),
+        pytest.param([_sandbox_response("deleting"), httpx.Response(500)], SandboxConnectionError, id="deleting"),
+        pytest.param([_sandbox_response("failed"), httpx.Response(500)], SandboxConnectionError, id="failed"),
+        pytest.param([_sandbox_response(), httpx.Response(204), _ROUTE_ERROR], SandboxNotFoundError, id="wait-404"),
+        pytest.param([_sandbox_response(), httpx.Response(204), _MISSING], "deleted", id="confirmed"),
+        pytest.param([_sandbox_response(), httpx.Response(204), _sandbox_response()], SandboxError, id="still-live"),
+    ],
+)
+async def test_strict_termination_requires_evidence_the_exact_sandbox_is_gone(
+    monkeypatch: pytest.MonkeyPatch,
+    responses: list[httpx.Response],
+    outcome: str | type[SandboxError],
+) -> None:
+    replies = iter(zip(("GET", "DELETE", "GET"), responses, strict=False))
+
+    async def respond(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/events/"):
+            return httpx.Response(404)
+        assert request.url.path == "/sandboxes/sbx-1"
+        if "wait_exact" in request.url.params:
+            assert request.method == "GET"
+            return httpx.Response(404)
+        method, response = next(replies)
+        assert request.method == method
+        return response
+
+    monkeypatch.setenv("DAYTONA_V2_API_URL", "http://127.0.0.1")
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    provider = DaytonaV2SandboxProvider(DaytonaV2ProviderConfig(DAYTONA_V2_API_KEY="key"))
+
+    try:
+        if isinstance(outcome, str):
+            assert await provider.terminate_sandbox("sbx-1") == outcome
+        else:
+            with pytest.raises(outcome) as exc_info:
+                await provider.terminate_sandbox("sbx-1")
+
+            assert type(exc_info.value) is outcome
+    finally:
+        await provider.close()
+
+    assert not list(replies)
 
 
 @pytest.mark.parametrize(

@@ -3,8 +3,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
-from uuid import UUID
+from typing import TYPE_CHECKING, Any, TypeVar
+from uuid import UUID, uuid4
 
 import httpx
 from pydantic import AwareDatetime, BaseModel, Field
@@ -23,11 +23,13 @@ from tracker.executor.control_protocol import (
     TaskRef,
 )
 from tracker.logging import get_logger
+from tracker.runtime.lifecycle import finish_cleanup
 from tracker.search_cost import SearchCharge
 from tracker.types import ActiveNativeOutput
 
 if TYPE_CHECKING:
     from tracker.egress_proxy.resolve import RunEgressProxy
+    from tracker.executor.control_queue import QueueAcceptRequest, QueueClaimResponse
     from tracker.runtime.run_egress import RunAttempt
 
 
@@ -39,6 +41,8 @@ class SandboxLink:
     benchmark_id: UUID
     provider: str
     attempt_id: str | None = None
+    task_row_id: UUID | None = None
+    build_phase: PhaseRef | None = None
 
 
 class TaskState(BaseModel):
@@ -52,6 +56,8 @@ class TaskState(BaseModel):
     credited_wall_deadline_at: datetime | None
     build_phase: PhaseRef | None
     evaluation_phase: PhaseRef | None
+    direct_grant_token: UUID | None = Field(default=None, exclude_if=lambda token: token is None)
+    budget_attempt_id: str | None = Field(default=None, exclude_if=lambda attempt: attempt is None)
     auto_retries: int = 0
     last_run_causes: list[str] = Field(default_factory=list)
 
@@ -77,6 +83,7 @@ class TaskReadRequest(BaseModel):
 class TaskReadResponse(BaseModel):
     task: TaskState
     benchmark: BenchmarkState
+    pending_direct_grant_token: UUID | None = Field(default=None, exclude_if=lambda token: token is None)
 
 
 class TaskLastLog(BaseModel):
@@ -106,6 +113,7 @@ class TaskMutationRequest(BaseModel):
 class DirectAdmissionResponse(BaseModel):
     admitted: bool | None
     phase: PhaseRef | None
+    confirm_unstarted: bool = False
 
 
 class TaskDecision(BaseModel):
@@ -126,6 +134,51 @@ class TaskResumeRequest(BaseModel):
 class TaskEvaluationRequest(BaseModel):
     ref: DispatchRef
     attempt: AttemptRef
+
+
+class TaskBuildUnstartedRequest(TaskEvaluationRequest):
+    phase: PhaseRef
+
+
+class TaskDeliveryInterruptedRequest(TaskEvaluationRequest):
+    delivery_id: UUID
+
+
+class DirectAdmissionRequest(TaskEvaluationRequest):
+    delivery_id: UUID = Field(default_factory=uuid4)
+    grant_token: UUID | None = None
+    previous_phase: PhaseRef | None = None
+    daytona_first_create_witness: bool = False
+
+
+_Admission = TypeVar("_Admission", DirectAdmissionResponse, "QueueClaimResponse")
+
+
+async def request_build(
+    client: ControlClient,
+    operation: str,
+    request: DirectAdmissionRequest | QueueAcceptRequest,
+    response_type: type[_Admission],
+) -> _Admission:
+    async def confirm_unstarted() -> None:
+        report = TaskDeliveryInterruptedRequest(
+            ref=request.ref, attempt=request.attempt, delivery_id=request.delivery_id
+        )
+        await client.call("report_build_unstarted", report, TaskDecision, replayable=True)
+
+    try:
+        response = await client.call(operation, request, response_type)
+    except asyncio.CancelledError:
+        try:
+            await finish_cleanup(asyncio.create_task(confirm_unstarted()))
+        except asyncio.CancelledError:
+            pass
+        except (httpx.HTTPError, ExecutionAuthorityRevoked):
+            logger.warning("Interrupted build could not be confirmed", exc_info=True)
+        raise
+    if response.confirm_unstarted:
+        await finish_cleanup(asyncio.create_task(confirm_unstarted()))
+    return response
 
 
 class RemoteGraderGrantRequest(BaseModel):
@@ -220,6 +273,8 @@ class SandboxLinkRequest(BaseModel):
     sandbox_id: str
     seen_at: datetime | None = None
     attempt_id: str | None = None
+    task_row_id: UUID | None = None
+    build_phase: PhaseRef | None = None
 
 
 class SandboxCostRequest(BaseModel):
@@ -271,6 +326,9 @@ class TaskControl:
 
     def invalidated(self, task_id: UUID) -> bool:
         return task_id in self._invalidated
+
+    def clear_invalidation(self, task_id: UUID) -> None:
+        self._invalidated.discard(task_id)
 
     def active_snapshot(self) -> list[AttemptPhaseSnapshot]:
         return list(self._active.values())
@@ -330,10 +388,25 @@ class TaskControl:
             except (httpx.TransportError, httpx.HTTPStatusError, ExecutionAuthorityRevoked):
                 logger.warning("Final task log timestamps could not be recorded", exc_info=True)
 
-    async def admit(self, attempt: AttemptRef) -> DirectAdmissionResponse:
-        return await self.client.call(
-            "admit_direct_task", TaskEvaluationRequest(ref=self.ref, attempt=attempt), DirectAdmissionResponse
+    async def admit(
+        self, attempt: AttemptRef, *, grant_token: UUID | None = None, previous_phase: PhaseRef | None = None
+    ) -> DirectAdmissionResponse:
+        return await request_build(
+            self.client,
+            "admit_direct_task",
+            DirectAdmissionRequest(
+                ref=self.ref,
+                attempt=attempt,
+                grant_token=grant_token,
+                previous_phase=previous_phase,
+                daytona_first_create_witness=True,
+            ),
+            DirectAdmissionResponse,
         )
+
+    async def report_build_unstarted(self, attempt: AttemptRef, phase: PhaseRef) -> None:
+        request = TaskBuildUnstartedRequest(ref=self.ref, attempt=attempt, phase=phase)
+        await self.client.call("report_build_unstarted", request, TaskDecision)
 
     async def issue_remote_grader_grant(self, attempt: AttemptRef, worker_service: str) -> str:
         response = await self.client.call(
@@ -360,6 +433,11 @@ class TaskControl:
     async def evaluation(self, attempt: AttemptRef) -> TaskEvaluationResponse:
         return await self.client.call(
             "claim_task_evaluation", TaskEvaluationRequest(ref=self.ref, attempt=attempt), TaskEvaluationResponse
+        )
+
+    async def preclaim_evaluation(self, attempt: AttemptRef) -> TaskEvaluationResponse:
+        return await self.client.call(
+            "try_claim_task_evaluation", TaskEvaluationRequest(ref=self.ref, attempt=attempt), TaskEvaluationResponse
         )
 
     async def finish(self, request: TaskResultRequest) -> bool:
@@ -394,10 +472,14 @@ class TaskControl:
                     sandbox_id=sandbox_id,
                     seen_at=seen_at or datetime.now(UTC),
                     attempt_id=link.attempt_id,
+                    task_row_id=link.task_row_id,
+                    build_phase=link.build_phase,
                 ),
                 TaskDecision,
             )
         except Exception:
+            if link.build_phase is not None and link.build_phase.runtime_witness:
+                raise
             logger.exception(
                 "Failed to save run sandbox", extra={"sandbox_id": sandbox_id, "benchmark_id": str(link.benchmark_id)}
             )

@@ -306,6 +306,60 @@ class TestSecretStore:
             SecretStore(client, "https://gw").replace(SECRET_NAME, "mgwk_b")
             stub.assert_no_pending_responses()
 
+    @pytest.mark.description(
+        "A stage with its own data key stores gateway secrets under that key and denies reads and policy changes to other principals."
+    )
+    def test_store_encrypts_and_guards_with_the_stage_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        key = "arn:aws:kms:us-east-1:123456789012:alias/valkyrie-smith-data"
+        principals = ("arn:aws:iam::123456789012:role/*-smith",)
+        monkeypatch.setattr(gateway_module, "TENANT_DATA_KMS_KEY_ID", key)
+        monkeypatch.setattr(gateway_module, "TENANT_DATA_PRINCIPALS", principals)
+        client = boto3.client("secretsmanager", region_name="us-east-1")  # pyright: ignore[reportUnknownMemberType]
+        value = json.dumps({"MODEL_GATEWAY_URL": "https://gw", "MODEL_GATEWAY_API_KEY": "mgwk_a"})
+        monkeypatch.setattr(gateway_module, "AWS_DEPLOYMENT_ACCOUNT_ID", "123456789012")
+        condition = {"BoolIfExists": {"aws:PrincipalIsAWSService": "false"}}
+        guards = [
+            {
+                "Sid": "DenyOtherStagePrincipals",
+                "Effect": "Deny",
+                "Principal": "*",
+                "Action": ["secretsmanager:GetSecretValue"],
+                "Resource": ["*"],
+                "Condition": {"ArnNotLike": {"aws:PrincipalArn": list(principals)}, **condition},
+            },
+            {
+                "Sid": "DenyOtherStagePolicyChanges",
+                "Effect": "Deny",
+                "Principal": "*",
+                "Action": ["secretsmanager:PutResourcePolicy", "secretsmanager:DeleteResourcePolicy"],
+                "Resource": ["*"],
+                "Condition": {
+                    "ArnNotLike": {"aws:PrincipalArn": [*principals, "arn:aws:iam::123456789012:root"]},
+                    **condition,
+                },
+            },
+        ]
+        policy = json.dumps({"Version": "2012-10-17", "Statement": guards})
+        with Stubber(client) as stub:
+            stub.add_response(
+                "create_secret",
+                {},
+                {
+                    "Name": SECRET_NAME,
+                    "SecretString": value,
+                    "Tags": [{"Key": "valkyrie:org-id", "Value": str(ORG)}],
+                    "KmsKeyId": key,
+                },
+            )
+            stub.add_response("put_resource_policy", {}, {"SecretId": SECRET_NAME, "ResourcePolicy": policy})
+            stub.add_client_error("create_secret", service_error_code="ResourceExistsException")
+            stub.add_response("get_secret_value", {"SecretString": value}, {"SecretId": SECRET_NAME})
+            stub.add_response("put_resource_policy", {}, {"SecretId": SECRET_NAME, "ResourcePolicy": policy})
+
+            assert SecretStore(client, "https://gw").keep_first(SECRET_NAME, ORG, "mgwk_a") == "mgwk_a"
+            assert SecretStore(client, "https://gw").keep_first(SECRET_NAME, ORG, "mgwk_b") == "mgwk_a"
+            stub.assert_no_pending_responses()
+
     @pytest.mark.description("A read of a secret that does not exist yet answers no secret.")
     def test_store_reads_missing_secret_as_none(self) -> None:
         client = boto3.client("secretsmanager", region_name="us-east-1")  # pyright: ignore[reportUnknownMemberType]

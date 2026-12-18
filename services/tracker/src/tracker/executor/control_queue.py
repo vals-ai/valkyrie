@@ -1,12 +1,13 @@
 import asyncio
 from datetime import UTC, datetime
 from hashlib import sha256
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from tracker.executor.control_client import ControlClient
 from tracker.executor.control_protocol import AttemptRef, BuildPhaseSnapshot, DispatchRef, PhaseRef, TaskRef
+from tracker.executor.control_tasks import request_build
 
 
 class QueueRequest(BaseModel):
@@ -16,6 +17,11 @@ class QueueRequest(BaseModel):
 
 class QueueAttemptRequest(QueueRequest):
     attempt: AttemptRef
+
+
+class QueueAcceptRequest(QueueAttemptRequest):
+    delivery_id: UUID = Field(default_factory=uuid4)
+    daytona_first_create_witness: bool = False
 
 
 class QueueWaiter(BaseModel):
@@ -83,6 +89,7 @@ class QueueReadinessResponse(BaseModel):
 class QueueClaimResponse(BaseModel):
     phase: PhaseRef | None
     waiting: bool
+    confirm_unstarted: bool = False
 
 
 class QueueBuildRequest(QueueAttemptRequest):
@@ -117,9 +124,13 @@ def queue_pool_id(provider_pool_id: str) -> str:
     return f"pool_{sha256(provider_pool_id.encode()).hexdigest()[:24]}"
 
 
-def queued_sandbox_name(task_row_id: UUID, started_at: datetime) -> str:
+def task_attempt_id(task_row_id: UUID, started_at: datetime) -> str:
     attempt = started_at.replace(tzinfo=UTC) if started_at.tzinfo is None else started_at.astimezone(UTC)
-    return f"queued-{task_row_id.hex}-{int(attempt.timestamp() * 1_000_000):x}"
+    return f"{task_row_id.hex}-{int(attempt.timestamp() * 1_000_000):x}"
+
+
+def queued_sandbox_name(task_row_id: UUID, started_at: datetime) -> str:
+    return f"queued-{task_attempt_id(task_row_id, started_at)}"
 
 
 class QueueOrphansResponse(BaseModel):
@@ -139,11 +150,15 @@ class QueueControl:
         self.control = control
         self.ref = ref
         self._phases: dict[UUID, BuildPhaseSnapshot] = {}
+        self._declined_replays: dict[UUID, datetime] = {}
         self._state_waiters: dict[str, list[tuple[AttemptRef, asyncio.Future[QueueStateResponse]]]] = {}
         self._state_batches: set[asyncio.Task[None]] = set()
 
     def active_snapshot(self) -> list[BuildPhaseSnapshot]:
         return list(self._phases.values())
+
+    def replay_declined(self, attempt: AttemptRef) -> bool:
+        return self._declined_replays.get(attempt.task_row_id) == attempt.started_at
 
     def request(self, pool_id: str) -> QueueRequest:
         return QueueRequest(ref=self.ref, pool_id=pool_id)
@@ -171,7 +186,9 @@ class QueueControl:
             admission_ready=ready,
             grading_demand=grading_demand,
         )
-        await self.control.call("queue-prepare", request, QueueBuildResponse)
+        response = await self.control.call("queue-prepare", request, QueueBuildResponse)
+        if response.started:
+            self._declined_replays.pop(attempt.task_row_id, None)
 
     async def release_grading(self, pool_id: str, attempt: AttemptRef) -> None:
         request = QueueAttemptRequest(**self.request(pool_id).model_dump(), attempt=attempt)
@@ -220,10 +237,13 @@ class QueueControl:
         )
         return (await self.control.call("queue-begin-readiness", request, QueueReadinessResponse)).started
 
-    async def accept(self, pool_id: str, attempt: AttemptRef) -> PhaseRef | None:
-        request = QueueAttemptRequest(**self.request(pool_id).model_dump(), attempt=attempt)
-        response = await self.control.call("queue-accept", request, QueueClaimResponse)
+    async def accept(self, pool_id: str, attempt: AttemptRef) -> QueueClaimResponse:
+        request = QueueAcceptRequest(
+            **self.request(pool_id).model_dump(), attempt=attempt, daytona_first_create_witness=True
+        )
+        response = await request_build(self.control, "queue-accept", request, QueueClaimResponse)
         if response.phase is not None:
+            self._declined_replays.pop(attempt.task_row_id, None)
             self._phases[attempt.task_row_id] = BuildPhaseSnapshot(
                 scope="build",
                 task=TaskRef(org_id=attempt.org_id, task_row_id=attempt.task_row_id, task_id=attempt.task_id),
@@ -231,7 +251,9 @@ class QueueControl:
                 status="BUILDING",
                 phase=response.phase,
             )
-        return response.phase
+        elif not response.waiting:
+            self._declined_replays[attempt.task_row_id] = attempt.started_at
+        return response
 
     async def claim(self, pool_id: str, attempt: AttemptRef) -> QueueClaimResponse:
         request = QueueAttemptRequest(**self.request(pool_id).model_dump(), attempt=attempt)
@@ -240,7 +262,9 @@ class QueueControl:
     async def build(self, operation: str, pool_id: str, attempt: AttemptRef, phase: PhaseRef) -> QueueBuildResponse:
         request = QueueBuildRequest(**self.request(pool_id).model_dump(), attempt=attempt, phase=phase)
         response = await self.control.call(operation, request, QueueBuildResponse)
-        if operation in ("queue-abort", "queue-abandon") or (operation == "queue-finish" and response.started):
+        if operation in ("queue-abort", "queue-abort-unstarted", "queue-abandon") or (
+            operation == "queue-finish" and response.started
+        ):
             snapshot = self._phases.get(attempt.task_row_id)
             if snapshot is not None and snapshot.started_at == attempt.started_at and snapshot.phase == phase:
                 self._phases.pop(attempt.task_row_id)

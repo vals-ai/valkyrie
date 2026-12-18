@@ -847,6 +847,19 @@ async def test_start_run_refuses_a_benchmark_that_is_not_the_datasets(
             )
 
 
+@pytest.mark.description("Starting a hosted dataset without a cap leaves concurrency for Tracker to choose.")
+async def test_start_run_leaves_omitted_concurrency_to_tracker(make_client: Callable[..., ValkyrieClient]) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "concurrency" not in json.loads(request.content)
+
+        return httpx.Response(200, json=_STARTED)
+
+    async with make_client(handler) as client:
+        started = await client.datasets.start_run("agent", HostedDataset(benchmark="swe-bench", dataset="verified"))
+
+    assert str(started.benchmark_id) == _STARTED["benchmark_id"]
+
+
 @pytest.mark.description("A folder that cannot name a run asks for a name.")
 def test_a_folder_that_cannot_name_a_run_asks_for_a_name() -> None:
     with pytest.raises(ValkyrieRunError, match="pass a benchmark name"):

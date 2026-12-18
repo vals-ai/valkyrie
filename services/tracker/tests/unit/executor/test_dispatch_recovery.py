@@ -928,6 +928,7 @@ def test_recovery_errors_pending_tasks_no_active_dispatch_lists(
         benchmark_id=benchmark.id,
         dispatch_id=start.id,
         task_ids=["restarted", "retried"],
+        states={},
         error_message="Run failed",
         producer="tracker",
         operation="process_benchmark",

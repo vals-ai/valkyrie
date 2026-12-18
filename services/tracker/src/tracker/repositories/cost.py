@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from itertools import batched
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -274,13 +274,24 @@ class CostRepository:
     def __init__(self, session: Session = Depends(get_session)) -> None:
         self._session = session
 
-    def sandbox_ids(self, benchmark_id: UUID, provider_type: str, attempt_ids: set[str] | None = None) -> list[str]:
-        statement = select(SandboxRecord.sandbox_id).where(
+    def recorded_attempt_ids(self, benchmark_id: UUID) -> set[str]:
+        return {
+            key
+            for key in self._session.exec(
+                select(SandboxRecord.attempt_id).where(SandboxRecord.benchmark_id == benchmark_id).distinct()
+            )
+            if key is not None
+        }
+
+    def sandbox_ids(
+        self, benchmark_id: UUID, provider_type: str, *, attempt_ids: Collection[str] | None = None
+    ) -> list[str]:
+        query = select(SandboxRecord.sandbox_id).where(
             SandboxRecord.benchmark_id == benchmark_id, SandboxRecord.provider == provider_type
         )
         if attempt_ids is not None:
-            statement = statement.where(col(SandboxRecord.attempt_id).in_(attempt_ids))
-        return list(self._session.exec(statement))
+            query = query.where(col(SandboxRecord.attempt_id).in_(attempt_ids))
+        return list(self._session.exec(query))
 
     def _projects(self, org_id: UUID) -> dict[UUID, Project]:
         return {project.id: project for project in ProjectRepository(self._session).list_all(org_id, True, True)}

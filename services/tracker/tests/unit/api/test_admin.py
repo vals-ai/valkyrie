@@ -175,13 +175,21 @@ def test_overview_summarizes_the_whole_fleet(monkeypatch: pytest.MonkeyPatch, da
     assert sum(runs_per_hour) == 2
 
 
-@pytest.mark.description("A local Tracker without login opens the admin routes to its single user.")
+@pytest.mark.description(
+    "A local Tracker without login opens the admin routes to its single user and exposes any configured admin URL."
+)
 def test_local_tracker_opens_admin_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "AUTH_REQUIRED", False)
+    monkeypatch.setattr(config, "ADMIN_URL", None)
 
-    response = _client.get("/admin/access")
+    assert _client.get("/admin/access").json() == {"staff": True, "email": None, "url": None}
 
-    assert response.json() == {"staff": True, "email": None}
+    monkeypatch.setattr(config, "ADMIN_URL", "https://admin.valkyrie.vals.ai")
+    assert _client.get("/admin/access").json() == {
+        "staff": True,
+        "email": None,
+        "url": "https://admin.valkyrie.vals.ai",
+    }
 
 
 @pytest.mark.description(

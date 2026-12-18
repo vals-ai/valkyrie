@@ -17,8 +17,11 @@ from sqlalchemy.engine import Connection, Engine
 from sqlmodel import Session, SQLModel, create_engine
 from testcontainers.postgres import PostgresContainer
 
+import tracker.services.results as results_module
 from tests.factories import make_benchmark, make_task
 from tests.utils import TEST_ORG_ID
+from tracker.aws.runtime import AWSResources
+from tracker.clients import model_budget as budget_client
 from tracker.database.models import (
     DEFAULT_ORG_NAME,
     Benchmark,
@@ -28,12 +31,10 @@ from tracker.database.models import (
     FinalEvaluation,
     Org,
 )
-from tracker.types import LocalBenchmarkArguments
-from tracker.domain import BenchmarkStatus, TaskStatus
-from tracker.aws.runtime import AWSResources
-from tracker.local.resources import LocalResources
 from tracker.database.session import get_session
-import tracker.services.results as results_module
+from tracker.domain import BenchmarkStatus, BudgetWaitReason, TaskStatus
+from tracker.local.resources import LocalResources
+from tracker.types import LocalBenchmarkArguments, ModelBudgetBinding
 
 
 @pytest.mark.description("Single benchmark responses and missing runs.")
@@ -216,6 +217,110 @@ class TestBenchmarkStatusStreamPostgres:
 
 @pytest.mark.description("Single-benchmark status streaming.")
 class TestBenchmarkStatusStream:
+    @pytest.mark.description("Only active monitor snapshots report live Budget quota with the persisted wait reason.")
+    @pytest.mark.parametrize("connect", [False, True])
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_run_snapshot_budget_status(
+        self,
+        client: TestClient,
+        database_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        connect: bool,
+        enabled: bool,
+    ) -> None:
+        run = make_benchmark(model="fixture-model", status=BenchmarkStatus.IN_PROGRESS)
+        run.model_budget_binding = ModelBudgetBinding(
+            model_key="fixture-model",
+            workload_key="workload",
+            gateway_source="dev",
+            gateway_minter_id=uuid4(),
+            managed=True,
+        )
+        pending = make_task(run, "pending")
+        pending.admission_wait_reason = BudgetWaitReason.QUOTA
+        building = make_task(run, "building", status=TaskStatus.BUILDING)
+        building.admission_wait_reason = BudgetWaitReason.UNREACHABLE
+        finished = make_task(run, "finished", status=TaskStatus.FINISHED)
+        finished.admission_wait_reason = BudgetWaitReason.UNREACHABLE
+        database_session.add_all([run, pending, building, finished, make_task(run, "pending-without-budget-wait")])
+        database_session.commit()
+        run_id = run.id
+        monkeypatch.setattr(budget_client, "budget_configured", lambda: True)
+        budget_calls = 0
+
+        def post_policy(url: str, *, json: dict[str, object], **_kwargs: object) -> httpx.Response:
+            nonlocal budget_calls
+            budget_calls += 1
+            assert url.endswith("/v1/policies/resolve")
+            assert json["run_ids"] == [str(run_id)]
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", url),
+                json={
+                    "enabled": enabled,
+                    "quota_members": ["fixture-model"],
+                    "used_tpm": 2_100_000,
+                    "admission_limit_tpm": 2_800_000,
+                    "holding_tasks": {str(run_id): 1},
+                },
+            )
+
+        monkeypatch.setattr(httpx, "post", post_policy)
+
+        if connect:
+            reads = 0
+            read_runs = results_module._read_runs
+
+            def finish_before_poll(
+                bind: Engine | Connection | None, benchmark_ids: Sequence[UUID]
+            ) -> results_module._RunSnapshot:
+                nonlocal reads
+                reads += 1
+                if reads == 2:
+                    with Session(bind=bind) as poll_session:
+                        persisted_run = poll_session.get(Benchmark, run_id)
+                        assert persisted_run is not None
+                        persisted_run.status = BenchmarkStatus.FINISHED
+                        poll_session.commit()
+                return read_runs(bind, benchmark_ids)
+
+            monkeypatch.setattr(results_module, "_read_runs", finish_before_poll)
+            monkeypatch.setattr(results_module, "RESULT_POLL_INTERVAL", 0)
+
+        response = client.get(
+            "/fetch-benchmark",
+            params={"benchmark_id": str(run_id), "connect": str(connect).lower()},
+            headers={"X-Api-Key": "fake"},
+        )
+
+        assert response.status_code == 200
+        payload = json.loads(response.text.splitlines()[0].removeprefix("data: ")) if connect else response.json()
+        assert payload["details"]["admission_wait_reason"] == BudgetWaitReason.UNREACHABLE.label
+        assert payload["details"]["budget"] == (
+            {"used_tpm": 2_100_000, "admission_limit_tpm": 2_800_000, "holding_tasks": 1, "waiting_tasks": 2}
+            if enabled and connect
+            else None
+        )
+
+        if connect:
+            lines = [line for line in response.text.splitlines() if line]
+            terminal = json.loads(lines[1].removeprefix("data: "))
+            assert lines[-2:] == ["event: complete", "data: {}"]
+        else:
+            run.status = BenchmarkStatus.FINISHED
+            database_session.commit()
+            terminal_response = client.get(
+                "/fetch-benchmark", params={"benchmark_id": str(run_id)}, headers={"X-Api-Key": "fake"}
+            )
+            assert terminal_response.status_code == 200
+            terminal = terminal_response.json()
+
+        assert payload["details"]["status"] == "IN_PROGRESS"
+        assert terminal["details"]["status"] == "FINISHED"
+        assert terminal["details"]["budget"] is None
+        assert terminal["details"]["admission_wait_reason"] == BudgetWaitReason.UNREACHABLE.label
+        assert budget_calls == int(connect)
+
     @pytest.mark.description(
         (
             "An active run must remain streamable while its task rows are being discovered.\n"
@@ -391,6 +496,27 @@ class TestBenchmarkStatusStream:
 
 @pytest.mark.description("Benchmark task pagination, filtering, and status sorting.")
 class TestBenchmarkTaskListing:
+    @pytest.mark.description("Build handoff waits appear in task detail, task listings, and run snapshots.")
+    @pytest.mark.parametrize("surface", ["task", "tasks", "snapshot"])
+    def test_build_handoff_wait(self, client: TestClient, database_session: Session, surface: str) -> None:
+        benchmark = make_benchmark(model="model", session=database_session)
+        task = make_task(benchmark, "held", status=TaskStatus.BUILDING)
+        task.admission_wait_reason = BudgetWaitReason.UNREACHABLE.value
+        database_session.add(task)
+        database_session.commit()
+        path = {
+            "task": f"/benchmarks/{benchmark.id}/tasks/held",
+            "tasks": f"/benchmarks/{benchmark.id}/tasks",
+            "snapshot": f"/fetch-benchmark?benchmark_id={benchmark.id}",
+        }[surface]
+
+        response = client.get(path, headers={"X-Api-Key": "fake"})
+
+        assert response.status_code == 200
+        body = response.json()
+        item = body["tasks"][0] if surface == "tasks" else body["details"] if surface == "snapshot" else body
+        assert item["admission_wait_reason"] == "model budget unreachable"
+
     @pytest.mark.description(
         (
             "Task listing must honor limit and offset while reporting the full count.\n"

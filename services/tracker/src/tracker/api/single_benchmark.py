@@ -10,11 +10,13 @@ from tracker.aws.cloudwatch_logs import CloudWatchBenchmarkLogLocations
 from tracker.aws.resolver import resolve_run_metadata_aws_runtime
 from tracker.aws.s3 import create_benchmark_url
 from tracker.database.models import Org
-from tracker.domain import TaskStatus
+from tracker.domain import TaskStatus, budget_wait_label, count_finished_tasks
 from tracker.repositories.cost import CostRepositoryDependency
 from tracker.services.costs import RunCosts, run_spend
 from tracker.services.datasets.rewards import headline_reward
 from tracker.repositories.benchmark import BenchmarkRepositoryDependency, TaskSort
+from tracker.repositories.model_budget import ModelBudgetRepositoryDependency
+from tracker.services.results import run_admission_waits
 from tracker.types import OrgContext, RunErrorHistoryPage, SingleBenchmarkResponse, TasksResponse, TaskSummary
 
 router = APIRouter(prefix="/benchmarks")
@@ -29,15 +31,10 @@ async def get_single_benchmark(
     benchmark: RunBenchmarkDependency,
     request: Request,
     repository: BenchmarkRepositoryDependency,
+    policies: ModelBudgetRepositoryDependency,
     org: Org = Depends(get_current_org),
 ) -> SingleBenchmarkResponse:
     task_state_counts = repository.task_state_counts([benchmark.id]).get(benchmark.id, {})
-    total = sum(task_state_counts.values())
-    finished = (
-        task_state_counts.get(TaskStatus.FINISHED, 0)
-        + task_state_counts.get(TaskStatus.ERROR, 0)
-        + task_state_counts.get(TaskStatus.STOPPED, 0)
-    )
 
     cloudwatch_url: str | None = None
     s3_bucket_url: str | None = None
@@ -69,12 +66,13 @@ async def get_single_benchmark(
         started_at=benchmark.started_at,
         finished_at=benchmark.finished_at,
         status=benchmark.status,
-        total_tasks=total,
-        finished_tasks=finished,
+        total_tasks=sum(task_state_counts.values()),
+        finished_tasks=count_finished_tasks(task_state_counts),
         task_state_counts={status.value: count for status, count in task_state_counts.items()},
         started_by_email=benchmark.started_by_email,
         final_score=repository.final_score(benchmark),
         error_message=benchmark.error_message,
+        admission_wait_reason=run_admission_waits([benchmark], repository, policies).get(benchmark.id, (0, None))[1],
         cloudwatch_url=cloudwatch_url,
         s3_bucket_url=s3_bucket_url,
         storage_bucket=storage_bucket,
@@ -181,6 +179,7 @@ def get_benchmark_tasks(
                 last_log_at=task.last_log_at,
                 error_message=error_message if task.status == TaskStatus.ERROR else None,
                 failure_category=category if task.status == TaskStatus.ERROR else None,
+                admission_wait_reason=budget_wait_label(task.status, task.admission_wait_reason),
                 reward=rewards.get(task.task_id),
             )
             for task, error_message, category in rows

@@ -7,7 +7,9 @@ from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
 
+from tracker import config
 from tracker.aws.clients import AWSClientProvider
+from tracker.aws.principal_guard import policy_guard, principal_guard
 from tracker.aws.tags import CREATED_BY_TAG
 from tracker.exceptions import (
     SecretAccessDeniedError,
@@ -23,6 +25,7 @@ from tracker.runtime.secrets import TENANT_SECRET_ROOT, SecretValue, secret_disp
 logger = logging.getLogger(__name__)
 
 _LIST_PAGE_SIZE = 100
+_SECRET_POLICY_ACTIONS = ["secretsmanager:PutResourcePolicy", "secretsmanager:DeleteResourcePolicy"]
 
 
 def _error_code(error: ClientError) -> str:
@@ -148,13 +151,30 @@ class SecretsManagerStore:
             try:
                 try:
                     await client.create_secret(  # pyright: ignore[reportUnknownMemberType]
-                        Name=name, SecretString=value, Tags=_tag_list(tags)
+                        Name=name,
+                        SecretString=value,
+                        Tags=_tag_list(tags),
+                        **({"KmsKeyId": config.TENANT_DATA_KMS_KEY_ID} if config.TENANT_DATA_KMS_KEY_ID else {}),
                     )
+                    created = True
                 except ClientError as error:
                     if _error_code(error) != "ResourceExistsException":
                         raise
                     await client.put_secret_value(SecretId=name, SecretString=value)  # pyright: ignore[reportUnknownMemberType]
-                    return
+                    created = False
+                guards = [
+                    guard
+                    for guard in (
+                        principal_guard(["secretsmanager:GetSecretValue"], ["*"]),
+                        policy_guard(_SECRET_POLICY_ACTIONS, ["*"]),
+                    )
+                    if guard is not None
+                ]
+                if guards:
+                    await client.put_resource_policy(  # pyright: ignore[reportUnknownMemberType]
+                        SecretId=name,
+                        ResourcePolicy=json.dumps({"Version": "2012-10-17", "Statement": guards}),
+                    )
             except ClientError as error:
                 if _error_code(error) == "InvalidRequestException" and "scheduled for deletion" in str(error):
                     raise SecretBeingDeletedError(
@@ -163,7 +183,7 @@ class SecretsManagerStore:
                 raise SecretsError(
                     f"Failed to save secret '{secret_display_name(name)}' ({_error_code(error)})"
                 ) from error
-            if created_by:
+            if created and created_by:
                 try:
                     await client.tag_resource(SecretId=name, Tags=_tag_list({**tags, CREATED_BY_TAG: created_by}))  # pyright: ignore[reportUnknownMemberType]
                 except ClientError as error:

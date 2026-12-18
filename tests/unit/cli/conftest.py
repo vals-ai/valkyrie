@@ -1,5 +1,6 @@
 import copy
 from collections.abc import Callable
+from typing import TypeVar
 
 import httpx
 import pytest
@@ -58,9 +59,15 @@ class MockTracker:
 
 @pytest.fixture
 def tracker(monkeypatch: pytest.MonkeyPatch) -> MockTracker:
+    return _install_tracker(monkeypatch, MockTracker())
+
+
+_Tracker = TypeVar("_Tracker", bound=MockTracker)
+
+
+def _install_tracker(monkeypatch: pytest.MonkeyPatch, mock: _Tracker) -> _Tracker:
     monkeypatch.setenv("VALKYRIE_URL", "https://tracker.test")
     monkeypatch.setenv("VALKYRIE_API_KEY", "test-key")
-    mock = MockTracker()
 
     async def handle(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         await request.aread()

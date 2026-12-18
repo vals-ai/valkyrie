@@ -160,6 +160,94 @@ def test_bucket_name_requires_the_prefix(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.mark.description(
+    "A stage with its own data key encrypts tenant buckets with it and denies reads and policy changes to others."
+)
+@pytest.mark.parametrize("valsmith_storage", [False, True])
+def test_new_tenant_bucket_denies_reads_outside_the_stage(
+    database_session: Session, s3: MagicMock, monkeypatch: pytest.MonkeyPatch, valsmith_storage: bool
+) -> None:
+    stage_roles = ("arn:aws:iam::123456789012:role/*-smith",)
+    bucket_roles = (*stage_roles, "arn:aws:iam::123456789012:role/ValSmithDatasetViewLambdaExecution")
+    monkeypatch.setattr(config, "TENANT_DATA_PRINCIPALS", stage_roles)
+    monkeypatch.setattr(config, "TENANT_BUCKET_PRINCIPALS", bucket_roles if valsmith_storage else ())
+    monkeypatch.setattr(config, "AWS_DEPLOYMENT_ACCOUNT_ID", "123456789012")
+    monkeypatch.setattr(
+        config, "TENANT_DATA_KMS_KEY_ID", "arn:aws:kms:us-east-1:123456789012:alias/valkyrie-smith-data"
+    )
+    org = _org(database_session, "acme.example")
+    s3.get_bucket_tagging.return_value = {"TagSet": [{"Key": "valkyrie:org-id", "Value": str(org.id)}]}
+
+    bucket = ensure_org_bucket(database_session, org)
+
+    statements = json.loads(s3.put_bucket_policy.call_args.kwargs["Policy"])["Statement"]
+    assert [statement["Sid"] for statement in statements] == [
+        "DenyInsecureTransport",
+        "DenyOtherStagePrincipals",
+        "DenyOtherStagePolicyChanges",
+    ]
+    assert statements[1]["Resource"] == [f"arn:aws:s3:::{bucket}", f"arn:aws:s3:::{bucket}/*"]
+    assert {"s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"} <= set(statements[1]["Action"])
+    assert statements[1]["Condition"] == {
+        "ArnNotLike": {"aws:PrincipalArn": list(bucket_roles if valsmith_storage else stage_roles)},
+        "BoolIfExists": {"aws:PrincipalIsAWSService": "false"},
+    }
+    assert statements[2]["Action"] == ["s3:PutBucketPolicy", "s3:DeleteBucketPolicy"]
+    assert statements[2]["Resource"] == [f"arn:aws:s3:::{bucket}"]
+    assert statements[2]["Condition"]["ArnNotLike"] == {
+        "aws:PrincipalArn": [*stage_roles, "arn:aws:iam::123456789012:root"]
+    }
+    encryption = s3.put_bucket_encryption.call_args.kwargs["ServerSideEncryptionConfiguration"]["Rules"][0]
+    assert encryption["ApplyServerSideEncryptionByDefault"] == {
+        "SSEAlgorithm": "aws:kms",
+        "KMSMasterKeyID": "arn:aws:kms:us-east-1:123456789012:alias/valkyrie-smith-data",
+    }
+
+
+@pytest.mark.description(
+    "An existing bucket's stage guards are replaced in place when the stage principals change, and left alone otherwise."
+)
+@pytest.mark.parametrize("principals_changed", [False, True])
+def test_existing_bucket_guards_follow_the_stage_principals(
+    database_session: Session, s3: MagicMock, monkeypatch: pytest.MonkeyPatch, principals_changed: bool
+) -> None:
+    stage_roles = ("arn:aws:iam::123456789012:role/*-smith",)
+    bucket_roles = (*stage_roles, "arn:aws:iam::123456789012:role/ValSmithDatasetViewLambdaExecution")
+    monkeypatch.setattr(config, "TENANT_DATA_PRINCIPALS", stage_roles)
+    monkeypatch.setattr(config, "AWS_DEPLOYMENT_ACCOUNT_ID", "123456789012")
+    org = _org(database_session, "acme.example")
+    bucket = tenant_bucket_name(org.name)
+    s3.get_bucket_tagging.return_value = {"TagSet": [{"Key": "valkyrie:org-id", "Value": str(org.id)}]}
+    ensure_org_bucket(database_session, org)
+    current = json.loads(s3.put_bucket_policy.call_args.kwargs["Policy"])
+    s3.put_bucket_policy.reset_mock()
+    other = {"Sid": "AllowAudit", "Effect": "Allow", "Principal": "*", "Action": "s3:GetBucketTagging"}
+    s3.get_bucket_policy.side_effect = None
+    s3.get_bucket_policy.return_value = {
+        "Policy": json.dumps({"Version": "2012-10-17", "Statement": [other, *current["Statement"]]})
+    }
+    org.storage_key = None
+    database_session.add(org)
+    database_session.commit()
+    if principals_changed:
+        monkeypatch.setattr(config, "TENANT_BUCKET_PRINCIPALS", bucket_roles)
+
+    assert ensure_org_bucket(database_session, org) == bucket
+
+    if not principals_changed:
+        s3.put_bucket_policy.assert_not_called()
+        return
+
+    statements = json.loads(s3.put_bucket_policy.call_args.kwargs["Policy"])["Statement"]
+    assert [statement["Sid"] for statement in statements] == [
+        "AllowAudit",
+        "DenyInsecureTransport",
+        "DenyOtherStagePrincipals",
+        "DenyOtherStagePolicyChanges",
+    ]
+    assert statements[2]["Condition"]["ArnNotLike"] == {"aws:PrincipalArn": list(bucket_roles)}
+
+
+@pytest.mark.description(
     (
         "A tenant's first bucket matches the deployment bucket's settings and is saved on the org row.\n"
         "\n"
@@ -326,7 +414,7 @@ def test_https_deny_is_not_duplicated(database_session: Session, s3: MagicMock, 
     if secure_transport == "false":
         assert ensure_org_bucket(database_session, org) == bucket
     else:
-        with pytest.raises(TenantBucketError, match="conflicting HTTPS policy statement"):
+        with pytest.raises(TenantBucketError, match="conflicting policy statement"):
             ensure_org_bucket(database_session, org)
     s3.put_bucket_policy.assert_not_called()
 

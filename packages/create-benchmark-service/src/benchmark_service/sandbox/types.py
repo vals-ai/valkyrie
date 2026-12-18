@@ -353,6 +353,9 @@ class SandboxConnectionError(SandboxError):
 class SandboxRejectedError(SandboxError):
     """The provider refuses this request every time, e.g. a missing snapshot or image or a suspended account."""
 
+    # Only set when the create request was refused before allocating a sandbox.
+    creation_rejected: bool = False
+
 
 class SandboxAccountRejectedError(SandboxRejectedError):
     """The provider refuses every request from this account until someone fixes it, e.g. depleted credits."""

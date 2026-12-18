@@ -46,7 +46,7 @@ from valkyrie.sdk.models.datasets import (
     validate_tag,
     validate_task_id,
 )
-from valkyrie.sdk.resources.runs import check_start_options, normalize_contract, post_start
+from valkyrie.sdk.resources.runs import check_start_options, normalize_contract, post_start, start_concurrency_fields
 from valkyrie.sdk.dataset_install import download_dataset
 from valkyrie.sdk.dataset_manifest import check_digests, check_script, lock_folders, read_manifest, wire_manifest
 from valkyrie.sdk.metric_script import metric_digest, read_metric_script
@@ -509,7 +509,7 @@ class DatasetsResource:
         benchmark: str | None = None,
         admission_id: UUID | None = None,
         model: str | None = None,
-        concurrency: int = 5,
+        concurrency: int | None = None,
         priority: int | None = None,
         task_ids: Sequence[str] | None = None,
         slice_str: str | None = None,
@@ -533,7 +533,6 @@ class DatasetsResource:
             contract=contract,
             admission_id=(admission_id or uuid4()) if contract.agent_release else admission_id,
             benchmark_name=name,
-            concurrency=concurrency,
             priority=priority,
             task_ids=list(task_ids) if task_ids else None,
             slice_str=slice_str,
@@ -542,6 +541,7 @@ class DatasetsResource:
             sandbox_provider=provider,
             project=project,
             dataset_ref=dataset,
+            **start_concurrency_fields(concurrency),
         )
         return await post_start(self._sdk, payload)
 

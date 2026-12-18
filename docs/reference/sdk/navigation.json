@@ -6,6 +6,7 @@
   "reference/sdk/runs",
   "reference/sdk/groups",
   "reference/sdk/benchmarks",
+  "reference/sdk/budget",
   "reference/sdk/agents",
   "reference/sdk/services",
   "reference/sdk/benchmark-definitions",

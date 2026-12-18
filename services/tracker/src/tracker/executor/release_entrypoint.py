@@ -103,6 +103,9 @@ _CALLER_CONTROLLED_ENV = (
     "DB_USERNAME",
     "HTTPS_PROXY",
     "HTTP_PROXY",
+    "MODEL_BUDGET_SERVICE_TOKEN",
+    "MODEL_BUDGET_TRACKER_ID",
+    "MODEL_BUDGET_URL",
     "all_proxy",
     "https_proxy",
     "http_proxy",
@@ -315,6 +318,7 @@ def _migration_operation(operation: str, arguments: list[str]) -> None:
     from alembic import command
     from alembic.config import Config
     from sqlmodel import Session
+
     from tracker.database.session import engine
     from tracker.repositories.executor_release import ExecutorReleaseRepository
 
@@ -355,7 +359,7 @@ def _migration_operation(operation: str, arguments: list[str]) -> None:
 
 def main() -> None:
     arguments = sys.argv[1:]
-    if len(arguments) < 11 or arguments[8] != "--runner-task-family":
+    if len(arguments) <= 10 or arguments[8] != "--runner-task-family":
         raise SystemExit("Release task requires its sealed configuration and an operation")
     task = ReleaseTaskConfig(
         db_secret_arn=arguments[0],
@@ -368,14 +372,14 @@ def main() -> None:
         tracker_desired_count=int(arguments[7]),
         runner_task_family=arguments[9],
     )
-    operation = arguments[10]
+    operation, *operation_arguments = arguments[10:]
 
-    if operation == "activate" and len(arguments) == 14:
+    if operation == "activate" and len(operation_arguments) == 3:
         release = ReleaseInput(
-            release_id=arguments[11],
-            artifact_uri=arguments[12],
-            artifact_digest=validate_executor_image_uri(arguments[12], task.image_repository),
-            protocol_version=arguments[13],
+            release_id=operation_arguments[0],
+            artifact_uri=operation_arguments[1],
+            artifact_digest=validate_executor_image_uri(operation_arguments[1], task.image_repository),
+            protocol_version=operation_arguments[2],
         )
         if release.protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
             raise ValueError(f"Unsupported executor protocol version: {release.protocol_version}")
@@ -389,11 +393,11 @@ def main() -> None:
 
     if operation.startswith("migration-"):
         _configure_database(task)
-        _migration_operation(operation, arguments[11:])
+        _migration_operation(operation, operation_arguments)
         return
-    if operation not in ("maintenance-begin", "maintenance-finish") or len(arguments) != 12:
+    if operation not in ("maintenance-begin", "maintenance-finish") or len(operation_arguments) != 1:
         raise SystemExit(f"Invalid sealed release task operation: {operation}")
-    maintenance = MaintenanceInput(target_sha=arguments[11])
+    maintenance = MaintenanceInput(target_sha=operation_arguments[0])
     _configure_database(task)
     if operation == "maintenance-begin":
         print(json.dumps(_begin_maintenance(task, maintenance), sort_keys=True))

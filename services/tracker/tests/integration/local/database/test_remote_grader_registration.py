@@ -21,10 +21,11 @@ from tracker.database.models import (
     RemoteGraderRegistration,
     TaskStatus,
 )
+from tracker.executor.control_queue import task_attempt_id
 from tracker.repositories.remote_grader import RemoteGraderRepository
 from tracker.secret_access import tenant_secret_prefix
 from tracker.services.runs.stop import apply_stop_benchmark
-from tracker.types import AgentContractRequest
+from tracker.types import AgentContractRequest, ModelBudgetGrantBinding, ModelBudgetGrantHandoff
 
 
 class ProjectSecret:
@@ -58,7 +59,7 @@ async def test_pickup_revokes_lease_after_persistence_failure(
             session,
             benchmark_id=benchmark.id,
             task_row_id=task.id,
-            attempt_id=grants.attempt_id_for(task),
+            attempt_id=task_attempt_id(task.id, task.started_at),
             worker_service="vcb",
             gateway_secret_ref=f"{tenant_secret_prefix(org.id)}model-gateway-{uuid4()}",
         )
@@ -144,8 +145,12 @@ async def test_pickup_revokes_lease_after_persistence_failure(
 )
 @pytest.mark.usefixtures("kms_grader_tokens")
 @pytest.mark.parametrize(
-    ("benchmark_name", "worker_service"),
-    [("vcb", "vcb"), ("vcb-1-100-package", "vcb-1-100")],
+    ("benchmark_name", "worker_service", "retained_budget"),
+    [
+        ("vcb", "vcb", False),
+        ("vcb-1-100-package", "vcb-1-100", False),
+        pytest.param("vcb", "vcb", True, id="budget-grant"),
+    ],
 )
 async def test_registered_remote_grading_attempt_survives_tracker_attempt_end_and_revokes_after_stop(
     postgres_engine: Engine,
@@ -153,6 +158,7 @@ async def test_registered_remote_grading_attempt_survives_tracker_attempt_end_an
     monkeypatch: pytest.MonkeyPatch,
     benchmark_name: str,
     worker_service: str,
+    retained_budget: bool,
 ) -> None:
     monkeypatch.setattr(remote_api, "secret_store", lambda org: ProjectSecret())
     monkeypatch.setenv("VCB_REMOTE_GRADER_WORKER_API_KEY", "vcb-worker")
@@ -175,10 +181,22 @@ async def test_registered_remote_grading_attempt_survives_tracker_attempt_end_an
         session.add(benchmark)
         session.flush()
         task = make_task(benchmark, "tracker-task", status=TaskStatus.EVALUATING)
+        if retained_budget:
+            task.model_budget_grant_generation = 1
+            task.model_budget_grant_binding = ModelBudgetGrantBinding(
+                attempt_id="generation-attempt",
+                model_key="openai/gpt-5",
+                workload_key="workload",
+                gateway_source="dev",
+                gateway_minter_id="minter",
+                handoff=ModelBudgetGrantHandoff(
+                    dispatch_id=uuid4(), valid_until=datetime.now(UTC), verified=True, phase_delivery="sealed"
+                ),
+            )
         session.add(task)
         session.commit()
         run_id, task_row_id = benchmark.id, task.id
-        tracker_attempt = grants.attempt_id_for(task)
+        tracker_attempt = task_attempt_id(task.id, task.started_at)
 
     with Session(postgres_engine) as issuer_session:
         authorization = grants.issue_remote_grader_grant(
@@ -309,7 +327,7 @@ async def test_registered_remote_grading_attempt_survives_tracker_attempt_end_an
                     {
                         "run_id": str(run_id),
                         "task_id": "tracker-task",
-                        "attempt_id": tracker_attempt,
+                        "attempt_id": "generation-attempt" if retained_budget else tracker_attempt,
                         "allowed_models": ["openai/gpt-5"],
                         "identity": {**grant_identity, "model_role": "judge"},
                         "egress": "*",
