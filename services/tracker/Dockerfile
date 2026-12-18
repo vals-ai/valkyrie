@@ -33,6 +33,7 @@ RUN python -m compileall -q /app/src
 FROM python:3.12-slim AS runtime
 ARG APT_UPGRADE_DATE
 RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*
+RUN pip uninstall -y pip
 
 WORKDIR /app
 
