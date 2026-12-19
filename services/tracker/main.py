@@ -76,7 +76,10 @@ from tracker.database.models import WalletStopCleanup
 from tracker.api.projects import (
     PROJECT_NOT_FOUND,
     find_project,
+    gateway_services_router,
+    key_requests_router,
     limit_requests_router,
+    project_key_directory_router,
     project_limits_router,
     preliminary_projects,
     raw_key_links_router,
@@ -177,8 +180,10 @@ from tracker.exceptions import (
     GatewayUnavailableError,
     InvalidRetryRequestError,
     InvalidSandboxConfigurationError,
+    KeyConflictError,
     LambdaError,
     ModelGatewayConfigurationError,
+    PersonalKeyForbiddenError,
     ProjectNotFoundError,
     ProjectServiceNotFoundError,
     RunLimitExceededError,
@@ -299,6 +304,7 @@ from tracker.services.datasets.versions import UnresolvedDatasetError, dataset_t
 from tracker.services.failures import is_rejected_request
 from tracker.services.final_views import create_final_view, final_view_s3_key, stored_final_view_key, upload_final_view
 from tracker.services.gateway.keys import prepare_project_gateway_key, selects_project_gateway_key
+from tracker.services.gateway.personal_key_sweep import AutomaticPersonalKeySweep
 from tracker.services.gateway.tokens import requires_scoped_gateway, scoped_gateway_url, validate_gateway_models
 from tracker.services.model_budgets import binding as budget_binding
 from tracker.services.model_budgets import policy as budget_policy
@@ -470,6 +476,7 @@ async def tracker_lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     retirement = AutomaticReleaseRetirement()
     dispatch_recovery = AutomaticDispatchRecovery()
     sandbox_cost = AutomaticSandboxCost()
+    personal_key_sweep = AutomaticPersonalKeySweep()
     run_holds = AutomaticRunHolds(_stop_held_run, _cleanup_wallet_run)
     scheduler = SharedPoolScheduler()
     service_capacity = ServiceCapacityScheduler()
@@ -480,6 +487,7 @@ async def tracker_lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     retirement.start()
     dispatch_recovery.start()
     sandbox_cost.start()
+    personal_key_sweep.start()
     run_holds.start()
     scheduler.start()
     service_capacity.start()
@@ -494,6 +502,7 @@ async def tracker_lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         await scheduler.stop()
         run_holds.stop()
         sandbox_cost.stop()
+        personal_key_sweep.stop()
         dispatch_recovery.stop()
         retirement.stop()
         run_limits_refresh.stop()
@@ -555,8 +564,11 @@ app.include_router(secrets_router)
 app.include_router(remote_grader_router)
 app.include_router(projects_router)
 app.include_router(limit_requests_router)
+app.include_router(project_key_directory_router)
 app.include_router(project_limits_router)
 app.include_router(raw_key_links_router)
+app.include_router(key_requests_router)
+app.include_router(gateway_services_router)
 app.include_router(run_groups_router)
 app.include_router(usage_tokens_router)
 v1 = APIRouter(prefix="/v1")
@@ -865,6 +877,16 @@ async def project_not_found_handler(_request: Request, exc: ProjectNotFoundError
 @app.exception_handler(ProjectServiceNotFoundError)
 async def project_service_not_found_handler(_request: Request, exc: ProjectServiceNotFoundError):
     raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.exception_handler(KeyConflictError)
+async def key_conflict_handler(_request: Request, exc: KeyConflictError):
+    raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.exception_handler(PersonalKeyForbiddenError)
+async def personal_key_forbidden_handler(_request: Request, exc: PersonalKeyForbiddenError):
+    raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 @app.exception_handler(TrackerServiceError)

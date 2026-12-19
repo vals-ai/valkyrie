@@ -87,6 +87,26 @@ using managed secrets.
 | `provision` | Request a Gateway key and save its request ID | Use supplied keys |
 | `automatic` | Request a Gateway key and save its request ID | Collect an approved key and select its secret references; a missing or unapproved binding blocks the run, with no supplied-key fallback |
 
+- `MODEL_GATEWAY_KEY_REQUESTS_OWNER=projects` files a new project's key request with the project service, not
+  the Gateway. Unset, the table above holds.
+- A key request that fails at create leaves the project saved with no key, as the Gateway path does. A member files it
+  again at `POST /projects/by-id/{project_id}/key-requests`, and the project service returns the same request.
+- Platform admins list and decide those requests at `GET /key-requests` and
+  `POST /projects/by-id/{project_id}/key-requests/{request_id}/{decision}`.
+- A member of the project's org or a platform admin requests a personal key at `POST /projects/by-id/{project_id}/personal-keys`.
+  The signed-in person owns the key and can collect, rotate, or revoke it under `.../personal-keys/{key_id}/`.
+- Gateway owns refresh until `MODEL_GATEWAY_LEGACY_RETIRED=true`. Before enabling, verify `DESCOPE_EXPECTED_ISSUER`, `DESCOPE_ORGANIZATION_ID`, live lookup access and every stored owner on the same stage.
+- Tracker checks the original issuer and subject, enabled status and company tenant. Confirmed deletion, disablement or departure suspends that issuer's keys.
+- A successful check restores eligible keys.
+- A lookup error or identity mismatch preserves the last decision. Tracker logs failures and retries after the next interval.
+- Only the worker holding the sweep's Postgres advisory lock runs it, so each owner is checked once per interval.
+- A whole sweep pass that fails, such as when Postgres cannot be reached, logs `personal_key_sweep_failed` and counts the `valkyrie.personal_key_sweep.pass_failed` Sentry metric. The next pass runs on schedule.
+- Only platform admins list, read and register the services that may own Gateway keys, at `GET /gateway-services`, `GET /gateway-services/{service_id}` and `POST /gateway-services` (201). Anyone else gets 403.
+  - Blank names get 422. Different service IDs may share a name.
+- A platform admin requests a service key at `POST /projects/by-id/{project_id}/service-keys`.
+  Collect or rotate it at the corresponding key route.
+- A personal or service key can start with a daily, weekly, or monthly cap, including zero.
+  Manage the cap afterward at `/projects/by-id/{project_id}/key-limits`.
 - For a standalone AWS-backed Tracker explicitly using `provision` or `automatic`, set
   `MODEL_GATEWAY_URL` and `MODEL_GATEWAY_MACHINE_API_KEY` in the Tracker process.
 - Tracker reads them when requesting or collecting a key, not at startup.

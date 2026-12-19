@@ -8,20 +8,30 @@ from fastapi import Depends
 from sqlalchemy import text
 from sqlmodel import Session, col, select
 
-from tracker.clients.projects import ProjectServiceUnavailableError, project_service
+from tracker.clients.projects import ProjectServiceUnavailableError, RequestKind, project_service
 from tracker.database.session import get_session
 from tracker.database.models import Benchmark, Project, RunProject, SpendType
 from tracker.logging import get_logger
 from tracker.exceptions import (
+    KeyConflictError,
+    PersonalKeyForbiddenError,
     ProjectHandleTakenError,
     ProjectLimitRequestDecidedError,
     ProjectLimitRequestNotFoundError,
     ProjectNameTakenError,
     ProjectNotFoundError,
     ProjectServiceNotFoundError,
+    TrackerServiceError,
 )
 from tracker.repositories.advisory_lock import advisory_lock_key
-from tracker.types import ProjectLimit
+from tracker.types import (
+    PersonalKeyOwner,
+    ProjectBudgetSpend,
+    ProjectDirectoryResponse,
+    ProjectKeyCapInput,
+    ProjectKeyCapRecord,
+    ProjectLimit,
+)
 
 
 DEFAULT_PROJECT_HANDLE = "default"
@@ -148,9 +158,33 @@ class ProjectRepository:
         except httpx.HTTPError as error:
             raise ProjectServiceUnavailableError() from error
 
-    def limits(self, org_id: UUID) -> list[dict[str, Any]]:
+    def grouped_budget_spend(self, project: Project) -> ProjectBudgetSpend:
         try:
-            return self._service.limits(org_id)
+            return self._service.grouped_budget_spend(project.org_id, project.id)
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+
+    def key_caps(self, project: Project) -> list[ProjectKeyCapRecord]:
+        try:
+            return self._service.key_caps(project.org_id, project.id)
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+
+    def set_key_cap(self, project: Project, key_id: UUID, cap: ProjectKeyCapInput) -> ProjectKeyCapRecord:
+        try:
+            return self._service.set_key_cap(project.org_id, project.id, key_id, cap)
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+
+    def clear_key_cap(self, project: Project, key_id: UUID, expected_revision: int) -> None:
+        try:
+            self._service.clear_key_cap(project.org_id, project.id, key_id, expected_revision)
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+
+    def limits(self, org_id: UUID, include_spend: bool) -> list[dict[str, Any]]:
+        try:
+            return self._service.limits(org_id, include_spend)
         except httpx.HTTPError as error:
             raise ProjectServiceUnavailableError() from error
 
@@ -172,20 +206,85 @@ class ProjectRepository:
             raise ProjectServiceUnavailableError() from error
         return None if response.status_code == 204 else response.json()
 
-    def limit_requests(self, project: Project, method: str, path: str = "", body: object = None) -> Any:
-        response = self._service.limit_requests(project, method, path, body)
-        if response.status_code == 404:
-            raise ProjectLimitRequestNotFoundError(response.json()["detail"])
-        if response.status_code == 409:
-            raise ProjectLimitRequestDecidedError(response.json()["detail"])
+    def project_key_directory(self, org_id: UUID) -> ProjectDirectoryResponse:
         try:
-            return response.raise_for_status().json()
+            return self._service.project_key_directory(org_id)
         except httpx.HTTPError as error:
             raise ProjectServiceUnavailableError() from error
 
-    def limit_request_queue(self, status: str | None) -> Any:
+    def project_keys(self, org_id: UUID, project_id: UUID, method: str = "GET", path: str = "") -> Any:
         try:
-            return self._service.limit_request_queue(status).raise_for_status().json()
+            response = self._service.project_keys(org_id, project_id, method, path)
+            if response.status_code == 404:
+                raise ProjectServiceNotFoundError(response.json()["detail"])
+            response = response.raise_for_status()
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+        return None if response.status_code == 204 else response.json()
+
+    def personal_keys(
+        self, org_id: UUID, project_id: UUID, owner_subject: str, path: str = "", body: dict[str, Any] | None = None
+    ) -> Any:
+        try:
+            response = self._service.personal_keys(
+                org_id, project_id, path, (body or {}) | {"owner_subject": owner_subject}
+            )
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+        if response.status_code == 403:
+            raise PersonalKeyForbiddenError(response.json()["detail"])
+        return _json_or_raise(response, KeyConflictError)
+
+    def personal_key_owners(self) -> list[PersonalKeyOwner]:
+        try:
+            rows = self._service.personal_key_owners().raise_for_status().json()
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+        return [PersonalKeyOwner.model_validate(row) for row in rows]
+
+    def record_owner_eligibility(self, owner: PersonalKeyOwner, eligible: bool) -> None:
+        self._owner_write(
+            "/verified" if eligible else "/suspend",
+            {
+                "owner_issuer": owner.owner_issuer,
+                "owner_subject": owner.owner_subject,
+                "org_id": str(owner.org_id) if eligible else None,
+                "observed_at": owner.observed_at.isoformat(),
+            },
+        )
+
+    def _owner_write(self, path: str, body: dict[str, str | None]) -> None:
+        try:
+            _ = self._service.personal_key_owners("POST", path, body).raise_for_status()
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+
+    def services(self, method: str = "GET", path: str = "", body: dict[str, str] | None = None) -> Any:
+        try:
+            response = self._service.services(method, path, body)
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+        return _json_or_raise(response, conflict=None)
+
+    def service_keys(self, org_id: UUID, project_id: UUID, path: str, body: dict[str, Any]) -> Any:
+        try:
+            response = self._service.service_keys(org_id, project_id, path, body)
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+        return _json_or_raise(response, KeyConflictError)
+
+    def limit_requests(
+        self, project: Project, method: str, path: str = "", body: object = None, kind: RequestKind = "limit"
+    ) -> Any:
+        try:
+            response = self._service.limit_requests(project, method, path, body, kind)
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+        return _json_or_raise(response, ProjectLimitRequestDecidedError, not_found=ProjectLimitRequestNotFoundError)
+
+    def limit_request_queue(self, status: str | None, kind: RequestKind = "limit") -> Any:
+        try:
+            return self._service.limit_request_queue(status, kind).raise_for_status().json()
         except httpx.HTTPError as error:
             raise ProjectServiceUnavailableError() from error
 
@@ -233,3 +332,18 @@ class ProjectRepository:
 
 
 ProjectRepositoryDependency = Annotated[ProjectRepository, Depends(ProjectRepository)]
+
+
+def _json_or_raise(
+    response: httpx.Response,
+    conflict: type[TrackerServiceError] | None,
+    not_found: type[TrackerServiceError] = ProjectServiceNotFoundError,
+) -> Any:
+    if response.status_code == 404:
+        raise not_found(response.json()["detail"])
+    if response.status_code == 409 and conflict is not None:
+        raise conflict(response.json()["detail"])
+    try:
+        return response.raise_for_status().json()
+    except httpx.HTTPError as error:
+        raise ProjectServiceUnavailableError() from error

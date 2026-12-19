@@ -14,6 +14,7 @@ from uuid import UUID, uuid4, uuid5
 from benchmark_service import SandboxSource
 from benchmark_service.client import BenchmarkServiceClient
 from benchmark_service.schemas import DatasetVersion
+from pydantic.json_schema import SkipJsonSchema
 from pydantic import (
     AfterValidator,
     AwareDatetime,
@@ -548,16 +549,68 @@ class ProjectLimit(BaseModel):
     reason: str | None = None
 
 
+class ProjectBudgetSpendRow(BaseModel):
+    bucket: datetime
+    managed_key: str | None
+    member: str | None
+    model: str | None
+    benchmark: str | None
+    cost: Decimal | None
+
+
+class ProjectBudgetSpend(BaseModel):
+    data_through: datetime
+    rows: list[ProjectBudgetSpendRow]
+    total: Decimal
+    limit_dollars: Decimal | None
+    started_at: datetime
+
+
+class ProjectKeyCap(BaseModel):
+    limit_dollars: Decimal = Field(ge=0)
+    period: Literal["daily", "weekly", "monthly"]
+
+
+class ProjectKeyCapInput(ProjectKeyCap):
+    expected_revision: Annotated[int, Field(gt=0, strict=True)] | None
+
+
+class ProjectKeyCapRecord(BaseModel):
+    limit_dollars: Decimal | None = Field(ge=0)
+    period: Literal["daily", "weekly", "monthly"]
+    key_id: UUID
+    revision: int
+
+
 class ProjectLimitSummary(BaseModel):
     handle: str
     limit_dollars: float
     reason: str | None
     applied: bool
     since: datetime
+    spend_usd: float | None = None
 
 
 class ProjectLimitsResponse(BaseModel):
     limits: list[ProjectLimitSummary]
+
+
+class ProjectDirectoryAllowance(BaseModel):
+    limit_dollars: Decimal
+    spend_dollars: Decimal | None
+    remaining_dollars: Decimal | None
+
+
+class ProjectDirectoryEntry(BaseModel):
+    project_id: UUID
+    active_key_names: list[str]
+    pending_key_names: list[str]
+    awaiting_project_approval: bool
+    allowance: ProjectDirectoryAllowance | None
+
+
+class ProjectDirectoryResponse(BaseModel):
+    projects: list[ProjectDirectoryEntry] | None
 
 
 class RawKey(BaseModel):
@@ -568,6 +621,119 @@ class RawKey(BaseModel):
 
 class RawKeyLink(RawKey):
     project_handle: str = Field(min_length=1)
+
+
+class ProjectKey(BaseModel):
+    id: UUID
+    project_id: UUID
+    kind: Literal["project", "personal", "service"] = "project"
+    owner_subject: str | None = None
+    service_id: UUID | None = None
+    status: Literal["pending_collection", "active", "revoked"]
+    gateway_sync_pending: bool | SkipJsonSchema[None] = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="A Gateway update is queued. Read the key again to check for acknowledgment. Missing means unknown.",
+    )
+    revision: int = 1
+    display_name: str | None = None
+    description: str | None = None
+    created_at: datetime
+    suspended_at: datetime | None = None
+
+
+class ListedProjectKey(ProjectKey):
+    service_name: str | None
+    can_collect: bool
+    can_rotate: bool
+    can_revoke: bool
+    revoke_as: Literal["personal", "platform_admin"] | None
+
+
+class ProjectKeysResponse(BaseModel):
+    project_id: UUID
+    org_id: UUID
+    project_name: str
+    project_archived: bool
+    project_approved: bool
+    project_ready: bool
+    owner_mode: bool
+    platform_admin: bool
+    can_create_personal: bool
+    can_create_service: bool
+    project_limit_dollars: str | None
+    key_requests: list["ProjectKeyRequest"]
+    keys: list[ListedProjectKey]
+
+
+class ProjectKeySource(ProjectKey):
+    owner_issuer: str | None
+    service_name: str | None
+    rotation_ready: bool
+    revoke_pending: bool
+
+
+class ProjectKeysSource(BaseModel):
+    project_name: str
+    project_archived: bool
+    project_approved: bool
+    project_ready: bool
+    owner_mode: bool
+    personal_key_issuer: str | None
+    project_limit_dollars: str | None
+    key_requests: list["ProjectKeyRequest"]
+    keys: list[ProjectKeySource]
+
+
+class ProjectKeySecret(BaseModel):
+    key: ProjectKey
+    secret: str
+
+
+class KeyIssuanceCap(ProjectKeyCap):
+    model_config = ConfigDict(extra="forbid")
+
+
+class KeyCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+    key_limit: KeyIssuanceCap | None = None
+
+
+class PersonalKeyCreate(KeyCreate):
+    pass
+
+
+class ServiceKeyCreate(KeyCreate):
+    service_id: UUID
+
+
+class KeyRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=1)
+
+
+class PersonalKeyOwner(BaseModel):
+    owner_issuer: str | None = None
+    org_id: UUID
+    owner_subject: str
+    observed_at: AwareDatetime
+
+
+class GatewayServiceCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: NonBlankText
+
+
+class GatewayService(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    id: UUID
 
 
 class ProjectBudget(BaseModel):
@@ -592,6 +758,12 @@ class LimitDecision(str, Enum):
     DENY = "deny"
 
 
+class KeyApprovalInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    initial_limit_dollars: Decimal = Field(gt=0)
+
+
 class LimitRequestInput(BaseModel):
     limit_dollars: Decimal = Field(gt=0)
     reason: str = Field(min_length=1)
@@ -610,6 +782,18 @@ class LimitRequest(LimitRequestInput):
 class QueuedLimitRequest(LimitRequest):
     org_id: UUID
     organization: str
+
+
+class ProjectKeyRequest(LimitRequest):
+    key_id: UUID | None
+
+
+class QueuedKeyRequest(ProjectKeyRequest):
+    org_id: UUID
+    organization: str
+    project_name: str
+    project_archived: bool
+    has_project_limit: bool
 
 
 RESOURCE_NAME_PATTERN = r"[a-z0-9]+(?:[._-][a-z0-9]+)*"

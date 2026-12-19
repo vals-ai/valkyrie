@@ -84,6 +84,7 @@ class LoginIdentity:
     organizations: dict[str, tuple[str, ...]]
     organization: str | None
     permissions: tuple[str, ...] = ()
+    personal_key_issuer: str | None = None
 
     @property
     def current_organization(self) -> str:
@@ -361,6 +362,23 @@ def get_current_org(identity: RequestIdentity = Depends(get_current_identity)) -
     return identity.org
 
 
+async def resolve_request_identity(request: Request, session: Session) -> RequestIdentity:
+    return await get_current_identity(await _get_credentials(request), session)
+
+
+async def platform_permissions(management: MGMT, user: Mapping[str, Any]) -> set[str]:
+    if not (role_names := user.get("roleNames")):
+        return set()
+    with descope.descope_call("load project roles"):
+        response = await descope.run_in_executor(descope.load_project_roles, management)
+    return {
+        permission
+        for role in response["roles"]
+        if not role.get("tenantId") and role["name"] in role_names
+        for permission in role.get("permissionNames") or ()
+    }
+
+
 async def get_current_login(request: Request) -> LoginIdentity:
     management = descope.descope_management()
     if management is None:
@@ -376,24 +394,19 @@ async def get_current_login(request: Request) -> LoginIdentity:
     key_id, user_id = _bearer_subject(claims)
     if key_id is not None or user_id is None:
         raise HTTPException(status_code=403, detail=LOGIN_REQUIRED)
-    if (user := await descope.live_user(user_id)) is None:
+    user = await descope.live_user(user_id)
+    if user is None or ("status" in user and user["status"] != "enabled"):
         raise HTTPException(status_code=403, detail=LOGIN_REQUIRED)
     organizations = descope.user_tenant_roles(user)
-    permissions: set[str] = set()
-    if role_names := user.get("roleNames"):
-        with descope.descope_call("load project roles"):
-            response = await descope.run_in_executor(descope.load_project_roles, management)
-            permissions = {
-                permission
-                for role in response["roles"]
-                if not role.get("tenantId") and role["name"] in role_names
-                for permission in role.get("permissionNames") or ()
-            }
+    permissions = await platform_permissions(management, user)
     organization = _chosen_organization(list(organizations), credential.tenant, claims)
     add_request_fields(
         auth_method="session", actor=user_id, org=organization if organization in organizations else None
     )
     return LoginIdentity(
+        personal_key_issuer=claims.get("iss")
+        if user.get("status") == "enabled" and user.get("userId") == user_id
+        else None,
         user_id=user_id,
         login_id=descope.primary_login_id(user) or user_id,
         email=descope.string_claim(user, "email", lowercase=True) if user.get("verifiedEmail") is True else None,

@@ -6,18 +6,20 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
+from typing import cast
 from unittest.mock import Mock
 from uuid import UUID
 
+import boto3
 import httpx
 import pytest
 from botocore.exceptions import BotoCoreError
 from projects import budget_sweep
 from projects.gateway import registry_gateway as gateway
-from projects.models import Base, Project, ProjectLimit, SpendType
+from projects.models import Base, ManagedKeyLimit, Project, ProjectLimit, SpendType
 from projects.schemas import LimitedProject
 from projects.spend_upstreams import SpendUnavailable
-from projects.usage_spend import usage_spend
+from projects.usage_spend import UsageSpend
 from sqlalchemy import Connection, Engine, create_engine
 from sqlalchemy.orm import Session
 
@@ -25,26 +27,35 @@ NOW = datetime(2026, 11, 25, 20, tzinfo=UTC)
 PID = UUID(int=10)
 OTHER_PID = UUID(int=11)
 UNCAPPED_PID = UUID(int=12)
+KEY_ID = UUID(int=13)
 EXCEEDED_PATH = "/admin/managed-auth/machine/projects/{}/limit-exceeded"
+KEY_PATH = "/admin/managed-auth/machine/keys/{}/limit-exceeded"
 Rig = tuple[Engine, "Upstream", budget_sweep.BudgetSweep]
 
 
 @dataclass
 class Upstream:
     spend: dict[UUID, Decimal] = field(default_factory=lambda: {PID: Decimal("0.01")})
+    key_attributed_project: UUID = PID
     age: int = 0
     spend_failure: Exception | None = None
+    incomplete_projects: set[UUID] = field(default_factory=set)
     write_failures: dict[str, int | httpx.ReadTimeout] = field(default_factory=dict)
     flagged: bool = False
-    spend_reads: list[tuple[list[LimitedProject], datetime]] = field(default_factory=list)
+    spend_reads: list[list[dict[str, object]]] = field(default_factory=list)
     clock: Mock = field(default_factory=lambda: Mock(return_value=NOW))
     lock: Mock = field(default_factory=lambda: Mock(return_value=True))
     writes: list[httpx.Request] = field(default_factory=list)
 
     def respond(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/aggregate/batch":
+            return self.respond_spend(request)
         assert request.url.host == "gateway.test"
         assert request.method in ("PUT", "DELETE")
-        assert request.url.path in {EXCEEDED_PATH.format(pid) for pid in (PID, OTHER_PID, UNCAPPED_PID)}
+        assert request.url.path in {
+            KEY_PATH.format(KEY_ID),
+            *(EXCEEDED_PATH.format(pid) for pid in (PID, OTHER_PID, UNCAPPED_PID)),
+        }
         self.writes.append(request)
         failure = self.write_failures.get(request.method)
         if isinstance(failure, int):
@@ -55,15 +66,32 @@ class Upstream:
             raise failure
         return httpx.Response(204)
 
-    def budget_spend(
-        self, projects: list[LimitedProject], now: datetime | None = None
-    ) -> tuple[datetime, dict[UUID, Decimal]]:
-        self.spend_reads.append((projects, now or NOW))
+    def respond_spend(self, request: httpx.Request) -> httpx.Response:
+        body: dict[str, list[dict[str, object]]] = json.loads(request.content)
+        self.spend_reads.append(body["requests"])
         if self.spend_failure is not None:
             raise self.spend_failure
-        return NOW - timedelta(minutes=self.age), {
-            project.id: self.spend.get(project.id, Decimal(0)) for project in projects
-        }
+        results: list[dict[str, object]] = []
+        for query in body["requests"]:
+            filters = cast(dict[str, str], query["filters"])
+            if "project" in filters:
+                project_id = UUID(filters["project"])
+                truncated = project_id in self.incomplete_projects
+            else:
+                assert filters == {"managedKey": str(KEY_ID)}
+                project_id = self.key_attributed_project
+                truncated = False
+            results.append(
+                {
+                    "status": 200,
+                    "body": {
+                        "asOf": (NOW - timedelta(minutes=self.age)).isoformat(),
+                        "truncated": truncated,
+                        "rows": [{"cost": str(self.spend.get(project_id, Decimal(0)))}],
+                    },
+                }
+            )
+        return httpx.Response(200, json={"results": results})
 
 
 def add_project(session: Session, pid: UUID, org_id: UUID, limit: Decimal | None) -> None:
@@ -82,10 +110,101 @@ def add_project(session: Session, pid: UUID, org_id: UUID, limit: Decimal | None
         session.add(ProjectLimit(project_id=pid, limit_dollars=limit, version=1, updated_at=NOW))
 
 
+@pytest.mark.description("A key cap blocks at its period's spend and clears when its cap is removed.")
+def test_sweeps_key_caps(rig: Rig) -> None:
+    database, upstream, sweeper = rig
+    upstream.spend[UNCAPPED_PID] = Decimal("0.03")
+    upstream.key_attributed_project = UNCAPPED_PID
+    with Session(database) as session:
+        add_project(session, UNCAPPED_PID, UUID(int=1), None)
+        session.add(
+            ManagedKeyLimit(key_id=KEY_ID, project_id=UNCAPPED_PID, limit_dollars=Decimal("0.03"), period="daily")
+        )
+        session.commit()
+
+    sweeper.sweep_limit_exceeded(database)
+    with Session(database) as session:
+        cap = session.get(ManagedKeyLimit, KEY_ID)
+        assert cap is not None
+        cap.limit_dollars = None
+        session.commit()
+    upstream.spend_failure = SpendUnavailable("offline")
+    upstream.clock.return_value = NOW + timedelta(seconds=1)
+    sweeper.sweep_limit_exceeded(database)
+
+    assert [request.method for request in upstream.writes if request.url.path == KEY_PATH.format(KEY_ID)] == [
+        "PUT",
+        "DELETE",
+    ]
+
+
+@pytest.mark.description("A rejected key mark precedes the project clear and retries on the next sweep.")
+def test_project_to_key_handoff(rig: Rig) -> None:
+    database, upstream, sweeper = rig
+    project_path = EXCEEDED_PATH.format(PID)
+    key_path = KEY_PATH.format(KEY_ID)
+    upstream.spend[PID] = Decimal("0.03")
+    assert sweep(rig) == ["PUT"]
+
+    with Session(database) as session:
+        cap = session.get(ProjectLimit, PID)
+        assert cap is not None
+        cap.limit_dollars = Decimal("0.04")
+        session.add(ManagedKeyLimit(key_id=KEY_ID, project_id=PID, limit_dollars=Decimal("0.02"), period="daily"))
+        session.commit()
+    upstream.writes.clear()
+    upstream.write_failures["PUT"] = 503
+    upstream.clock.return_value = NOW + timedelta(seconds=1)
+    sweeper.sweep_limit_exceeded(database)
+
+    assert [(request.method, request.url.path) for request in upstream.writes] == [
+        ("PUT", key_path),
+        ("DELETE", project_path),
+    ]
+    del upstream.write_failures["PUT"]
+    upstream.writes.clear()
+    retry_at = NOW + timedelta(seconds=2)
+    upstream.clock.return_value = retry_at
+    sweeper.sweep_limit_exceeded(database)
+
+    (retry,) = upstream.writes
+    assert (retry.method, retry.url.path) == ("PUT", key_path)
+    assert json.loads(retry.content) == {
+        "evaluated_at": retry_at.isoformat(),
+        "expires_at": "2026-11-26T00:00:00+00:00",
+    }
+
+
+@pytest.mark.description("A project mark precedes the clear of a key cap that is raised or removed.")
+@pytest.mark.parametrize("key_limit", [Decimal("0.04"), None], ids=["raised", "removed"])
+def test_key_to_project_handoff(rig: Rig, key_limit: Decimal | None) -> None:
+    database, upstream, sweeper = rig
+    key_path = KEY_PATH.format(KEY_ID)
+    with Session(database) as session:
+        session.add(ManagedKeyLimit(key_id=KEY_ID, project_id=PID, limit_dollars=Decimal("0.01"), period="daily"))
+        session.commit()
+    sweep(rig)
+    assert ("PUT", key_path) in [(request.method, request.url.path) for request in upstream.writes]
+
+    with Session(database) as session:
+        cap = session.get(ManagedKeyLimit, KEY_ID)
+        assert cap is not None
+        cap.limit_dollars = key_limit
+        session.commit()
+    upstream.spend[PID] = Decimal("0.03")
+    upstream.writes.clear()
+    upstream.clock.return_value = NOW + timedelta(seconds=1)
+    sweeper.sweep_limit_exceeded(database)
+
+    assert [(request.method, request.url.path) for request in upstream.writes] == [
+        ("PUT", EXCEEDED_PATH.format(PID)),
+        ("DELETE", key_path),
+    ]
+
+
 @pytest.fixture
 def rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Rig]:
     upstream = Upstream()
-    monkeypatch.setattr(budget_sweep, "usage_spend", lambda: upstream)
     monkeypatch.setattr(budget_sweep, "datetime", Mock(now=upstream.clock))
     monkeypatch.setattr(Connection, "scalar", upstream.lock)
     monkeypatch.setattr(httpx, "Client", partial(httpx.Client, transport=httpx.MockTransport(upstream.respond)))
@@ -94,7 +213,8 @@ def rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Rig]:
     monkeypatch.setenv("USAGE_API_URL", "https://example.lambda-url.us-east-1.on.aws")
     monkeypatch.setenv("GATEWAY_STAGE", "dev")
     gateway.cache_clear()
-    usage_spend.cache_clear()
+    spend = UsageSpend(session=boto3.Session(aws_access_key_id="test", aws_secret_access_key="test"))
+    monkeypatch.setattr(budget_sweep, "usage_spend", lambda: spend)
     bound = create_engine(f"sqlite:///{tmp_path / 'sweep.db'}")
     Base.metadata.create_all(bound)
     with Session(bound) as session:
@@ -105,7 +225,6 @@ def rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Rig]:
     sweeper.close()
     bound.dispose()
     gateway.cache_clear()
-    usage_spend.cache_clear()
 
 
 def sweep(rig: Rig, times: int = 1) -> list[str]:
@@ -139,26 +258,52 @@ def test_exceeded_write_uses_project_key(rig: Rig, method: str) -> None:
         assert dict(request.url.params) == {"evaluated_at": NOW.isoformat()}
 
 
-@pytest.mark.description("The sweep pulls all capped projects in one bulk Usage API read and writes Gateway flags.")
-def test_bulk_usage_spend_read(rig: Rig) -> None:
+@pytest.mark.description("A retagged run still blocks its capped key after the destination project is marked.")
+def test_retagged_run_still_blocks_key(rig: Rig) -> None:
+    database, upstream, _ = rig
+    imported_start = NOW - timedelta(minutes=12, seconds=34)
+    with Session(database) as session:
+        session.get_one(ProjectLimit, PID).gateway_started_at = imported_start
+        add_project(session, OTHER_PID, UUID(int=1), Decimal("0.02"))
+        session.add(ManagedKeyLimit(key_id=KEY_ID, project_id=PID, limit_dollars=Decimal("0.01"), period="monthly"))
+        session.commit()
+    upstream.spend = {OTHER_PID: Decimal("0.03")}
+    upstream.key_attributed_project = OTHER_PID
+
+    sweep(rig)
+    (requests,) = upstream.spend_reads
+    assert [request["filters"] for request in requests] == [
+        {"org": str(UUID(int=1)), "project": str(PID)},
+        {"org": str(UUID(int=1)), "project": str(OTHER_PID)},
+        {"managedKey": str(KEY_ID)},
+    ]
+    assert [request["range"] for request in requests] == [
+        {"start": imported_start.isoformat(), "end": "2026-11-26T00:00:00+00:00"},
+        {"start": "2026-11-25T00:00:00+00:00", "end": "2026-11-26T00:00:00+00:00"},
+        {"start": "2026-11-01T00:00:00+00:00", "end": "2026-11-26T00:00:00+00:00"},
+    ]
+    assert [(w.method, w.url.path, w.headers["Authorization"]) for w in upstream.writes] == [
+        ("PUT", EXCEEDED_PATH.format(OTHER_PID), "Bearer test-project-key"),
+        ("PUT", KEY_PATH.format(KEY_ID), "Bearer test-project-key"),
+        ("DELETE", EXCEEDED_PATH.format(PID), "Bearer test-project-key"),
+    ]
+
+
+@pytest.mark.description("Incomplete spend skips a project decision but cannot suppress its zero-dollar key block.")
+def test_sweep_marks_complete_project(rig: Rig) -> None:
     database, upstream, _ = rig
     with Session(database) as session:
         add_project(session, OTHER_PID, UUID(int=2), Decimal("0.02"))
+        session.add(ManagedKeyLimit(key_id=KEY_ID, project_id=PID, limit_dollars=Decimal(0), period="daily"))
         session.commit()
-    upstream.spend = {PID: Decimal("0.02"), OTHER_PID: Decimal("0.01")}
+    upstream.incomplete_projects = {PID}
+    upstream.spend = {OTHER_PID: Decimal("0.03")}
 
-    assert sweep(rig) == ["PUT", "DELETE"]
-    assert len(upstream.spend_reads) == 1
-    projects, read_at = upstream.spend_reads[0]
-    assert read_at == NOW
-    assert [(project.id, project.org_id, project.since) for project in projects] == [
-        (PID, UUID(int=1), NOW),
-        (OTHER_PID, UUID(int=2), NOW),
-    ]
-    assert [(w.method, w.url.path, w.headers["Authorization"]) for w in upstream.writes] == [
-        ("PUT", EXCEEDED_PATH.format(PID), "Bearer test-project-key"),
-        ("DELETE", EXCEEDED_PATH.format(OTHER_PID), "Bearer test-project-key"),
-    ]
+    assert sweep(rig) == ["PUT", "PUT"]
+    assert upstream.writes[0].url.path == EXCEEDED_PATH.format(OTHER_PID)
+    assert upstream.writes[1].url.path == KEY_PATH.format(KEY_ID)
+    assert json.loads(upstream.writes[1].content) == {"evaluated_at": NOW.isoformat()}
+    assert all("managedKey" not in cast(dict[str, str], request["filters"]) for request in upstream.spend_reads[0])
 
 
 @pytest.mark.description("The sweep does not clear when data ages past the freshness bound while reading spend.")
@@ -169,6 +314,23 @@ def test_rechecks_spend_freshness_before_clear(rig: Rig) -> None:
     upstream.clock.side_effect = [NOW - timedelta(seconds=1), NOW + timedelta(seconds=1)]
 
     assert sweep(rig) == []
+
+
+@pytest.mark.description("A key write can age spend past the freshness bound before a project clear.")
+def test_rechecks_spend_freshness_after_key_write(rig: Rig) -> None:
+    database, upstream, _ = rig
+    with Session(database) as session:
+        session.add(ManagedKeyLimit(key_id=KEY_ID, project_id=PID, limit_dollars=Decimal("0.01"), period="daily"))
+        session.commit()
+    upstream.age = 15
+
+    def now(_: object) -> datetime:
+        return NOW + timedelta(seconds=1 if upstream.writes else 0)
+
+    upstream.clock.side_effect = now
+
+    assert sweep(rig) == ["PUT"]
+    assert upstream.writes[0].url.path == KEY_PATH.format(KEY_ID)
 
 
 @pytest.mark.description("Spend at or above the limit is reported each tick, and clears need fresh data.")

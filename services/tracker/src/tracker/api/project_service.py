@@ -496,6 +496,8 @@ class CatalogProject(BaseModel):
     created_at: datetime
     archived_at: datetime | None
     deleted_at: datetime | None
+    limit_dollars: Decimal | None
+    budget_started_at: AwareDatetime | None
 
 
 class ProjectCatalog(BaseModel):

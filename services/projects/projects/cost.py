@@ -11,15 +11,17 @@ import httpx
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import AwareDatetime, BaseModel, ValidationError
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, Nullable, select
 from sqlalchemy.orm import Session
 
 from projects.database import engine
 from projects.gateway import registry_gateway
 from projects.models import LIVE, Project, ProjectLimit
+from projects.budget_sweep import SPEND_ERRORS
+from projects.schemas import LimitedProject, project_budget_start
 from projects.spend_upstreams import SpendUnavailable
 from projects.tracker_cost import TrackerEnvironmentMismatch, TrackerRun, tracker
-from projects.usage_spend import READER_SETTINGS, AggregateRow, usage_spend
+from projects.usage_spend import READER_SETTINGS, AggregateRow, read_budget_total, usage_spend
 from projects.usage_spend import SETTINGS as USAGE_SETTINGS
 
 GATEWAY_RUN_LIMIT = 1000
@@ -235,7 +237,7 @@ def project_cost(
 
 @router.get(
     "/orgs/{org_id}/projects/{project_id}/budget",
-    description="Return a project's saved limit, its spend from the cost route and the dollars remaining under the limit.",
+    description="Return a project's saved limit, Usage API spend total and the dollars remaining under the limit.",
     responses={
         404: {"model": CostError, "description": "The project is not in the org."},
         409: {"model": CostError, "description": "Tracker serves another environment."},
@@ -245,14 +247,27 @@ def project_cost(
 def project_budget(
     org_id: UUID, project_id: UUID, environment: str, bound: Annotated[Engine, Depends(engine)]
 ) -> ProjectBudget:
-    cost = project_cost(org_id, project_id, environment, bound)
+    if environment != os.environ.get("VALKYRIE_STAGE"):
+        raise HTTPException(status_code=409, detail="Tracker serves another environment")
     with Session(bound) as session:
-        limit = session.scalar(select(ProjectLimit.limit_dollars).where(ProjectLimit.project_id == project_id))
+        row = session.execute(
+            select(Project.created_at, Nullable(ProjectLimit.limit_dollars), ProjectLimit.gateway_started_at)
+            .outerjoin(ProjectLimit, ProjectLimit.project_id == Project.id)
+            .where(Project.id == project_id, Project.org_id == org_id, LIVE)
+        ).one_or_none()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        created_at, limit, gateway_started_at = row
+    start = project_budget_start(created_at, gateway_started_at)
+    try:
+        spend = read_budget_total(LimitedProject(project_id, org_id, start, limit))
+    except SPEND_ERRORS as error:
+        raise HTTPException(status_code=503, detail="A project spend source failed") from error
     return ProjectBudget(
         limit_usd=limit,
-        spend_usd=cost.total_usd,
-        remaining_usd=None if limit is None else max(Decimal(0), limit - cost.total_usd),
-        data_through=cost.through,
+        spend_usd=spend.total,
+        remaining_usd=None if limit is None else max(Decimal(0), limit - spend.total),
+        data_through=spend.data_through,
     )
 
 

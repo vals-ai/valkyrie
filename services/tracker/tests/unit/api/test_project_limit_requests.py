@@ -32,6 +32,7 @@ RECORD = RAISE | {
     "created_at": "2026-11-16T12:00:00Z",
     "decided_at": None,
 }
+KEY_CAP = {"key_id": str(uuid4()), "limit_dollars": "0", "period": "daily", "revision": 1}
 
 
 class LimitRequestRoutes:
@@ -42,6 +43,29 @@ class LimitRequestRoutes:
         self.queue: list[dict[str, object]] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/budget-spend"):
+            self.sent.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "total": "0",
+                    "data_through": "2026-11-16T12:00:00Z",
+                    "rows": [],
+                    "limit_dollars": None,
+                    "started_at": "2026-11-16T00:00:00Z",
+                },
+            )
+        if "/key-limits" in request.url.path:
+            self.sent.append(request)
+            if request.method == "GET":
+                return httpx.Response(200, json=[KEY_CAP])
+            if request.method == "DELETE":
+                return httpx.Response(204)
+            cap = json.loads(request.content)
+            del cap["expected_revision"]
+            return httpx.Response(200, json=cap | {"key_id": request.url.path.split("/")[-1], "revision": 1})
+        if request.method == "PUT" and request.url.path.endswith("/limit") and self.status == 409:
+            return httpx.Response(409, json={"detail": "The new limit is below spend"})
         if "/limit-requests" not in request.url.path:
             return self.routes.handle(request)
         self.sent.append(request)
@@ -98,6 +122,41 @@ def _make_platform_admin(descope: MagicMock) -> None:
 
 def _make_org_admin(descope: MagicMock) -> None:
     descope.mgmt.user.load_by_user_id.return_value["user"]["userTenants"][0]["roleNames"] = [DESCOPE_ORG_ADMIN_ROLE]
+
+
+@pytest.mark.description("Members can read spend and key caps but only platform admins can change key caps.")
+def test_project_budget_proxies(
+    database_session: Session, project: Project, descope: MagicMock, limit_requests: LimitRequestRoutes
+) -> None:
+    path = f"/projects/by-id/{project.id}"
+    cap_path = f"{path}/key-limits/{uuid4()}?org_id={project.org_id}"
+    cap = {"period": "weekly", "limit_dollars": "0", "expected_revision": None}
+
+    assert client.get(f"{path}/budget-spend", headers=HUMAN).json()["total"] == "0"
+    assert client.get(f"{path}/key-limits", headers=HUMAN).json() == [KEY_CAP]
+    _make_org_admin(descope)
+    assert client.put(cap_path, json=cap, headers=HUMAN).status_code == 403
+    _make_platform_admin(descope)
+    saved = client.put(cap_path, json=cap, headers=HUMAN).json()
+    assert saved["period"] == "weekly"
+    assert client.delete(f"{cap_path}&expected_revision={saved['revision']}", headers=HUMAN).status_code == 204
+    assert [request.method for request in limit_requests.sent] == ["GET", "GET", "PUT", "DELETE"]
+    assert all(
+        request.url.path.startswith(f"/orgs/{project.org_id}/projects/{project.id}/") for request in limit_requests.sent
+    )
+
+
+@pytest.mark.description("Tracker returns the Projects conflict when a limit reduction would go below spend.")
+def test_below_spend_reduction_conflict(
+    database_session: Session, project: Project, descope: MagicMock, limit_requests: LimitRequestRoutes
+) -> None:
+    _make_org_admin(descope)
+    limit_requests.status = 409
+
+    response = client.put(f"/projects/by-id/{project.id}/limit?org_id={project.org_id}", json=RAISE, headers=HUMAN)
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "The new limit is below spend"
 
 
 def _decide(project: Project, action: str) -> httpx.Response:
@@ -294,6 +353,20 @@ def acme_project(database_session: Session, project_service: MockProjectRoutes) 
 
 
 ACME = HUMAN | {"x-valkyrie-tenant": "acme"}
+
+
+@pytest.mark.description("Budget reads allow a platform admin to select a nonmember org and reject a nonmember.")
+@pytest.mark.parametrize("route", ["budget-spend", "key-limits"])
+def test_budget_reads_in_nonmember_org(
+    route: str, acme_project: Project, descope: MagicMock, limit_requests: LimitRequestRoutes
+) -> None:
+    path = f"/projects/by-id/{acme_project.id}/{route}"
+    assert client.get(path, headers=ACME).status_code == 403
+
+    _make_platform_admin(descope)
+    assert client.get(path, headers=ACME).status_code == 200
+    (sent,) = limit_requests.sent
+    assert sent.url.path == f"/orgs/{acme_project.org_id}/projects/{acme_project.id}/{route}"
 
 
 @pytest.mark.description("A platform admin decides a raise in an org they are not a member of.")

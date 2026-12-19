@@ -1,7 +1,7 @@
 from logging.config import fileConfig
 
 from alembic import context
-from projects.database import engine
+from projects.database import check_key_requests, engine
 from projects.models import Base
 from sqlalchemy import Connection
 
@@ -13,6 +13,8 @@ def run_migrations(connection: Connection) -> None:
     context.configure(connection=connection, target_metadata=Base.metadata)
     with context.begin_transaction():
         context.run_migrations()
+        if context.get_context().get_current_heads() == context.get_head_revisions():
+            check_key_requests(connection)
 
 
 bound = context.config.attributes.get("connection")

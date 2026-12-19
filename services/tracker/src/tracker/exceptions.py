@@ -215,11 +215,23 @@ class ProjectLimitRequestNotFoundError(TrackerServiceError):
     pass
 
 
+class ProjectCapConflictError(TrackerServiceError):
+    pass
+
+
 class ProjectLimitRequestDecidedError(TrackerServiceError):
     pass
 
 
 class ProjectServiceNotFoundError(TrackerServiceError):
+    pass
+
+
+class PersonalKeyForbiddenError(TrackerServiceError):
+    pass
+
+
+class KeyConflictError(TrackerServiceError):
     pass
 
 

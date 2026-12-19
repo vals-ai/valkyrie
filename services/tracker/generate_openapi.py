@@ -40,9 +40,19 @@ def build_openapi() -> dict[str, Any]:
     schema["paths"]["/.well-known/openid-configuration"]["get"]["security"] = []
     schema["paths"]["/.well-known/jwks.json"]["get"]["security"] = []
     for path, methods in schema["paths"].items():
-        if (
-            path.startswith(("/orgs", "/access-keys", "/admin", "/budget/models"))
-            or path == "/projects/{handle}/gateway-session"
+        if path == "/projects/{handle}/gateway-session" or path.startswith(
+            (
+                "/orgs",
+                "/access-keys",
+                "/admin",
+                "/budget/models",
+                "/key-requests",
+                "/gateway-services",
+                "/projects/by-id/{project_id}/key-requests",
+                "/projects/by-id/{project_id}/keys",
+                "/projects/by-id/{project_id}/personal-keys",
+                "/projects/by-id/{project_id}/service-keys",
+            )
         ):
             for operation in methods.values():
                 operation["security"] = BEARER_ONLY

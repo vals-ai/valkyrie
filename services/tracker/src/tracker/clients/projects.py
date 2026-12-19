@@ -1,13 +1,23 @@
 from datetime import datetime
 from functools import cache
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import httpx
+from pydantic import TypeAdapter
 
 from tracker.config import project_service_configuration
 from tracker.database.models import Project
-from tracker.types import ProjectLimit
+from tracker.exceptions import ProjectCapConflictError, ProjectServiceNotFoundError
+from tracker.types import (
+    ProjectBudgetSpend,
+    ProjectDirectoryResponse,
+    ProjectKeyCapInput,
+    ProjectKeyCapRecord,
+    ProjectLimit,
+)
+
+RequestKind = Literal["limit", "key"]
 
 UNAVAILABLE_STATUSES = {502, 503, 504}
 PROJECT_SERVICE_TIMEOUT = httpx.Timeout(30, connect=2)
@@ -66,6 +76,8 @@ class ProjectServiceClient:
         response = self._client.post(
             f"/orgs/{org_id}/projects/{project_id}/gateway-key-id", json={"gateway_key_id": str(key_id)}
         )
+        if response.status_code == 409:
+            raise GatewayKeyConflictError(response.json()["detail"])
         _ = response.raise_for_status()
         return UUID(response.json()["gateway_key_id"])
 
@@ -94,10 +106,48 @@ class ProjectServiceClient:
 
     def set_limit(self, org_id: UUID, project_id: UUID, limit: ProjectLimit) -> None:
         path = f"/orgs/{org_id}/projects/{project_id}/limit"
-        _ = self._client.put(path, json=limit.model_dump(mode="json")).raise_for_status()
+        response = self._client.put(path, json=limit.model_dump(mode="json"))
+        self._raise_cap_conflict(response)
+        _ = response.raise_for_status()
 
-    def limits(self, org_id: UUID) -> list[dict[str, Any]]:
-        return self._client.get(f"/orgs/{org_id}/limits").raise_for_status().json()["limits"]
+    def grouped_budget_spend(self, org_id: UUID, project_id: UUID) -> ProjectBudgetSpend:
+        response = self._client.get(f"/orgs/{org_id}/projects/{project_id}/budget-spend")
+        return ProjectBudgetSpend.model_validate_json(response.raise_for_status().content)
+
+    def key_caps(self, org_id: UUID, project_id: UUID) -> list[ProjectKeyCapRecord]:
+        response = self._client.get(f"/orgs/{org_id}/projects/{project_id}/key-limits")
+        return TypeAdapter(list[ProjectKeyCapRecord]).validate_json(response.raise_for_status().content)
+
+    def set_key_cap(self, org_id: UUID, project_id: UUID, key_id: UUID, cap: ProjectKeyCapInput) -> ProjectKeyCapRecord:
+        response = self._client.put(
+            f"/orgs/{org_id}/projects/{project_id}/key-limits/{key_id}", json=cap.model_dump(mode="json")
+        )
+        self._raise_key_cap_write_error(response)
+        return ProjectKeyCapRecord.model_validate_json(response.raise_for_status().content)
+
+    def clear_key_cap(self, org_id: UUID, project_id: UUID, key_id: UUID, expected_revision: int) -> None:
+        response = self._client.delete(
+            f"/orgs/{org_id}/projects/{project_id}/key-limits/{key_id}", params={"expected_revision": expected_revision}
+        )
+        self._raise_key_cap_write_error(response)
+        _ = response.raise_for_status()
+
+    def _raise_key_cap_write_error(self, response: httpx.Response) -> None:
+        if response.status_code == 404:
+            raise ProjectServiceNotFoundError(response.json()["detail"])
+        self._raise_cap_conflict(response)
+
+    @staticmethod
+    def _raise_cap_conflict(response: httpx.Response) -> None:
+        if response.status_code == 409:
+            raise ProjectCapConflictError(response.json()["detail"])
+
+    def limits(self, org_id: UUID, include_spend: bool) -> list[dict[str, Any]]:
+        return (
+            self._client.get(f"/orgs/{org_id}/limits", params={"include_spend": include_spend})
+            .raise_for_status()
+            .json()["limits"]
+        )
 
     def limit(self, org_id: UUID, project_id: UUID) -> dict[str, Any]:
         response = self._client.get(f"/orgs/{org_id}/projects/{project_id}/limit")
@@ -108,13 +158,34 @@ class ProjectServiceClient:
     ) -> httpx.Response:
         return self._client.request(method, f"/orgs/{org_id}/raw-key-links", json=body, params=params)
 
-    def limit_requests(self, project: Project, method: str, path: str = "", body: object = None) -> httpx.Response:
+    def project_key_directory(self, org_id: UUID) -> ProjectDirectoryResponse:
+        response = self._client.get(f"/orgs/{org_id}/key-directory")
+        return ProjectDirectoryResponse.model_validate_json(response.raise_for_status().content)
+
+    def project_keys(self, org_id: UUID, project_id: UUID, method: str = "GET", path: str = "") -> httpx.Response:
+        return self._client.request(method, f"/orgs/{org_id}/projects/{project_id}/keys{path}")
+
+    def personal_keys(self, org_id: UUID, project_id: UUID, path: str = "", body: object = None) -> httpx.Response:
+        return self._client.post(f"/orgs/{org_id}/projects/{project_id}/personal-keys{path}", json=body)
+
+    def personal_key_owners(self, method: str = "GET", path: str = "", body: object = None) -> httpx.Response:
+        return self._client.request(method, f"/personal-key-owners{path}", json=body)
+
+    def services(self, method: str = "GET", path: str = "", body: object = None) -> httpx.Response:
+        return self._client.request(method, f"/services{path}", json=body)
+
+    def service_keys(self, org_id: UUID, project_id: UUID, path: str, body: object) -> httpx.Response:
+        return self._client.post(f"/orgs/{org_id}/projects/{project_id}/service-keys{path}", json=body)
+
+    def limit_requests(
+        self, project: Project, method: str, path: str = "", body: object = None, kind: RequestKind = "limit"
+    ) -> httpx.Response:
         return self._client.request(
-            method, f"/orgs/{project.org_id}/projects/{project.id}/limit-requests{path}", json=body
+            method, f"/orgs/{project.org_id}/projects/{project.id}/{kind}-requests{path}", json=body
         )
 
-    def limit_request_queue(self, status: str | None) -> httpx.Response:
-        return self._client.get("/limit-requests", params={"status": status} if status else {})
+    def limit_request_queue(self, status: str | None, kind: RequestKind = "limit") -> httpx.Response:
+        return self._client.get(f"/{kind}-requests", params={"status": status} if status else {})
 
     def create(self, project: Project) -> Project | None:
         response = self._client.post(

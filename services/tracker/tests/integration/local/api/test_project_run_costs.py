@@ -983,6 +983,8 @@ def test_project_catalog_lists_every_project(machine_client: TestClient, project
         archived_at=STAMP + timedelta(days=1),
     )
     project_service.seed(live, archived)
+    project_service.rows[str(live.id)].update(limit_dollars="12.50", budget_started_at="2026-10-20T10:30:00+00:00")
+    project_service.rows[str(archived.id)].update(limit_dollars=None, budget_started_at=None)
     project_service.rows[str(archived.id)]["deleted_at"] = "2026-10-22T00:00:00Z"
 
     response = machine_client.get("/project-service/projects", headers=_AUTH)
@@ -1000,6 +1002,8 @@ def test_project_catalog_lists_every_project(machine_client: TestClient, project
                 "created_at": stamp,
                 "archived_at": None,
                 "deleted_at": None,
+                "limit_dollars": "12.50",
+                "budget_started_at": "2026-10-20T10:30:00Z",
             },
             {
                 "id": str(archived.id),
@@ -1010,6 +1014,8 @@ def test_project_catalog_lists_every_project(machine_client: TestClient, project
                 "created_at": stamp,
                 "archived_at": "2026-10-21T00:00:00Z",
                 "deleted_at": "2026-10-22T00:00:00Z",
+                "limit_dollars": None,
+                "budget_started_at": None,
             },
         ]
     }

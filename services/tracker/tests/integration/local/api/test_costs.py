@@ -1969,7 +1969,7 @@ class TestProjectBudget:
     def test_limits_outage_is_503(
         self, client: TestClient, project_service: MockProjectRoutes, monkeypatch: pytest.MonkeyPatch, error: Exception
     ) -> None:
-        def fail(_client: ProjectServiceClient, _org_id: UUID) -> None:
+        def fail(_client: ProjectServiceClient, _org_id: UUID, _include_spend: bool) -> None:
             raise error
 
         monkeypatch.setattr(ProjectServiceClient, "limits", fail)

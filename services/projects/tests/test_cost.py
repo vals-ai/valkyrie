@@ -53,7 +53,6 @@ class UsageUpstream:
     def __init__(self) -> None:
         self.rows: list[dict[str, Any]] = []
         self.batch_results: list[dict[str, Any]] | None = None
-        self.batch_queue: list[list[dict[str, Any]]] = []
         self.as_of: str | None = _THROUGH
         self.truncated = False
         self.usage_failure: int | Exception | None = None
@@ -83,8 +82,9 @@ class UsageUpstream:
             if isinstance(self.usage_failure, int):
                 return httpx.Response(self.usage_failure, json={"detail": "failed"})
             if request.url.path == "/aggregate/batch":
-                items = self.batch_queue.pop(0) if self.batch_queue else self.batch_results
-                assert items is not None
+                items: list[dict[str, Any]] | None = self.batch_results
+                if items is None:
+                    items = [{"rows": [], "asOf": self.as_of, "truncated": self.truncated} for _ in body["requests"]]
                 wrapped = [item if "status" in item else {"status": 200, "body": item} for item in items]
                 return httpx.Response(200, json={"results": wrapped})
             return httpx.Response(200, json={"rows": self.rows, "asOf": self.as_of, "truncated": self.truncated})
@@ -214,144 +214,67 @@ class TestUsageSpendClient:
             "measures": ["cost"],
         }
 
-    @pytest.mark.description("Bulk budget_spend fetches all projects in one day-aligned aggregate call.")
-    def test_bulk_budget_spend_single_call(self, upstreams: UsageUpstream) -> None:
+    @pytest.mark.description("Grouped budget spend keeps each project budget start and sums key and unattributed rows.")
+    def test_grouped_budget_spend(self, upstreams: UsageUpstream) -> None:
         other = UUID(int=2)
-        upstreams.rows = [
-            {"project": str(_PROJECT), "cost": 3.25},
-            {"project": str(uuid4()), "cost": 99},
+        key = UUID(int=3)
+        upstreams.batch_results = [
+            {
+                "rows": [
+                    {"bucket": "2026-11-10T00:00:00Z", "managedKey": str(key), "cost": "3.25"},
+                    {"bucket": "2026-11-11T00:00:00Z", "managedKey": str(key), "cost": "1.5"},
+                    {"bucket": "2026-11-11T00:00:00Z", "managedKey": None, "cost": "0.25"},
+                ],
+                "asOf": _THROUGH,
+                "truncated": False,
+            },
+            {"rows": [], "asOf": _THROUGH, "truncated": False},
         ]
         projects = [
             LimitedProject(_PROJECT, _ORG, datetime(2026, 11, 10, 9, 45, tzinfo=UTC), Decimal(10)),
-            LimitedProject(other, UUID(int=3), datetime(2026, 11, 11, 8, 15, tzinfo=UTC), Decimal(10)),
+            LimitedProject(other, UUID(int=4), datetime(2026, 11, 11, 0, 0, tzinfo=UTC), Decimal(10)),
         ]
 
-        through, totals = usage_spend.UsageSpend().budget_spend(projects, _NOW)
+        spend = usage_spend.UsageSpend().grouped_budget_spend(projects, _NOW)
 
-        assert through == datetime.fromisoformat(_THROUGH)
-        assert totals == {_PROJECT: Decimal("3.25"), other: Decimal(0)}
-        assert len(upstreams.usage_calls) == 1
-        path, _, body = upstreams.usage_calls[0]
-        assert path == "/aggregate"
+        assert spend[_PROJECT].data_through == datetime.fromisoformat(_THROUGH)
+        assert spend[_PROJECT].total == Decimal(5)
+        assert spend[_PROJECT].rows[1].managed_key == str(key)
+        assert spend[_PROJECT].rows[1].cost == Decimal("1.5")
+        assert spend[other].total == Decimal(0)
+        [(path, _, body)] = upstreams.usage_calls
+        assert path == "/aggregate/batch"
         assert body == {
-            "environment": "dev",
-            "range": {"start": "2026-11-10T00:00:00+00:00", "end": "2026-11-13T00:00:00+00:00"},
-            "groupBy": ["project"],
-            "measures": ["cost"],
+            "requests": [
+                {
+                    "environment": "dev",
+                    "range": {"start": start, "end": "2026-11-13T00:00:00+00:00"},
+                    "filters": {"org": str(project.org_id), "project": str(project.id)},
+                    "bucket": "day",
+                    "groupBy": ["managedKey", "member", "model", "benchmark"],
+                    "measures": ["cost"],
+                }
+                for project, start in zip(
+                    projects, ("2026-11-10T09:45:00+00:00", "2026-11-11T00:00:00+00:00"), strict=True
+                )
+            ]
         }
 
-    @pytest.mark.description("Newer projects with spend in the shared window are re-read from their own start day.")
-    def test_refines_newer_project_with_nonzero_spend(self, upstreams: UsageUpstream) -> None:
-        newer = UUID(int=2)
-        upstreams.rows = [
-            {"project": str(_PROJECT), "cost": 3.25},
-            {"project": str(newer), "cost": 9.0},
-        ]
-        earlier = "2026-11-11T23:50:00Z"
-        upstreams.batch_results = [{"rows": [{"cost": 1.5}], "asOf": earlier, "truncated": False}]
-        projects = [
-            LimitedProject(_PROJECT, _ORG, datetime(2026, 11, 10, 9, 45, tzinfo=UTC), Decimal(10)),
-            LimitedProject(newer, UUID(int=3), datetime(2026, 11, 11, 8, 15, tzinfo=UTC), Decimal(10)),
-        ]
-
-        through, totals = usage_spend.UsageSpend().budget_spend(projects, _NOW)
-
-        assert through == datetime.fromisoformat(earlier)
-        assert totals == {_PROJECT: Decimal("3.25"), newer: Decimal("1.5")}
-        assert [path for path, _, _ in upstreams.usage_calls] == ["/aggregate", "/aggregate/batch"]
-        assert upstreams.usage_calls[1][2]["requests"] == [
-            {
-                "environment": "dev",
-                "range": {"start": "2026-11-11T00:00:00+00:00", "end": "2026-11-13T00:00:00+00:00"},
-                "filters": {"org": str(UUID(int=3)), "project": str(newer)},
-                "groupBy": [],
-                "measures": ["cost"],
-            }
-        ]
-
-    @pytest.mark.description("Truncated bulk budget_spend falls back to batched per-org aggregate requests.")
-    def test_truncated_bulk_spend_batches_by_org(self, upstreams: UsageUpstream) -> None:
-        other = UUID(int=2)
-        other_org = UUID(int=9)
-        upstreams.truncated = True
-        earlier = "2026-11-11T23:50:00Z"
-        upstreams.batch_results = [
-            {"rows": [{"project": str(other), "cost": 1.25}], "asOf": earlier, "truncated": False},
-            {"rows": [{"project": str(_PROJECT), "cost": 4.5}], "asOf": _THROUGH, "truncated": False},
-        ]
-        projects = [
-            LimitedProject(_PROJECT, _ORG, datetime(2026, 11, 10, 9, 45, tzinfo=UTC), Decimal(10)),
-            LimitedProject(other, other_org, datetime(2026, 11, 11, 8, 15, tzinfo=UTC), Decimal(10)),
-        ]
-
-        through, totals = usage_spend.UsageSpend().budget_spend(projects, _NOW)
-
-        assert through == datetime.fromisoformat(earlier)
-        assert totals == {_PROJECT: Decimal("4.5"), other: Decimal("1.25")}
-        assert [path for path, _, _ in upstreams.usage_calls] == ["/aggregate", "/aggregate/batch"]
-        batch_requests = upstreams.usage_calls[1][2]["requests"]
-        assert [req["filters"] for req in batch_requests] == [{"org": str(other_org)}, {"org": str(_ORG)}]
-
-    @pytest.mark.description("One truncated org falls back to per-project queries while keeping complete org totals.")
-    def test_truncated_org_falls_back_per_project(self, upstreams: UsageUpstream) -> None:
-        other = UUID(int=2)
-        other_org = UUID(int=9)
-        upstreams.truncated = True
-        earlier = "2026-11-11T23:50:00Z"
-        upstreams.batch_queue = [
-            [
-                {"rows": [{"project": str(other), "cost": 1.25}], "asOf": _THROUGH, "truncated": False},
-                {"rows": [], "asOf": _THROUGH, "truncated": True},
-            ],
-            [{"rows": [{"cost": 4.5}], "asOf": earlier, "truncated": False}],
-        ]
-        projects = [
-            LimitedProject(_PROJECT, _ORG, datetime(2026, 11, 10, 9, 45, tzinfo=UTC), Decimal(10)),
-            LimitedProject(other, other_org, datetime(2026, 11, 11, 8, 15, tzinfo=UTC), Decimal(10)),
-        ]
-
-        through, totals = usage_spend.UsageSpend().budget_spend(projects, _NOW)
-
-        assert through == datetime.fromisoformat(earlier)
-        assert totals == {_PROJECT: Decimal("4.5"), other: Decimal("1.25")}
-        assert [path for path, _, _ in upstreams.usage_calls] == ["/aggregate", "/aggregate/batch", "/aggregate/batch"]
-        assert upstreams.usage_calls[2][2]["requests"] == [
-            {
-                "environment": "dev",
-                "range": {"start": "2026-11-10T00:00:00+00:00", "end": "2026-11-13T00:00:00+00:00"},
-                "filters": {"org": str(_ORG), "project": str(_PROJECT)},
-                "groupBy": [],
-                "measures": ["cost"],
-            }
-        ]
-
-    @pytest.mark.description(
-        "Missing watermark, truncated per-project reply, or non-200 batch item raises SpendUnavailable."
-    )
+    @pytest.mark.description("A truncated or incomplete grouped Analytics result is rejected.")
     @pytest.mark.parametrize(
-        ("as_of", "truncated", "batch_results"),
+        "item",
         [
-            (None, False, None),
-            (_THROUGH, True, [dict(rows=[], asOf=_THROUGH, truncated=True)]),
-            (_THROUGH, True, [dict(rows=[], asOf=None, truncated=False)]),
-            (_THROUGH, True, [dict(status=500, body=dict(error="boom"))]),
+            {"rows": [], "asOf": _THROUGH, "truncated": True},
+            {"rows": [], "asOf": None, "truncated": False},
+            {"status": 500, "body": {"error": "boom"}},
         ],
-        ids=["missing-watermark", "still-truncated", "batch-missing-watermark", "batch-item-error"],
     )
-    def test_budget_spend_rejects_incomplete_replies(
-        self,
-        upstreams: UsageUpstream,
-        as_of: str | None,
-        truncated: bool,
-        batch_results: list[dict[str, Any]] | None,
-    ) -> None:
-        upstreams.as_of = as_of
-        upstreams.truncated = truncated
-        upstreams.batch_results = batch_results
+    def test_budget_spend_rejects_incomplete_replies(self, upstreams: UsageUpstream, item: dict[str, Any]) -> None:
+        upstreams.batch_results = [item]
         projects = [LimitedProject(_PROJECT, _ORG, _NOW - timedelta(hours=2), Decimal(10))]
 
         with pytest.raises(SpendUnavailable):
-            usage_spend.UsageSpend().budget_spend(projects, _NOW)
+            usage_spend.UsageSpend().grouped_budget_spend(projects, _NOW)
 
     @pytest.mark.description("Missing AWS credentials raise SpendUnavailable before sending HTTP requests.")
     def test_missing_aws_credentials(self, upstreams: UsageUpstream, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -507,14 +430,10 @@ class TestProjectCost:
 
 
 class TestProjectBudget:
-    @pytest.mark.description("Budget spend is the cost route total and remaining dollars are limit minus spend.")
-    def test_limit_set(self, client: TestClient, upstreams: UsageUpstream) -> None:
+    @pytest.mark.description("The budget balance matches the total in the grouped breakdown.")
+    def test_grouped_spend_and_remaining_budget(self, client: TestClient, upstreams: UsageUpstream) -> None:
         _save_limit("10")
-        upstreams.rows = [
-            {"source": "tracker", "attribution": "run", "costCategory": "sandbox", "cost": 1.5},
-            {"source": "gateway", "attribution": "run", "costCategory": "generation", "cost": 2.25},
-            {"source": "gateway", "attribution": "key", "costCategory": "generation", "cost": 1.0},
-        ]
+        upstreams.batch_results = [_total_cost_reply(4.75)]
 
         response = _budget(client)
 
@@ -526,9 +445,18 @@ class TestProjectBudget:
         assert response.json()["data_through"] == _THROUGH
         assert len(upstreams.usage_calls) == 1
 
+        upstreams.batch_results = [_grouped_cost_reply(1.5, 3.25)]
+
+        breakdown = client.get(f"/orgs/{_ORG}/projects/{_PROJECT}/budget-spend", headers=_TOKEN)
+        assert breakdown.status_code == 200
+        grouped = breakdown.json()
+        assert grouped["total"] == "4.75"
+        assert grouped["data_through"] == _THROUGH
+        assert [row["managed_key"] for row in grouped["rows"]] == [str(UUID(int=0)), str(UUID(int=1))]
+
     @pytest.mark.description("A project with no saved limit has a null limit and null remaining dollars.")
     def test_no_limit(self, client: TestClient, upstreams: UsageUpstream) -> None:
-        upstreams.rows = [{"source": "gateway", "attribution": "key", "costCategory": "generation", "cost": 0.75}]
+        upstreams.batch_results = [_total_cost_reply(0.75)]
 
         response = _budget(client)
 
@@ -538,7 +466,7 @@ class TestProjectBudget:
     @pytest.mark.description("Spend over the limit leaves zero remaining dollars, never a negative amount.")
     def test_spend_over_limit(self, client: TestClient, upstreams: UsageUpstream) -> None:
         _save_limit("1")
-        upstreams.rows = [{"source": "gateway", "attribution": "key", "costCategory": "generation", "cost": 3}]
+        upstreams.batch_results = [_total_cost_reply(3)]
 
         response = _budget(client)
 
@@ -576,14 +504,26 @@ class TestProjectBudget:
         assert all(url != _INTROSPECT for _, url, _, _ in upstreams.calls)
 
 
+def _grouped_cost_reply(*amounts: float) -> dict[str, Any]:
+    return {
+        "rows": [
+            {"bucket": "2026-11-10T00:00:00Z", "managedKey": str(UUID(int=i)), "cost": amount}
+            for i, amount in enumerate(amounts)
+        ],
+        "asOf": _THROUGH,
+        "truncated": False,
+    }
+
+
+def _total_cost_reply(total: float) -> dict[str, Any]:
+    return {"rows": [{"cost": total}], "asOf": _THROUGH, "truncated": False}
+
+
 class TestRunTokenBudget:
     @pytest.mark.description("A run token reads the saved project budget for the project Gateway resolves.")
     def test_returns_verified_project_budget(self, client: TestClient, upstreams: UsageUpstream) -> None:
         _save_limit("10")
-        upstreams.rows = [
-            {"source": "tracker", "attribution": "run", "costCategory": "sandbox", "cost": 1.5},
-            {"source": "gateway", "attribution": "run", "costCategory": "generation", "cost": 3.25},
-        ]
+        upstreams.batch_results = [_total_cost_reply(4.75)]
         expected = _budget(client).json()
         upstreams.calls.clear()
 

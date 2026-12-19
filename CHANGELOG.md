@@ -1,5 +1,11 @@
 # Changelog
 
+## v2026.12.18.4
+
+### Tracker
+
+- Manage project keys and spending limits through Projects.
+
 ## v2026.12.18.3
 
 ### Tracker

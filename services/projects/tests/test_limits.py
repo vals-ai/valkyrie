@@ -2,18 +2,24 @@ import asyncio
 import json
 import threading
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
 from uuid import UUID, uuid4
 
 import httpx
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from projects import gateway, main
+from projects.backfill_caps import KeyCap, backfill, read_gateway_caps
 from projects.database import engine
 from projects.main import app
 from projects.models import Base, Project, ProjectLimit
+from projects.schemas import LimitedProject
 from projects.usage_spend import SETTINGS as USAGE_SETTINGS
+from projects.usage_spend import BudgetTotal
 from sqlalchemy import ScalarResult, Select, create_engine, event, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.sqlite.pysqlite import SQLiteDialect_pysqlite
@@ -61,6 +67,52 @@ def _accepts(_project: Project, _limit: ProjectLimit) -> None:
     pass
 
 
+@pytest.mark.description("Backfill imports archived project caps and $0 key caps only on apply, without duplicates.")
+def test_backfill_is_dry_by_default_and_idempotent(client: TestClient) -> None:
+    project = {"project_id": _project(client), "organization": str(ORG), "environment": "dev"}
+    policy = {"project": project, "total_limit_usd": "80", "archived_at": "2026-11-16T00:00:00Z", "budget_reason": None}
+    started_at = "2026-11-12T10:30:00+00:00"
+    key_id = uuid4()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "gateway.test"
+        assert request.headers["authorization"] == "Bearer test"
+        if request.url.path == "/admin/managed-auth/projects/allowances":
+            total = {"started_at": started_at, "total_limit_usd": "80"}
+            return httpx.Response(200, json=[{"policy": policy, "current_total": total}])
+        assert request.url.path == "/admin/managed-auth/keys"
+
+        key_limit = {"period": "weekly", "limit_usd": "0"}
+        return httpx.Response(
+            200,
+            json=[
+                {"id": str(key_id), "project": project, "status": "pending_collection", "key_limit": key_limit},
+                {
+                    "id": str(uuid4()),
+                    "project": {**project, "environment": "bench"},
+                    "status": "active",
+                    "key_limit": key_limit,
+                },
+            ],
+        )
+
+    with httpx.Client(
+        base_url="https://gateway.test",
+        headers={"Authorization": "Bearer test"},
+        transport=httpx.MockTransport(respond),
+    ) as gateway_client:
+        policies, keys = read_gateway_caps(gateway_client, "dev")
+
+    assert policies[0].total_limit_usd == Decimal(80)
+    (key,) = keys
+    assert key.id == key_id and key.key_limit == KeyCap(limit_usd=Decimal(0), period="weekly")
+    assert backfill(app.state.bound, policies, keys) == {"project_to_copy": 1, "key_to_copy": 1}
+    assert _limits() == []
+    assert backfill(app.state.bound, policies, keys, apply=True) == {"project_to_copy": 1, "key_to_copy": 1}
+    assert backfill(app.state.bound, policies, keys, apply=True) == {"project_matched": 1, "key_matched": 1}
+    assert client.get(f"/orgs/{ORG}/limits", headers=TOKEN).json()["limits"][0]["since"] == started_at
+
+
 @pytest.mark.parametrize("missing", [None, "MODEL_GATEWAY_PROJECT_AUTH_KEY", *USAGE_SETTINGS])
 @pytest.mark.description("Startup always starts cap delivery and starts the spend sweep only when configured.")
 def test_sweep_requires_upstream_settings(
@@ -70,7 +122,7 @@ def test_sweep_requires_upstream_settings(
 ) -> None:
     with caplog.at_level("INFO", logger=main.__name__):
         jobs = run_sweep_startup()
-    expected: list[object] = [(main.push_budgets, 30)]
+    expected: list[object] = [(main.push_budgets, 30), (main.push_key_changes, 30)]
     if missing is None:
         expected.insert(0, (main.BudgetSweep.sweep_limit_exceeded, 300))
     assert jobs == expected
@@ -99,6 +151,24 @@ def _record(monkeypatch: pytest.MonkeyPatch) -> list[tuple[UUID, Decimal]]:
 
 
 class TestSetLimit:
+    @pytest.mark.description("A project limit reduction below total spend is rejected without saving or pushing it.")
+    def test_rejects_lowering_below_spend(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        sent = _record(monkeypatch)
+        project_id = _project(client)
+        assert _set(client, project_id, "80") == 200
+        now = datetime(2026, 11, 2, tzinfo=UTC)
+        spend = BudgetTotal(total=Decimal("40"), data_through=now)
+
+        def budget_total(_project: LimitedProject) -> BudgetTotal:
+            return spend
+
+        monkeypatch.setattr(main, "read_budget_total", budget_total)
+
+        assert _set(client, project_id, "39") == 409
+        assert _limits() == [(Decimal(80), Decimal(80))]
+        assert sent == [(UUID(project_id), Decimal(80))]
+        assert _set(client, project_id, "40") == 200
+
     @pytest.mark.description("A set is pushed at once, even at the last pushed value, and a metadata save keeps it.")
     def test_sets_and_pushes(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
         sent = _record(monkeypatch)
@@ -215,11 +285,71 @@ class TestSetLimit:
         def capture(_session: Session, statement: object) -> None:
             statements.append(statement)
 
+        def previous_limit(_session: Session, _entity: type[ProjectLimit], _project_id: UUID) -> None:
+            pass
+
         monkeypatch.setattr(SQLiteDialect_pysqlite, "name", "postgresql")
         monkeypatch.setattr(Session, "execute", capture)
+        monkeypatch.setattr(Session, "get", previous_limit)
         assert _set(client, project_id, "80") == 200
 
         assert [type(s) for s in statements] == [postgresql.Insert]
+
+    @pytest.mark.description(
+        "Only one concurrent key cap edit wins. Clearing a $0 cap keeps its revision for recreation."
+    )
+    def test_manages_project_key_cap(self, pg_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        org, project_id, key_id = uuid4(), uuid4(), uuid4()
+        project = pg_client.post(f"/orgs/{org}/projects", json=ROW | {"id": str(project_id)}, headers=TOKEN)
+        assert project.status_code == 201
+        caps = f"/orgs/{org}/projects/{project_id}/key-limits"
+        url = f"{caps}/{key_id}"
+        cap = {"limit_dollars": "12.50", "period": "weekly", "expected_revision": None}
+
+        def get_key_project(_gateway: gateway.GatewayClient, key: UUID) -> gateway.RunTokenProject:
+            return gateway.RunTokenProject(org_id=org, project_id=project_id if key == key_id else uuid4())
+
+        monkeypatch.setattr(main, "registry_gateway", lambda: gateway.GatewayClient("https://gateway.test", "test"))
+        monkeypatch.setattr(gateway.GatewayClient, "managed_key_project", get_key_project)
+
+        assert pg_client.put(f"{caps}/{uuid4()}", json=cap, headers=TOKEN).status_code == 404
+        created = pg_client.put(url, json=cap, headers=TOKEN)
+        assert created.status_code == 200
+        saved = created.json()
+        assert saved["key_id"] == str(key_id)
+        assert saved["period"] == "weekly"
+        assert Decimal(saved["limit_dollars"]) == Decimal("12.50")
+
+        start = threading.Barrier(2, timeout=5)
+
+        def edit(period: str) -> httpx2.Response:
+            _ = start.wait()
+            body = {"limit_dollars": "0", "period": period, "expected_revision": saved["revision"]}
+            return pg_client.put(url, json=body, headers=TOKEN)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            edits = list(workers.map(edit, ("daily", "monthly")))
+        winner, stale = sorted(edits, key=lambda response: response.status_code)
+        assert (winner.status_code, stale.status_code) == (200, 409)
+        zero = winner.json()
+        assert Decimal(zero["limit_dollars"]) == 0
+        assert zero["revision"] == saved["revision"] + 1
+        assert pg_client.get(caps, headers=TOKEN).json() == [zero]
+
+        def clear(revision: int) -> int:
+            return pg_client.delete(url, params={"expected_revision": revision}, headers=TOKEN).status_code
+
+        assert clear(saved["revision"]) == 409
+        assert clear(zero["revision"]) == 204
+        cleared = zero | {"limit_dollars": None, "revision": zero["revision"] + 1}
+        assert pg_client.put(url, json=cap, headers=TOKEN).status_code == 409
+        stale_cap = cap | {"expected_revision": zero["revision"]}
+        assert pg_client.put(url, json=stale_cap, headers=TOKEN).status_code == 409
+        assert pg_client.get(caps, headers=TOKEN).json() == [cleared]
+
+        new_cap = cap | {"expected_revision": cleared["revision"]}
+        assert pg_client.put(url, json=new_cap, headers=TOKEN).status_code == 200
+        assert pg_client.get(caps, headers=TOKEN).json() == [saved | {"revision": cleared["revision"] + 1}]
 
     @pytest.mark.description("The route answers before its push starts, so a stalled Gateway never stalls a set.")
     def test_answers_before_the_push(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,17 +421,42 @@ class TestSetLimit:
         assert waits == [30, 30, 30]
         assert drains == [(False, engine())] * 3
 
-    @pytest.mark.description("Stopping the service cancels the outbox loop.")
+    @pytest.mark.description("Stopping the service cancels the budget and key sync loops.")
     def test_shutdown_cancels_the_loop(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("PROJECT_SERVICE_TOKEN", "project-token")
 
+        async def cycle() -> list[bool]:
+            async with main.lifespan(app):
+                loops = asyncio.all_tasks() - {asyncio.current_task()}
+            await asyncio.sleep(0)
+            return [loop.cancelled() for loop in loops]
+
+        assert asyncio.run(cycle()) == [True, True]
+
+    @pytest.mark.description("A slow budget push never holds back key sync, so a revoke reaches the Gateway at once.")
+    def test_a_slow_budget_push_never_delays_key_sync(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("PROJECT_SERVICE_TOKEN", "project-token")
+        monkeypatch.setenv("DATABASE_URL", "sqlite://")
+        engine.cache_clear()
+        release, synced = threading.Event(), threading.Event()
+
+        def slow_budget_push(_bound: object) -> None:
+            _ = release.wait(5)
+
+        def key_sync(_bound: object) -> None:
+            synced.set()
+
+        monkeypatch.setattr(main, "push_budgets", slow_budget_push)
+        monkeypatch.setattr(main, "push_key_changes", key_sync)
+
         async def cycle() -> bool:
             async with main.lifespan(app):
-                (pusher,) = asyncio.all_tasks() - {asyncio.current_task()}
-            await asyncio.sleep(0)
-            return pusher.cancelled()
+                was_synced = await asyncio.to_thread(synced.wait, 2)
+                release.set()
+                return was_synced
 
         assert asyncio.run(cycle())
+        engine.cache_clear()
 
     @pytest.mark.description("Each pending row is read with `FOR UPDATE SKIP LOCKED` on Postgres.")
     def test_push_locks_each_row(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:

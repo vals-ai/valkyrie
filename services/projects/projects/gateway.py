@@ -6,15 +6,16 @@ import secrets
 from datetime import datetime
 from enum import StrEnum
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 import httpx
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field, StrictBool, TypeAdapter
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from projects.models import Project, ProjectLimit
+from projects.schemas import ActiveGatewayKey, ActiveGatewayKeys
 from projects.spend_upstreams import read_response
 
 if TYPE_CHECKING:
@@ -23,7 +24,8 @@ if TYPE_CHECKING:
 
 MACHINE_PATH = "/admin/managed-auth/machine"
 LIMIT_EXCEEDED_PATH = MACHINE_PATH + "/projects/{}/limit-exceeded"
-LIMIT_EXCEEDED_TIMEOUT = httpx.Timeout(20.0, connect=2.0)
+KEY_LIMIT_EXCEEDED_PATH = MACHINE_PATH + "/keys/{}/limit-exceeded"
+LONG_TIMEOUT = httpx.Timeout(20.0, connect=2.0)
 ORG_ID_TAG = "valkyrie:org-id"
 TENANT_SECRET_ROOT = os.environ.get("TENANT_SECRET_ROOT", "valkyrie/tenants/")
 TENANT_DATA_KMS_KEY_ID = os.environ.get("TENANT_DATA_KMS_KEY_ID") or None
@@ -37,6 +39,7 @@ SECRET_POLICY_ACTIONS = ["secretsmanager:PutResourcePolicy", "secretsmanager:Del
 TIMEOUT_SECONDS = 5.0
 BUDGET_TIMEOUT_SECONDS = 10.0
 ANOTHER_VERIFIER = "Key is active with another verifier"
+PROJECTS_GATEWAY_SERVICE_ID = UUID("32584911-eabe-4a55-b054-6300ab03e2e3")
 NON_QUERYABLE_CATALOG_PROVIDERS = frozenset({"cursor", "decision", "devin", "factory", "tinker_decision"})
 
 logger = logging.getLogger(__name__)
@@ -111,6 +114,11 @@ class RunTokenProject(BaseModel):
     project_id: UUID
 
 
+class LegacyGatewayService(BaseModel):
+    id: UUID
+    name: str
+
+
 class GatewayClient:
     def __init__(self, url: str, machine_key: str) -> None:
         self._client = httpx.Client(
@@ -126,18 +134,45 @@ class GatewayClient:
 
         return RunTokenProject.model_validate_json(response.raise_for_status().content)
 
-    def put_limit_exceeded(self, project_id: UUID, evaluated_at: datetime) -> None:
+    def managed_key_project(self, key_id: UUID) -> RunTokenProject | None:
+        response = self._get(f"{MACHINE_PATH}/keys/{key_id}/project")
+        if response.status_code == 404:
+            return None
+        return RunTokenProject.model_validate_json(response.raise_for_status().content)
+
+    def active_keys(self, environment: str) -> list[ActiveGatewayKey]:
+        response = self._client.get(
+            f"{MACHINE_PATH}/keys", params={"project_environment": environment}, timeout=LONG_TIMEOUT
+        )
+        return ActiveGatewayKeys.validate_json(response.raise_for_status().content)
+
+    def revoked_keys(self, environment: str) -> dict[UUID, UUID]:
+        response = self._client.get(
+            f"{MACHINE_PATH}/keys/revoked", params={"project_environment": environment}, timeout=LONG_TIMEOUT
+        )
+        return TypeAdapter(dict[UUID, UUID]).validate_json(response.raise_for_status().content)
+
+    def services(self) -> list[LegacyGatewayService]:
+        response = self._client.get(f"{MACHINE_PATH}/services")
+        return TypeAdapter(list[LegacyGatewayService]).validate_json(response.raise_for_status().content)
+
+    def put_limit_exceeded(
+        self, project_id: UUID, evaluated_at: datetime, *, key: bool = False, expires_at: datetime | None = None
+    ) -> None:
+        body = {"evaluated_at": evaluated_at.isoformat()}
+        if expires_at is not None:
+            body["expires_at"] = expires_at.isoformat()
         _ = self._client.put(
-            LIMIT_EXCEEDED_PATH.format(project_id),
-            json={"evaluated_at": evaluated_at.isoformat()},
-            timeout=LIMIT_EXCEEDED_TIMEOUT,
+            (KEY_LIMIT_EXCEEDED_PATH if key else LIMIT_EXCEEDED_PATH).format(project_id),
+            json=body,
+            timeout=LONG_TIMEOUT,
         ).raise_for_status()
 
-    def delete_limit_exceeded(self, project_id: UUID, evaluated_at: datetime) -> None:
+    def delete_limit_exceeded(self, project_id: UUID, evaluated_at: datetime, *, key: bool = False) -> None:
         _ = self._client.delete(
-            LIMIT_EXCEEDED_PATH.format(project_id),
+            (KEY_LIMIT_EXCEEDED_PATH if key else LIMIT_EXCEEDED_PATH).format(project_id),
             params={"evaluated_at": evaluated_at.isoformat()},
-            timeout=LIMIT_EXCEEDED_TIMEOUT,
+            timeout=LONG_TIMEOUT,
         ).raise_for_status()
 
     def _get(self, path: str) -> httpx.Response:
@@ -203,10 +238,46 @@ class GatewayClient:
         )
         _ = response.raise_for_status()
 
+    def activate_key(
+        self,
+        project: Project,
+        environment: str,
+        key_id: UUID,
+        verifier_hash: str,
+        changed_at_us: int,
+        *,
+        owner: dict[str, object] | None = None,
+        previous: str | None = None,
+    ) -> None:
+        response = self._client.put(
+            f"{MACHINE_PATH}/projects/{project.id}/keys/{key_id}",
+            json={
+                "verifier_hash": verifier_hash,
+                "project_organization_id": str(project.org_id),
+                "project_environment": environment,
+                "changed_at_us": changed_at_us,
+                **({"replace_verifier": True, "previous": previous} if previous is not None else {}),
+                **({"owner": owner} if owner is not None else {}),
+            },
+        )
+        _ = response.raise_for_status()
+
     def set_project_archived(self, project_id: UUID, archived: bool) -> None:
         action = "archive" if archived else "unarchive"
         response = self._client.post(f"{MACHINE_PATH}/projects/{project_id}/{action}")
         _ = response.raise_for_status()
+
+    def deactivate_key(
+        self, project_id: UUID, key_id: UUID, changed_at_us: int, mode: Literal["archive", "revoke"]
+    ) -> None:
+        response = self._client.delete(
+            f"{MACHINE_PATH}/projects/{project_id}/keys/{key_id}",
+            params={"changed_at_us": changed_at_us, "mode": mode},
+        ).raise_for_status()
+        if mode == "revoke" and response.status_code != 204:
+            raise httpx.HTTPStatusError(
+                "Gateway did not acknowledge revoke", request=response.request, response=response
+            )
 
 
 def _deny_others(sid: str, actions: list[str], principals: tuple[str, ...]) -> dict[str, object]:
@@ -277,9 +348,21 @@ def gateway() -> GatewayClient:
     return GatewayClient(os.environ["MODEL_GATEWAY_URL"], os.environ["MODEL_GATEWAY_MACHINE_API_KEY"])
 
 
+def projects_own_keys() -> bool:
+    return os.environ.get("MODEL_GATEWAY_LEGACY_RETIRED") == "true"
+
+
+def gateway_serves_project_environment(gateway_stage: str | None, environment: str) -> bool:
+    return gateway_stage == environment or (gateway_stage, environment) == ("dev", "bench")
+
+
 @cache
 def registry_gateway() -> GatewayClient:
     return GatewayClient(os.environ["MODEL_GATEWAY_URL"], os.environ["MODEL_GATEWAY_PROJECT_AUTH_KEY"])
+
+
+def get_active_gateway_keys() -> list[ActiveGatewayKey]:
+    return registry_gateway().active_keys(os.environ["VALKYRIE_STAGE"])
 
 
 def put_project_budget(project: Project, limit: ProjectLimit) -> None:

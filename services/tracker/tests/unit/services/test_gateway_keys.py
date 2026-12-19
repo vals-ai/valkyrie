@@ -4,11 +4,12 @@ from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
+import httpx
 import pytest
 
 from tests.utils import TEST_ORG_ID
 from tracker.aws.secrets import SecretsManagerStore
-from tracker.clients.projects import GatewayKeyConflictError
+from tracker.clients.projects import GatewayKeyConflictError, ProjectServiceClient
 from tracker.database.models import Org, Project, SpendType
 from tracker.exceptions import SecretAccessDeniedError, SecretDecryptionError, SecretNotFoundError, SecretsError
 from tracker.local.resources import LocalResources
@@ -20,6 +21,31 @@ from tracker.secret_access import (
 from tracker.services.gateway import keys
 
 TENANT = f"valkyrie/tenants/{TEST_ORG_ID}/"
+
+
+@pytest.mark.description("A rejected legacy binding returns a conflict without handing over the retained copy.")
+async def test_retired_key_refuses_handover(monkeypatch: pytest.MonkeyPatch) -> None:
+    org = Org(id=TEST_ORG_ID, name="vals.ai")
+    project = _project("retired", None)
+    key_id = uuid4()
+    calls: list[str] = []
+
+    async def approved(_: Project) -> UUID:
+        return key_id
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path.rsplit("/", 1)[-1])
+        return httpx.Response(409, json={"detail": "The legacy Gateway key is managed by Projects"})
+
+    store = MagicMock(spec=SecretsManagerStore)
+    store.get.return_value = {"MODEL_GATEWAY_API_KEY": "held-secret"}
+    monkeypatch.setattr(keys, "requested_key_id", approved)
+    with httpx.Client(base_url="http://projects", transport=httpx.MockTransport(refuse)) as client:
+        monkeypatch.setattr(keys, "project_service", lambda: ProjectServiceClient(client))
+        with pytest.raises(HTTPException) as rejected:
+            await keys._project_service_gateway_key(project, org, store)
+    assert rejected.value.status_code == 409
+    assert calls == ["gateway-key", "gateway-key-id"]
 
 
 @pytest.mark.description(
@@ -291,6 +317,7 @@ def test_sync_default_project_budget_caps_initial_request_and_sets_full_limit(
     from decimal import Decimal
     from tracker.repositories.project import ProjectLimit, ProjectRepository
 
+    monkeypatch.delenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", raising=False)
     default_project = _project("default", None)
     requested: list[tuple[UUID, Decimal, str]] = []
     limits: list[tuple[UUID, Decimal]] = []
@@ -393,3 +420,43 @@ def test_get_or_create_default_hydrates_gateway_ids(
 
     assert loaded.id == default_project.id
     assert loaded.gateway_key_id == key_id
+
+
+@pytest.mark.description(
+    "Wallet funding caps the initial Projects request at $500 and preserves higher limits and existing bindings."
+)
+@pytest.mark.parametrize(
+    "amount,binding", [("25", None), ("750", None), ("25", "gateway_key_id"), ("25", "gateway_request_id")]
+)
+def test_projects_wallet_request(monkeypatch: pytest.MonkeyPatch, amount: str, binding: str | None) -> None:
+    from decimal import Decimal
+    from tracker.repositories.project import ProjectRepository
+
+    monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", "projects")
+    monkeypatch.setattr(keys, "requests_project_gateway_key", lambda _org: True)
+    legacy = MagicMock(side_effect=AssertionError("Unexpected Gateway filing"))
+    monkeypatch.setattr(keys, "request_project_gateway_key", legacy)
+    project = _project("default", None)
+    if binding:
+        setattr(project, binding, uuid4())
+    projects = MagicMock(spec=ProjectRepository)
+    projects.get_or_create_default.return_value = project
+    projects.limit.return_value = {"limit_dollars": "1000"}
+    assert keys.sync_default_project_budget(Org(id=TEST_ORG_ID, name="acme"), Decimal(amount), projects, None)
+    legacy.assert_not_called()
+    projects.set_limit.assert_not_called()
+    projects.set_gateway_request.assert_not_called()
+    if binding:
+        projects.limit_requests.assert_not_called()
+    else:
+        projects.limit_requests.assert_called_once_with(
+            project,
+            "POST",
+            path="?initial_only=true",
+            body={
+                "limit_dollars": "500" if amount == "750" else amount,
+                "reason": "Organization wallet balance",
+                "requested_by_email": None,
+            },
+            kind="key",
+        )

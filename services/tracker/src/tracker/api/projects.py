@@ -1,6 +1,8 @@
 import asyncio
+import os
+from contextlib import suppress
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -9,53 +11,78 @@ from sqlmodel import Session
 from tracker.audit import audited
 from tracker.auth.credentials import read_credential
 from tracker.auth.identity import (
+    NOT_A_MEMBER,
+    SEVERAL_ORGANIZATIONS,
     LoginIdentity,
     RequestIdentity,
     get_current_login,
     get_current_org,
     get_current_runner,
     get_current_starter,
+    resolve_request_identity,
 )
 from tracker.config import DESCOPE_ORG_ADMIN_ROLE, PLATFORM_ADMIN_PERMISSION
 from tracker.database.models import Org, Project
 from tracker.database.session import get_session
 from tracker.domain import SpendType
 from tracker.exceptions import (
+    ProjectCapConflictError,
     ProjectHandleTakenError,
     ProjectLimitRequestDecidedError,
     ProjectLimitRequestNotFoundError,
     ProjectNameTakenError,
+    ProjectServiceNotFoundError,
 )
 from tracker.repositories.cost import CostRepositoryDependency
 from tracker.repositories.fuzzy import fuzzy_matches
 from tracker.repositories.organization import OrganizationRepository, OrganizationRepositoryDependency
 from tracker.repositories.project import ProjectRepository, ProjectRepositoryDependency
 from tracker.api.secrets import secret_store
-from tracker.clients.model_gateway.machine import request_project_gateway_key
-from tracker.clients.projects import ProjectServiceUnavailableError
+from tracker.clients.model_gateway.machine import (
+    legacy_gateway_retired,
+    project_service_owns_key_requests,
+    request_project_gateway_key,
+)
+from tracker.clients.projects import ProjectServiceUnavailableError, RequestKind
 from tracker.services.costs import project_budget
-from tracker.services.gateway.keys import hand_over_gateway_keys, requests_project_gateway_key
+from tracker.services.gateway.keys import file_initial_key_request, hand_over_gateway_keys, requests_project_gateway_key
 from tracker.services.gateway.sessions import create_gateway_session
 from tracker.types import (
     ErrorMessage,
+    GatewayService,
+    GatewayServiceCreate,
     GatewayKeyEligibilityResponse,
     GatewayKeyHandOverResponse,
     GatewaySessionRequest,
     GatewaySessionResponse,
+    KeyApprovalInput,
     LimitDecision,
     LimitRequest,
     LimitRequestInput,
     LimitRequestStatus,
+    ListedProjectKey,
     NewProjectRequest,
     ProjectBudget,
+    ProjectBudgetSpend,
+    ProjectKeyCapInput,
+    ProjectKeyCapRecord,
     ProjectLimitsResponse,
     ProjectLimitSummary,
     ProjectCreateRequest,
+    ProjectDirectoryResponse,
     ProjectIdResponse,
+    KeyRevision,
+    PersonalKeyCreate,
+    ProjectKey,
+    ProjectKeySecret,
+    ProjectKeysResponse,
+    ProjectKeysSource,
     ProjectLimit,
     ProjectResponse,
     ProjectsResponse,
+    QueuedKeyRequest,
     QueuedLimitRequest,
+    ServiceKeyCreate,
     RawKey,
     RawKeyLink,
     SPEND_SUBCATEGORIES,
@@ -66,8 +93,11 @@ STRICT_SPEND_TAXONOMY_ORGS = frozenset({"vals.ai"})
 
 router = APIRouter(prefix="/projects")
 limit_requests_router = APIRouter(prefix="/limit-requests")
+project_key_directory_router = APIRouter(prefix="/project-key-directory")
 project_limits_router = APIRouter(prefix="/project-limits")
 raw_key_links_router = APIRouter(prefix="/raw-key-links")
+key_requests_router = APIRouter(prefix="/key-requests")
+gateway_services_router = APIRouter(prefix="/gateway-services")
 
 
 PROJECT_NOT_FOUND: dict[int | str, dict[str, Any]] = {
@@ -174,11 +204,15 @@ def _validate_org_project_metadata(org: Org, request: ProjectCreateRequest) -> N
     response_model=ProjectResponse,
     responses={
         409: {"description": "The handle or the name is already taken"},
-        503: {"model": ErrorMessage, "description": "The project service is unavailable, so no project is created."},
+        503: {
+            "model": ErrorMessage,
+            "description": "The project service could not save the project or file its key request. "
+            "If the project was saved, the error gives the route to retry only the key request.",
+        },
     },
     description=(
-        "Create a project for runs with a handle and a name unique within the organization, saving any budget as its "
-        "limit. Request its Gateway key in provision or automatic mode."
+        "Create a project with a unique handle and name in its org. Request a Gateway key in provision or automatic "
+        "mode. Save the budget as a limit at creation, or on approval if Projects owns the request."
     ),
 )
 def create_project(
@@ -188,10 +222,21 @@ def create_project(
 ) -> ProjectResponse:
     _validate_org_project_metadata(identity.org, request)
     if not requests_project_gateway_key(identity.org):
-        return ProjectResponse.from_row(_insert_project(repository, identity, request))
+        return ProjectResponse.from_row(_insert_project(repository, identity, request, save_limit=True))
     requires_reason = identity.org.name in STRICT_SPEND_TAXONOMY_ORGS
     if request.budget is not None and (request.budget_reason is not None or not requires_reason):
-        project = _insert_project(repository, identity, request)
+        files_with_project_service = project_service_owns_key_requests()
+        project = _insert_project(repository, identity, request, save_limit=not files_with_project_service)
+        if files_with_project_service:
+            try:
+                file_initial_key_request(repository, project, request.budget, request.budget_reason, identity.email)
+            except ProjectServiceUnavailableError as error:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Project '{project.handle}' was created, but its Gateway key request failed. "
+                    f"File it again with POST /projects/by-id/{project.id}/key-requests",
+                ) from error
+            return ProjectResponse.from_row(project)
         repository.set_gateway_request(
             project, asyncio.run(request_project_gateway_key(project, request.budget, request.budget_reason))
         )
@@ -204,7 +249,9 @@ def create_project(
     )
 
 
-def _insert_project(repository: ProjectRepository, identity: RequestIdentity, request: NewProjectRequest) -> Project:
+def _insert_project(
+    repository: ProjectRepository, identity: RequestIdentity, request: NewProjectRequest, *, save_limit: bool
+) -> Project:
     project = Project(
         org_id=identity.org.id,
         created_by_email=identity.email,
@@ -214,7 +261,7 @@ def _insert_project(repository: ProjectRepository, identity: RequestIdentity, re
         repository.create(project)
     except (ProjectHandleTakenError, ProjectNameTakenError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    if request.budget is not None:
+    if save_limit and request.budget is not None:
         try:
             repository.set_limit(project, ProjectLimit(limit_dollars=request.budget, reason=request.budget_reason))
         except ProjectServiceUnavailableError as error:
@@ -352,22 +399,50 @@ def queue_limit_requests(
     login: LoginIdentity = Depends(get_current_login),
 ) -> list[QueuedLimitRequest]:
     _require_platform_admin(login)
-    rows = repository.limit_request_queue(status.value if status else None)
+    return [QueuedLimitRequest.model_validate(row) for row in _queue(repository, organizations, status, "limit")]
+
+
+@key_requests_router.get(
+    "",
+    response_model=list[QueuedKeyRequest],
+    responses={403: {"description": "Platform administrator required"}},
+    description="List every org's Gateway key requests from the project service for platform admins, newest first.",
+)
+def queue_key_requests(
+    repository: ProjectRepositoryDependency,
+    organizations: OrganizationRepositoryDependency,
+    status: LimitRequestStatus | None = None,
+    login: LoginIdentity = Depends(get_current_login),
+) -> list[QueuedKeyRequest]:
+    _require_platform_admin(login)
+    return [QueuedKeyRequest.model_validate(row) for row in _queue(repository, organizations, status, "key")]
+
+
+def _queue(
+    repository: ProjectRepository,
+    organizations: OrganizationRepository,
+    status: LimitRequestStatus | None,
+    kind: RequestKind,
+) -> list[dict[str, Any]]:
+    rows = repository.limit_request_queue(status.value if status else None, kind)
     named = [(row, organizations.get(UUID(row["org_id"]))) for row in rows]
-    return [QueuedLimitRequest.model_validate(row | {"organization": org.name}) for row, org in named if org]
+    return [row | {"organization": org.name} for row, org in named if org]
 
 
 @project_limits_router.get(
     "",
     response_model=ProjectLimitsResponse,
-    description="List the limits on the organization's projects by handle, archived projects included, "
-    "each with the time its spend starts counting. Projects without a limit are left out.",
+    response_model_exclude_unset=True,
+    description="List the organization's project limits by handle, including archived projects. "
+    "Opt in to spend counted against each limit.",
     responses={503: {"model": ErrorMessage, "description": "The project service is unavailable."}},
 )
 def list_project_limits(
-    repository: ProjectRepositoryDependency, org: Org = Depends(get_current_org)
+    repository: ProjectRepositoryDependency, org: Org = Depends(get_current_org), include_spend: bool = False
 ) -> ProjectLimitsResponse:
-    return ProjectLimitsResponse(limits=[ProjectLimitSummary.model_validate(row) for row in repository.limits(org.id)])
+    return ProjectLimitsResponse(
+        limits=[ProjectLimitSummary.model_validate(row) for row in repository.limits(org.id, include_spend)]
+    )
 
 
 @router.get(
@@ -451,6 +526,7 @@ def get_project_by_id(
     responses={
         403: {"model": ErrorMessage, "description": "The caller is not an admin of the org or a platform admin."},
         404: {"model": ErrorMessage, "description": "Tracker has no org with org_id, or the org has no such project."},
+        409: {"model": ErrorMessage, "description": "The requested reduction is below the project's current spend."},
     },
     description="Set a project's limit in the project service, as an admin of the organization named by org_id "
     "or a platform admin.",
@@ -466,8 +542,108 @@ def set_project_limit(
     org = _limit_org(organizations, login, None, org_id, allow_platform_admin=True)
     _require_limit_admin(login, org)
     project = _project_or_404(repository.get_by_id(org.id, project_id), project_id)
-    repository.set_limit(project, request)
+    try:
+        repository.set_limit(project, request)
+    except ProjectCapConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     return request
+
+
+async def budget_read_org(
+    request: Request,
+    organizations: OrganizationRepositoryDependency,
+    org_id: UUID | None = None,
+    session: Session = Depends(get_session),
+) -> Org:
+    try:
+        org = (await resolve_request_identity(request, session)).org
+    except HTTPException as error:
+        if not (
+            (error.status_code == 403 and error.detail == NOT_A_MEMBER)
+            or (org_id is not None and error.status_code == 400 and error.detail == SEVERAL_ORGANIZATIONS)
+        ):
+            raise
+        login = await get_current_login(request)
+        if org_id is None:
+            return _requested_org(request, organizations, login, allow_platform_admin=True)
+        return _limit_org(organizations, login, None, org_id, allow_platform_admin=True)
+    if org_id is None or org.id == org_id:
+        return org
+    return _limit_org(organizations, await get_current_login(request), None, org_id, allow_platform_admin=True)
+
+
+@router.get(
+    "/by-id/{project_id}/budget-spend",
+    description="Return a project's limit, Analytics spend grouped by managed key and the export watermark.",
+)
+def get_grouped_budget_spend(
+    project_id: UUID, repository: ProjectRepositoryDependency, org: Org = Depends(budget_read_org)
+) -> ProjectBudgetSpend:
+    return repository.grouped_budget_spend(_project_or_404(repository.get_by_id(org.id, project_id), project_id))
+
+
+_KEY_CAPS_PATH = "/by-id/{project_id}/key-limits"
+_KEY_CAP_CONFLICT = {409: {"model": ErrorMessage, "description": "The cap revision or project does not match."}}
+
+
+@router.get(_KEY_CAPS_PATH, description="List a project's managed-key caps.")
+def list_project_key_caps(
+    project_id: UUID, repository: ProjectRepositoryDependency, org: Org = Depends(budget_read_org)
+) -> list[ProjectKeyCapRecord]:
+    return repository.key_caps(_project_or_404(repository.get_by_id(org.id, project_id), project_id))
+
+
+@router.put(
+    _KEY_CAPS_PATH + "/{key_id}",
+    dependencies=[audited("project.set_key_cap")],
+    responses=_KEY_CAP_CONFLICT,
+    description="Set a managed key's cap as a platform admin.",
+)
+def set_project_key_cap(
+    project_id: UUID,
+    key_id: UUID,
+    org_id: UUID,
+    cap: ProjectKeyCapInput,
+    repository: ProjectRepositoryDependency,
+    organizations: OrganizationRepositoryDependency,
+    login: LoginIdentity = Depends(get_current_login),
+) -> ProjectKeyCapRecord:
+    org = _limit_org(organizations, login, None, org_id, allow_platform_admin=True)
+    _require_platform_admin(login)
+    project = _project_or_404(repository.get_by_id(org.id, project_id), project_id)
+    try:
+        return repository.set_key_cap(project, key_id, cap)
+    except ProjectServiceNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ProjectCapConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.delete(
+    _KEY_CAPS_PATH + "/{key_id}",
+    status_code=204,
+    dependencies=[audited("project.clear_key_cap")],
+    responses=_KEY_CAP_CONFLICT,
+    description="Clear a managed key's cap as a platform admin.",
+)
+def clear_project_key_cap(
+    project_id: UUID,
+    key_id: UUID,
+    org_id: UUID,
+    expected_revision: Annotated[int, Query(gt=0)],
+    repository: ProjectRepositoryDependency,
+    organizations: OrganizationRepositoryDependency,
+    login: LoginIdentity = Depends(get_current_login),
+) -> None:
+    org = _limit_org(organizations, login, None, org_id, allow_platform_admin=True)
+    _require_platform_admin(login)
+    project = _project_or_404(repository.get_by_id(org.id, project_id), project_id)
+    try:
+        repository.clear_key_cap(project, key_id, expected_revision)
+    except ProjectServiceNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ProjectCapConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 def _require_limit_admin(login: LoginIdentity, org: Org) -> None:
@@ -561,6 +737,39 @@ def file_limit_request(
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
+@router.post(
+    "/by-id/{project_id}/key-requests",
+    status_code=201,
+    response_model=LimitRequest,
+    responses={
+        400: {"model": ErrorMessage, "description": "The login has no selected organization."},
+        409: {"model": ErrorMessage, "description": "The project requests no key from the project service."},
+    },
+    description="File a project's Gateway key request with the project service again after it failed at create. "
+    "The project service returns the project's open request, so a retry makes no second request or key.",
+)
+def file_key_request(
+    project_id: UUID,
+    request: LimitRequestInput,
+    repository: ProjectRepositoryDependency,
+    login: LoginIdentity = Depends(get_current_login),
+    org: Org = Depends(member_org),
+) -> LimitRequest:
+    project = _project_or_404(repository.get_by_id(org.id, project_id), project_id)
+    files_with_project_service = requests_project_gateway_key(org) and project_service_owns_key_requests()
+    if not files_with_project_service:
+        raise HTTPException(
+            status_code=409, detail=f"Project '{project.handle}' requests no key from the project service"
+        )
+    body = request.model_dump(mode="json") | {"requested_by_email": login.email}
+    try:
+        return repository.limit_requests(project, "POST", body=body, kind="key")
+    except ProjectLimitRequestNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ProjectLimitRequestDecidedError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
 def _require_platform_admin(login: LoginIdentity) -> None:
     if PLATFORM_ADMIN_PERMISSION not in login.permissions:
         raise HTTPException(status_code=403, detail="Platform administrator required")
@@ -610,6 +819,438 @@ def delete_raw_key_link(
     _ = repository.raw_key_links(org.id, "DELETE", params=key.model_dump())
 
 
+@gateway_services_router.get(
+    "",
+    response_model=list[GatewayService],
+    responses={403: {"model": ErrorMessage, "description": "Platform administrator required"}},
+    description="List the services that may own Gateway keys, by name, as a platform admin.",
+)
+def list_gateway_services(
+    repository: ProjectRepositoryDependency, login: LoginIdentity = Depends(get_current_login)
+) -> list[GatewayService]:
+    _require_platform_admin(login)
+    return [GatewayService.model_validate(row) for row in repository.services()]
+
+
+@gateway_services_router.get(
+    "/{service_id}",
+    response_model=GatewayService,
+    responses={
+        403: {"model": ErrorMessage, "description": "Platform administrator required"},
+        404: {"model": ErrorMessage, "description": "No service has this ID."},
+    },
+    description="Return one service that may own Gateway keys, as a platform admin.",
+)
+def get_gateway_service(
+    service_id: UUID, repository: ProjectRepositoryDependency, login: LoginIdentity = Depends(get_current_login)
+) -> GatewayService:
+    _require_platform_admin(login)
+    return GatewayService.model_validate(repository.services(path=f"/{service_id}"))
+
+
+@gateway_services_router.post(
+    "",
+    response_model=GatewayService,
+    status_code=201,
+    responses={
+        403: {"model": ErrorMessage, "description": "Platform administrator required"},
+        503: {"model": ErrorMessage, "description": "Projects does not own Gateway keys."},
+    },
+    description="Register a service that may own Gateway keys, as a platform admin. Each service gets its own ID.",
+)
+def create_gateway_service(
+    request: GatewayServiceCreate,
+    repository: ProjectRepositoryDependency,
+    login: LoginIdentity = Depends(get_current_login),
+) -> GatewayService:
+    _require_platform_admin(login)
+    _require_projects_key_authority()
+    return GatewayService.model_validate(
+        repository.services("POST", body=request.model_dump() | {"created_by_subject": login.user_id})
+    )
+
+
+@project_key_directory_router.get(
+    "",
+    description="List Gateway key names, pending project approvals and allowances for the selected organization.",
+    responses={
+        403: {"model": ErrorMessage, "description": "The caller cannot read the selected organization's keys."},
+        503: {"model": ErrorMessage, "description": "The project key directory is unavailable."},
+    },
+)
+def list_project_key_directory(
+    repository: ProjectRepositoryDependency, org: Org = Depends(member_or_platform_admin_org)
+) -> ProjectDirectoryResponse:
+    if not _projects_key_authority():
+        return ProjectDirectoryResponse(projects=None)
+    return repository.project_key_directory(org.id)
+
+
+@router.get(
+    "/by-id/{project_id}/keys",
+    response_model=ProjectKeysResponse,
+    responses={404: {"model": ErrorMessage, "description": "The project is not in this org."}},
+    description="List a project's Gateway keys with the signed-in caller's available actions.",
+)
+def list_project_keys(
+    project_id: UUID,
+    repository: ProjectRepositoryDependency,
+    login: LoginIdentity = Depends(get_current_login),
+    org: Org = Depends(member_or_platform_admin_org),
+) -> ProjectKeysResponse:
+    state = ProjectKeysSource.model_validate(repository.project_keys(org.id, project_id))
+    platform_admin = PLATFORM_ADMIN_PERMISSION in login.permissions
+    owner_mode = state.owner_mode and _projects_key_authority()
+    issuer = None
+    with suppress(HTTPException):
+        login_issuer = _personal_key_issuer(login)
+        if login_issuer == state.personal_key_issuer:
+            issuer = login_issuer
+
+    can_create_personal = False
+    if owner_mode and state.project_ready and issuer is not None and requests_project_gateway_key(org):
+        with suppress(HTTPException):
+            _require_personal_key_company(login)
+            can_create_personal = True
+    can_create_service = owner_mode and state.project_ready and platform_admin
+
+    keys: list[ListedProjectKey] = []
+    for key in state.keys:
+        own_personal_key = (
+            issuer is not None
+            and key.kind == "personal"
+            and key.owner_issuer == issuer
+            and key.owner_subject == login.user_id
+        )
+        can_control = key.suspended_at is None and (
+            (own_personal_key and can_create_personal) or (key.kind == "service" and can_create_service)
+        )
+        revoke_as: Literal["platform_admin", "personal"] | None = None
+        if owner_mode and (key.status != "revoked" or key.revoke_pending):
+            if platform_admin:
+                revoke_as = "platform_admin"
+            elif own_personal_key:
+                revoke_as = "personal"
+        keys.append(
+            ListedProjectKey.model_validate(
+                key.model_dump()
+                | {
+                    "can_collect": can_control and key.status == "pending_collection",
+                    "can_rotate": can_control and key.status == "active" and key.rotation_ready,
+                    "can_revoke": revoke_as is not None,
+                    "revoke_as": revoke_as,
+                }
+            )
+        )
+    return ProjectKeysResponse(
+        project_id=project_id,
+        org_id=org.id,
+        project_name=state.project_name,
+        project_archived=state.project_archived,
+        project_approved=state.project_approved,
+        project_ready=state.project_ready,
+        owner_mode=owner_mode,
+        platform_admin=platform_admin,
+        can_create_personal=can_create_personal,
+        can_create_service=can_create_service,
+        project_limit_dollars=state.project_limit_dollars,
+        key_requests=state.key_requests
+        if platform_admin
+        else [item.model_copy(update={"requested_by_email": None}) for item in state.key_requests],
+        keys=keys,
+    )
+
+
+@router.get(
+    "/by-id/{project_id}/keys/{key_id}",
+    response_model=ProjectKey,
+    responses={404: {"model": ErrorMessage, "description": "The project or key is not in this org."}},
+    description="Return one of a project's Gateway keys from the project service.",
+)
+def get_project_key(
+    project_id: UUID,
+    key_id: UUID,
+    repository: ProjectRepositoryDependency,
+    org: Org = Depends(member_or_platform_admin_org),
+) -> ProjectKey:
+    return ProjectKey.model_validate(repository.project_keys(org.id, project_id, path=f"/{key_id}"))
+
+
+@router.post(
+    "/by-id/{project_id}/keys/{key_id}/revoke",
+    status_code=204,
+    dependencies=[audited("project.revoke_key")],
+    responses={
+        403: {"model": ErrorMessage, "description": "The caller is not a platform administrator."},
+        404: {"model": ErrorMessage, "description": "The project or key is not in this org."},
+        503: {
+            "model": ErrorMessage,
+            "description": "The legacy key is not imported, or revocation could not be confirmed.",
+        },
+    },
+    description="Revoke one of a project's Gateway keys as a platform admin, in any org named by the tenant header.",
+)
+def revoke_project_key(
+    project_id: UUID, key_id: UUID, repository: ProjectRepositoryDependency, org: Org = Depends(platform_admin_org)
+) -> None:
+    repository.project_keys(org.id, project_id, "POST", f"/{key_id}/revoke")
+
+
+def _projects_key_authority() -> bool:
+    return legacy_gateway_retired() and project_service_owns_key_requests()
+
+
+def _require_projects_key_authority() -> None:
+    if not _projects_key_authority():
+        raise HTTPException(status_code=503, detail="Projects does not own Gateway keys")
+
+
+def personal_key_org(org: Org = Depends(member_or_platform_admin_org)) -> Org:
+    if not _projects_key_authority() or not requests_project_gateway_key(org):
+        raise HTTPException(status_code=503, detail="Projects personal keys are not enabled")
+    return org
+
+
+PERSONAL_KEY_ERRORS: dict[int | str, dict[str, Any]] = {
+    403: {
+        "model": ErrorMessage,
+        "description": "The caller is neither a member of the project's org nor a platform admin, "
+        "or the key is not their own personal key.",
+    },
+    404: {"model": ErrorMessage, "description": "The project or key is not in this org."},
+    503: {"model": ErrorMessage, "description": "The Projects service is unavailable."},
+}
+
+
+@router.post(
+    "/by-id/{project_id}/personal-keys",
+    status_code=201,
+    response_model=ProjectKey,
+    responses=PERSONAL_KEY_ERRORS
+    | {
+        409: {
+            "model": ErrorMessage,
+            "description": "Projects cannot issue this key because the project, Gateway, or spend enforcement is not ready.",
+        },
+    },
+    dependencies=[audited("project.request_personal_key")],
+    description="Request a personal key for the signed-in owner.",
+)
+def request_personal_key(
+    project_id: UUID,
+    request: PersonalKeyCreate,
+    repository: ProjectRepositoryDependency,
+    login: LoginIdentity = Depends(get_current_login),
+    org: Org = Depends(personal_key_org),
+) -> ProjectKey:
+    return ProjectKey.model_validate(_personal_keys(repository, org.id, project_id, login, "", request))
+
+
+@router.post(
+    "/by-id/{project_id}/personal-keys/{key_id}/collect",
+    response_model=ProjectKeySecret,
+    responses=PERSONAL_KEY_ERRORS
+    | {
+        409: {
+            "model": ErrorMessage,
+            "description": "The project is unapproved or archived, or the key's state or revision changed.",
+        },
+    },
+    dependencies=[audited("project.collect_personal_key")],
+    description="Collecting a new personal key returns 409 until Gateway can verify its owner.",
+)
+def collect_personal_key(
+    project_id: UUID,
+    key_id: UUID,
+    request: KeyRevision,
+    repository: ProjectRepositoryDependency,
+    login: LoginIdentity = Depends(get_current_login),
+    org: Org = Depends(personal_key_org),
+) -> ProjectKeySecret:
+    return ProjectKeySecret.model_validate(
+        _personal_keys(repository, org.id, project_id, login, f"/{key_id}/collect", request)
+    )
+
+
+@router.post(
+    "/by-id/{project_id}/personal-keys/{key_id}/rotate",
+    response_model=ProjectKeySecret,
+    responses=PERSONAL_KEY_ERRORS
+    | {
+        409: {
+            "model": ErrorMessage,
+            "description": "The key is inactive, over its cap or at another revision. "
+            "The project is archived or unapproved.",
+        },
+    },
+    dependencies=[audited("project.rotate_personal_key")],
+    description="Rotate the signed-in person's secret without changing the key ID. "
+    "The response shows the new secret once and does not confirm Gateway readiness.",
+)
+def rotate_personal_key(
+    project_id: UUID,
+    key_id: UUID,
+    request: KeyRevision,
+    repository: ProjectRepositoryDependency,
+    login: LoginIdentity = Depends(get_current_login),
+    org: Org = Depends(personal_key_org),
+) -> ProjectKeySecret:
+    return ProjectKeySecret.model_validate(
+        _personal_keys(repository, org.id, project_id, login, f"/{key_id}/rotate", request)
+    )
+
+
+@router.post(
+    "/by-id/{project_id}/personal-keys/{key_id}/revoke",
+    response_model=ProjectKey,
+    responses=PERSONAL_KEY_ERRORS
+    | {
+        409: {"model": ErrorMessage, "description": "The key was already revoked or its revision changed."},
+        503: {
+            "model": ErrorMessage,
+            "description": "Projects does not own Gateway keys, or revocation could not be confirmed.",
+        },
+    },
+    dependencies=[audited("project.revoke_personal_key")],
+    description="Revoke the signed-in person's own personal key. "
+    "A platform admin revokes anyone's key with `POST /projects/by-id/{project_id}/keys/{key_id}/revoke`.",
+)
+def revoke_personal_key(
+    project_id: UUID,
+    key_id: UUID,
+    request: KeyRevision,
+    repository: ProjectRepositoryDependency,
+    login: LoginIdentity = Depends(get_current_login),
+    org: Org = Depends(member_or_platform_admin_org),
+) -> ProjectKey:
+    _require_projects_key_authority()
+    return ProjectKey.model_validate(
+        _personal_keys(repository, org.id, project_id, login, f"/{key_id}/revoke", request)
+    )
+
+
+def _personal_keys(
+    repository: ProjectRepository,
+    org_id: UUID,
+    project_id: UUID,
+    login: LoginIdentity,
+    path: str,
+    request: PersonalKeyCreate | KeyRevision,
+) -> Any:
+    issuer = _personal_key_issuer(login)
+    if not path.endswith("/revoke"):
+        _require_personal_key_company(login)
+    body = request.model_dump(mode="json", exclude_none=True) | {"owner_issuer": issuer}
+    return repository.personal_keys(org_id, project_id, login.user_id, path, body)
+
+
+def _personal_key_issuer(login: LoginIdentity) -> str:
+    issuer = os.environ.get("DESCOPE_EXPECTED_ISSUER")
+    if not issuer or not issuer.strip():
+        raise HTTPException(status_code=503, detail="Personal key issuer is not configured")
+    if login.personal_key_issuer != issuer:
+        raise HTTPException(status_code=403, detail="An enabled login from the personal key issuer is required")
+    return issuer
+
+
+def _require_personal_key_company(login: LoginIdentity) -> None:
+    company = os.environ.get("DESCOPE_ORGANIZATION_ID")
+    if not company or not company.strip():
+        raise HTTPException(status_code=503, detail="Personal key company tenant is not configured")
+    if company not in login.organizations:
+        raise HTTPException(status_code=403, detail="Company membership required for personal keys")
+
+
+SERVICE_KEY_ERRORS: dict[int | str, dict[str, Any]] = {
+    403: {"model": ErrorMessage, "description": "The caller is not a platform administrator."},
+    404: {"model": ErrorMessage, "description": "The project or service key is not in this org."},
+    503: {"model": ErrorMessage, "description": "Projects is unavailable or does not own Gateway keys."},
+}
+
+
+@router.post(
+    "/by-id/{project_id}/service-keys",
+    status_code=201,
+    response_model=ProjectKey,
+    responses=SERVICE_KEY_ERRORS
+    | {
+        404: {"model": ErrorMessage, "description": "The project is not in this org or the service is not registered."},
+        409: {
+            "model": ErrorMessage,
+            "description": "Projects cannot issue this key because the project, Gateway, or spend enforcement is not ready.",
+        },
+    },
+    dependencies=[audited("project.request_service_key")],
+    description="Request a key owned by a registered service.",
+)
+def request_service_key(
+    project_id: UUID,
+    request: ServiceKeyCreate,
+    repository: ProjectRepositoryDependency,
+    org: Org = Depends(platform_admin_org),
+) -> ProjectKey:
+    return ProjectKey.model_validate(_service_keys(repository, org, project_id, "", request))
+
+
+@router.post(
+    "/by-id/{project_id}/service-keys/{key_id}/collect",
+    response_model=ProjectKeySecret,
+    responses=SERVICE_KEY_ERRORS
+    | {
+        409: {
+            "model": ErrorMessage,
+            "description": "The key state or revision changed, or the project is archived or unapproved.",
+        },
+    },
+    dependencies=[audited("project.collect_service_key")],
+    description="Collecting a new service key returns 409 until Gateway can verify its owner.",
+)
+def collect_service_key(
+    project_id: UUID,
+    key_id: UUID,
+    request: KeyRevision,
+    repository: ProjectRepositoryDependency,
+    org: Org = Depends(platform_admin_org),
+) -> ProjectKeySecret:
+    return ProjectKeySecret.model_validate(_service_keys(repository, org, project_id, f"/{key_id}/collect", request))
+
+
+@router.post(
+    "/by-id/{project_id}/service-keys/{key_id}/rotate",
+    response_model=ProjectKeySecret,
+    responses=SERVICE_KEY_ERRORS
+    | {
+        409: {
+            "model": ErrorMessage,
+            "description": "The key state or revision changed, the key is over its cap, or the project is archived or unapproved.",
+        },
+    },
+    dependencies=[audited("project.rotate_service_key")],
+    description="Rotate a service secret under the existing key ID as a "
+    "platform admin. The old secret may work until Gateway confirms the change.",
+)
+def rotate_service_key(
+    project_id: UUID,
+    key_id: UUID,
+    request: KeyRevision,
+    repository: ProjectRepositoryDependency,
+    org: Org = Depends(platform_admin_org),
+) -> ProjectKeySecret:
+    return ProjectKeySecret.model_validate(_service_keys(repository, org, project_id, f"/{key_id}/rotate", request))
+
+
+def _service_keys(
+    repository: ProjectRepository,
+    org: Org,
+    project_id: UUID,
+    path: str,
+    request: ServiceKeyCreate | KeyRevision,
+) -> Any:
+    _require_projects_key_authority()
+    body = request.model_dump(mode="json", exclude_none=True)
+    return repository.service_keys(org.id, project_id, path, body)
+
+
 @router.get(
     "/by-id/{project_id}/limit-requests",
     response_model=list[LimitRequest],
@@ -648,10 +1289,51 @@ def decide_limit_request(
     login: LoginIdentity = Depends(get_current_login),
     org: Org = Depends(limit_admin_org),
 ) -> LimitRequest:
-    project = _project_or_404(repository.get_by_id(org.id, project_id), project_id)
+    return _decide(repository, org, project_id, request_id, decision, {"decided_by_email": login.email}, "limit")
+
+
+@router.post(
+    "/by-id/{project_id}/key-requests/{request_id}/{decision}",
+    response_model=LimitRequest,
+    responses={
+        400: {"model": ErrorMessage, "description": "The login has no selected organization."},
+        403: {"model": ErrorMessage, "description": "The caller is not a platform administrator."},
+        409: {"model": ErrorMessage, "description": "The request is decided or an initial limit cannot be set."},
+    },
+    description="Approve or deny a pending Gateway key request as a platform admin, in any org named by the tenant "
+    "header. An approval can include a positive initial limit when the project has no limit.\n\n"
+    "Approval commits before Gateway synchronization. "
+    "Failed writes stay queued for retry.",
+)
+def decide_key_request(
+    project_id: UUID,
+    request_id: UUID,
+    decision: LimitDecision,
+    repository: ProjectRepositoryDependency,
+    login: LoginIdentity = Depends(get_current_login),
+    org: Org = Depends(platform_admin_org),
+    approval: KeyApprovalInput | None = None,
+) -> LimitRequest:
     body = {"decided_by_email": login.email}
+    if approval is not None:
+        if decision is not LimitDecision.APPROVE:
+            raise HTTPException(status_code=422, detail="Only approvals can set an initial limit")
+        body["initial_limit_dollars"] = str(approval.initial_limit_dollars)
+    return _decide(repository, org, project_id, request_id, decision, body, "key")
+
+
+def _decide(
+    repository: ProjectRepository,
+    org: Org,
+    project_id: UUID,
+    request_id: UUID,
+    decision: LimitDecision,
+    body: dict[str, str | None],
+    kind: RequestKind,
+) -> LimitRequest:
+    project = _project_or_404(repository.get_by_id(org.id, project_id), project_id)
     try:
-        return repository.limit_requests(project, "POST", f"/{request_id}/{decision.value}", body)
+        return repository.limit_requests(project, "POST", f"/{request_id}/{decision.value}", body, kind)
     except ProjectLimitRequestNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ProjectLimitRequestDecidedError as error:

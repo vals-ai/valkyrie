@@ -251,10 +251,11 @@ class TestHandOverGatewayKey:
     @pytest.mark.description(
         "Tracker hands over its existing secret once, a repeat of that secret is accepted, and the reply carries no secret."
     )
-    def test_hand_over_stores_once(self, client: TestClient) -> None:
+    @pytest.mark.parametrize("archived_at", [None, "2026-12-01T00:00:00Z"])
+    def test_hand_over_stores_once(self, client: TestClient, archived_at: str | None) -> None:
         store = FakeStore()
         _wire(FakeGateway(), store)
-        path = _path(_project(client, gateway_key_id=str(KEY)), "/secret")
+        path = _path(_project(client, gateway_key_id=str(KEY), archived_at=archived_at), "/secret")
         assert store.secrets == {}
 
         response = client.put(path, json={"gateway_key_id": str(KEY), "secret": "mgwk_old"}, headers=TOKEN)

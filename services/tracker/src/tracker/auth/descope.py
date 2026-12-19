@@ -275,7 +275,7 @@ _USER_LOOKUP_RETRY_BUDGET_SECONDS = 15.0
 _USER_LOOKUP_ATTEMPTS = 5
 
 
-async def live_user(user_id: str) -> dict[str, Any] | None:
+async def live_user(user_id: str, *, require_404: bool = False) -> dict[str, Any] | None:
     deadline = time.monotonic() + _USER_LOOKUP_RETRY_BUDGET_SECONDS
     attempt = 0
     while True:
@@ -287,9 +287,13 @@ async def live_user(user_id: str) -> dict[str, Any] | None:
                 response = await run_in_executor(
                     cast(Callable[[str], dict[str, Any]], user_client.mgmt.user.load_by_user_id), user_id
                 )
+            if require_404 and response["user"] is None:
+                raise ValueError("Missing Descope user")
             return cast(dict[str, Any], response["user"])
         except Exception as exc:
-            if isinstance(exc, AuthException) and exc.status_code in (400, 404):
+            if isinstance(exc, AuthException) and (
+                exc.status_code == 404 or (not require_404 and exc.status_code == 400)
+            ):
                 return None
             rate_limited = isinstance(exc, RateLimitException) or (
                 isinstance(exc, AuthException) and str(exc.status_code) in ("429", "E130429")

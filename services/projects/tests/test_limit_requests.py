@@ -1,6 +1,7 @@
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -9,7 +10,7 @@ from sqlalchemy import create_engine, update
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from projects import gateway
+from projects import gateway, main
 from projects.database import engine
 from projects.main import app
 from projects.models import Base, Project, ProjectLimit, ProjectLimitRequest
@@ -120,12 +121,15 @@ class TestLimitRequests:
         assert _file(second)["status"] == "pending"
 
     @pytest.mark.description("Approving a raise saves its limit and reason through the limit setter and pushes it.")
-    def test_approval_sets_and_pushes_the_limit(self, sent: list[Decimal]) -> None:
+    def test_approval_sets_and_pushes_the_limit(self, sent: list[Decimal], monkeypatch: pytest.MonkeyPatch) -> None:
         project_id = _project()
         filed = _file(project_id)
+        project_lookup = Mock(wraps=vars(main)["_project"])
+        monkeypatch.setattr(main, "_project", project_lookup)
 
         assert _decide(project_id, filed["id"], "approve") == 200
 
+        assert project_lookup.call_args.kwargs["lock"] is True
         assert _limit(project_id) == (Decimal(120), "full rerun")
         assert sent == [Decimal(120)]
         (listed,) = _listed(project_id)

@@ -41,6 +41,17 @@ def project_gateway_keys_mode() -> ProjectGatewayKeysMode:
         raise ValueError("Set MODEL_GATEWAY_PROJECT_KEYS_MODE to manual, provision, or automatic.") from None
 
 
+def legacy_gateway_retired() -> bool:
+    value = os.environ.get("MODEL_GATEWAY_LEGACY_RETIRED", "")
+    if value not in ("", "false", "true"):
+        raise ValueError("Set MODEL_GATEWAY_LEGACY_RETIRED to true or false.")
+    return value == "true"
+
+
+def project_service_owns_key_requests() -> bool:
+    return os.environ.get("MODEL_GATEWAY_KEY_REQUESTS_OWNER") == "projects"
+
+
 def project_gateway_configuration() -> tuple[str, str]:
     message = f"Set {MODEL_GATEWAY_URL} to the model Gateway's absolute HTTP or HTTPS URL."
     try:
@@ -70,6 +81,10 @@ def gateway_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(base_url=url, headers={"Authorization": f"Bearer {machine_key}"})
 
 
+def initial_budget_reason(project: Project, reason: str | None) -> str:
+    return reason or f"Project {project.handle} initial budget"
+
+
 async def request_project_gateway_key(project: Project, budget: Decimal, budget_reason: str | None) -> UUID:
     async with gateway_client() as client:
         response = await client.post(
@@ -81,7 +96,7 @@ async def request_project_gateway_key(project: Project, budget: Decimal, budget_
                 "display_name": project.name,
                 "description": f"Valkyrie project {project.handle}",
                 "requested_budget": str(budget),
-                "budget_reason": budget_reason or f"Project {project.handle} initial budget",
+                "budget_reason": initial_budget_reason(project, budget_reason),
             },
         )
         response.raise_for_status()

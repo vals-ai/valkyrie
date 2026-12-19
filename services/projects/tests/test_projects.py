@@ -113,6 +113,8 @@ class TestListProjects:
             "created_at": "2026-11-01T12:00:00+00:00",
             "archived_at": "2026-11-02T12:00:00+00:00",
             "deleted_at": None,
+            "limit_dollars": None,
+            "budget_started_at": None,
         }
         assert catalog[1]["deleted_at"] is not None
 

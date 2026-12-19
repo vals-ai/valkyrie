@@ -11,6 +11,8 @@ from tracker.aws.secrets import SecretsManagerStore
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
 from tracker.clients.model_gateway.machine import (
     ProjectGatewayKeysMode,
+    initial_budget_reason,
+    project_service_owns_key_requests,
     project_gateway_keys_mode,
     request_project_gateway_key,
     requested_key_id,
@@ -56,6 +58,13 @@ def allows_own_model_keys(org: Org) -> bool:
     return selects_project_gateway_key(org) and not requires_scoped_gateway(org.name)
 
 
+def file_initial_key_request(
+    projects: ProjectRepository, project: Project, amount: Decimal, reason: str | None, email: str | None
+) -> None:
+    body = {"limit_dollars": str(amount), "reason": initial_budget_reason(project, reason), "requested_by_email": email}
+    _ = projects.limit_requests(project, "POST", path="?initial_only=true", body=body, kind="key")
+
+
 def sync_default_project_budget(
     org: Org, budget_usd: Decimal, projects: ProjectRepository, created_by_email: str | None
 ) -> bool:
@@ -68,14 +77,14 @@ def sync_default_project_budget(
         return False
     default_project = projects.get_or_create_default(org.id, created_by_email)
     if default_project.gateway_request_id is None and default_project.gateway_key_id is None:
-        projects.set_gateway_request(
-            default_project,
-            asyncio.run(
-                request_project_gateway_key(
-                    default_project, min(budget_usd, _GATEWAY_AUTO_APPROVAL_CAP_USD), _WALLET_BUDGET_REASON
-                )
-            ),
-        )
+        initial = min(budget_usd, _GATEWAY_AUTO_APPROVAL_CAP_USD)
+        if project_service_owns_key_requests():
+            file_initial_key_request(projects, default_project, initial, _WALLET_BUDGET_REASON, created_by_email)
+        else:
+            projects.set_gateway_request(
+                default_project,
+                asyncio.run(request_project_gateway_key(default_project, initial, _WALLET_BUDGET_REASON)),
+            )
     current = projects.limit(default_project).get("limit_dollars")
     if current is None or Decimal(str(current)) < budget_usd:
         projects.set_limit(default_project, ProjectLimit(limit_dollars=budget_usd, reason=_WALLET_BUDGET_REASON))
@@ -102,9 +111,9 @@ async def _project_service_gateway_key(project: Project, org: Org, secret_store:
                 held = None
         if held is None or held_key_id is None:
             raise HTTPException(status_code=409, detail=f"{conflict} for project '{project.handle}'") from conflict
-        if project.gateway_key_id is None:
-            _ = projects.set_gateway_key(org.id, project.id, held_key_id)
         try:
+            if project.gateway_key_id is None:
+                _ = projects.set_gateway_key(org.id, project.id, held_key_id)
             projects.hand_over_gateway_key(
                 org.id, project.id, held_key_id, cast(dict[str, str], held)[MODEL_GATEWAY_API_KEY]
             )

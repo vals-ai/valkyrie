@@ -4,10 +4,11 @@ import logging
 import os
 import time
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from functools import cache
-from typing import Annotated
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 import boto3
@@ -16,12 +17,14 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, ConnectionError, HTTPClientError, SSLError
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import Engine, delete, select, text, update
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import ColumnElement, Engine, Nullable, Select, delete, exists, func, literal, select, text, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import InstrumentedAttribute, Session
 
-from projects.budget_sweep import BudgetSweep
+from projects import models
+from projects.budget_sweep import SPEND_ERRORS, BudgetSweep
 from projects.cost import router as cost_router
 from projects.cost import run_budget_router
 from projects.database import database_reachable, engine
@@ -33,7 +36,9 @@ from projects.gateway import (
     SecretStore,
     VerifierOutcome,
     gateway,
+    gateway_serves_project_environment,
     new_secret,
+    projects_own_keys,
     push_budgets,
     registry_gateway,
     secret_name,
@@ -41,39 +46,87 @@ from projects.gateway import (
     tracker_copy_name,
     verifier,
 )
-from projects.models import LIVE, LimitRequestStatus, Project, ProjectLimit, ProjectLimitRequest, RawKeyLink
+from projects.key_sync import push_key_changes, queue_key_change
+from projects.models import (
+    LIVE,
+    LIVE_PERSONAL_KEY,
+    OPEN_KEY_REQUEST,
+    GatewayKeyOperation,
+    LimitRequestStatus,
+    ManagedKeyLimit,
+    Project,
+    ProjectKey,
+    ProjectKeyKind,
+    ProjectKeyRequest,
+    ProjectKeyStatus,
+    ProjectLimit,
+    ProjectLimitRequest,
+    RawKeyLink,
+    Service,
+)
 from projects.schemas import (
     Archive,
     CatalogProject,
     GatewayKey,
     GatewayKeySecret,
+    GatewayLimitPeriod,
     GatewayRequest,
+    KeyApproval,
+    KeyRequestRecord,
+    KeyRevision,
     LimitDecision,
     LimitInput,
     LimitRecord,
     LimitRequestInput,
     LimitRequestRecord,
+    LimitedProject,
+    ListedProjectKey,
+    ManagedKeyCap,
     ModelsResponse,
+    OwnerInOrg,
+    OwnerRevision,
+    OwnerSweep,
+    PersonalKeyOwner,
+    PersonalKeyRequest,
     OrgLimit,
     OrgLimits,
     ProjectCatalog,
     ProjectChanges,
     ProjectCopy,
+    ProjectDirectoryAllowance,
+    ProjectDirectoryEntry,
+    ProjectDirectoryResponse,
+    ProjectKeyRecord,
+    ProjectKeySecret,
+    ProjectKeysRecord,
     ProjectRecord,
     ProjectResponse,
     ProjectsResponse,
+    QueuedKeyRequest,
     QueuedLimitRequest,
+    ServiceInput,
+    ServiceKeyRequest,
+    ServiceRecord,
     RawKey,
     RawKeyLinkInput,
     RawKeyLinkRecord,
+    project_budget_start,
 )
 from projects.spend_upstreams import SpendUnavailable
 from projects.usage_spend import SETTINGS as USAGE_SETTINGS
+from projects.usage_spend import (
+    BudgetTotal,
+    ProjectBudgetSpend,
+    read_budget_spend,
+    read_budget_total,
+    read_budget_totals,
+)
 
 logger = logging.getLogger(__name__)
 PUSH_INTERVAL_SECONDS = 30
 MAX_LIMIT_REQUESTS_PER_ORG = 50
 BUDGET_SWEEP_INTERVAL_SECONDS = 300
+KEY_AUTO_APPROVE_DOLLARS = Decimal(500)
 MODEL_CATALOG_TTL_SECONDS = 300.0
 _model_catalog_cache: dict[bool, tuple[float, tuple[tuple[str, str | None], ...]]] = {}
 
@@ -94,6 +147,7 @@ SWEEP_SETTINGS = (
     "MODEL_GATEWAY_PROJECT_AUTH_KEY",
     *USAGE_SETTINGS,
 )
+KEY_SWEEP_SETTINGS = (*SWEEP_SETTINGS, "VALKYRIE_STAGE")
 
 
 @cache
@@ -104,11 +158,24 @@ def project_service_token() -> str:
     return token
 
 
+KEY_LIMITS_NOT_ENFORCED = "key limits are not enforced on this stage yet"
+
+
+def _key_sweep_ready() -> bool:
+    return all(os.environ.get(name) for name in KEY_SWEEP_SETTINGS) and gateway_serves_project_environment(
+        os.environ["GATEWAY_STAGE"], os.environ["VALKYRIE_STAGE"]
+    )
+
+
+def _missing_sweep_settings() -> list[str]:
+    return [name for name in SWEEP_SETTINGS if not os.environ.get(name)]
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     sweep = BudgetSweep()
     sweeper = None
-    missing = [name for name in SWEEP_SETTINGS if not os.environ.get(name)]
+    missing = _missing_sweep_settings()
     if missing:
         logger.info("Limit exceeded sweep disabled: missing %s", ", ".join(missing))
     _ = project_service_token()
@@ -116,11 +183,15 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         sweeper = asyncio.create_task(
             run_periodic_job(sweep.sweep_limit_exceeded, "Limit exceeded sweep", BUDGET_SWEEP_INTERVAL_SECONDS)
         )
-    pusher = asyncio.create_task(run_periodic_job(push_budgets, "Gateway budget outbox drain"))
+    pushers: list[asyncio.Task[None]] = []
+    if not projects_own_keys():
+        pushers.append(asyncio.create_task(run_periodic_job(push_budgets, "Gateway budget outbox drain")))
+    pushers.append(asyncio.create_task(run_periodic_job(push_key_changes, "Gateway key sync")))
     try:
         yield
     finally:
-        _ = pusher.cancel()
+        for pusher in pushers:
+            _ = pusher.cancel()
         if sweeper is not None:
             _ = sweeper.cancel()
             _ = await asyncio.gather(sweeper, return_exceptions=True)
@@ -174,10 +245,15 @@ async def secrets_failed(_request: Request, error: Exception) -> JSONResponse:
     return JSONResponse(status_code=500, content={"detail": "Secrets Manager refused the request"})
 
 
+def _verify_machine_token(supplied: str, expected: str, *, status_code: int, detail: str) -> None:
+    if not hmac.compare_digest(supplied.encode(), expected.encode()):
+        raise HTTPException(status_code=status_code, detail=detail)
+
+
 def machine_caller(authorization: Annotated[str, Header()] = "") -> None:
-    expected = f"Bearer {project_service_token()}"
-    if not hmac.compare_digest(authorization.encode(), expected.encode()):
-        raise HTTPException(status_code=401, detail="Invalid project service token")
+    _verify_machine_token(
+        authorization, f"Bearer {project_service_token()}", status_code=401, detail="Invalid project service token"
+    )
 
 
 @cache
@@ -241,13 +317,37 @@ def list_models(include_internal: bool = False) -> ModelsResponse:
 )
 def project_catalog(bound: Annotated[Engine, Depends(engine)]) -> ProjectCatalog:
     with Session(bound) as session:
-        rows = session.scalars(select(Project).order_by(Project.org_id, Project.handle, Project.created_at))
-        return ProjectCatalog(projects=[CatalogProject.model_validate(row) for row in rows])
+        rows = session.execute(
+            select(Project, Nullable(ProjectLimit.limit_dollars), ProjectLimit.gateway_started_at)
+            .outerjoin(ProjectLimit, ProjectLimit.project_id == Project.id)
+            .order_by(Project.org_id, Project.handle, Project.created_at)
+        )
+        return ProjectCatalog(
+            projects=[
+                CatalogProject(
+                    id=project.id,
+                    org_id=project.org_id,
+                    handle=project.handle,
+                    name=project.name,
+                    spend_type=project.spend_type,
+                    created_at=project.created_at,
+                    archived_at=project.archived_at,
+                    deleted_at=project.deleted_at,
+                    limit_dollars=limit_dollars,
+                    budget_started_at=(
+                        project_budget_start(project.created_at, gateway_started_at)
+                        if limit_dollars is not None
+                        else None
+                    ),
+                )
+                for project, limit_dollars, gateway_started_at in rows
+            ]
+        )
 
 
 def _project(session: Session, org_id: UUID, project_id: UUID, lock: bool = False) -> Project:
     query = select(Project).where(Project.id == project_id, Project.org_id == org_id, LIVE)
-    project = session.scalar(query.with_for_update() if lock else query)
+    project = session.scalar(query.with_for_update().execution_options(populate_existing=True) if lock else query)
     if project is None:
         raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
     return project
@@ -271,6 +371,8 @@ def _commit(session: Session, project: Project) -> ProjectRecord:
 def create_project(org_id: UUID, body: ProjectCopy, bound: Annotated[Engine, Depends(engine)]) -> ProjectRecord:
     with Session(bound) as session:
         project = Project(org_id=org_id, **body.model_dump())
+        if project.gateway_key_id is not None and session.get(ProjectKey, project.gateway_key_id) is not None:
+            raise HTTPException(status_code=409, detail="The legacy Gateway key is managed by Projects")
         session.add(project)
         return _commit(session, project)
 
@@ -304,56 +406,148 @@ def save_project(
 @app.post(
     "/orgs/{org_id}/projects/{project_id}/archive",
     dependencies=[Depends(machine_caller)],
-    description="Archive a project at the time sent unless it is archived already, tell the Gateway when it has a key, "
-    "and return it. Returns 404 for an unknown project and 503, saving nothing, when the Gateway fails.",
+    description="Archive a project at the time sent unless it is archived already. Turn off its active Gateway keys.",
 )
 def archive_project(
-    org_id: UUID, project_id: UUID, body: Archive, bound: Annotated[Engine, Depends(engine)]
+    org_id: UUID,
+    project_id: UUID,
+    body: Archive,
+    bound: Annotated[Engine, Depends(engine)],
+    background: BackgroundTasks,
 ) -> ProjectRecord:
     with Session(bound) as session:
         project = _project(session, org_id, project_id, lock=True)
         if project.archived_at is None:
             project.archived_at = body.archived_at
-        _send_archived(project, True)
-        return _commit(session, project)
+            _queue_active_keys(session, project_id, GatewayKeyOperation.ARCHIVE)
+        _send_archived(session, project, True)
+        result = _commit(session, project)
+    background.add_task(push_key_changes, bound, project_id)
+    return result
 
 
 @app.post(
     "/orgs/{org_id}/projects/{project_id}/unarchive",
     dependencies=[Depends(machine_caller)],
-    description="Let new runs use an archived project again, tell the Gateway when it has a key, and return it. "
-    "Returns 404 when the org has no project with that ID and 503, saving nothing, when the Gateway fails.",
+    description="Let new runs use an archived project again. Turn its active Gateway keys back on.",
 )
-def unarchive_project(org_id: UUID, project_id: UUID, bound: Annotated[Engine, Depends(engine)]) -> ProjectRecord:
+def unarchive_project(
+    org_id: UUID, project_id: UUID, bound: Annotated[Engine, Depends(engine)], background: BackgroundTasks
+) -> ProjectRecord:
     with Session(bound) as session:
         project = _project(session, org_id, project_id, lock=True)
-        project.archived_at = None
-        _send_archived(project, False)
-        return _commit(session, project)
+        if project.archived_at is not None:
+            project.archived_at = None
+            _queue_active_keys(session, project_id, GatewayKeyOperation.ACTIVATE)
+        _send_archived(session, project, False)
+        result = _commit(session, project)
+    background.add_task(push_key_changes, bound, project_id)
+    return result
 
 
-def _send_archived(project: Project, archived: bool) -> None:
-    if project.gateway_key_id is None:
+def _queue_active_keys(session: Session, project_id: UUID, operation: GatewayKeyOperation) -> None:
+    states = [ProjectKeyStatus.ACTIVE]
+    if operation == GatewayKeyOperation.REVOKE:
+        states.append(ProjectKeyStatus.PENDING_COLLECTION)
+    keys = session.scalars(
+        select(ProjectKey).where(ProjectKey.project_id == project_id, ProjectKey.status.in_(states)).with_for_update()
+    )
+    for key in keys:
+        if operation == GatewayKeyOperation.REVOKE:
+            _revoke(key)
+        elif operation != GatewayKeyOperation.ACTIVATE or key.suspended_at is None:
+            queue_key_change(key, operation)
+
+
+def _send_archived(session: Session, project: Project, archived: bool) -> None:
+    if projects_own_keys() or project.gateway_key_id is None:
         return
+    stored = (key := session.get(ProjectKey, project.gateway_key_id)) is not None and key.project_id == project.id
+    if stored and (archived or project.gateway_request_id is None):
+        request = session.get(ProjectKeyRequest, project.gateway_key_id)
+        if request is not None and request.project_id == project.id and request.status == LimitRequestStatus.APPROVED:
+            return
     try:
         set_project_archived(project.id, archived)
     except httpx.HTTPError as error:
+        if stored and isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 404:
+            with suppress(ValueError):
+                if error.response.json() == {"detail": "Project policy not found"}:
+                    return
         raise HTTPException(status_code=503, detail="The Gateway failed") from error
+
+
+def _require_key_revoke_authority() -> None:
+    if not projects_own_keys():
+        raise HTTPException(status_code=503, detail="Projects does not own Gateway keys")
+
+
+@app.post(
+    "/orgs/{org_id}/projects/{project_id}/keys/{key_id}/revoke",
+    status_code=204,
+    dependencies=[Depends(machine_caller)],
+    description="Revoke a Gateway key owned by the project.",
+    responses={503: {"description": "The legacy key is not imported, or Gateway acknowledgment is pending."}},
+)
+def revoke_project_key(org_id: UUID, project_id: UUID, key_id: UUID, bound: Annotated[Engine, Depends(engine)]) -> None:
+    with Session(bound) as session:
+        project = _project(session, org_id, project_id, lock=True)
+        key = session.scalar(
+            select(ProjectKey).where(ProjectKey.project_id == project_id, ProjectKey.id == key_id).with_for_update()
+        )
+        if not projects_own_keys() and (key is None or key.issued_in_projects is not False):
+            raise HTTPException(status_code=503, detail="Legacy key is not imported")
+        if key is None:
+            raise HTTPException(status_code=404, detail=f"Project key '{key_id}' not found")
+        if key.status != ProjectKeyStatus.REVOKED:
+            _revoke(key)
+        elif key.gateway_operation == GatewayKeyOperation.REVOKE:
+            key.gateway_sync_pending = True
+        if project.gateway_key_id == key_id:
+            project.gateway_key_id = None
+        version = key.gateway_changed_at_us
+        session.commit()
+    _confirm_revoke(bound, project_id, key_id, version)
+
+
+def _confirm_revoke(bound: Engine, project_id: UUID, key_id: UUID, version: int | None) -> ProjectKey:
+    push_key_changes(bound, project_id, key_ids={key_id})
+    with Session(bound) as session:
+        key = session.get_one(ProjectKey, key_id)
+        if key.project_id != project_id or key.status != ProjectKeyStatus.REVOKED:
+            raise HTTPException(status_code=409, detail="Key state changed")
+        if key.gateway_sync_pending or key.gateway_changed_at_us != version:
+            raise HTTPException(status_code=503, detail="Revocation saved; Gateway acknowledgment pending")
+        if key.gateway_operation is None and key.verifier_hash is None and version is None:
+            return key
+        if key.gateway_operation != GatewayKeyOperation.REVOKE or version is None:
+            raise HTTPException(status_code=503, detail="Gateway revocation not confirmed")
+        return key
+
+
+def _revoke(key: ProjectKey) -> None:
+    key.status, key.revision = ProjectKeyStatus.REVOKED, key.revision + 1
+    if key.gateway_sync_pending or key.verifier_hash is not None:
+        queue_key_change(key, GatewayKeyOperation.REVOKE)
 
 
 @app.post(
     "/orgs/{org_id}/projects/{project_id}/delete",
     status_code=204,
     dependencies=[Depends(machine_caller)],
-    description="Mark a project deleted, which hides it from every route but `GET /projects` and frees its handle and name for a new project. "
-    "Returns 404 when the org has no live project with that ID.",
+    description="Mark a project deleted, free its handle and name, and revoke its active keys. "
+    "Only GET /projects can list it afterward.",
 )
-def delete_project(org_id: UUID, project_id: UUID, bound: Annotated[Engine, Depends(engine)]) -> None:
+def delete_project(
+    org_id: UUID, project_id: UUID, bound: Annotated[Engine, Depends(engine)], background: BackgroundTasks
+) -> None:
     with Session(bound) as session:
         live = update(Project).where(Project.id == project_id, Project.org_id == org_id, LIVE)
         if session.scalar(live.values(deleted_at=datetime.now(UTC)).returning(Project.id)) is None:
             raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
+        _queue_active_keys(session, project_id, GatewayKeyOperation.REVOKE)
         session.commit()
+    background.add_task(push_key_changes, bound, project_id)
 
 
 @app.post(
@@ -380,10 +574,32 @@ def set_gateway_request(
     return _set_once(bound, org_id, project_id, Project.gateway_request_id, body.gateway_request_id)
 
 
+def _binding_key(session: Session, project: Project, key_id: UUID | None) -> ProjectKey | None:
+    key = session.get(ProjectKey, key_id) if key_id is not None else None
+    if key is not None:
+        if project.archived_at is not None:
+            raise HTTPException(status_code=409, detail="Project is archived")
+        _require_bound_root_key(project, key)
+    return key
+
+
+def _require_bound_root_key(project: Project, key: ProjectKey) -> None:
+    if (
+        project.gateway_key_id != key.id
+        or key.project_id != project.id
+        or key.status != ProjectKeyStatus.ACTIVE
+        or key.kind != ProjectKeyKind.PROJECT
+    ):
+        raise HTTPException(status_code=409, detail="The legacy Gateway key is managed by Projects")
+
+
 def _set_once(
     bound: Engine, org_id: UUID, project_id: UUID, column: InstrumentedAttribute[UUID | None], value: UUID
 ) -> ProjectRecord:
     with Session(bound) as session:
+        if column is Project.gateway_key_id:
+            project = _project(session, org_id, project_id, lock=True)
+            _ = _binding_key(session, project, project.gateway_key_id or value)
         _ = session.execute(
             update(Project)
             .where(Project.id == project_id, Project.org_id == org_id, LIVE, column.is_(None))
@@ -396,8 +612,8 @@ def _set_once(
 @app.put(
     "/orgs/{org_id}/projects/{project_id}/limit",
     dependencies=[Depends(machine_caller)],
-    description="Set a project's limit and push it to the Gateway's `PUT /machine/projects/{id}/budget`, "
-    "retried until the Gateway accepts it. Returns 404 when the project is not in this org.",
+    description="Set a project's limit. Before legacy Gateway retirement, retry delivery until the Gateway accepts it. "
+    "Returns 404 when the project is not in this org.",
 )
 def set_limit(
     org_id: UUID,
@@ -407,16 +623,174 @@ def set_limit(
     background: BackgroundTasks,
 ) -> LimitInput:
     with Session(bound) as session:
-        _ = _project(session, org_id, project_id)
+        project = _project(session, org_id, project_id, lock=True)
+        previous = session.get(ProjectLimit, project_id)
+        if previous is not None and body.limit_dollars < previous.limit_dollars:
+            start = project_budget_start(project.created_at, previous.gateway_started_at)
+            try:
+                spent = read_budget_total(LimitedProject(project_id, org_id, start, None)).total
+            except SPEND_ERRORS as error:
+                raise HTTPException(503, "Project budget spend is unavailable") from error
+            if body.limit_dollars < spent:
+                raise HTTPException(409, f"The new budget ${body.limit_dollars} is below the ${spent} already spent")
         _save_limit(session, project_id, body)
-    background.add_task(push_budgets, bound, project_id)
+        session.commit()
+    if not projects_own_keys():
+        background.add_task(push_budgets, bound, project_id)
     return body
+
+
+class ProjectBudgetSpendWithLimit(ProjectBudgetSpend):
+    limit_dollars: Decimal | None
+    started_at: datetime
+
+
+def _grouped_budget_spend(project: Project, limit: ProjectLimit | None) -> ProjectBudgetSpendWithLimit:
+    start = project_budget_start(project.created_at, limit.gateway_started_at if limit is not None else None)
+    try:
+        spend = read_budget_spend(LimitedProject(project.id, project.org_id, start, None))
+    except SPEND_ERRORS as error:
+        raise HTTPException(503, "Project budget spend is unavailable") from error
+    return ProjectBudgetSpendWithLimit(
+        data_through=spend.data_through,
+        rows=spend.rows,
+        limit_dollars=limit.limit_dollars if limit is not None else None,
+        started_at=start,
+    )
+
+
+@app.get(
+    "/orgs/{org_id}/projects/{project_id}/budget-spend",
+    dependencies=[Depends(machine_caller)],
+    description="Return the project's limit and Analytics spend grouped by managed key, day, contributor, model and benchmark.",
+)
+def get_grouped_budget_spend(
+    org_id: UUID, project_id: UUID, bound: Annotated[Engine, Depends(engine)]
+) -> ProjectBudgetSpendWithLimit:
+    with Session(bound) as session:
+        row = session.execute(
+            select(Project, ProjectLimit)
+            .outerjoin(ProjectLimit, ProjectLimit.project_id == Project.id)
+            .where(Project.id == project_id, Project.org_id == org_id, LIVE)
+        ).one_or_none()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
+        project, limit = row
+    return _grouped_budget_spend(project, limit)
+
+
+class KeyLimitInput(ManagedKeyCap):
+    expected_revision: Annotated[int, Field(gt=0, strict=True)] | None
+
+
+class KeyLimitRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    limit_dollars: Decimal | None = Field(ge=0)
+    period: GatewayLimitPeriod
+    key_id: UUID
+    revision: int
+
+
+_KEY_LIMITS_PATH = "/orgs/{org_id}/projects/{project_id}/key-limits"
+_KEY_LIMIT_CHANGED = "Managed key cap changed; reload it before saving"
+
+
+@app.get(
+    _KEY_LIMITS_PATH,
+    dependencies=[Depends(machine_caller)],
+    description="List cap records for a project's managed keys, including cleared caps.",
+)
+def get_key_limits(org_id: UUID, project_id: UUID, bound: Annotated[Engine, Depends(engine)]) -> list[KeyLimitRecord]:
+    with Session(bound) as session:
+        _ = _project(session, org_id, project_id)
+        rows = session.scalars(
+            select(ManagedKeyLimit).where(ManagedKeyLimit.project_id == project_id).order_by(ManagedKeyLimit.key_id)
+        )
+        return [KeyLimitRecord.model_validate(row) for row in rows]
+
+
+@app.put(
+    _KEY_LIMITS_PATH + "/{key_id}",
+    dependencies=[Depends(machine_caller)],
+    description="Set a managed key's cap and calendar period if the expected cap revision matches.",
+)
+def set_key_limit(
+    org_id: UUID, project_id: UUID, key_id: UUID, body: KeyLimitInput, bound: Annotated[Engine, Depends(engine)]
+) -> KeyLimitRecord:
+    with Session(bound) as session:
+        _ = _project(session, org_id, project_id, lock=True)
+        key = session.get(ProjectKey, key_id)
+        if key is None and not projects_own_keys():
+            try:
+                ref = registry_gateway().managed_key_project(key_id)
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError) as error:
+                raise HTTPException(503, "Managed key project is unavailable") from error
+            if ref is None or ref.org_id != org_id or ref.project_id != project_id:
+                raise HTTPException(404, "Managed key not found in project")
+        elif key is None or key.project_id != project_id:
+            raise HTTPException(404, "Managed key not found in project")
+        elif key.status == ProjectKeyStatus.REVOKED:
+            raise HTTPException(409, "Key is revoked or replaced")
+        row = session.get(ManagedKeyLimit, key_id)
+        if row is not None and row.project_id != project_id:
+            raise HTTPException(409, "Key cap belongs to a different project")
+        current_revision = row.revision if row is not None else None
+        if body.expected_revision != current_revision:
+            raise HTTPException(409, _KEY_LIMIT_CHANGED)
+        if row is None:
+            insert = postgresql.insert if bound.dialect.name == "postgresql" else sqlite.insert
+            revision = session.scalar(
+                insert(ManagedKeyLimit)
+                .values(key_id=key_id, project_id=project_id, limit_dollars=body.limit_dollars, period=body.period)
+                .on_conflict_do_nothing(index_elements=[ManagedKeyLimit.key_id])
+                .returning(ManagedKeyLimit.revision)
+            )
+            if revision is None:
+                raise HTTPException(409, _KEY_LIMIT_CHANGED)
+        else:
+            row.limit_dollars = body.limit_dollars
+            row.period = body.period
+            row.revision += 1
+            revision = row.revision
+        session.commit()
+    return KeyLimitRecord(key_id=key_id, limit_dollars=body.limit_dollars, period=body.period, revision=revision)
+
+
+@app.delete(
+    _KEY_LIMITS_PATH + "/{key_id}",
+    status_code=204,
+    dependencies=[Depends(machine_caller)],
+    description="Clear a managed key's cap if the expected cap revision matches.",
+)
+def clear_key_limit(
+    org_id: UUID,
+    project_id: UUID,
+    key_id: UUID,
+    expected_revision: Annotated[int, Query(gt=0)],
+    bound: Annotated[Engine, Depends(engine)],
+) -> None:
+    with Session(bound) as session:
+        _ = _project(session, org_id, project_id, lock=True)
+        row = session.get(ManagedKeyLimit, key_id)
+        if (
+            row is None
+            or row.project_id != project_id
+            or row.limit_dollars is None
+            or row.revision != expected_revision
+        ):
+            raise HTTPException(409, _KEY_LIMIT_CHANGED)
+        row.limit_dollars = None
+        row.revision += 1
+        session.commit()
 
 
 @app.get(
     "/orgs/{org_id}/projects/{project_id}/limit",
     dependencies=[Depends(machine_caller)],
-    description="Return a project's limit, null when none is set, and whether the Gateway has applied it. "
+    description="Return a project's limit, null when none is set.\n\n"
+    "`applied` reports legacy Gateway confirmation "
+    "of the dollar limit and is false after legacy Gateway retirement. It does not report spend-sweep status. "
     "Returns 404 when the project is not in this org.",
 )
 def get_limit(org_id: UUID, project_id: UUID, bound: Annotated[Engine, Depends(engine)]) -> LimitRecord:
@@ -428,7 +802,7 @@ def get_limit(org_id: UUID, project_id: UUID, bound: Annotated[Engine, Depends(e
     return LimitRecord(
         limit_dollars=row.limit_dollars,
         reason=row.reason,
-        applied=row.gateway_confirmed_limit == row.limit_dollars,
+        applied=not projects_own_keys() and row.gateway_confirmed_limit == row.limit_dollars,
         updated_at=row.updated_at,
     )
 
@@ -436,9 +810,12 @@ def get_limit(org_id: UUID, project_id: UUID, bound: Annotated[Engine, Depends(e
 @app.get(
     "/orgs/{org_id}/limits",
     dependencies=[Depends(machine_caller)],
-    description="List the limits on an org's projects by handle, archived ones included, each with the time its spend starts counting.",
+    response_model_exclude_unset=True,
+    description="List an org's project limits by handle, including archived projects. "
+    "Opt in to spend counted against each limit.\n\n"
+    "`applied` reports legacy Gateway confirmation and is false after legacy Gateway retirement.",
 )
-def list_limits(org_id: UUID, bound: Annotated[Engine, Depends(engine)]) -> OrgLimits:
+def list_limits(org_id: UUID, bound: Annotated[Engine, Depends(engine)], include_spend: bool = False) -> OrgLimits:
     query = (
         select(Project.handle, Project.created_at, ProjectLimit)
         .join(ProjectLimit, ProjectLimit.project_id == Project.id)
@@ -447,21 +824,41 @@ def list_limits(org_id: UUID, bound: Annotated[Engine, Depends(engine)]) -> OrgL
     )
     with Session(bound) as session:
         rows = session.execute(query).all()
-    return OrgLimits(
-        limits=[
-            OrgLimit(
-                handle=handle,
-                limit_dollars=row.limit_dollars,
-                reason=row.reason,
-                applied=row.gateway_confirmed_limit == row.limit_dollars,
-                since=since,
+    limits = [
+        OrgLimit(
+            handle=handle,
+            limit_dollars=row.limit_dollars,
+            reason=row.reason,
+            applied=not projects_own_keys() and row.gateway_confirmed_limit == row.limit_dollars,
+            since=row.gateway_started_at or since,
+        )
+        for handle, since, row in rows
+    ]
+    if include_spend and rows:
+        try:
+            totals = read_budget_totals(
+                [
+                    LimitedProject(
+                        row.project_id, org_id, project_budget_start(since, row.gateway_started_at), row.limit_dollars
+                    )
+                    for _, since, row in rows
+                ]
             )
-            for handle, since, row in rows
-        ]
-    )
+        except SPEND_ERRORS as error:
+            raise HTTPException(503, "Project budget spend is unavailable") from error
+        for (_, _, row), limit in zip(rows, limits, strict=True):
+            if row.project_id in totals:
+                limit.spend_usd = totals[row.project_id].total
+    return OrgLimits(limits=limits)
 
 
-def _save_limit(session: Session, project_id: UUID, body: LimitInput, *, raise_only: bool = False) -> None:
+def _save_limit(
+    session: Session,
+    project_id: UUID,
+    body: LimitInput,
+    *,
+    mode: Literal["replace", "raise_or_conflict", "raise_or_noop"] = "replace",
+) -> None:
     insert = postgresql.insert if session.get_bind().dialect.name == "postgresql" else sqlite.insert
     values = {
         "limit_dollars": body.limit_dollars,
@@ -474,14 +871,13 @@ def _save_limit(session: Session, project_id: UUID, body: LimitInput, *, raise_o
     changed = upsert.on_conflict_do_update(
         index_elements=[ProjectLimit.project_id],
         set_=saved,
-        where=ProjectLimit.limit_dollars < body.limit_dollars if raise_only else None,
+        where=ProjectLimit.limit_dollars < body.limit_dollars if mode != "replace" else None,
     )
-    if raise_only:
+    if mode == "raise_or_conflict":
         if session.scalar(changed.returning(ProjectLimit.project_id)) is None:
             raise HTTPException(status_code=409, detail="Requested limit must exceed the project's current limit")
     else:
         _ = session.execute(changed)
-    session.commit()
 
 
 @app.post(
@@ -545,7 +941,7 @@ def list_limit_requests(
 @app.post(
     "/orgs/{org_id}/projects/{project_id}/limit-requests/{request_id}/approve",
     dependencies=[Depends(machine_caller)],
-    description="Approve a pending limit request: save its limit as `PUT .../limit` does and push it to the Gateway. "
+    description="Approve a pending limit request and save its limit as `PUT .../limit` does. "
     "Returns 404 for an unknown request and 409 when already decided or no longer a raise.",
 )
 def approve_limit_request(
@@ -559,10 +955,15 @@ def approve_limit_request(
     with Session(bound) as session:
         item = _decide(session, org_id, project_id, request_id, LimitRequestStatus.APPROVED, body)
         _save_limit(
-            session, project_id, LimitInput(limit_dollars=item.limit_dollars, reason=item.reason), raise_only=True
+            session,
+            project_id,
+            LimitInput(limit_dollars=item.limit_dollars, reason=item.reason),
+            mode="raise_or_conflict",
         )
+        session.commit()
         record = LimitRequestRecord.model_validate(item)
-    background.add_task(push_budgets, bound, project_id)
+    if not projects_own_keys():
+        background.add_task(push_budgets, bound, project_id)
     return record
 
 
@@ -589,23 +990,25 @@ def deny_limit_request(
 def queue_limit_requests(
     bound: Annotated[Engine, Depends(engine)], status: LimitRequestStatus | None = None
 ) -> list[QueuedLimitRequest]:
-    query = select(ProjectLimitRequest, Project.org_id).join(Project, Project.id == ProjectLimitRequest.project_id)
-    query = query.where(LIVE).order_by(ProjectLimitRequest.created_at.desc())
+    query = (
+        select(ProjectLimitRequest, Project.org_id)
+        .join(Project, Project.id == ProjectLimitRequest.project_id)
+        .where(LIVE)
+        .order_by(ProjectLimitRequest.created_at.desc())
+    )
     if status is not None:
         query = query.where(ProjectLimitRequest.status == status)
     with Session(bound) as session:
-        rows = session.execute(query)
-        return [_queued(item, org) for item, org in rows]
-
-
-def _queued(item: ProjectLimitRequest, org_id: UUID) -> QueuedLimitRequest:
-    return QueuedLimitRequest.model_validate(LimitRequestRecord.model_validate(item).__dict__ | {"org_id": org_id})
+        return [
+            QueuedLimitRequest(**LimitRequestRecord.model_validate(item).model_dump(), org_id=org_id)
+            for item, org_id in session.execute(query)
+        ]
 
 
 def _decide(
     session: Session, org_id: UUID, project_id: UUID, request_id: UUID, status: LimitRequestStatus, body: LimitDecision
 ) -> ProjectLimitRequest:
-    _ = _project(session, org_id, project_id)
+    _ = _project(session, org_id, project_id, lock=status == LimitRequestStatus.APPROVED)
     item = session.get(ProjectLimitRequest, request_id)
     if item is None or item.project_id != project_id:
         raise HTTPException(status_code=404, detail=f"Limit request '{request_id}' not found")
@@ -689,6 +1092,267 @@ def delete_raw_key_link(
         session.commit()
 
 
+@app.post(
+    "/orgs/{org_id}/projects/{project_id}/key-requests",
+    status_code=201,
+    dependencies=[Depends(machine_caller)],
+    description="Initial filing reuses any prior key request and its decision. "
+    "Automatic approval requires the request and existing project limit to be at most $500.",
+    responses={
+        404: {"description": "The project is not in this org."},
+        409: {"description": "The project already has a Gateway key or the requested key ID is taken."},
+        500: {"description": "Secrets Manager refused the secret before approval."},
+        503: {"description": "Gateway authentication is not configured or Secrets Manager is unavailable."},
+    },
+)
+def file_key_request(
+    org_id: UUID,
+    project_id: UUID,
+    body: LimitRequestInput,
+    bound: Annotated[Engine, Depends(engine)],
+    store: Annotated[SecretStore, Depends(secret_store)],
+    initial_only: bool = False,
+) -> LimitRequestRecord:
+    with Session(bound) as session:
+        project = _project(session, org_id, project_id, lock=True)
+        requests = select(ProjectKeyRequest).where(ProjectKeyRequest.project_id == project_id)
+        if initial_only:
+            if project.gateway_request_id is not None:
+                raise HTTPException(status_code=409, detail="Project already has a Gateway request")
+            requests = requests.order_by(ProjectKeyRequest.created_at.desc()).limit(1)
+        else:
+            requests = requests.where(OPEN_KEY_REQUEST)
+        item = session.scalar(requests)
+        if project.gateway_key_id is not None:
+            binding = session.get(ProjectKeyRequest, project.gateway_key_id)
+            if binding is None or binding.project_id != project_id or binding.status != LimitRequestStatus.APPROVED:
+                raise HTTPException(status_code=409, detail="Project already has a Gateway key")
+            item = binding
+        if item is None:
+            item = ProjectKeyRequest(
+                id=uuid4(),
+                project_id=project_id,
+                status=LimitRequestStatus.PENDING,
+                created_at=datetime.now(UTC),
+                **body.model_dump(),
+            )
+            session.add(item)
+            session.commit()
+        if item.status == LimitRequestStatus.PENDING and item.limit_dollars <= KEY_AUTO_APPROVE_DOLLARS:
+            item = _approve_key_request(session, bound, org_id, project_id, item.id, None, store)
+        return LimitRequestRecord.model_validate(item)
+
+
+@app.get(
+    "/key-requests",
+    dependencies=[Depends(machine_caller)],
+    description="List every org's key requests on live projects, newest first, optionally with one status.",
+)
+def queue_key_requests(
+    bound: Annotated[Engine, Depends(engine)], status: LimitRequestStatus | None = None
+) -> list[QueuedKeyRequest]:
+    query = (
+        select(
+            ProjectKeyRequest,
+            Project.org_id,
+            Project.name,
+            Project.archived_at.is_not(None),
+            ProjectLimit.project_id.is_not(None),
+        )
+        .join(Project, Project.id == ProjectKeyRequest.project_id)
+        .outerjoin(ProjectLimit, ProjectLimit.project_id == Project.id)
+        .where(LIVE)
+        .order_by(ProjectKeyRequest.created_at.desc())
+    )
+    if status is not None:
+        query = query.where(ProjectKeyRequest.status == status)
+    with Session(bound) as session:
+        return [
+            QueuedKeyRequest(
+                **_key_request_record(item).model_dump(),
+                org_id=org_id,
+                project_name=name,
+                project_archived=archived,
+                has_project_limit=has_limit,
+            )
+            for item, org_id, name, archived, has_limit in session.execute(query)
+        ]
+
+
+def _key_request_record(item: ProjectKeyRequest) -> KeyRequestRecord:
+    return KeyRequestRecord(
+        **LimitRequestRecord.model_validate(item).model_dump(),
+        key_id=item.id if item.status == LimitRequestStatus.APPROVED else None,
+    )
+
+
+@app.post(
+    "/orgs/{org_id}/projects/{project_id}/key-requests/{request_id}/approve",
+    dependencies=[Depends(machine_caller)],
+    description="Approve a pending key request. Set an explicit initial limit only when the project has no limit yet. "
+    "The key ID is the request ID.\n\nApproval commits before Gateway synchronization. Failed writes stay queued for retry.",
+    responses={
+        404: {"description": "The request is not on this project."},
+        409: {"description": "The request is decided, the key ID is in use, or the initial limit cannot be set."},
+        500: {"description": "Secrets Manager refused the secret before approval."},
+        503: {"description": "Gateway authentication is not configured or Secrets Manager is unavailable."},
+    },
+)
+def approve_key_request(
+    org_id: UUID,
+    project_id: UUID,
+    request_id: UUID,
+    body: KeyApproval,
+    bound: Annotated[Engine, Depends(engine)],
+    store: Annotated[SecretStore, Depends(secret_store)],
+) -> LimitRequestRecord:
+    with Session(bound) as session:
+        item = _approve_key_request(session, bound, org_id, project_id, request_id, body, store)
+        return LimitRequestRecord.model_validate(item)
+
+
+@app.post(
+    "/orgs/{org_id}/projects/{project_id}/key-requests/{request_id}/deny",
+    dependencies=[Depends(machine_caller)],
+    description="Deny a pending key request whose activation was never attempted. No key is made, and the project "
+    "may file again.",
+    responses={
+        404: {"description": "The request is not on this project."},
+        409: {"description": "The request is already decided, or its approval was started."},
+    },
+)
+def deny_key_request(
+    org_id: UUID,
+    project_id: UUID,
+    request_id: UUID,
+    body: LimitDecision,
+    bound: Annotated[Engine, Depends(engine)],
+    store: Annotated[SecretStore, Depends(secret_store)],
+) -> LimitRequestRecord:
+    with Session(bound) as session:
+        _, item = _locked_key_request(session, org_id, project_id, request_id)
+        _require_pending(item)
+        if store.get(secret_name(org_id, request_id)) is not None:
+            raise HTTPException(status_code=409, detail="Key request approval was started, approve it again")
+        _decided(item, LimitRequestStatus.DENIED, body)
+        session.commit()
+        return LimitRequestRecord.model_validate(item)
+
+
+def _locked_key_request(
+    session: Session, org_id: UUID, project_id: UUID, request_id: UUID
+) -> tuple[Project, ProjectKeyRequest]:
+    project = _project(session, org_id, project_id, lock=True)
+    item = session.get(ProjectKeyRequest, request_id, populate_existing=True)
+    if item is None or item.project_id != project_id:
+        raise HTTPException(status_code=404, detail=f"Key request '{request_id}' not found")
+    return project, item
+
+
+def _require_pending(item: ProjectKeyRequest) -> None:
+    if item.status != LimitRequestStatus.PENDING:
+        raise HTTPException(status_code=409, detail=f"Key request '{item.id}' is already {item.status}")
+
+
+def _decided(item: ProjectKeyRequest, status: LimitRequestStatus, body: LimitDecision) -> None:
+    item.status, item.decided_by_email, item.decided_at = status, body.decided_by_email, datetime.now(UTC)
+
+
+def _approve_key_request(
+    session: Session,
+    bound: Engine,
+    org_id: UUID,
+    project_id: UUID,
+    request_id: UUID,
+    body: KeyApproval | None,
+    store: SecretStore,
+) -> ProjectKeyRequest:
+    project, item = _locked_key_request(session, org_id, project_id, request_id)
+    if body is None and item.status != LimitRequestStatus.PENDING:
+        return item
+    _require_pending(item)
+    if project.gateway_key_id is not None:
+        raise HTTPException(status_code=409, detail="Project already has a Gateway key")
+    if session.get(ProjectKey, request_id) is not None:
+        raise HTTPException(status_code=409, detail="Project key ID is already in use")
+    initial = body.initial_limit_dollars if body is not None else None
+    if initial is not None and session.get(ProjectLimit, project_id) is not None:
+        raise HTTPException(status_code=409, detail="The project already has a limit")
+    limit = LimitInput(limit_dollars=item.limit_dollars if initial is None else initial, reason=item.reason)
+    _save_limit(session, project_id, limit, mode="raise_or_noop")
+    if (
+        body is None
+        and session.get_one(ProjectLimit, project_id, populate_existing=True).limit_dollars > KEY_AUTO_APPROVE_DOLLARS
+    ):
+        return item
+    if not os.environ.get("MODEL_GATEWAY_PROJECT_AUTH_KEY"):
+        raise HTTPException(status_code=503, detail="The project auth key for the Gateway is not set")
+    secret = store.keep_first(secret_name(org_id, request_id), org_id, new_secret())
+    key = ProjectKey(
+        id=request_id,
+        project_id=project_id,
+        verifier_hash=verifier(secret),
+        status=ProjectKeyStatus.ACTIVE,
+        created_at=datetime.now(UTC),
+    )
+    session.add(key)
+    _decided(item, LimitRequestStatus.APPROVED, body or LimitDecision())
+    queue_key_change(
+        key, GatewayKeyOperation.ARCHIVE if project.archived_at is not None else GatewayKeyOperation.ACTIVATE
+    )
+    project.gateway_key_id = request_id
+    session.commit()
+    push_key_changes(bound, project_id)
+    return item
+
+
+@app.get(
+    "/services",
+    dependencies=[Depends(machine_caller)],
+    description="List the registered services that may own Gateway keys, by name.",
+)
+def list_services(bound: Annotated[Engine, Depends(engine)]) -> list[ServiceRecord]:
+    with Session(bound) as session:
+        return [
+            ServiceRecord.model_validate(row)
+            for row in session.scalars(select(Service).order_by(Service.name, Service.id))
+        ]
+
+
+@app.get(
+    "/services/{service_id}",
+    dependencies=[Depends(machine_caller)],
+    description="Return one registered service by its ID.",
+    responses={404: {"description": "No service has this ID."}},
+)
+def get_service(service_id: UUID, bound: Annotated[Engine, Depends(engine)]) -> ServiceRecord:
+    with Session(bound) as session:
+        service = session.get(Service, service_id)
+        if service is None:
+            raise HTTPException(status_code=404, detail="Service not found")
+        return ServiceRecord.model_validate(service)
+
+
+def require_new_key_owner_support() -> None:
+    if not projects_own_keys():
+        raise HTTPException(status_code=409, detail="Gateway cannot verify newly issued key owners")
+
+
+@app.post(
+    "/services",
+    status_code=201,
+    dependencies=[Depends(machine_caller), Depends(require_new_key_owner_support)],
+    description="Register a service that may own Gateway keys, with the person who registered it. "
+    "Services with the same name have distinct IDs.",
+)
+def create_service(body: ServiceInput, bound: Annotated[Engine, Depends(engine)]) -> ServiceRecord:
+    service = Service(id=uuid4(), created_at=datetime.now(UTC), **body.model_dump())
+    with Session(bound) as session:
+        session.add(service)
+        session.commit()
+        return ServiceRecord.model_validate(service)
+
+
 app.include_router(cost_router, dependencies=[Depends(machine_caller)])
 app.include_router(run_budget_router)
 
@@ -701,6 +1365,154 @@ def health(bound: Annotated[Engine, Depends(engine)]) -> dict[str, str]:
     if not database_reachable(bound):
         raise HTTPException(status_code=503, detail="Database is not accessible")
     return {"status": "ok"}
+
+
+@app.get(
+    "/orgs/{org_id}/key-directory",
+    dependencies=[Depends(machine_caller)],
+    description="List Gateway key names, pending project approvals and allowances on the organization's live projects.",
+)
+def list_key_directory(org_id: UUID, bound: Annotated[Engine, Depends(engine)]) -> ProjectDirectoryResponse:
+    if not projects_own_keys():
+        raise HTTPException(503, "Projects does not own Gateway keys")
+    pending = exists().where(ProjectKeyRequest.project_id == Project.id, OPEN_KEY_REQUEST)
+    approved = exists().where(
+        ProjectKeyRequest.project_id == Project.id, ProjectKeyRequest.status == LimitRequestStatus.APPROVED
+    )
+    query = (
+        select(
+            Project.id,
+            Project.name,
+            Project.created_at,
+            ProjectLimit.gateway_started_at,
+            Nullable(ProjectLimit.limit_dollars),
+            pending,
+            Project.gateway_key_id.is_(None) & ~approved,
+            Nullable(ProjectKey.kind),
+            ProjectKey.display_name,
+        )
+        .select_from(Project)
+        .outerjoin(ProjectLimit, ProjectLimit.project_id == Project.id)
+        .outerjoin(
+            ProjectKey,
+            (ProjectKey.project_id == Project.id)
+            & (ProjectKey.status == ProjectKeyStatus.ACTIVE)
+            & ProjectKey.suspended_at.is_(None),
+        )
+        .where(Project.org_id == org_id, LIVE)
+        .order_by(Project.handle, ProjectKey.created_at.desc(), ProjectKey.id)
+    )
+    projects: dict[UUID, ProjectDirectoryEntry] = {}
+    scopes: list[LimitedProject] = []
+    with Session(bound) as session:
+        rows = session.execute(query).tuples()
+        for project_id, name, created_at, imported_start, limit, is_pending, unapproved, kind, display_name in rows:
+            if project_id not in projects:
+                projects[project_id] = ProjectDirectoryEntry(
+                    project_id=project_id,
+                    active_key_names=[],
+                    pending_key_names=[name] if is_pending else [],
+                    awaiting_project_approval=is_pending and unapproved,
+                    allowance=None,
+                )
+                if limit is not None:
+                    scopes.append(
+                        LimitedProject(project_id, org_id, project_budget_start(created_at, imported_start), limit)
+                    )
+            if kind is not None:
+                fallback_name = "Project key" if kind == ProjectKeyKind.PROJECT else "Unnamed key"
+                projects[project_id].active_key_names.append(
+                    display_name if display_name is not None else fallback_name
+                )
+    totals: dict[UUID, BudgetTotal] = {}
+    if scopes:
+        try:
+            totals = read_budget_totals(scopes)
+        except SPEND_ERRORS:
+            logger.exception("Directory allowance spend is unavailable")
+    for scope in scopes:
+        spend = totals[scope.id].total if scope.id in totals else None
+        assert scope.limit is not None
+        projects[scope.id].allowance = ProjectDirectoryAllowance(
+            limit_dollars=scope.limit,
+            spend_dollars=spend,
+            remaining_dollars=scope.limit - spend if spend is not None else None,
+        )
+    return ProjectDirectoryResponse(projects=list(projects.values()))
+
+
+@app.get(
+    "/orgs/{org_id}/projects/{project_id}/keys",
+    dependencies=[Depends(machine_caller)],
+    description="List a project's key records with approval state and action prerequisites.",
+    responses={404: {"description": "The project is not in this org."}},
+)
+def list_project_keys(org_id: UUID, project_id: UUID, bound: Annotated[Engine, Depends(engine)]) -> ProjectKeysRecord:
+    with Session(bound) as session:
+        project = _project(session, org_id, project_id)
+        project_ready = False
+        with suppress(HTTPException):
+            _require_approved_project(session, project)
+            project_ready = True
+        requests = session.scalars(
+            select(ProjectKeyRequest)
+            .where(ProjectKeyRequest.project_id == project_id)
+            .order_by(ProjectKeyRequest.created_at.desc())
+        )
+        key_requests = [_key_request_record(item) for item in requests]
+        query = (
+            select(ProjectKey, Service.name)
+            .outerjoin(Service, Service.id == ProjectKey.service_id)
+            .where(ProjectKey.project_id == project_id)
+            .order_by(ProjectKey.created_at.desc())
+        )
+        project_limit = session.get(ProjectLimit, project_id)
+        return ProjectKeysRecord(
+            project_name=project.name,
+            project_archived=project.archived_at is not None,
+            project_approved=project.gateway_key_id is not None
+            or any(item.status == LimitRequestStatus.APPROVED for item in key_requests),
+            project_ready=project_ready,
+            owner_mode=projects_own_keys(),
+            personal_key_issuer=os.environ.get("PROJECTS_PERSONAL_KEY_ISSUER"),
+            project_limit_dollars=str(project_limit.limit_dollars) if project_limit is not None else None,
+            key_requests=key_requests,
+            keys=[
+                ListedProjectKey(
+                    **ProjectKeyRecord.model_validate(key).model_dump(),
+                    owner_issuer=key.owner_issuer,
+                    service_name=service_name,
+                    rotation_ready=_rotation_prior(key) is not None,
+                    revoke_pending=key.gateway_sync_pending and key.gateway_operation == GatewayKeyOperation.REVOKE,
+                )
+                for key, service_name in session.execute(query)
+            ],
+        )
+
+
+@app.get(
+    "/orgs/{org_id}/projects/{project_id}/keys/{key_id}",
+    dependencies=[Depends(machine_caller)],
+    description="Return one key record for the project.",
+    responses={404: {"description": "The project or key is not in this org."}},
+)
+def get_project_key(
+    org_id: UUID, project_id: UUID, key_id: UUID, bound: Annotated[Engine, Depends(engine)]
+) -> ProjectKeyRecord:
+    with Session(bound) as session:
+        _ = _project(session, org_id, project_id)
+        return ProjectKeyRecord.model_validate(_project_key(session, project_id, key_id))
+
+
+def _project_key(session: Session, project_id: UUID, key_id: UUID) -> ProjectKey:
+    key = session.scalar(_issued_keys(project_id).where(ProjectKey.id == key_id))
+    if key is None:
+        raise HTTPException(status_code=404, detail=f"Project key '{key_id}' not found")
+    return key
+
+
+def _issued_keys(project_id: UUID) -> Select[ProjectKey]:
+    return select(ProjectKey).where(ProjectKey.project_id == project_id)
 
 
 @app.post(
@@ -720,9 +1532,32 @@ def mint_gateway_key(
     client: Annotated[GatewayClient, Depends(gateway)],
     store: Annotated[SecretStore, Depends(secret_store)],
 ) -> GatewayKey:
+    owned_by_projects = projects_own_keys()
     with Session(bound) as session:
         project = _project(session, org_id, project_id)
         request_id, key_id = project.gateway_request_id, project.gateway_key_id
+        project_key = _binding_key(session, project, key_id)
+        key_request = session.get(ProjectKeyRequest, key_id) if key_id is not None else None
+    if key_request is not None:
+        not_this_projects_approved_key = (
+            key_request.project_id != project_id or key_request.status != LimitRequestStatus.APPROVED
+        )
+        if not_this_projects_approved_key:
+            raise HTTPException(status_code=409, detail="Gateway key names another project's key request")
+        if project_key is None or project_key.gateway_sync_pending:
+            raise HTTPException(status_code=503, detail="Gateway has not confirmed the project key; retry")
+        if not owned_by_projects:
+            return GatewayKey(gateway_key_id=key_request.id)
+    if key_id is not None and project_key is not None:
+        if owned_by_projects and project_key.gateway_sync_pending:
+            raise HTTPException(status_code=503, detail="Gateway has not confirmed the project key; retry")
+        held_secret = store.get(secret_name(org_id, key_id))
+        if held_secret is not None and verifier(held_secret) == project_key.verifier_hash:
+            return GatewayKey(gateway_key_id=key_id)
+    if owned_by_projects:
+        if project_key is None:
+            raise HTTPException(status_code=409, detail="Project has no active Projects Gateway key")
+        raise HTTPException(status_code=409, detail="Gateway key was collected elsewhere")
     if key_id is not None:
         if not _held_by_gateway(client, key_id, store.get(secret_name(org_id, key_id))):
             raise HTTPException(status_code=409, detail="Gateway key was collected elsewhere")
@@ -732,6 +1567,10 @@ def mint_gateway_key(
     status, key_id = client.request_status(request_id)
     if status != KeyRequestStatus.APPROVED or key_id is None:
         raise HTTPException(status_code=409, detail=f"Gateway key request is {status}")
+    with Session(bound) as session:
+        imported = session.get(ProjectKey, key_id)
+        if imported is not None:
+            raise HTTPException(status_code=409, detail="The legacy Gateway key is managed by Projects")
     name = secret_name(org_id, key_id)
     state, revision = client.key_state(key_id)
     if state not in (KeyStatus.PENDING_COLLECTION, KeyStatus.ACTIVE):
@@ -745,7 +1584,11 @@ def mint_gateway_key(
     if outcome == VerifierOutcome.SET:
         _ = store.keep_first(tracker_copy_name(org_id, key_id), org_id, secret)
     with Session(bound) as session:
-        _project(session, org_id, project_id).gateway_key_id = key_id
+        current = _project(session, org_id, project_id, lock=True)
+        if current.gateway_request_id != request_id or current.gateway_key_id not in (None, key_id):
+            raise HTTPException(status_code=503, detail="Project key changed during collection; retry")
+        _ = _binding_key(session, current, key_id)
+        current.gateway_key_id = key_id
         session.commit()
     if outcome == VerifierOutcome.ANOTHER:
         raise HTTPException(status_code=503, detail="Gateway key was collected elsewhere; retry to hand it over")
@@ -757,9 +1600,11 @@ def mint_gateway_key(
     dependencies=[Depends(machine_caller)],
     status_code=204,
     description="Take over the secret Tracker already collected for the project's own key. "
-    "A stored secret is replaced only when the Gateway holds the new one's hash.\n\n"
-    "Returns 409 for another key ID, or when the stored secret differs and the Gateway does not hold the new one.\n\n"
-    "Returns 503 when the Gateway or Secrets Manager is unavailable.",
+    "A synced key's matching verifier allows custody transfer without reactivating an archived project.",
+    responses={
+        409: {"description": "The key is ineligible for handover or the secret failed verification."},
+        503: {"description": "Key confirmation is pending or Gateway or Secrets Manager is unavailable."},
+    },
 )
 def hand_over_gateway_key_secret(
     org_id: UUID,
@@ -770,15 +1615,29 @@ def hand_over_gateway_key_secret(
     store: Annotated[SecretStore, Depends(secret_store)],
 ) -> None:
     with Session(bound) as session:
-        key_id = _project(session, org_id, project_id).gateway_key_id
-    if key_id != body.gateway_key_id:
-        raise HTTPException(status_code=409, detail="Secret is not for the project's Gateway key")
-    name = secret_name(org_id, body.gateway_key_id)
-    stored = store.keep_first(name, org_id, body.secret)
-    if stored != body.secret:
-        if not _held_by_gateway(client, body.gateway_key_id, body.secret):
-            raise HTTPException(status_code=409, detail="Project already has a stored Gateway key secret")
-        store.replace(name, body.secret)
+        project = _project(session, org_id, project_id, lock=True)
+        if project.gateway_key_id != body.gateway_key_id:
+            raise HTTPException(status_code=409, detail="Secret is not for the project's Gateway key")
+        project_key = session.get(ProjectKey, body.gateway_key_id)
+        if project_key is not None:
+            _require_bound_root_key(project, project_key)
+        archived_root = project.archived_at is not None and project_key is not None
+        check_project_verifier = projects_own_keys() or archived_root
+        if check_project_verifier:
+            if project_key is None:
+                raise HTTPException(status_code=409, detail="Project has no active Projects Gateway key")
+            if project_key.gateway_sync_pending:
+                if archived_root:
+                    raise HTTPException(status_code=409, detail="Project is archived")
+                raise HTTPException(status_code=503, detail="Gateway has not confirmed the project key; retry")
+            if verifier(body.secret) != project_key.verifier_hash:
+                raise HTTPException(status_code=409, detail="Secret does not match the project key verifier")
+        name = secret_name(org_id, body.gateway_key_id)
+        stored = store.keep_first(name, org_id, body.secret)
+        if stored != body.secret:
+            if not check_project_verifier and not _held_by_gateway(client, body.gateway_key_id, body.secret):
+                raise HTTPException(status_code=409, detail="Project already has a stored Gateway key secret")
+            store.replace(name, body.secret)
 
 
 def _held_by_gateway(client: GatewayClient, key_id: UUID, secret: str | None) -> bool:
@@ -786,3 +1645,487 @@ def _held_by_gateway(client: GatewayClient, key_id: UUID, secret: str | None) ->
         return False
     state, revision = client.key_state(key_id)
     return state == KeyStatus.ACTIVE and client.set_verifier(key_id, revision, verifier(secret)) == VerifierOutcome.SET
+
+
+def _require_approved_project(session: Session, project: Project) -> None:
+    if project.archived_at is not None:
+        raise HTTPException(status_code=409, detail="Project is archived")
+    if project.gateway_key_id is None:
+        raise HTTPException(status_code=409, detail="Project is not approved")
+    root = session.get(ProjectKey, project.gateway_key_id)
+    if root is None and not projects_own_keys():
+        return
+    if (
+        root is None
+        or root.project_id != project.id
+        or root.kind != ProjectKeyKind.PROJECT
+        or root.status != ProjectKeyStatus.ACTIVE
+        or root.suspended_at is not None
+        or root.gateway_sync_pending
+        or (projects_own_keys() and _rotation_prior(root) is None)
+    ):
+        raise HTTPException(status_code=409, detail="Project key is not active and confirmed")
+
+
+def require_personal_key_support() -> None:
+    if not projects_own_keys():
+        raise HTTPException(status_code=503, detail="Projects personal keys are not enabled")
+
+
+def _require_personal_issuer(issuer: str) -> None:
+    expected = os.environ.get("PROJECTS_PERSONAL_KEY_ISSUER")
+    if not expected or not expected.strip():
+        raise HTTPException(status_code=503, detail="Personal key issuer is not configured")
+    if issuer != expected:
+        raise HTTPException(status_code=403, detail="Key owner required")
+
+
+@app.post(
+    "/orgs/{org_id}/projects/{project_id}/personal-keys",
+    status_code=201,
+    dependencies=[Depends(machine_caller), Depends(require_personal_key_support)],
+    description="Issue a personal key for the specified owner to collect.",
+    responses={
+        404: {"description": "The project is not in this org."},
+        409: {
+            "description": "The project is unapproved or archived, the owner is suspended, or spend is not enforced."
+        },
+    },
+)
+def request_personal_key(
+    org_id: UUID, project_id: UUID, body: PersonalKeyRequest, bound: Annotated[Engine, Depends(engine)]
+) -> ProjectKeyRecord:
+    _require_personal_issuer(body.owner_issuer)
+    with Session(bound) as session:
+        _lock_personal_owner(session, body.owner_subject)
+        _require_approved_project(session, _project(session, org_id, project_id, lock=True))
+        owned = (
+            _owner_keys(body.owner_subject, org_id)
+            & (ProjectKey.owner_issuer == body.owner_issuer)
+            & ProjectKey.suspended_at.is_not(None)
+        )
+        if session.execute(select(exists().where(owned))).scalar_one():
+            raise HTTPException(status_code=409, detail="Key owner is suspended")
+        if body.key_limit is not None and not _key_sweep_ready():
+            raise HTTPException(status_code=409, detail=KEY_LIMITS_NOT_ENFORCED)
+        now = datetime.now(UTC)
+        key = ProjectKey(
+            id=uuid4(),
+            project_id=project_id,
+            kind=ProjectKeyKind.PERSONAL,
+            issued_in_projects=True,
+            owner_subject=body.owner_subject,
+            owner_issuer=body.owner_issuer,
+            display_name=body.display_name,
+            description=body.description,
+            status=ProjectKeyStatus.PENDING_COLLECTION,
+            revision=1,
+            created_at=now,
+            gateway_sync_pending=False,
+        )
+        session.add(key)
+        if body.key_limit is not None:
+            session.add(ManagedKeyLimit(key_id=key.id, project_id=project_id, **body.key_limit.model_dump()))
+        session.commit()
+        return ProjectKeyRecord.model_validate(key)
+
+
+SECRET_ONCE = "Returns the secret once. Only its hash is saved, and the Gateway gets only the hash."
+OWNER_ROUTE_ERRORS: dict[int | str, dict[str, Any]] = {
+    403: {"description": "The key is not this person's personal key."},
+    404: {"description": "The project or key is not in this org."},
+    409: {"description": "The key's state or revision changed."},
+}
+
+
+@app.post(
+    "/orgs/{org_id}/projects/{project_id}/personal-keys/{key_id}/collect",
+    dependencies=[Depends(machine_caller), Depends(require_personal_key_support)],
+    description="Collect the owner's personal key. " + SECRET_ONCE,
+    responses=OWNER_ROUTE_ERRORS
+    | {
+        409: {"description": "The key's state or revision changed, or the project is archived or no longer approved."},
+    },
+)
+def collect_personal_key(
+    org_id: UUID,
+    project_id: UUID,
+    key_id: UUID,
+    body: OwnerRevision,
+    bound: Annotated[Engine, Depends(engine)],
+    background: BackgroundTasks,
+) -> ProjectKeySecret:
+    with Session(bound) as session:
+        _lock_personal_owner(session, body.owner_subject)
+        project = _project(session, org_id, project_id, lock=True)
+        key = _owned_key(session, project_id, key_id, body, ProjectKeyStatus.PENDING_COLLECTION)
+        _require_approved_project(session, project)
+        result = _collect_key(session, key, body.expected_revision)
+    background.add_task(push_key_changes, bound, project_id)
+    return result
+
+
+@app.post(
+    "/orgs/{org_id}/projects/{project_id}/personal-keys/{key_id}/rotate",
+    dependencies=[Depends(machine_caller), Depends(require_personal_key_support)],
+    description="Rotate the owner's secret at `expected_revision` without changing the key ID. "
+    "Gateway replaces the old secret asynchronously. " + SECRET_ONCE,
+    responses=OWNER_ROUTE_ERRORS
+    | {409: {"description": "The key is not confirmed, or the key or project state prevents rotation."}},
+)
+def rotate_personal_key(
+    org_id: UUID,
+    project_id: UUID,
+    key_id: UUID,
+    body: OwnerRevision,
+    bound: Annotated[Engine, Depends(engine)],
+    background: BackgroundTasks,
+) -> ProjectKeySecret:
+    with Session(bound) as session:
+        _lock_personal_owner(session, body.owner_subject)
+        project = _project(session, org_id, project_id, lock=True)
+        old = _owned_key(session, project_id, key_id, body, ProjectKeyStatus.ACTIVE)
+        _require_approved_project(session, project)
+        result = _rotate_key(session, old, body.expected_revision)
+    background.add_task(push_key_changes, bound, project_id)
+    return result
+
+
+@app.post(
+    "/orgs/{org_id}/projects/{project_id}/personal-keys/{key_id}/revoke",
+    dependencies=[Depends(machine_caller)],
+    description="Revoke the owner's personal key at `expected_revision`.",
+    responses=OWNER_ROUTE_ERRORS
+    | {503: {"description": "Projects does not own Gateway keys, or Gateway acknowledgment is pending."}},
+)
+def revoke_personal_key(
+    org_id: UUID,
+    project_id: UUID,
+    key_id: UUID,
+    body: OwnerRevision,
+    bound: Annotated[Engine, Depends(engine)],
+) -> ProjectKeyRecord:
+    _require_key_revoke_authority()
+    with Session(bound) as session:
+        _lock_personal_owner(session, body.owner_subject)
+        _ = _project(session, org_id, project_id, lock=True)
+        key = _owned_key(session, project_id, key_id, body, None)
+        if key.status != ProjectKeyStatus.REVOKED:
+            _revoke_owned_key(session, key, body.expected_revision)
+        version = key.gateway_changed_at_us
+        session.commit()
+    return ProjectKeyRecord.model_validate(_confirm_revoke(bound, project_id, key_id, version))
+
+
+SERVICE_KEY_ERRORS: dict[int | str, dict[str, Any]] = {
+    404: {"description": "The project or service key is not in this org, or the service is not registered."},
+}
+
+
+@app.post(
+    "/orgs/{org_id}/projects/{project_id}/service-keys",
+    status_code=201,
+    dependencies=[Depends(machine_caller), Depends(require_new_key_owner_support)],
+    description="Issue a key for a registered service to collect.",
+    responses=SERVICE_KEY_ERRORS
+    | {
+        409: {
+            "description": "The project has no active project key, is archived, or "
+            "a `key_limit` was sent but key caps are not enforced on this stage yet."
+        }
+    },
+)
+def request_service_key(
+    org_id: UUID, project_id: UUID, body: ServiceKeyRequest, bound: Annotated[Engine, Depends(engine)]
+) -> ProjectKeyRecord:
+    with Session(bound) as session:
+        _require_approved_project(session, _project(session, org_id, project_id, lock=True))
+        if session.get(Service, body.service_id) is None:
+            raise HTTPException(status_code=404, detail="Service not found")
+        if body.key_limit is not None and not _key_sweep_ready():
+            raise HTTPException(status_code=409, detail=KEY_LIMITS_NOT_ENFORCED)
+        now = datetime.now(UTC)
+        key = ProjectKey(
+            id=uuid4(),
+            project_id=project_id,
+            kind=ProjectKeyKind.SERVICE,
+            issued_in_projects=True,
+            service_id=body.service_id,
+            display_name=body.display_name,
+            description=body.description,
+            status=ProjectKeyStatus.PENDING_COLLECTION,
+            revision=1,
+            created_at=now,
+            gateway_sync_pending=False,
+        )
+        session.add(key)
+        if body.key_limit is not None:
+            session.add(ManagedKeyLimit(key_id=key.id, project_id=project_id, **body.key_limit.model_dump()))
+        session.commit()
+        return ProjectKeyRecord.model_validate(key)
+
+
+@app.post(
+    "/orgs/{org_id}/projects/{project_id}/service-keys/{key_id}/collect",
+    dependencies=[Depends(machine_caller), Depends(require_new_key_owner_support)],
+    description="Collect a registered service's key. " + SECRET_ONCE,
+    responses=SERVICE_KEY_ERRORS
+    | {409: {"description": "The key's state or revision changed, or the project is archived or not approved."}},
+)
+def collect_service_key(
+    org_id: UUID,
+    project_id: UUID,
+    key_id: UUID,
+    body: KeyRevision,
+    bound: Annotated[Engine, Depends(engine)],
+    background: BackgroundTasks,
+) -> ProjectKeySecret:
+    with Session(bound) as session:
+        project = _project(session, org_id, project_id, lock=True)
+        key = _service_key(session, project_id, key_id)
+        _require_approved_project(session, project)
+        result = _collect_key(session, key, body.expected_revision)
+    background.add_task(push_key_changes, bound, project_id)
+    return result
+
+
+@app.post(
+    "/orgs/{org_id}/projects/{project_id}/service-keys/{key_id}/rotate",
+    dependencies=[Depends(machine_caller), Depends(require_new_key_owner_support)],
+    description="Rotate the service secret at `expected_revision` without changing the key ID or cap. "
+    "Gateway replaces the old secret asynchronously. " + SECRET_ONCE,
+    responses=SERVICE_KEY_ERRORS
+    | {409: {"description": "The key is not confirmed, or the key or project state prevents rotation."}},
+)
+def rotate_service_key(
+    org_id: UUID,
+    project_id: UUID,
+    key_id: UUID,
+    body: KeyRevision,
+    bound: Annotated[Engine, Depends(engine)],
+    background: BackgroundTasks,
+) -> ProjectKeySecret:
+    with Session(bound) as session:
+        project = _project(session, org_id, project_id, lock=True)
+        old = _service_key(session, project_id, key_id)
+        _require_approved_project(session, project)
+        result = _rotate_key(session, old, body.expected_revision)
+    background.add_task(push_key_changes, bound, project_id)
+    return result
+
+
+def _service_key(session: Session, project_id: UUID, key_id: UUID) -> ProjectKey:
+    key = _project_key(session, project_id, key_id)
+    if key.kind != ProjectKeyKind.SERVICE:
+        raise HTTPException(status_code=404, detail=f"Project key '{key_id}' not found")
+    return key
+
+
+def _collect_key(session: Session, key: ProjectKey, revision: int) -> ProjectKeySecret:
+    if key.status != ProjectKeyStatus.PENDING_COLLECTION or key.revision != revision:
+        raise HTTPException(status_code=409, detail="Key state or revision changed")
+    secret = new_secret()
+    changed = session.scalar(
+        update(ProjectKey)
+        .where(
+            ProjectKey.id == key.id,
+            ProjectKey.revision == revision,
+            ProjectKey.status == ProjectKeyStatus.PENDING_COLLECTION,
+        )
+        .values(status=ProjectKeyStatus.ACTIVE, revision=revision + 1, verifier_hash=verifier(secret))
+        .returning(ProjectKey.id)
+    )
+    if changed is None:
+        raise HTTPException(status_code=409, detail="Key state or revision changed")
+    queue_key_change(key, GatewayKeyOperation.ACTIVATE)
+    session.commit()
+    return ProjectKeySecret(key=ProjectKeyRecord.model_validate(key), secret=secret)
+
+
+def _rotation_prior(key: ProjectKey) -> str | None:
+    if (
+        key.gateway_sync_pending
+        or key.gateway_operation != GatewayKeyOperation.ACTIVATE
+        or key.verifier_hash is None
+        or key.gateway_changed_at_us is None
+    ):
+        return None
+    return f"{key.verifier_hash}/{key.gateway_changed_at_us:016d}"
+
+
+def _rotate_key(session: Session, old: ProjectKey, revision: int) -> ProjectKeySecret:
+    if old.status != ProjectKeyStatus.ACTIVE or old.revision != revision:
+        raise HTTPException(status_code=409, detail="Key state or revision changed")
+    previous = _rotation_prior(old)
+    if previous is None:
+        raise HTTPException(status_code=409, detail="Gateway has not confirmed the current key activation")
+    secret = new_secret()
+    changed = session.scalar(
+        update(ProjectKey)
+        .where(ProjectKey.id == old.id, ProjectKey.revision == revision, ProjectKey.status == ProjectKeyStatus.ACTIVE)
+        .values(revision=revision + 1, verifier_hash=verifier(secret))
+        .returning(ProjectKey.id)
+    )
+    if changed is None:
+        raise HTTPException(status_code=409, detail="Key state or revision changed")
+    old.gateway_previous_binding = previous
+    queue_key_change(old, GatewayKeyOperation.ACTIVATE)
+    session.commit()
+    return ProjectKeySecret(key=ProjectKeyRecord.model_validate(old), secret=secret)
+
+
+def _revoke_owned_key(session: Session, key: ProjectKey, revision: int) -> None:
+    changed = session.scalar(
+        update(ProjectKey)
+        .where(ProjectKey.id == key.id, ProjectKey.revision == revision, ProjectKey.status != ProjectKeyStatus.REVOKED)
+        .values(status=ProjectKeyStatus.REVOKED, revision=revision + 1)
+        .returning(ProjectKey.id)
+    )
+    if changed is None:
+        raise HTTPException(status_code=409, detail="Key state or revision changed")
+    if key.gateway_sync_pending or key.verifier_hash is not None:
+        queue_key_change(key, GatewayKeyOperation.REVOKE)
+
+
+def _owned_key(
+    session: Session,
+    project_id: UUID,
+    key_id: UUID,
+    body: OwnerRevision,
+    status: ProjectKeyStatus | None,
+) -> ProjectKey:
+    key = _project_key(session, project_id, key_id)
+    _require_personal_issuer(body.owner_issuer)
+    owned = (
+        key.kind == ProjectKeyKind.PERSONAL
+        and key.owner_subject == body.owner_subject
+        and key.owner_issuer == body.owner_issuer
+    )
+    if not owned:
+        raise HTTPException(status_code=403, detail="Key owner required")
+    if status is not None and key.suspended_at is not None:
+        raise HTTPException(status_code=409, detail="Key owner is suspended")
+    if status is None:
+        pending_revoke = key.gateway_sync_pending and key.gateway_operation == GatewayKeyOperation.REVOKE
+        usable = key.status != ProjectKeyStatus.REVOKED or pending_revoke
+    else:
+        usable = key.status == status
+    current = usable and key.revision == body.expected_revision
+    if not current:
+        raise HTTPException(status_code=409, detail="Key state or revision changed")
+    return key
+
+
+@app.get(
+    "/personal-key-owners",
+    dependencies=[Depends(machine_caller)],
+    description="List each live personal key owner once per issuer and organization.",
+)
+def list_personal_key_owners(bound: Annotated[Engine, Depends(engine)]) -> list[PersonalKeyOwner]:
+    observed_at = func.statement_timestamp() if bound.dialect.name == "postgresql" else literal(datetime.now(UTC))
+    query = (
+        select(
+            Project.org_id,
+            ProjectKey.owner_subject,
+            ProjectKey.owner_issuer,
+            observed_at.label("observed_at"),
+        )
+        .join(Project, Project.id == ProjectKey.project_id)
+        .where(LIVE_PERSONAL_KEY)
+        .distinct()
+        .order_by(Project.org_id, ProjectKey.owner_subject, ProjectKey.owner_issuer)
+    )
+    with Session(bound) as session:
+        return [PersonalKeyOwner.model_validate(row, from_attributes=True) for row in session.execute(query)]
+
+
+@app.post(
+    "/personal-key-owners/verified",
+    status_code=204,
+    dependencies=[Depends(machine_caller)],
+    description="Restore a verified member of the required company tenant. "
+    "This lifts a suspension of their keys in that org and turns them back on at the Gateway.",
+)
+def mark_personal_key_owner_verified(
+    body: OwnerInOrg, bound: Annotated[Engine, Depends(engine)], background: BackgroundTasks
+) -> None:
+    with Session(bound) as session:
+        changed: set[UUID] = set()
+        for project, key in _locked_owner_keys(session, body):
+            key.owner_verified_at = body.observed_at
+            if key.suspended_at is not None:
+                key.suspended_at = None
+                key.revision += 1
+                if key.verifier_hash is not None and project.archived_at is None and project.deleted_at is None:
+                    queue_key_change(key, GatewayKeyOperation.ACTIVATE)
+                    changed.add(key.id)
+        session.commit()
+    if changed:
+        background.add_task(push_key_changes, bound, key_ids=changed)
+
+
+@app.post(
+    "/personal-key-owners/suspend",
+    status_code=204,
+    dependencies=[Depends(machine_caller)],
+    description="Suspend every live personal key the person owns, in one org when `org_id` is given, else in all, "
+    "and turn them off at the Gateway.\n\n"
+    "The keys keep their IDs and secrets. A later `/verified` for that org lifts the suspension.",
+)
+def suspend_personal_key_owner(
+    body: OwnerSweep, bound: Annotated[Engine, Depends(engine)], background: BackgroundTasks
+) -> None:
+    with Session(bound) as session:
+        now = datetime.now(UTC)
+        changed: set[UUID] = set()
+        for _, key in _locked_owner_keys(session, body):
+            key.owner_verified_at = body.observed_at
+            if key.suspended_at is None:
+                key.suspended_at = now
+                key.revision += 1
+                if key.verifier_hash is not None:
+                    queue_key_change(key, GatewayKeyOperation.ARCHIVE)
+                    changed.add(key.id)
+        session.commit()
+    if changed:
+        background.add_task(push_key_changes, bound, key_ids=changed)
+
+
+def _lock_personal_owner(session: Session, subject: str) -> None:
+    insert = postgresql.insert if session.get_bind().dialect.name == "postgresql" else sqlite.insert
+    _ = session.execute(insert(models.PersonalKeyOwnerLock).values(subject=subject).on_conflict_do_nothing())
+    _ = session.get_one(models.PersonalKeyOwnerLock, subject, with_for_update=True)
+
+
+def _locked_owner_keys(session: Session, body: OwnerInOrg | OwnerSweep) -> list[tuple[Project, ProjectKey]]:
+    if not body.owner_issuer or body.owner_issuer != os.environ.get("PROJECTS_PERSONAL_KEY_ISSUER"):
+        return []
+    _lock_personal_owner(session, body.owner_subject)
+    owned = (
+        _owner_keys(body.owner_subject, body.org_id)
+        & (ProjectKey.owner_issuer == body.owner_issuer)
+        & (ProjectKey.owner_verified_at.is_(None) | (ProjectKey.owner_verified_at < body.observed_at))
+    )
+    project_ids = select(ProjectKey.project_id).where(owned)
+    projects = {
+        project.id: project
+        for project in session.scalars(
+            select(Project).where(Project.id.in_(project_ids)).order_by(Project.id).with_for_update()
+        )
+    }
+    if not projects:
+        return []
+    keys = session.scalars(
+        select(ProjectKey)
+        .where(owned, ProjectKey.project_id.in_(projects))
+        .order_by(ProjectKey.project_id)
+        .with_for_update()
+    )
+    return [(projects[key.project_id], key) for key in keys]
+
+
+def _owner_keys(owner_subject: str, org_id: UUID | None) -> ColumnElement[bool]:
+    owned = LIVE_PERSONAL_KEY & (ProjectKey.owner_subject == owner_subject)
+    if org_id is None:
+        return owned
+    return owned & ProjectKey.project_id.in_(select(Project.id).where(Project.org_id == org_id))
