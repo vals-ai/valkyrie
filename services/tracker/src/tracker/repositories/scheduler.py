@@ -7,11 +7,11 @@ from uuid import UUID
 from benchmark_service import SandboxCapacity, SandboxReservationDemand
 from fastapi import Depends
 from sqlalchemy import (
+    CTE,
     JSON,
     BigInteger,
     DateTime,
     Numeric,
-    Subquery,
     and_,
     case,
     false,
@@ -134,7 +134,8 @@ def _open_runs(pool_id: str, uncapped_runs: Collection[UUID] = ()):
         )
         .group_by(col(Benchmark.id))
         .having(or_(uncapped, active < concurrency))
-        .subquery()
+        .cte("open_runs")
+        .prefix_with("MATERIALIZED")
     )
 
 
@@ -160,7 +161,7 @@ def _grading_attempt_in(statuses: Sequence[TaskStatus]):
     )
 
 
-def _pending_tasks(statement: _Statement, open_runs: Subquery) -> _Statement:
+def _pending_tasks(statement: _Statement, open_runs: CTE) -> _Statement:
     return (
         statement.join(Benchmark, col(Benchmark.id) == col(Task.benchmark))
         .join(open_runs, open_runs.c.benchmark_id == col(Benchmark.id))

@@ -816,6 +816,9 @@ def test_process_death_expires_queued_launch(
     session.add_all([benchmark, dispatch, task])
     session.commit()
     monkeypatch.setenv("EXECUTOR_LAUNCHER", "ecs")
+    monkeypatch.setenv("EXECUTOR_RUNNER_CLUSTER", "cluster")
+    ecs = Mock()
+    monkeypatch.setattr(dispatch_recovery.boto3, "client", lambda *_args, **_kwargs: ecs)
     monkeypatch.setattr(dispatch_recovery, "engine", session.get_bind())
     monkeypatch.setattr(dispatch_recovery, "describe_executor_tasks", lambda _arns: {"tasks": [], "failures": []})
 
@@ -832,6 +835,65 @@ def test_process_death_expires_queued_launch(
     assert task.status == TaskStatus.ERROR
     assert benchmark.error_message is not None
     assert "deadline" in benchmark.error_message
+    if saved_arn is not None:
+        ecs.stop_task.assert_called_once_with(cluster="cluster", task=saved_arn, reason="Executor dispatch expired")
+    else:
+        ecs.stop_task.assert_not_called()
+
+
+@pytest.mark.description(
+    "Expired queued dispatches stop their ECS task on claim timeout and tolerate ECS stop failures."
+)
+@pytest.mark.parametrize(
+    ("launcher_mode", "saved_arn", "stop_fails", "expected_stop"),
+    [
+        pytest.param("ecs", _STOPPED_TASK_ARN, False, True, id="ecs_queued_claim_expired"),
+        pytest.param("ecs", _STOPPED_TASK_ARN, True, True, id="ecs_stop_error_tolerated"),
+        pytest.param("ecs", None, False, False, id="ecs_without_task_arn_skips_stop"),
+        pytest.param("local", _STOPPED_TASK_ARN, False, False, id="local_launcher_skips_ecs"),
+    ],
+)
+def test_expired_dispatch_stops_ecs_task(
+    launcher_mode: str,
+    saved_arn: str | None,
+    stop_fails: bool,
+    expected_stop: bool,
+    control_postgres_session: Session,
+    example_benchmark_object: Benchmark,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    from botocore.exceptions import ClientError
+
+    session = control_postgres_session
+    benchmark = example_benchmark_object
+    release = ExecutorRelease(
+        id="expired-stop-release", artifact_uri="source:///local", artifact_digest="a" * 64, protocol_version="5"
+    )
+    register_release(session, release)
+    pin_benchmark_to_release(benchmark, release)
+    dispatch = create_executor_dispatch(benchmark.id, release, ExecutorDispatchKind.START, dispatch_id=uuid4())
+    dispatch.ecs_task_arn = saved_arn
+    dispatch.claim_deadline_at = datetime.now(UTC) - timedelta(seconds=5)
+    session.add_all([benchmark, dispatch])
+    session.commit()
+    monkeypatch.setenv("EXECUTOR_LAUNCHER", launcher_mode)
+    monkeypatch.setenv("EXECUTOR_RUNNER_CLUSTER", "cluster")
+    ecs = Mock()
+    if stop_fails:
+        ecs.stop_task.side_effect = ClientError({"Error": {"Code": "ServerException", "Message": "boom"}}, "StopTask")
+    monkeypatch.setattr(dispatch_recovery.boto3, "client", lambda *_args, **_kwargs: ecs)
+    monkeypatch.setattr(dispatch_recovery, "engine", session.get_bind())
+    monkeypatch.setattr(dispatch_recovery, "describe_executor_tasks", lambda _arns: {"tasks": [], "failures": []})
+
+    assert dispatch_recovery.reconcile_dispatches_once() == 1
+    session.expire_all()
+    assert dispatch.status == ExecutorDispatchStatus.FAILED
+    if expected_stop:
+        ecs.stop_task.assert_called_once_with(
+            cluster="cluster", task=_STOPPED_TASK_ARN, reason="Executor dispatch expired"
+        )
+    else:
+        ecs.stop_task.assert_not_called()
 
 
 @pytest.mark.description(

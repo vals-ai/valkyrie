@@ -1,5 +1,11 @@
 # Changelog
 
+## v2026.12.19.2
+
+### Tracker
+
+- Fixed a slowdown that could stall sandbox builds in large queues.
+
 ## v2026.12.18.4
 
 ### Tracker

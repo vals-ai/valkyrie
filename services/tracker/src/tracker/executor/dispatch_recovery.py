@@ -97,6 +97,22 @@ def describe_executor_tasks(task_arns: list[str]) -> dict[str, Any]:
     return ecs.describe_tasks(cluster=os.environ["EXECUTOR_RUNNER_CLUSTER"], tasks=task_arns)
 
 
+def stop_executor_tasks(task_arns: list[str], *, reason: str) -> None:
+    if not task_arns:
+        return
+    ecs = boto3.client("ecs", config=ECS_CONFIG)
+    cluster = os.environ["EXECUTOR_RUNNER_CLUSTER"]
+    for task_arn in task_arns:
+        try:
+            ecs.stop_task(cluster=cluster, task=task_arn, reason=reason)
+        except (BotoCoreError, ClientError):
+            _logger.warning(
+                "executor_dispatch_stop_task_failed",
+                extra={"event": "executor_dispatch_stop_task_failed", "ecs_task_arn": task_arn},
+                exc_info=True,
+            )
+
+
 def _reconcile_stopped_tasks(session: Session) -> int:
     repository = ExecutorDispatchRepository(session)
     now = repository.now()
@@ -237,8 +253,10 @@ def _reconcile_expired_dispatches(session: Session) -> int:
     expired = [ExecutorDispatch.model_validate(row.model_dump()) for row in repository.list_expired(now)]
     states = preflight_dispatch_policies(session, {dispatch.benchmark_id for dispatch in expired})
     share_executor_admission(session)
-    return sum(
-        record_dispatch_failure(
+    stopped_arns: list[str] = []
+    recovered = 0
+    for dispatch in expired:
+        if record_dispatch_failure(
             session,
             benchmark_id=dispatch.benchmark_id,
             dispatch_id=dispatch.id,
@@ -258,9 +276,14 @@ def _reconcile_expired_dispatches(session: Session) -> int:
             dispatch_status=dispatch.status,
             expired_before=now if dispatch.status == ExecutorDispatchStatus.RUNNING else None,
             claim_expired_before=now if dispatch.status == ExecutorDispatchStatus.QUEUED else None,
-        )
-        for dispatch in expired
-    )
+        ):
+            recovered += 1
+            if dispatch.ecs_task_arn:
+                stopped_arns.append(dispatch.ecs_task_arn)
+    if stopped_arns and os.environ.get("EXECUTOR_LAUNCHER") == "ecs":
+        session.commit()
+        stop_executor_tasks(stopped_arns, reason="Executor dispatch expired")
+    return recovered
 
 
 def recover_unowned_pending_tasks() -> None:
