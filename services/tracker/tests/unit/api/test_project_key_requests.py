@@ -63,7 +63,7 @@ def _make_platform_admin(descope: MagicMock) -> None:
     descope.mgmt.user.load_by_user_id.return_value["user"]["roleNames"] = ["platform-operator"]
 
 
-@pytest.mark.parametrize(("owner", "reason"), [("projects", "3 runs"), ("projects", None), ("gateway", "3 runs")])
+@pytest.mark.parametrize(("retired", "reason"), [(True, "3 runs"), (True, None), (False, "3 runs")])
 @pytest.mark.description(
     "Project creation files with one key request owner. Only the Gateway path sets the project limit before approval."
 )
@@ -72,7 +72,7 @@ def test_project_create_files_its_key_request_with_one_owner(
     project_service: MockProjectRoutes,
     key_requests: KeyRequestRoutes,
     monkeypatch: MonkeyPatch,
-    owner: str,
+    retired: bool,
     reason: str | None,
 ) -> None:
     if reason is None:
@@ -87,7 +87,7 @@ def test_project_create_files_its_key_request_with_one_owner(
     def requests_key(_: Org) -> bool:
         return True
 
-    monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", owner)
+    monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", str(retired).lower())
     monkeypatch.setattr(projects_api, "requests_project_gateway_key", requests_key)
     monkeypatch.setattr(projects_api, "request_project_gateway_key", request_from_gateway)
     key_requests.status = 201
@@ -103,7 +103,7 @@ def test_project_create_files_its_key_request_with_one_owner(
 
     filed = [(sent.method, sent.url.path, json.loads(sent.content)) for sent in key_requests.sent]
     held = project_service.rows[str(created.id)].get("gateway_request_id")
-    if owner == "projects":
+    if retired:
         body = {
             "limit_dollars": "2000",
             "reason": reason or "Project blog initial budget",
@@ -176,7 +176,7 @@ def test_only_a_platform_admin_lists_key_requests(
         assert (response.status_code, sent) == (403, [])
 
 
-@pytest.mark.parametrize("owner", ["projects", "gateway"])
+@pytest.mark.parametrize("retired", [True, False])
 @pytest.mark.description(
     "A key request that fails at project create leaves the project saved with no key, under either owner. "
     "The project service's failure answers 503 and names the route that files it again."
@@ -186,7 +186,7 @@ def test_a_failed_key_request_at_create_keeps_the_project_without_a_key(
     project_service: MockProjectRoutes,
     key_requests: KeyRequestRoutes,
     monkeypatch: MonkeyPatch,
-    owner: str,
+    retired: bool,
 ) -> None:
     async def gateway_down(*_: object) -> UUID:
         raise httpx.ConnectError("down")
@@ -194,7 +194,7 @@ def test_a_failed_key_request_at_create_keeps_the_project_without_a_key(
     def requests_key(_: Org) -> bool:
         return True
 
-    monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", owner)
+    monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", str(retired).lower())
     monkeypatch.setattr(projects_api, "requests_project_gateway_key", requests_key)
     monkeypatch.setattr(projects_api, "request_project_gateway_key", gateway_down)
     key_requests.status = 503
@@ -211,8 +211,8 @@ def test_a_failed_key_request_at_create_keeps_the_project_without_a_key(
 
     (row,) = [row for row in project_service.rows.values() if row["handle"] == "blog"]
     assert (row.get("gateway_key_id"), row.get("gateway_request_id")) == (None, None)
-    assert len(key_requests.sent) == (1 if owner == "projects" else 0)
-    if owner == "projects":
+    assert len(key_requests.sent) == (1 if retired else 0)
+    if retired:
         assert row["id"] not in project_service.limits
         assert isinstance(failure.value, HTTPException)
         assert failure.value.status_code == 503
@@ -230,7 +230,7 @@ def test_a_member_files_the_key_request_again(
     monkeypatch: MonkeyPatch,
     project_service: MockProjectRoutes,
 ) -> None:
-    monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", "projects")
+    monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", "true")
     monkeypatch.setattr(projects_api, "requests_project_gateway_key", lambda _: True)
     project_service.rows[str(project.id)]["gateway_request_id"] = str(uuid4())
     key_requests.status = 201
@@ -262,9 +262,7 @@ def test_filing_again_never_adds_a_second_owner(
     monkeypatch.setattr(
         projects_api, "requests_project_gateway_key", lambda _: held_by != "an org that gets no project keys"
     )
-    monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", "projects")
-    if held_by == "the Gateway owning key requests":
-        monkeypatch.delenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER")
+    monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", str(held_by != "the Gateway owning key requests").lower())
 
     response = client.post(
         f"/projects/by-id/{project.id}/key-requests", json={"limit_dollars": "300", "reason": "3 runs"}, headers=HUMAN
@@ -283,7 +281,7 @@ def test_a_member_of_another_org_cannot_file_a_key_request(
     key_requests: KeyRequestRoutes,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", "projects")
+    monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", "true")
     monkeypatch.setattr(projects_api, "requests_project_gateway_key", lambda _: True)
     database_session.add(Org(name="org-b"))
     database_session.commit()

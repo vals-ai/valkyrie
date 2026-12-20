@@ -317,7 +317,7 @@ def test_sync_default_project_budget_caps_initial_request_and_sets_full_limit(
     from decimal import Decimal
     from tracker.repositories.project import ProjectLimit, ProjectRepository
 
-    monkeypatch.delenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", raising=False)
+    monkeypatch.delenv("MODEL_GATEWAY_LEGACY_RETIRED", raising=False)
     default_project = _project("default", None)
     requested: list[tuple[UUID, Decimal, str]] = []
     limits: list[tuple[UUID, Decimal]] = []
@@ -432,7 +432,7 @@ def test_projects_wallet_request(monkeypatch: pytest.MonkeyPatch, amount: str, b
     from decimal import Decimal
     from tracker.repositories.project import ProjectRepository
 
-    monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", "projects")
+    monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", "true")
     monkeypatch.setattr(keys, "requests_project_gateway_key", lambda _org: True)
     legacy = MagicMock(side_effect=AssertionError("Unexpected Gateway filing"))
     monkeypatch.setattr(keys, "request_project_gateway_key", legacy)

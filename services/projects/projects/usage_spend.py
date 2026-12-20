@@ -99,6 +99,8 @@ def _region(url: str) -> str:
 
 
 class UsageSpend:
+    batch_limit = BATCH_LIMIT
+
     def __init__(
         self,
         url: str | None = None,
@@ -131,7 +133,7 @@ class UsageSpend:
         return self._client.post(url, content=body, headers=self._sign(url, body))
 
     def _batch(self, requests: Sequence[dict[str, object]]) -> Iterator[BatchAggregateItem]:
-        for chunk in batched(requests, BATCH_LIMIT):
+        for chunk in batched(requests, self.batch_limit):
             batch = read_response(self._post("/aggregate/batch", {"requests": list(chunk)}), BatchAggregateResponse)
             if len(batch.results) != len(chunk):
                 raise SpendUnavailable("Usage API batch response count mismatch")

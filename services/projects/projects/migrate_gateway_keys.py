@@ -154,7 +154,7 @@ def _personal_key_issuer(keys: list[ActiveGatewayKey]) -> str | None:
     project = os.getenv("DESCOPE_PROJECT_ID")
     if not issuer or not project or issuer.rstrip("/").rsplit("/", 1)[-1] != project:
         raise SystemExit(
-            "Set PROJECTS_PERSONAL_KEY_ISSUER and DESCOPE_PROJECT_ID to Tracker's Descope issuer and project"
+            "Set PROJECTS_PERSONAL_KEY_ISSUER and DESCOPE_PROJECT_ID to the personal key issuer and project"
         )
     return issuer
 

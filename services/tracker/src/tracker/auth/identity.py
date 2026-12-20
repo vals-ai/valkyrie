@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar, cast
@@ -10,6 +11,7 @@ from descope.exceptions import AuthException
 from descope.mgmt import MGMT
 from fastapi import Depends, HTTPException, Request
 from jwt import PyJWTError, decode
+from pydantic import SecretStr
 from sqlmodel import Session
 
 from tracker import config
@@ -89,6 +91,13 @@ class LoginIdentity:
     @property
     def current_organization(self) -> str:
         return require_organization(self.organizations, self.organization)
+
+
+@dataclass(frozen=True)
+class PersonalKeyLogin:
+    issuer: str
+    subject: str
+    organizations: frozenset[str]
 
 
 def get_default_org(session: Session) -> Org:
@@ -414,6 +423,47 @@ async def get_current_login(request: Request) -> LoginIdentity:
         organization=organization,
         permissions=tuple(sorted(permissions)),
     )
+
+
+async def resolve_personal_key_owner(
+    request: Request, login: LoginIdentity = Depends(get_current_login)
+) -> PersonalKeyLogin:
+    issuer = os.environ.get("DESCOPE_EXPECTED_ISSUER")
+    if not issuer or not issuer.strip():
+        raise HTTPException(status_code=503, detail="Personal key issuer is not configured")
+    failure = HTTPException(status_code=403, detail="An enabled login from the personal key issuer is required")
+    staff_client = descope.personal_key_user_client()
+    if staff_client is None:
+        if login.personal_key_issuer != issuer:
+            raise failure
+        return PersonalKeyLogin(issuer, login.user_id, frozenset(login.organizations))
+
+    credential = SecretStr(request.cookies.get("valkyrie_personal_owner", ""))
+    if not credential:
+        raise failure
+    with descope.descope_call("verify the personal key owner"):
+        try:
+            claims = cast(
+                dict[str, Any],
+                await descope.run_in_executor(
+                    staff_client.validate_session, credential.get_secret_value(), executor=descope.credential_executor
+                ),
+            )
+        except (AuthException, PyJWTError):
+            raise failure from None
+    key_id, subject = _bearer_subject(claims)
+    if (
+        claims.get("iss") != issuer
+        or key_id is not None
+        or subject is None
+        or claims.get("sub") != subject
+        or descope.has_claim(claims, descope.KeyClaim.RUN)
+    ):
+        raise failure
+    user = await descope.live_personal_key_owner(subject)
+    if user is None or user.get("userId") != subject or user.get("status") != "enabled":
+        raise failure
+    return PersonalKeyLogin(issuer, subject, frozenset(descope.user_tenant_roles(user)))
 
 
 def get_current_starter(identity: RequestIdentity = Depends(get_current_identity)) -> RequestIdentity:

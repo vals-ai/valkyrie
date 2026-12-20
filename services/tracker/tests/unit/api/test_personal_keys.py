@@ -63,7 +63,6 @@ class PersonalKeyRoutes:
 @pytest.fixture
 def key_routes(monkeypatch: MonkeyPatch, project_service: MockProjectRoutes, descope: MagicMock) -> PersonalKeyRoutes:
     monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", "automatic")
-    monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", "projects")
     monkeypatch.setattr("tracker.services.gateway.keys.automatic_project_gateway", lambda _: True)
     monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", "true")
     monkeypatch.setenv("DESCOPE_ORGANIZATION_ID", "default")
@@ -86,7 +85,6 @@ def _bodies(routes: PersonalKeyRoutes) -> list[tuple[str, dict[str, object]]]:
 @pytest.mark.parametrize(
     ("setting", "revoke_status"),
     [
-        ("MODEL_GATEWAY_KEY_REQUESTS_OWNER", 503),
         ("MODEL_GATEWAY_PROJECT_KEYS_MODE", 200),
         ("MODEL_GATEWAY_LEGACY_RETIRED", 503),
         ("DESCOPE_ORGANIZATION_ID", 200),

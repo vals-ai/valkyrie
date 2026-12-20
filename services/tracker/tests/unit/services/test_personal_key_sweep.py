@@ -168,10 +168,9 @@ class TestPersonalKeySweepLeader:
 
 
 class TestPersonalKeySweepHandoff:
-    @pytest.mark.description("Routing new requests to Projects alone must not transfer owner suspension.")
+    @pytest.mark.description("Tracker leaves owner suspension to Gateway until Gateway retirement.")
     def test_gateway_keeps_owner_checks_until_retirement(self, monkeypatch: MonkeyPatch) -> None:
         monkeypatch.delenv("MODEL_GATEWAY_LEGACY_RETIRED", raising=False)
-        monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", "projects")
         checked = Event()
         monkeypatch.setattr(personal_key_sweep, "run_personal_key_sweep_loop", lambda *_, **__: checked.set())
         sweep = personal_key_sweep.AutomaticPersonalKeySweep()

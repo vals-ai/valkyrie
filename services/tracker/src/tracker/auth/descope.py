@@ -7,8 +7,10 @@ from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cache
 import json
 import math
+import os
 import random
 from threading import Condition
 import time
@@ -29,6 +31,7 @@ from tracker.config import (
     DESCOPE_MANAGEMENT_KEY,
     DESCOPE_ORG_ADMIN_ROLE,
     DESCOPE_PROJECT_ID,
+    VALKYRIE_STAGE,
 )
 from tracker.database.session import server_engine
 from tracker.exceptions import MembershipUnavailableError
@@ -203,6 +206,25 @@ def descope_access_keys() -> AccessKey | None:
     return management.access_key if (management := descope_management()) else None
 
 
+@cache
+def personal_key_user_client() -> DescopeClient | None:
+    issuer = os.environ.get("DESCOPE_EXPECTED_ISSUER")
+    if VALKYRIE_STAGE != "prod" or not issuer or issuer == DESCOPE_PROJECT_ID:
+        return None
+    management_key = os.environ.get("PERSONAL_KEY_MANAGEMENT_KEY")
+    if not management_key:
+        raise ValueError("Set PERSONAL_KEY_MANAGEMENT_KEY for the separate Prod personal key owner directory")
+    return DescopeClient(
+        project_id=issuer,
+        management_key=management_key,
+        timeout_seconds=_USER_LOOKUP_TIMEOUT_SECONDS,
+    )
+
+
+def personal_key_owner_lookup_configured() -> bool:
+    return personal_key_user_client() is not None or descope_management() is not None
+
+
 def _user_lookup_retry_after(exc: Exception) -> float:
     parameters = getattr(exc, "rate_limit_parameters", None)
     if not isinstance(parameters, Mapping):
@@ -276,16 +298,26 @@ _USER_LOOKUP_ATTEMPTS = 5
 
 
 async def live_user(user_id: str, *, require_404: bool = False) -> dict[str, Any] | None:
+    return await _live_user(user_client, user_id, require_404=require_404)
+
+
+async def live_personal_key_owner(user_id: str) -> dict[str, Any] | None:
+    if (staff_client := personal_key_user_client()) is not None:
+        return await _live_user(staff_client, user_id, require_404=True)
+    return await live_user(user_id, require_404=True)
+
+
+async def _live_user(lookup_client: DescopeClient | None, user_id: str, *, require_404: bool) -> dict[str, Any] | None:
     deadline = time.monotonic() + _USER_LOOKUP_RETRY_BUDGET_SECONDS
     attempt = 0
     while True:
         attempt += 1
         try:
-            if user_client is None:
+            if lookup_client is None:
                 raise RuntimeError("Descope client not initialized")
             async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
                 response = await run_in_executor(
-                    cast(Callable[[str], dict[str, Any]], user_client.mgmt.user.load_by_user_id), user_id
+                    cast(Callable[[str], dict[str, Any]], lookup_client.mgmt.user.load_by_user_id), user_id
                 )
             if require_404 and response["user"] is None:
                 raise ValueError("Missing Descope user")

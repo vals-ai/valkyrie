@@ -48,10 +48,6 @@ def legacy_gateway_retired() -> bool:
     return value == "true"
 
 
-def project_service_owns_key_requests() -> bool:
-    return os.environ.get("MODEL_GATEWAY_KEY_REQUESTS_OWNER") == "projects"
-
-
 def project_gateway_configuration() -> tuple[str, str]:
     message = f"Set {MODEL_GATEWAY_URL} to the model Gateway's absolute HTTP or HTTPS URL."
     try:

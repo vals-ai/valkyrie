@@ -12,7 +12,7 @@ from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_U
 from tracker.clients.model_gateway.machine import (
     ProjectGatewayKeysMode,
     initial_budget_reason,
-    project_service_owns_key_requests,
+    legacy_gateway_retired,
     project_gateway_keys_mode,
     request_project_gateway_key,
     requested_key_id,
@@ -78,7 +78,7 @@ def sync_default_project_budget(
     default_project = projects.get_or_create_default(org.id, created_by_email)
     if default_project.gateway_request_id is None and default_project.gateway_key_id is None:
         initial = min(budget_usd, _GATEWAY_AUTO_APPROVAL_CAP_USD)
-        if project_service_owns_key_requests():
+        if legacy_gateway_retired():
             file_initial_key_request(projects, default_project, initial, _WALLET_BUDGET_REASON, created_by_email)
         else:
             projects.set_gateway_request(

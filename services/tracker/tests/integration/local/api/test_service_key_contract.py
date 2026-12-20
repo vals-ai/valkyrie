@@ -84,7 +84,6 @@ def test_service_key_through_tracker_and_projects(
             )
             monkeypatch.setitem(app.dependency_overrides, get_current_login, lambda: identity)
             monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", str(simulated_issuer).lower())
-            monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", "projects")
             tracker = TestClient(app, headers={"Authorization": "Bearer session"})
             try:
                 service = tracker.post("/gateway-services", json={"name": "local-proof"})

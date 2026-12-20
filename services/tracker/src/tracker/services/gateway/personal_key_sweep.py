@@ -59,7 +59,7 @@ async def _eligible(owner: PersonalKeyOwner) -> bool:
     tenant = os.environ["DESCOPE_ORGANIZATION_ID"]
     if not tenant or not owner.owner_issuer or owner.owner_issuer != os.environ["DESCOPE_EXPECTED_ISSUER"]:
         raise ValueError("Missing company tenant or mismatched Descope issuer")
-    raw = await descope.live_user(owner.owner_subject, require_404=True)
+    raw = await descope.live_personal_key_owner(owner.owner_subject)
     if raw is None:
         return False
     user = DescopeUser.model_validate(raw)
@@ -104,7 +104,7 @@ class AutomaticPersonalKeySweep:
     def start(self) -> None:
         if not legacy_gateway_retired():
             return
-        if descope.descope_management() is None:
+        if not descope.personal_key_owner_lookup_configured():
             _logger.error(UNCONFIGURED_EVENT, extra={"event": UNCONFIGURED_EVENT})
         self._thread.start()
 

@@ -87,15 +87,18 @@ using managed secrets.
 | `provision` | Request a Gateway key and save its request ID | Use supplied keys |
 | `automatic` | Request a Gateway key and save its request ID | Collect an approved key and select its secret references; a missing or unapproved binding blocks the run, with no supplied-key fallback |
 
-- `MODEL_GATEWAY_KEY_REQUESTS_OWNER=projects` files a new project's key request with the project service, not
-  the Gateway. Unset, the table above holds.
+- Hosted Dev, Bench, and Prod file new key requests with Projects instead of Gateway.
 - A key request that fails at create leaves the project saved with no key, as the Gateway path does. A member files it
   again at `POST /projects/by-id/{project_id}/key-requests`, and the project service returns the same request.
 - Platform admins list and decide those requests at `GET /key-requests` and
   `POST /projects/by-id/{project_id}/key-requests/{request_id}/{decision}`.
 - A member of the project's org or a platform admin requests a personal key at `POST /projects/by-id/{project_id}/personal-keys`.
-  The signed-in person owns the key and can collect, rotate, or revoke it under `.../personal-keys/{key_id}/`.
-- Gateway owns refresh until `MODEL_GATEWAY_LEGACY_RETIRED=true`. Before enabling, verify `DESCOPE_EXPECTED_ISSUER`, `DESCOPE_ORGANIZATION_ID`, live lookup access and every stored owner on the same stage.
+  The personal-key login owns the key and can collect, rotate, or revoke it under `.../personal-keys/{key_id}/`.
+- Tracker refreshes owners in hosted Dev, Bench, and Prod. Before deploying, verify `DESCOPE_EXPECTED_ISSUER`, `DESCOPE_ORGANIZATION_ID` and every stored owner.
+- For a separate owner directory, give Tracker that directory's `PERSONAL_KEY_MANAGEMENT_KEY`.
+  - Use the native bearer for project access.
+  - Send the owner session in `valkyrie_personal_owner` on key lists and personal actions.
+  - Key lists retain native admin controls without owner proof.
 - Tracker checks the original issuer and subject, enabled status and company tenant. Confirmed deletion, disablement or departure suspends that issuer's keys.
 - A successful check restores eligible keys.
 - A lookup error or identity mismatch preserves the last decision. Tracker logs failures and retries after the next interval.

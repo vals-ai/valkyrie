@@ -50,7 +50,6 @@ class TestGatewayServices:
     ) -> None:
         _make_platform_admin(descope)
         monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", "true")
-        monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", "projects")
 
         response = client.post("/gateway-services", json={"name": "canary"}, headers=HUMAN)
 

@@ -14,11 +14,13 @@ from tracker.auth.identity import (
     NOT_A_MEMBER,
     SEVERAL_ORGANIZATIONS,
     LoginIdentity,
+    PersonalKeyLogin,
     RequestIdentity,
     get_current_login,
     get_current_org,
     get_current_runner,
     get_current_starter,
+    resolve_personal_key_owner,
     resolve_request_identity,
 )
 from tracker.config import DESCOPE_ORG_ADMIN_ROLE, PLATFORM_ADMIN_PERMISSION
@@ -40,7 +42,6 @@ from tracker.repositories.project import ProjectRepository, ProjectRepositoryDep
 from tracker.api.secrets import secret_store
 from tracker.clients.model_gateway.machine import (
     legacy_gateway_retired,
-    project_service_owns_key_requests,
     request_project_gateway_key,
 )
 from tracker.clients.projects import ProjectServiceUnavailableError, RequestKind
@@ -225,7 +226,7 @@ def create_project(
         return ProjectResponse.from_row(_insert_project(repository, identity, request, save_limit=True))
     requires_reason = identity.org.name in STRICT_SPEND_TAXONOMY_ORGS
     if request.budget is not None and (request.budget_reason is not None or not requires_reason):
-        files_with_project_service = project_service_owns_key_requests()
+        files_with_project_service = legacy_gateway_retired()
         project = _insert_project(repository, identity, request, save_limit=not files_with_project_service)
         if files_with_project_service:
             try:
@@ -756,8 +757,7 @@ def file_key_request(
     org: Org = Depends(member_org),
 ) -> LimitRequest:
     project = _project_or_404(repository.get_by_id(org.id, project_id), project_id)
-    files_with_project_service = requests_project_gateway_key(org) and project_service_owns_key_requests()
-    if not files_with_project_service:
+    if not requests_project_gateway_key(org) or not legacy_gateway_retired():
         raise HTTPException(
             status_code=409, detail=f"Project '{project.handle}' requests no key from the project service"
         )
@@ -881,9 +881,18 @@ def create_gateway_service(
 def list_project_key_directory(
     repository: ProjectRepositoryDependency, org: Org = Depends(member_or_platform_admin_org)
 ) -> ProjectDirectoryResponse:
-    if not _projects_key_authority():
+    if not legacy_gateway_retired():
         return ProjectDirectoryResponse(projects=None)
     return repository.project_key_directory(org.id)
+
+
+async def _listed_key_owner(
+    request: Request, login: LoginIdentity = Depends(get_current_login)
+) -> PersonalKeyLogin | None:
+    if legacy_gateway_retired():
+        with suppress(HTTPException):
+            return await resolve_personal_key_owner(request, login)
+    return None
 
 
 @router.get(
@@ -897,30 +906,28 @@ def list_project_keys(
     repository: ProjectRepositoryDependency,
     login: LoginIdentity = Depends(get_current_login),
     org: Org = Depends(member_or_platform_admin_org),
+    owner: PersonalKeyLogin | None = Depends(_listed_key_owner),
 ) -> ProjectKeysResponse:
     state = ProjectKeysSource.model_validate(repository.project_keys(org.id, project_id))
     platform_admin = PLATFORM_ADMIN_PERMISSION in login.permissions
-    owner_mode = state.owner_mode and _projects_key_authority()
-    issuer = None
-    with suppress(HTTPException):
-        login_issuer = _personal_key_issuer(login)
-        if login_issuer == state.personal_key_issuer:
-            issuer = login_issuer
+    owner_mode = state.owner_mode and legacy_gateway_retired()
+    if owner is not None and owner.issuer != state.personal_key_issuer:
+        owner = None
 
     can_create_personal = False
-    if owner_mode and state.project_ready and issuer is not None and requests_project_gateway_key(org):
+    if owner_mode and state.project_ready and owner is not None and requests_project_gateway_key(org):
         with suppress(HTTPException):
-            _require_personal_key_company(login)
+            _require_personal_key_company(owner)
             can_create_personal = True
     can_create_service = owner_mode and state.project_ready and platform_admin
 
     keys: list[ListedProjectKey] = []
     for key in state.keys:
         own_personal_key = (
-            issuer is not None
+            owner is not None
             and key.kind == "personal"
-            and key.owner_issuer == issuer
-            and key.owner_subject == login.user_id
+            and key.owner_issuer == owner.issuer
+            and key.owner_subject == owner.subject
         )
         can_control = key.suspended_at is None and (
             (own_personal_key and can_create_personal) or (key.kind == "service" and can_create_service)
@@ -996,17 +1003,13 @@ def revoke_project_key(
     repository.project_keys(org.id, project_id, "POST", f"/{key_id}/revoke")
 
 
-def _projects_key_authority() -> bool:
-    return legacy_gateway_retired() and project_service_owns_key_requests()
-
-
 def _require_projects_key_authority() -> None:
-    if not _projects_key_authority():
+    if not legacy_gateway_retired():
         raise HTTPException(status_code=503, detail="Projects does not own Gateway keys")
 
 
 def personal_key_org(org: Org = Depends(member_or_platform_admin_org)) -> Org:
-    if not _projects_key_authority() or not requests_project_gateway_key(org):
+    if not legacy_gateway_retired() or not requests_project_gateway_key(org):
         raise HTTPException(status_code=503, detail="Projects personal keys are not enabled")
     return org
 
@@ -1040,10 +1043,10 @@ def request_personal_key(
     project_id: UUID,
     request: PersonalKeyCreate,
     repository: ProjectRepositoryDependency,
-    login: LoginIdentity = Depends(get_current_login),
     org: Org = Depends(personal_key_org),
+    owner: PersonalKeyLogin = Depends(resolve_personal_key_owner),
 ) -> ProjectKey:
-    return ProjectKey.model_validate(_personal_keys(repository, org.id, project_id, login, "", request))
+    return ProjectKey.model_validate(_personal_keys(repository, org.id, project_id, owner, "", request))
 
 
 @router.post(
@@ -1064,11 +1067,11 @@ def collect_personal_key(
     key_id: UUID,
     request: KeyRevision,
     repository: ProjectRepositoryDependency,
-    login: LoginIdentity = Depends(get_current_login),
     org: Org = Depends(personal_key_org),
+    owner: PersonalKeyLogin = Depends(resolve_personal_key_owner),
 ) -> ProjectKeySecret:
     return ProjectKeySecret.model_validate(
-        _personal_keys(repository, org.id, project_id, login, f"/{key_id}/collect", request)
+        _personal_keys(repository, org.id, project_id, owner, f"/{key_id}/collect", request)
     )
 
 
@@ -1092,11 +1095,11 @@ def rotate_personal_key(
     key_id: UUID,
     request: KeyRevision,
     repository: ProjectRepositoryDependency,
-    login: LoginIdentity = Depends(get_current_login),
     org: Org = Depends(personal_key_org),
+    owner: PersonalKeyLogin = Depends(resolve_personal_key_owner),
 ) -> ProjectKeySecret:
     return ProjectKeySecret.model_validate(
-        _personal_keys(repository, org.id, project_id, login, f"/{key_id}/rotate", request)
+        _personal_keys(repository, org.id, project_id, owner, f"/{key_id}/rotate", request)
     )
 
 
@@ -1120,12 +1123,12 @@ def revoke_personal_key(
     key_id: UUID,
     request: KeyRevision,
     repository: ProjectRepositoryDependency,
-    login: LoginIdentity = Depends(get_current_login),
     org: Org = Depends(member_or_platform_admin_org),
+    owner: PersonalKeyLogin = Depends(resolve_personal_key_owner),
 ) -> ProjectKey:
     _require_projects_key_authority()
     return ProjectKey.model_validate(
-        _personal_keys(repository, org.id, project_id, login, f"/{key_id}/revoke", request)
+        _personal_keys(repository, org.id, project_id, owner, f"/{key_id}/revoke", request)
     )
 
 
@@ -1133,31 +1136,21 @@ def _personal_keys(
     repository: ProjectRepository,
     org_id: UUID,
     project_id: UUID,
-    login: LoginIdentity,
+    owner: PersonalKeyLogin,
     path: str,
     request: PersonalKeyCreate | KeyRevision,
 ) -> Any:
-    issuer = _personal_key_issuer(login)
     if not path.endswith("/revoke"):
-        _require_personal_key_company(login)
-    body = request.model_dump(mode="json", exclude_none=True) | {"owner_issuer": issuer}
-    return repository.personal_keys(org_id, project_id, login.user_id, path, body)
+        _require_personal_key_company(owner)
+    body = request.model_dump(mode="json", exclude_none=True) | {"owner_issuer": owner.issuer}
+    return repository.personal_keys(org_id, project_id, owner.subject, path, body)
 
 
-def _personal_key_issuer(login: LoginIdentity) -> str:
-    issuer = os.environ.get("DESCOPE_EXPECTED_ISSUER")
-    if not issuer or not issuer.strip():
-        raise HTTPException(status_code=503, detail="Personal key issuer is not configured")
-    if login.personal_key_issuer != issuer:
-        raise HTTPException(status_code=403, detail="An enabled login from the personal key issuer is required")
-    return issuer
-
-
-def _require_personal_key_company(login: LoginIdentity) -> None:
+def _require_personal_key_company(owner: PersonalKeyLogin) -> None:
     company = os.environ.get("DESCOPE_ORGANIZATION_ID")
     if not company or not company.strip():
         raise HTTPException(status_code=503, detail="Personal key company tenant is not configured")
-    if company not in login.organizations:
+    if company not in owner.organizations:
         raise HTTPException(status_code=403, detail="Company membership required for personal keys")
 
 

@@ -63,7 +63,7 @@ The project service will own each project, its limit, its key secret and its tot
 - Run `uv run --frozen python -m projects.migrate_gateway_keys` at the final inventory step below.
   - Set `MODEL_GATEWAY_URL` to the source Gateway and `VALKYRIE_STAGE` to its stage.
   - The active-key and service inventories require `MODEL_GATEWAY_PROJECT_AUTH_KEY`.
-  - Set `PROJECTS_PERSONAL_KEY_ISSUER` and `DESCOPE_PROJECT_ID` to Tracker's values.
+  - Set `PROJECTS_PERSONAL_KEY_ISSUER` and `DESCOPE_PROJECT_ID` to the personal owner directory's issuer and project.
   - The importer preserves key IDs and project attribution for project roots, eligible personal keys, and registered service keys.
   - A project that holds only an approved Gateway request owns the key that request names, as Tracker's hand-over reads it. That lookup uses `MODEL_GATEWAY_MACHINE_API_KEY`.
   - It locks each owning project. A deleted project's key is stored `revoked` and an archived project's key `active`, both queued, so the worker turns them off at the Gateway and unarchive turns the archived one back on.
@@ -80,34 +80,61 @@ The project service will own each project, its limit, its key secret and its tot
 
 ## Gateway authority cutover
 
-Before opening the switch window, exercise run startup with every class of project credential:
+Prepare all three stages before merging:
+
+- Merging to `dev` deploys Dev core and transfers key management.
+- The general `prod` promotion deploys both Bench and Prod.
+- Switch shared Gateway admission only after Dev and Bench are ready.
+- Switch Prod admission separately.
+
+Before merging or promoting:
 
 - Finish Tracker handovers before closing legacy collection.
+- Synthesize the candidate task definitions without deploying them.
+- Compare its `DESCOPE_EXPECTED_ISSUER` with the live Gateway issuer and every stored personal-key issuer.
+- Confirm its `DESCOPE_ORGANIZATION_ID` matches Gateway's company tenant ID, not an email domain.
+- Look up each owner by stored subject in the owner directory. Compare the subject, enabled status and company membership against Gateway's decisions.
+- Stop before deployment if any issuer, tenant, lookup or eligibility check fails. Do not change existing key identities to make them match.
 - Prepare unused approved roots for runnable projects with `POST /orgs/{org_id}/projects/{project_id}/gateway-key`.
 - Match each stored secret to its active verifier and confirm lease issuance.
+- Exercise run startup with every class of project credential.
+- Identify the core deployment that replaces Tracker and Projects in each stage. Rerunning the same revision can skip both stacks.
 - Rehearse the switch including rollback within 20 minutes.
 
-1. Ask everyone to avoid project, key (including revocation), budget and service administration for at most 20 minutes.
+1. At the switch, ask operators to voluntarily pause project, key (including revocation), budget and service administration for at most 20 minutes.
    - Record the start and reserve rollback time. Leave endpoints open.
-   - Keep run starts, default project setup, wallet sync, leases, in-flight and new calls, and sweeps live.
+   - Defer first-key setup for newly funded wallets. Keep existing wallet sync, run starts, leases, in-flight and new calls, and sweeps live.
    - Record both budget flags without clearing them.
 2. Reconcile caps using `projects.backfill_caps`.
    - Finish the cap importer's Gateway admin reads before taking the final inventory.
    - Compare project spend starts, key cap periods, totals, and remaining dollars against fresh same-stage records.
    - Stop on missing keys, disputed ownership, or mismatched totals.
-3. Take the final credential inventory.
-   - Ask people to avoid human management reads during inventory: these can change eligibility.
+3. Stage roots before enabling Projects ownership.
+   - Save the running Tracker and Projects task revisions for each affected stage.
+   - Run `projects.migrate_gateway_keys` for each affected stage while its Gateway serves legacy credentials.
+   - Require matching secrets for every runnable root and zero pending key writes.
+   - Merge to `dev` only after verifying Dev and Bench inventories. Recheck both Bench and Prod before promoting to `prod`.
+   - The [direct deployment procedure](../../infra/README.md) is for authorized recovery only.
+   - Verify `MODEL_GATEWAY_LEGACY_RETIRED=true` on both running services.
+   - Verify Projects' `PROJECTS_PERSONAL_KEY_ISSUER` matches Tracker's `DESCOPE_EXPECTED_ISSUER` and the imported owner identities.
+   - Confirm Tracker's running `DESCOPE_ORGANIZATION_ID` matches the tenant checked before deployment.
+   - Wait for legacy Tracker tasks to drain so automatic wallet setup cannot file more legacy requests.
+4. Take the final credential inventory.
+   - Ask operators to defer human management reads that can change eligibility until inventory is complete.
    - Fence the old publisher and finish its last publication as described in the Gateway cutover.
-   - Run `projects.migrate_gateway_keys` once per served environment, including both Dev and Bench on their shared Gateway.
+   - Rerun the importer for each affected stage to include late keys.
+   - Verify fresh `owner_verified_at` values and matching suspension state for every imported personal owner. Keep Tracker refresh running through handoff.
+   - Check that the project key list offers owner actions for an eligible owner but not another member. Do not rotate a live key to test this.
    - Sync final suspensions and revocations until Gateway acknowledges every pending change.
    - Verify project attribution, original credentials, run tokens, and disabled keys before switching admission.
    - Check credentials for every runnable project, including last-minute approvals and new wallet-provisioned defaults.
    - Verify that Gateway denies an existing lease for a suspended owner while a healthy sibling's lease still works.
-4. Switch admission only after parity.
+5. Switch admission only after parity.
    - Verify new starts, existing calls, and in-flight requests before directing management back to Projects.
-   - If verification fails, restore the legacy routes and publisher within the window. Do not roll back to a reader that can accept a revoked key or its run tokens.
+   - On failure, keep administration paused. Restore the previous task revisions for each affected stage, plus the connected Gateway's legacy routes and publisher.
+   - Verify each affected stage uses legacy request routing again. Never restore a reader that accepts a revoked key or its run tokens.
 
-5. Record when the window ends.
+6. Record when the window ends.
    - Compare late Gateway audit entries with Projects state for the affected IDs.
    - Reconcile confirmed differences without blindly replaying edits.
 

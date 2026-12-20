@@ -57,7 +57,6 @@ class ServiceKeyRoutes:
 @pytest.fixture
 def key_routes(monkeypatch: MonkeyPatch, project_service: MockProjectRoutes) -> ServiceKeyRoutes:
     monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", "true")
-    monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", "projects")
     routes = ServiceKeyRoutes(project_service)
     service = ProjectServiceClient(
         httpx.Client(base_url="http://projects", transport=httpx.MockTransport(routes.handle))
@@ -78,7 +77,6 @@ class TestServiceKeyRoutes:
     ) -> None:
         _make_platform_admin(descope)
         monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", "true")
-        monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", "projects")
 
         def disconnected(request: httpx.Request) -> httpx.Response:
             if request.url.path.endswith("/service-keys"):

@@ -3,6 +3,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import cache
 from uuid import UUID
 
 import httpx
@@ -14,12 +15,19 @@ from projects.gateway import GatewayClient, registry_gateway
 from projects.models import LIVE, ManagedKeyLimit, Project, ProjectKey, ProjectKeyStatus, ProjectLimit
 from projects.schemas import LimitedProject, project_budget_start
 from projects.spend_upstreams import SpendUnavailable
-from projects.usage_spend import BudgetTotal, usage_spend
+from projects.usage_spend import BudgetTotal, UsageSpend
 
 logger = logging.getLogger(__name__)
 SWEEP_LOCK_KEY = 0x50524F4A53574545
 MAX_CLEAR_SPEND_AGE = timedelta(minutes=15)
 SPEND_ERRORS = (httpx.HTTPError, httpx.InvalidURL, BotoCoreError, ClientError, SpendUnavailable, ValueError)
+
+
+@cache
+def usage_spend() -> UsageSpend:
+    reader = UsageSpend(client=httpx.Client(timeout=httpx.Timeout(30, connect=2)))
+    reader.batch_limit = 8
+    return reader
 
 
 def all_projects(connection: Connection) -> list[tuple[LimitedProject, bool]]:

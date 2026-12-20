@@ -133,7 +133,6 @@ def test_only_a_platform_admin_revokes_a_project_key(
     admin: bool,
 ) -> None:
     monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", "true")
-    monkeypatch.setenv("MODEL_GATEWAY_KEY_REQUESTS_OWNER", "projects")
     if admin:
         _make_platform_admin(descope)
 
