@@ -3,7 +3,7 @@ import time
 
 from tracker.observability.metrics import TaskOutcome, distribution, gauge, incr, record_task_outcome
 from tracker.observability.retry import retry_callback
-from tracker.observability.sentry import init_sentry, set_sandbox_context
+from tracker.observability.sentry import init_sentry, set_run_context, set_sandbox_context, set_user_context
 from tracker.observability.tracing import configure_tracing, error_span
 
 logger = logging.getLogger(__name__)
@@ -36,6 +36,8 @@ __all__ = [
     "init_sentry",
     "record_task_outcome",
     "retry_callback",
+    "set_run_context",
     "set_sandbox_context",
+    "set_user_context",
     "TaskOutcome",
 ]

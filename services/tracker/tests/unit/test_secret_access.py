@@ -19,6 +19,7 @@ from tracker.runtime.services import RuntimeServices
 from tracker.services.datasets.env import resolve_env
 from tracker.services.runs.start import task_secret_reader
 from tracker.database.models import Org
+from tracker.agent.schemas import AgentContract
 from tracker.secret_access import (
     OrgSecretStore,
     resolve_secret_name,
@@ -26,6 +27,7 @@ from tracker.secret_access import (
     selected_project_gateway_reference,
     tenant_secret_prefix,
     validate_contract_secrets,
+    validate_secret_env_names,
     validate_secret_names,
 )
 from tracker.types import AgentContractRequest, OrgContext, RunExecutionRequest
@@ -489,3 +491,30 @@ def test_ga_qualified_provider_mappings_stay_blocked(monkeypatch: pytest.MonkeyP
         validate_contract_secrets(
             secrets, org_id=_ORG_ID, provider_secret_names=[f"valkyrie/tenants/{_ORG_ID}/daytona"]
         )
+
+
+@pytest.mark.description("Secret environment variable names must match POSIX shell identifier syntax.")
+@pytest.mark.parametrize(
+    ("env_name", "valid"),
+    [
+        ("ANTHROPIC_API_KEY", True),
+        ("_PRIVATE_1", True),
+        ("a", True),
+        ("", False),
+        ("1API_KEY", False),
+        ("ANTHROPIC-API-KEY", False),
+        ("API.KEY", False),
+        ("API KEY", False),
+    ],
+)
+def test_secret_env_name_validation(env_name: str, valid: bool) -> None:
+    if valid:
+        validate_secret_env_names({env_name: "my-secret"})
+        AgentContract(name="agent", install_cmd="", run_cmd="echo {problem_statement_path}", secrets={env_name: "s"})
+    else:
+        with pytest.raises(ValueError, match="Invalid secret environment variable name"):
+            validate_secret_env_names({env_name: "my-secret"})
+        with pytest.raises(ValueError, match="Invalid secret environment variable name"):
+            AgentContract(
+                name="agent", install_cmd="", run_cmd="echo {problem_statement_path}", secrets={env_name: "s"}
+            )

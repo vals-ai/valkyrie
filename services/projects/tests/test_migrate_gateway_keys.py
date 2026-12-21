@@ -168,6 +168,17 @@ def _stored() -> list[tuple[UUID, str, str, UUID, datetime]]:
     return [(row.id, row.verifier_hash, row.status, row.project_id, row.created_at.replace(tzinfo=UTC)) for row in rows]
 
 
+@pytest.mark.description("A stage that shares its Gateway environment with another stage refuses the import unread.")
+def test_shared_gateway_environment_is_refused(gateway: Gateway, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VALKYRIE_STAGE", "smith")
+
+    with pytest.raises(SystemExit, match="Gateway environment prod is shared with another stage"):
+        migrate_gateway_keys.main()
+
+    assert gateway.reads == []
+    assert _stored() == []
+
+
 @pytest.mark.description("The job refuses a Gateway list that repeats a key ID and writes nothing.")
 def test_duplicate_key_ids_are_refused(gateway: Gateway) -> None:
     gateway.records.append(_record(KEY_ID, FIRST_HASH))

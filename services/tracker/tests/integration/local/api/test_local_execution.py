@@ -102,7 +102,7 @@ from tracker.types import (
 ORG = Org(id=TEST_ORG_ID, name=DEFAULT_ORG_NAME)
 PROVIDER_SETTINGS = {
     "daytona": "DAYTONA_API_KEY=daytona-key\nDAYTONA_API_URL=https://app.daytona.io/api\nDAYTONA_TARGET=us\n",
-    "modal": "MODAL_TOKEN_ID=modal-id\nMODAL_TOKEN_SECRET=modal-secret\n",
+    "modal": "MODAL_TOKEN_ID=ak-modal-id\nMODAL_TOKEN_SECRET=as-modal-secret\n",
 }
 
 

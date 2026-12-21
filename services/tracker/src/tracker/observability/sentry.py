@@ -1,8 +1,14 @@
+from __future__ import annotations
+
 from collections.abc import Iterator
 from contextlib import contextmanager
 import logging
 import os
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
+from uuid import UUID
+
+if TYPE_CHECKING:
+    from tracker.types import StartBenchmarkRequest
 
 import sentry_sdk
 from sentry_sdk.consts import INSTRUMENTER
@@ -177,3 +183,91 @@ def set_sandbox_context(sandbox: Any, *, image: str | None = None) -> None:
         sentry_sdk.set_context("sandbox", context)
     except Exception as e:
         logger.warning("set_sandbox_context failed: %s: %s", type(e).__name__, e)
+
+
+def _clean_attribution_value(value: UUID | str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    return cleaned or None
+
+
+def set_user_context(
+    *,
+    org_id: UUID | str | None = None,
+    user_id: str | None = None,
+    email: str | None = None,
+) -> None:
+    try:
+        existing_user = getattr(sentry_sdk.get_isolation_scope(), "_user", None)
+        user: dict[str, str] = (
+            {
+                key: value
+                for key, value in existing_user.items()
+                if key in ("id", "email") and isinstance(value, str) and value
+            }
+            if isinstance(existing_user, dict)
+            else {}
+        )
+        if cleaned_org_id := _clean_attribution_value(org_id):
+            sentry_sdk.set_tag("org_id", cleaned_org_id)
+        if cleaned_user_id := _clean_attribution_value(user_id):
+            user["id"] = cleaned_user_id
+        if cleaned_email := _clean_attribution_value(email):
+            normalized_email = cleaned_email.lower()
+            user["email"] = normalized_email
+            sentry_sdk.set_tag("user_email", normalized_email)
+        if user:
+            sentry_sdk.set_user(user)
+    except Exception as e:
+        logger.warning("set_user_context failed: %s: %s", type(e).__name__, e)
+
+
+def _egress_mode(egress_allowlist: list[str], install_egress: Literal["*"] | list[str] | None) -> str:
+    if egress_allowlist:
+        return "allowlist"
+    if install_egress == "*":
+        return "open"
+    if isinstance(install_egress, list):
+        return "allowlist"
+    return "default"
+
+
+def _dataset_name_tag(request: StartBenchmarkRequest) -> str | None:
+    if request.dataset_ref is not None:
+        return getattr(request.dataset_ref, "dataset", None) or request.dataset_ref.kind
+    return request.dataset
+
+
+def _dataset_version_tag(request: StartBenchmarkRequest) -> str | None:
+    if request.dataset_ref is not None:
+        return getattr(request.dataset_ref, "ref", None)
+    if (resolved := getattr(request, "resolved_dataset_version", None)) is not None:
+        return getattr(resolved, "id", None)
+    return request.dataset_version
+
+
+def set_run_context(
+    request: StartBenchmarkRequest,
+    *,
+    sandbox_provider: str | None = None,
+) -> None:
+    try:
+        contract = request.contract
+        tags: dict[str, str | None] = {
+            "benchmark_name": request.benchmark_name,
+            "agent_name": contract.name,
+            "sandbox_provider": sandbox_provider or request.sandbox_provider,
+            "model": contract.model,
+            "agent_release": contract.agent_release.reference if contract.agent_release is not None else None,
+            "dataset_name": _dataset_name_tag(request),
+            "dataset_version": _dataset_version_tag(request),
+            "egress_mode": _egress_mode(contract.egress_allowlist, contract.install_egress),
+            "run_environment": request.environment,
+            "model_keys": request.model_keys,
+        }
+        for key, value in tags.items():
+            if cleaned := _clean_attribution_value(value):
+                sentry_sdk.set_tag(key, cleaned)
+    except Exception as e:
+        logger.warning("set_run_context failed: %s: %s", type(e).__name__, e)

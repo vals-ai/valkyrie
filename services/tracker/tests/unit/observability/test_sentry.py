@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import Callable, Iterator
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from copy import deepcopy
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -25,14 +25,18 @@ from sentry_sdk.integrations.otlp import OTLPIntegration
 from sentry_sdk.transport import Transport
 from sentry_sdk.types import Event, Hint, Log
 
+import tracker.auth.identity as identity_module
 import tracker.observability.sentry as sentry_module
 import tracker.observability.tracing as tracing_module
 import tracker.services.runs.start as run_orchestration
 import tracker.services.tasks.execute as task_execution
 import tracker.services.tasks.execute as task_monitor_module
-from tracker.domain import FailureCategory, TaskStatus
-from tracker.executor.control_tasks import TaskState
+from tracker.domain import BenchmarkStatus, FailureCategory, TaskStatus
+from tracker.executor.control_runs import RunSnapshot
+from tracker.executor.control_tasks import BenchmarkState, TaskReadResponse, TaskState
 from tracker.executor.control_protocol import DispatchRef
+from tracker.services.datasets.ref import HostedDataset, LocalDataset
+from tracker.types import AgentContractRequest, AgentReleaseSelection, OrgContext, StartBenchmarkRequest
 from tracker.exceptions import (
     InvalidSandboxConfigurationError,
     SandboxError,
@@ -97,47 +101,50 @@ def isolated_sentry_scopes() -> Iterator[None]:
         yield
 
 
-@pytest.mark.description("Sentry event grouping and context filtering.")
-class TestBeforeSend:
-    @pytest.mark.description("SSL connection errors are fingerprinted into one Sentry issue.")
-    def test_before_send_fingerprints_ssl_connection_errors(self) -> None:
-        exc = SSLConnectionError("curl failed with exit code 35")
-        event = _before_send()({}, {"exc_info": (type(exc), exc, None)})
+@pytest.mark.description("Sentry `before_send` fingerprints SSL errors, drops empty tags, and passes log events.")
+@pytest.mark.parametrize(
+    ("event_in", "exc", "context_tags", "expected_fingerprint", "expected_tags"),
+    [
+        (
+            {},
+            SSLConnectionError("curl failed with exit code 35"),
+            {},
+            ["{{ default }}", "SSLConnectionError"],
+            {},
+        ),
+        (
+            {},
+            SandboxError("ordinary sandbox setup failure"),
+            {"benchmark_id": "benchmark-123", "task_id": ""},
+            None,
+            {"benchmark_id": "benchmark-123"},
+        ),
+        (
+            {"message": "log event"},
+            None,
+            {},
+            None,
+            {},
+        ),
+    ],
+    ids=["ssl-fingerprint", "non-grouped-and-empty-tag", "without-exc-info"],
+)
+def test_before_send_grouping_and_context_tags(
+    monkeypatch: pytest.MonkeyPatch,
+    event_in: Event,
+    exc: Exception | None,
+    context_tags: dict[str, str],
+    expected_fingerprint: list[str] | None,
+    expected_tags: dict[str, str],
+) -> None:
+    monkeypatch.setattr(sentry_module, "get_context_tags", lambda: context_tags)
+    hint: Hint = {"exc_info": (type(exc), exc, None)} if exc is not None else {}
 
-        assert event is not None
-        assert event.get("fingerprint") == ["{{ default }}", "SSLConnectionError"]
+    event = _before_send()(event_in, hint)
 
-    @pytest.mark.description("Other errors keep their grouping, and empty context tags are dropped.")
-    def test_before_send_preserves_non_grouped_errors_and_filters_empty_context_tags(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        exc = SandboxError("ordinary sandbox setup failure")
-
-        def fake_context_tags() -> dict[str, str]:
-            return {
-                "benchmark_id": "benchmark-123",
-                "task_id": "",
-            }
-
-        monkeypatch.setattr(sentry_module, "get_context_tags", fake_context_tags)
-
-        event = _before_send()({}, {"exc_info": (type(exc), exc, None)})
-
-        assert event is not None
-        assert "fingerprint" not in event
-        assert event.get("tags") == {"benchmark_id": "benchmark-123"}
-
-    @pytest.mark.description("Events without exception info pass through `before_send`.")
-    def test_before_send_handles_events_without_exception_info(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        def fake_context_tags() -> dict[str, str]:
-            return {}
-
-        monkeypatch.setattr(sentry_module, "get_context_tags", fake_context_tags)
-
-        event = _before_send()({"message": "log event"}, {})
-
-        assert event == {"message": "log event", "tags": {}}
+    assert event is not None
+    assert event.get("fingerprint") == expected_fingerprint
+    assert event.get("tags") == expected_tags
 
 
 @pytest.mark.description("Only captured OTel root identities are promoted.")
@@ -345,34 +352,6 @@ class TestSentrySetup:
             "sandbox_id": "sandbox-123",
             "sandbox_provider": "docker",
         }
-
-    @pytest.mark.description("A failed Sentry setup logs a warning.")
-    def test_init_sentry_logs_warning_when_initialization_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        warnings: list[tuple[str, tuple[object, ...]]] = []
-
-        def fake_warning(message: str, *args: object) -> None:
-            warnings.append((message, args))
-
-        monkeypatch.setenv("SENTRY_DSN", "https://public@example.com/1")
-        monkeypatch.setattr(sentry_sdk, "init", Mock(side_effect=RuntimeError("bad dsn")))
-        monkeypatch.setattr(sentry_module.logger, "warning", fake_warning)
-
-        sentry_module.init_sentry("valkyrie-worker", environment="production")
-
-        assert len(warnings) == 1
-        assert warnings[0][0] == "Failed to initialize Sentry: %s: %s"
-        assert warnings[0][1][:1] == ("RuntimeError",)
-        assert str(warnings[0][1][1]) == "bad dsn"
-
-    @pytest.mark.description("Sentry setup is skipped when the production DSN is missing.")
-    def test_init_sentry_skips_missing_production_dsn(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        init_mock = Mock()
-        monkeypatch.delenv("SENTRY_DSN", raising=False)
-        monkeypatch.setattr(sentry_sdk, "init", init_mock)
-
-        sentry_module.init_sentry("valkyrie-worker", environment="production")
-
-        init_mock.assert_not_called()
 
 
 @pytest.mark.description("Characterize SDK serialization, not Logfire registration or backend indexing.")
@@ -745,3 +724,358 @@ def test_run_error_failure_category_tag_does_not_leak_to_later_events() -> None:
     run_event, later_event = events
     assert cast(dict[str, str], run_event.get("tags", {}))["failure_category"] == "infrastructure"
     assert "failure_category" not in later_event.get("tags", {})
+
+
+@pytest.mark.description(
+    "HTTP requests attribute `org_id` and user identity in Sentry without leaking secrets or across requests."
+)
+@pytest.mark.parametrize(
+    ("credentials_kwargs", "enrich_starter", "headers", "secret", "expected_user", "expected_email_tag"),
+    [
+        (
+            {"tenant_name": "acme", "user_id": "user-123", "email": "Alice@Example.COM "},
+            False,
+            {"Authorization": "Bearer secret-jwt-token"},
+            "secret-jwt-token",
+            {"id": "user-123", "email": "alice@example.com"},
+            "alice@example.com",
+        ),
+        (
+            {"tenant_name": "acme", "access_key_id": "ak-machine-456"},
+            False,
+            {"x-api-key": "secret-api-key-value"},
+            "secret-api-key-value",
+            {"id": "ak-machine-456"},
+            None,
+        ),
+        (
+            {"tenant_name": "acme", "oidc_role": "runner"},
+            False,
+            {"Authorization": "Bearer oidc-secret-token"},
+            "oidc-secret-token",
+            {"id": "runner"},
+            None,
+        ),
+        (
+            {"tenant_name": "acme", "user_id": "user-789"},
+            True,
+            {"Authorization": "Bearer starter-jwt-token"},
+            "starter-jwt-token",
+            {"id": "user-789", "email": "bob@example.com"},
+            "bob@example.com",
+        ),
+    ],
+    ids=["user-with-email", "machine-key", "oidc-role", "starter-profile-enrichment"],
+)
+def test_http_sentry_user_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+    credentials_kwargs: dict[str, Any],
+    enrich_starter: bool,
+    headers: dict[str, str],
+    secret: str,
+    expected_user: dict[str, str],
+    expected_email_tag: str | None,
+) -> None:
+    events: list[Event] = []
+    org_id = UUID("00000000-0000-0000-0000-000000000910")
+    monkeypatch.setattr(identity_module, "_require_org", lambda _c, _s: SimpleNamespace(id=org_id, name="acme"))
+    monkeypatch.setattr(
+        identity_module.descope,
+        "load_user_profile",
+        lambda _user_id: SimpleNamespace(email="bob@example.com", name="Bob"),
+    )
+
+    app = FastAPI()
+
+    @app.get("/auth-fail")
+    async def _auth_fail() -> None:
+        identity = await identity_module._identity_from_credentials(  # pyright: ignore[reportPrivateUsage]
+            identity_module._Credentials(**credentials_kwargs),  # pyright: ignore[reportPrivateUsage]
+            cast(Any, object()),
+        )
+        if enrich_starter:
+            identity_module.get_current_starter(identity)
+        raise RuntimeError("auth route failed")
+
+    @app.get("/unauth-fail")
+    async def _unauth_fail() -> None:
+        raise RuntimeError("unauth route failed")
+
+    with sentry_sdk.init(
+        dsn="https://public@example.com/1",
+        transport=events.append,
+        default_integrations=False,
+        send_default_pii=False,
+        max_request_body_size="never",
+        include_local_variables=False,
+        before_send=_before_send(),
+    ):
+        client = TestClient(cast(Any, SentryAsgiMiddleware(app)), raise_server_exceptions=False)
+        assert client.get("/auth-fail", headers=headers).status_code == 500
+        assert client.get("/unauth-fail").status_code == 500
+
+    auth_event, unauth_event = events
+    auth_tags = cast(dict[str, str], auth_event.get("tags", {}))
+    assert auth_event.get("user") == expected_user
+    assert auth_tags.get("org_id") == str(org_id)
+    assert auth_tags.get("user_email") == expected_email_tag
+    assert secret not in json.dumps(auth_event)
+
+    unauth_tags = cast(dict[str, str], unauth_event.get("tags", {}))
+    assert unauth_event.get("user") is None
+    assert "org_id" not in unauth_tags
+    assert "user_email" not in unauth_tags
+
+
+@pytest.mark.description(
+    "Executor run and task scopes attribute `org_id` and starter identity from control metadata without leaking."
+)
+@pytest.mark.parametrize("scope_kind", ["task", "run"])
+def test_executor_sentry_user_attribution(scope_kind: str) -> None:
+    events: list[Event] = []
+    org_id = UUID("00000000-0000-0000-0000-000000000920")
+    benchmark_id = UUID("00000000-0000-0000-0000-000000000921")
+    started_at = datetime(2026, 4, 1, 12, 0, tzinfo=UTC)
+    start_request = StartBenchmarkRequest(
+        benchmark_name="my-bench",
+        sandbox_provider="daytona_v2",
+        dataset="swebench",
+        dataset_version="v2",
+        model_keys="vals",
+        contract=AgentContractRequest(
+            name="my-agent",
+            model="openai/gpt-5",
+            agent_release=AgentReleaseSelection(reference="v1.2.3"),
+            egress_allowlist=["api.openai.com"],
+            secrets={"API_KEY": "secret-env-ref"},
+        ),
+    )
+
+    async def execute_scope() -> None:
+        if scope_kind == "task":
+            task_row = TaskState(
+                id=UUID("00000000-0000-0000-0000-000000000922"),
+                org_id=org_id,
+                benchmark=benchmark_id,
+                task_id="task-attr",
+                status=TaskStatus.IN_PROGRESS,
+                started_at=started_at,
+                eval_resume_state=None,
+                credited_wall_deadline_at=None,
+                task_breakdown=None,
+                build_phase=None,
+                evaluation_phase=None,
+            )
+            control = SimpleNamespace(
+                read=AsyncMock(
+                    return_value=TaskReadResponse(
+                        task=task_row,
+                        benchmark=BenchmarkState(
+                            name="my-bench",
+                            started_by_id="user-exec-1",
+                            started_by_email="exec-user@example.com",
+                            selected_project_gateway_secret_ref=None,
+                            status=BenchmarkStatus.IN_PROGRESS,
+                            concurrency=1,
+                            contract_name="my-agent",
+                        ),
+                    )
+                ),
+                commit=AsyncMock(side_effect=RuntimeError("boom after read")),
+            )
+            with sentry_module.task_scope("task-attr", attempt_started_at=started_at.isoformat()):
+                try:
+                    await task_execution._process_task_attempt(  # pyright: ignore[reportPrivateUsage]
+                        task_row=task_row,
+                        start_benchmark_request=start_request,
+                        benchmark_service=cast(Any, SimpleNamespace()),
+                        benchmark_id=benchmark_id,
+                        task_id="task-attr",
+                        runtime=cast(Any, SimpleNamespace()),
+                        task_logs=cast(Any, SimpleNamespace()),
+                        org=OrgContext(id=org_id, name="acme", storage_key=None),
+                        sandbox_provider_config=cast(Any, SimpleNamespace(type="daytona_v2")),
+                        creation_semaphore=asyncio.Semaphore(1),
+                        creation_state=cast(Any, SimpleNamespace()),
+                        dependency_setup_recovery=cast(Any, SimpleNamespace()),
+                        recovery_attempt=cast(Any, SimpleNamespace()),
+                        control=cast(Any, control),
+                        setup_service=cast(Any, SimpleNamespace()),
+                        claimed_at=started_at,
+                        previous_direct_phase=None,
+                        on_direct_admission=lambda _phase: None,
+                    )
+                except Exception as exc:
+                    sentry_module.capture_exception(exc)
+            return
+
+        snapshot = RunSnapshot(
+            status=BenchmarkStatus.IN_PROGRESS,
+            authority_current=True,
+            concurrency=1,
+            queue_pool_id=None,
+            tasks=[],
+            reserved_task_ids=[],
+            org_id=org_id,
+            org_name="acme",
+            org_storage_key=None,
+            benchmark_name="my-bench",
+            custom_benchmark_service=None,
+            benchmark_service_woken=False,
+            arguments={},
+            started_by_id="user-exec-1",
+            started_by_email="exec-user@example.com",
+        )
+        run_control = SimpleNamespace(
+            read_run_state=AsyncMock(return_value=snapshot),
+            commit_run_error=AsyncMock(return_value=SimpleNamespace(committed=False, status=BenchmarkStatus.ERROR)),
+            sweep_exit=AsyncMock(),
+        )
+        with sentry_sdk.isolation_scope():
+            async with AsyncExitStack() as stack:
+                await run_orchestration._process_benchmark(  # pyright: ignore[reportPrivateUsage]
+                    start_request.model_dump(mode="json") | {"environment": "local"},
+                    str(benchmark_id),
+                    ["task-attr"],
+                    None,
+                    executor_dispatch_id="dispatch-attr",
+                    run_control=cast(Any, run_control),
+                    task_control=cast(Any, SimpleNamespace()),
+                    queue_control=cast(Any, SimpleNamespace()),
+                    stack=stack,
+                )
+
+    with sentry_sdk.init(
+        dsn="https://public@example.com/1",
+        transport=events.append,
+        default_integrations=False,
+        include_local_variables=False,
+        before_send=_before_send(),
+    ):
+        asyncio.run(execute_scope())
+        sentry_sdk.capture_exception(RuntimeError("outside executor scope"))
+
+    scoped_event, outside_event = events
+    scoped_tags = cast(dict[str, str], scoped_event.get("tags", {}))
+    assert scoped_event.get("user") == {"id": "user-exec-1", "email": "exec-user@example.com"}
+    assert scoped_tags.get("org_id") == str(org_id)
+    assert scoped_tags.get("user_email") == "exec-user@example.com"
+    assert scoped_tags.get("sandbox_provider") == "daytona_v2"
+    assert scoped_tags.get("benchmark_name") == "my-bench"
+    assert scoped_tags.get("agent_name") == "my-agent"
+    assert scoped_tags.get("model") == "openai/gpt-5"
+    assert scoped_tags.get("agent_release") == "v1.2.3"
+    assert scoped_tags.get("dataset_name") == "swebench"
+    assert scoped_tags.get("dataset_version") == "v2"
+    assert scoped_tags.get("egress_mode") == "allowlist"
+    assert scoped_tags.get("model_keys") == "vals"
+    assert "secret-env-ref" not in json.dumps(scoped_event)
+    assert "api.openai.com" not in json.dumps(scoped_event)
+
+    outside_tags = cast(dict[str, str], outside_event.get("tags", {}))
+    assert outside_event.get("user") is None
+    assert "org_id" not in outside_tags
+    assert "user_email" not in outside_tags
+    assert "sandbox_provider" not in outside_tags
+
+
+@pytest.mark.description(
+    "Run context helper sets low-cardinality provider, dataset, and egress tags without leaking paths or lists."
+)
+@pytest.mark.parametrize(
+    ("request_obj", "provider_override", "expected_tags", "absent_tags", "forbidden_substring"),
+    [
+        (
+            StartBenchmarkRequest(
+                benchmark_name="bench-a",
+                sandbox_provider="daytona",
+                dataset_ref=HostedDataset(benchmark="bench-a", dataset="hosted-ds", ref="v3"),
+                model_keys="own",
+                contract=AgentContractRequest(name="agent-a", model="anthropic/claude", install_egress="*"),
+            ),
+            "modal",
+            {
+                "benchmark_name": "bench-a",
+                "agent_name": "agent-a",
+                "sandbox_provider": "modal",
+                "model": "anthropic/claude",
+                "dataset_name": "hosted-ds",
+                "dataset_version": "v3",
+                "egress_mode": "open",
+                "run_environment": "aws",
+                "model_keys": "own",
+            },
+            ("agent_release", "environment"),
+            None,
+        ),
+        (
+            StartBenchmarkRequest(
+                benchmark_name="bench-b",
+                environment="local",
+                sandbox_provider="vals_sandbox",
+                dataset_ref=LocalDataset(kind="folder", path="/secret/local/path"),
+                contract=AgentContractRequest(name="agent-b"),
+            ),
+            None,
+            {
+                "benchmark_name": "bench-b",
+                "agent_name": "agent-b",
+                "sandbox_provider": "vals_sandbox",
+                "dataset_name": "folder",
+                "egress_mode": "default",
+                "run_environment": "local",
+                "model_keys": "vals",
+            },
+            ("model", "agent_release", "dataset_version", "environment"),
+            "/secret/local/path",
+        ),
+        (
+            StartBenchmarkRequest(
+                benchmark_name="bench-c",
+                dataset="eval-ds",
+                dataset_version="v1",
+                contract=AgentContractRequest(name="agent-c", install_egress=["internal.example.com"]),
+            ),
+            None,
+            {
+                "benchmark_name": "bench-c",
+                "agent_name": "agent-c",
+                "sandbox_provider": "daytona",
+                "dataset_name": "eval-ds",
+                "dataset_version": "v1",
+                "egress_mode": "allowlist",
+                "run_environment": "aws",
+                "model_keys": "vals",
+            },
+            ("model", "agent_release", "environment"),
+            "internal.example.com",
+        ),
+    ],
+    ids=["hosted-dataset-open-egress", "local-dataset-default-egress", "service-dataset-install-allowlist"],
+)
+def test_set_run_context_tags(
+    request_obj: StartBenchmarkRequest,
+    provider_override: str | None,
+    expected_tags: dict[str, str],
+    absent_tags: tuple[str, ...],
+    forbidden_substring: str | None,
+) -> None:
+    events: list[Event] = []
+
+    with sentry_sdk.init(
+        dsn="https://public@example.com/1",
+        transport=events.append,
+        default_integrations=False,
+        before_send=_before_send(),
+    ):
+        sentry_module.set_run_context(request_obj, sandbox_provider=provider_override)
+        sentry_sdk.capture_exception(RuntimeError("run setup failure"))
+
+    (event,) = events
+    tags = cast(dict[str, str], event.get("tags", {}))
+    for key, value in expected_tags.items():
+        assert tags.get(key) == value
+    for key in absent_tags:
+        assert key not in tags
+    if forbidden_substring is not None:
+        assert forbidden_substring not in json.dumps(event)

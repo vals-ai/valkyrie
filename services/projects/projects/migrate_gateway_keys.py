@@ -10,7 +10,13 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from projects.database import check_key_requests, engine
-from projects.gateway import KeyRequestStatus, gateway, get_active_gateway_keys, registry_gateway
+from projects.gateway import (
+    KeyRequestStatus,
+    gateway,
+    gateway_project_environment,
+    get_active_gateway_keys,
+    registry_gateway,
+)
 from projects.migrate_gateway_services import import_services
 from projects.models import (
     GatewayKeyOperation,
@@ -38,6 +44,12 @@ class Counts:
 
 
 def main() -> None:
+    environment = gateway_project_environment()
+    if environment != os.environ["VALKYRIE_STAGE"]:
+        raise SystemExit(
+            f"Gateway environment {environment} is shared with another stage, so this import would copy its keys."
+        )
+
     bound = engine()
     with bound.connect() as connection:
         inspector = inspect(connection)
@@ -57,7 +69,7 @@ def main() -> None:
         if not any(column["name"] == "issued_in_projects" for column in inspector.get_columns("project_key")):
             raise SystemExit("Migration 0019 is required before importing keys.")
     keys = get_active_gateway_keys()
-    revoked = registry_gateway().revoked_keys(os.environ["VALKYRIE_STAGE"])
+    revoked = registry_gateway().revoked_keys(environment)
     keys = [key for key in keys if revoked.get(key.id) != key.project_id]
     by_id = {key.id: key for key in keys}
     if len(by_id) != len(keys):

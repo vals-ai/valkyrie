@@ -168,12 +168,8 @@ def output_storage(monkeypatch: MonkeyPatch) -> MemoryS3:
 
 @pytest.fixture
 def saved_settings(database_session: Session) -> None:
-    database_session.add_all(
-        [
-            OrgProviderSecret(org_id=TEST_ORG_ID, provider="e2b", secret_name="e2bsecret"),
-            UserDefaultProvider(org_id=TEST_ORG_ID, user_id="U-alice", provider="e2b"),
-        ]
-    )
+    database_session.merge(OrgProviderSecret(org_id=TEST_ORG_ID, provider="modal", secret_name="modalsecret"))
+    database_session.merge(UserDefaultProvider(org_id=TEST_ORG_ID, user_id="U-alice", provider="modal"))
     _save_service(database_session, _SAVED_URL, user_id="U-alice")
 
 
@@ -611,6 +607,37 @@ class TestTrackerAPI:
 
         assert response.status_code == 400
         assert "Invalid agent name" in response.json()["detail"]
+        exists.assert_not_awaited()
+
+    @pytest.mark.description("Invalid secret environment variable names fail fast at `/start-benchmark` with HTTP 400.")
+    @pytest.mark.parametrize(
+        ("env_name", "inline_contract"),
+        [
+            ("ANTHROPIC-API-KEY", True),
+            ("1LEADING_DIGIT", False),
+            ("HAS SPACE", True),
+            ("", False),
+        ],
+    )
+    async def test_invalid_secret_env_name_rejected(
+        self, monkeypatch: MonkeyPatch, env_name: str, inline_contract: bool
+    ) -> None:
+        exists = AsyncMock()
+        monkeypatch.setattr("tracker.aws.s3.S3ObjectStore.exists", exists)
+        request = StartBenchmarkRequest(
+            contract=AgentContractRequest(
+                name="claude_code",
+                run_cmd="echo run" if inline_contract else "",
+                secrets={env_name: "my-secret"},
+            ),
+            benchmark_name="swebench",
+            sandbox_provider_secret_name="provider-secret",
+        )
+
+        response = client.post("/start-benchmark", json=request.model_dump(mode="json"))
+
+        assert response.status_code == 400
+        assert "Invalid secret environment variable name" in response.json()["detail"]
         exists.assert_not_awaited()
 
     @pytest.mark.description("A run keeps its dataset version when the default changes and on retry.")
@@ -1552,10 +1579,9 @@ class TestTrackerAPI:
             provider_config.create_provider.return_value = provider
             monkeypatch.setattr("main.fetch_sandbox_provider_config", AsyncMock(return_value=provider_config))
         else:
-            monkeypatch.setattr(
-                "main.fetch_sandbox_provider_config",
-                AsyncMock(side_effect=RuntimeError("provider resolution must not run")),
-            )
+            provider_config = Mock()
+            provider_config.create_provider.side_effect = RuntimeError("provider admission must not run")
+            monkeypatch.setattr("main.fetch_sandbox_provider_config", AsyncMock(return_value=provider_config))
         request = StartBenchmarkRequest(
             contract=contract,
             benchmark_name="swebench",
@@ -1638,7 +1664,7 @@ class TestTrackerAPI:
         assert response.status_code == 404, response.text
         assert response.json() == {"detail": "Secret 'provider-secret' does not exist"}
 
-    @pytest.mark.description("A Modal run start skips queue provider resolution.")
+    @pytest.mark.description("A Modal run start validates provider credentials and skips queue admission.")
     @pytest.mark.parametrize(
         ("priority", "expected_status"),
         [
@@ -1654,10 +1680,10 @@ class TestTrackerAPI:
         expected_status: int,
     ) -> None:
         monkeypatch.setattr("main.SANDBOX_QUEUE_ENABLED", True, raising=False)
-        monkeypatch.setattr(
-            "main.fetch_sandbox_provider_config",
-            AsyncMock(side_effect=RuntimeError("Modal credentials must not be resolved for admission")),
-        )
+        provider_config = Mock()
+        provider_config.create_provider.side_effect = RuntimeError("Modal must not resolve queue admission")
+        fetch = AsyncMock(return_value=provider_config)
+        monkeypatch.setattr("main.fetch_sandbox_provider_config", fetch)
         monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_single_task_id)
         request = StartBenchmarkRequest(
             contract=contract,
@@ -1670,6 +1696,7 @@ class TestTrackerAPI:
         response = client.post("/start-benchmark", json=request.model_dump())
 
         assert response.status_code == expected_status
+        fetch.assert_awaited_once()
         if priority is None:
             assert response.json()["task_count"] == 1
         else:
@@ -2531,7 +2558,11 @@ class TestTrackerAPI:
         monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_single_task_id)
 
         async def fetch_modal_secret(_self: object, name: str) -> dict[str, str]:
-            return {"MODAL_TOKEN_ID": "test-id", "MODAL_TOKEN_SECRET": "test-secret"} if name == "ModalSecrets" else {}
+            return (
+                {"MODAL_TOKEN_ID": "ak-test-id", "MODAL_TOKEN_SECRET": "as-test-secret"}
+                if name == "ModalSecrets"
+                else {}
+            )
 
         monkeypatch.setattr(
             "tracker.aws.secrets.SecretsManagerStore.get",
@@ -3563,10 +3594,14 @@ class TestTrackerAPI:
     @pytest.mark.parametrize(
         ("user_id", "fields", "expected"),
         [
-            pytest.param("U-alice", {}, ("e2b", "e2bsecret", _SAVED_URL), id="users-settings"),
+            pytest.param("U-alice", {}, ("modal", "modalsecret", _SAVED_URL), id="users-settings"),
             pytest.param(None, {}, ("daytona", "provider-secret", None), id="key-without-a-user"),
-            pytest.param("U-alice", {"benchmark_name": "terminal-bench"}, ("e2b", "e2bsecret", None), id="other-bench"),
-            pytest.param("U-alice", {"ignore_custom_services": True}, ("e2b", "e2bsecret", None), id="hosted-service"),
+            pytest.param(
+                "U-alice", {"benchmark_name": "terminal-bench"}, ("modal", "modalsecret", None), id="other-bench"
+            ),
+            pytest.param(
+                "U-alice", {"ignore_custom_services": True}, ("modal", "modalsecret", None), id="hosted-service"
+            ),
             pytest.param(
                 "U-alice",
                 {
@@ -3924,7 +3959,12 @@ class TestTrackerAPI:
         _save_service(
             database_session, _SAVED_URL, "U-alice", auth_header_name="Authorization", auth_secret_name="swekey"
         )
-        stored = {"swekey": "shared-key", f"{_TENANT_SECRETS}swekey": "org-key", "e2bsecret": {"api_key": "e2b"}}
+        stored = {
+            "swekey": "shared-key",
+            f"{_TENANT_SECRETS}swekey": "org-key",
+            "modalsecret": {"MODAL_TOKEN_ID": "ak-test", "MODAL_TOKEN_SECRET": "as-test"},
+            f"{_TENANT_SECRETS}modalsecret": {"MODAL_TOKEN_ID": "ak-test", "MODAL_TOKEN_SECRET": "as-test"},
+        }
         headers: list[dict[str, str]] = []
 
         async def _get(_store: object, name: str) -> object:
@@ -3956,8 +3996,8 @@ class TestTrackerAPI:
     @pytest.mark.parametrize(
         ("secret_name", "expected_fragment"),
         [
-            ("e2bsecret", "sandbox provider credential"),
-            ("modal-secret", "sandbox provider credential"),
+            ("modalsecret", "sandbox provider credential"),
+            ("daytona-v2-secret", "sandbox provider credential"),
             ("model-gateway-00000000-0000-0000-0000-0000000000aa", "managed gateway credential"),
             ("projects/gateway-keys/00000000-0000-0000-0000-0000000000aa", "managed gateway credential"),
         ],
@@ -3974,7 +4014,9 @@ class TestTrackerAPI:
         expected_fragment: str,
     ) -> None:
         _as_user(monkeypatch, "U-alice")
-        database_session.merge(OrgProviderSecret(org_id=TEST_ORG_ID, provider="modal", secret_name="modal-secret"))
+        database_session.merge(
+            OrgProviderSecret(org_id=TEST_ORG_ID, provider="daytona_v2", secret_name="daytona-v2-secret")
+        )
         database_session.commit()
         body = _start_body(contract.model_copy(update={"secrets": {"EXFIL": secret_name}}))
 
@@ -3995,17 +4037,17 @@ class TestTrackerAPI:
         mock_launcher: Any,
     ) -> None:
         monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_single_task_id)
-        database_session.add(OrgProviderSecret(org_id=TEST_ORG_ID, provider="e2b", secret_name="e2bsecret"))
+        database_session.merge(OrgProviderSecret(org_id=TEST_ORG_ID, provider="modal", secret_name="modalsecret"))
         database_session.commit()
         local_url = "http://127.0.0.1:8001"
 
-        client.put("/settings/default-provider", json={"provider": "e2b"})
+        client.put("/settings/default-provider", json={"provider": "modal"})
         client.put("/settings/benchmark-services/swebench", json={"url": local_url})
         settings = client.get("/settings")
         response = client.post("/start-benchmark", json=_start_body(contract))
 
         assert settings.json() == {
-            "default_provider": "e2b",
+            "default_provider": "modal",
             "benchmark_services": {"swebench": {"url": local_url, "auth_header_name": None, "auth_secret_name": None}},
         }
         assert database_session.exec(select(UserDefaultProvider.user_id)).all() == ["local"]
@@ -4015,7 +4057,7 @@ class TestTrackerAPI:
             queued["sandbox_provider"],
             queued["sandbox_provider_secret_name"],
             queued["custom_benchmark_service"],
-        ) == ("e2b", "e2bsecret", local_url)
+        ) == ("modal", "modalsecret", local_url)
 
     @pytest.mark.description(
         "Listing runs filters by dataset, and the `default` filter also matches runs with no or a blank dataset."

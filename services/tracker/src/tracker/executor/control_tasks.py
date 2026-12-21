@@ -73,6 +73,7 @@ class BenchmarkState(BaseModel):
     status: BenchmarkStatus
     concurrency: int
     contract_name: str
+    started_by_id: str | None = None
 
 
 class TaskReadRequest(BaseModel):

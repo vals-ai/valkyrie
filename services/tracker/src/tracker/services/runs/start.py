@@ -31,7 +31,7 @@ from tracker.logging import get_logger
 from tracker.logging.context import sandbox_provider_scope
 from tracker.logging.events import LogEvent
 from tracker.observability import error_span
-from tracker.observability.sentry import capture_exception
+from tracker.observability.sentry import capture_exception, set_run_context, set_user_context
 from tracker.observability.tracing import observability_span
 from tracker.outbound_security import validate_custom_service_destination
 from tracker.runtime.services import RuntimeServices
@@ -485,6 +485,8 @@ async def _process_benchmark(
         request = execution.request
         task_ids = execution.verified_task_ids
         snapshot = await run_control.read_run_state(task_ids)
+        set_user_context(org_id=snapshot.org_id, user_id=snapshot.started_by_id, email=snapshot.started_by_email)
+        set_run_context(request)
         if snapshot.status in _TERMINAL or not snapshot.authority_current:
             return
         arguments = benchmark_arguments_adapter.validate_python(snapshot.arguments)
@@ -492,7 +494,6 @@ async def _process_benchmark(
             arguments.uses_default_sandbox_provider = True
         queued = snapshot.queue_pool_id is not None
         org = OrgContext(id=snapshot.org_id, name=snapshot.org_name, storage_key=snapshot.org_storage_key)
-        sentry_sdk.set_tag("agent_name", request.contract.name)
         with observability_span(
             "run.started",
             benchmark_id=str(benchmark_id),
@@ -563,6 +564,7 @@ async def _process_benchmark(
             if wake_snapshot.benchmark_service_woken and isinstance(service, BenchmarkServiceClient):
                 await wait_for_benchmark_service(service)
         config = await runtime.get_sandbox_provider_config()
+        set_run_context(request, sandbox_provider=config.type)
         if isinstance(service, BenchmarkServiceClient):
             await require_provider_support(service, config.type, request.dataset)
         stack.enter_context(sandbox_provider_scope(config.type))

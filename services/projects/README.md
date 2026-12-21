@@ -29,6 +29,7 @@ The project service will own each project, its limit, its key secret and its tot
   - If approval fails after storing the secret, retry approval to reuse it. Once the secret is stored, `/deny` returns 409.
 - Until `MODEL_GATEWAY_LEGACY_RETIRED=true`, Projects sends unconfirmed limits to Gateway's `PUT /admin/managed-auth/machine/projects/{id}/budget`, retrying the same version every 30 seconds. Archive and restore also update the legacy policy for a bound project.
 - After retirement, Projects sends key changes and cap decisions, not dollar amounts. Key sync continues independently of the spend sweep.
+- Gateway calls carry `VALKYRIE_STAGE` as `project_environment`, except `smith`, which sends `prod`.
 - With these settings, Projects checks spending at startup and waits five minutes after each sweep. Without them, existing project marks stay in effect.
   - Gateway: `MODEL_GATEWAY_URL` and `MODEL_GATEWAY_PROJECT_AUTH_KEY`.
   - Usage API: `USAGE_API_URL` and `GATEWAY_STAGE`.
@@ -62,6 +63,7 @@ The project service will own each project, its limit, its key secret and its tot
 - Apply `alembic upgrade head` before importing credentials.
 - Run `uv run --frozen python -m projects.migrate_gateway_keys` at the final inventory step below.
   - Set `MODEL_GATEWAY_URL` to the source Gateway and `VALKYRIE_STAGE` to its stage.
+  - The importer refuses on `smith`, which shares Gateway environment `prod` with GA Production.
   - The active-key and service inventories require `MODEL_GATEWAY_PROJECT_AUTH_KEY`.
   - Set `PROJECTS_PERSONAL_KEY_ISSUER` and `DESCOPE_PROJECT_ID` to the personal owner directory's issuer and project.
   - The importer preserves key IDs and project attribution for project roots, eligible personal keys, and registered service keys.

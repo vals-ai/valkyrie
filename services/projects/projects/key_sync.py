@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from projects.gateway import (
     PROJECTS_GATEWAY_SERVICE_ID,
+    gateway_project_environment,
     gateway_serves_project_environment,
     projects_own_keys,
     registry_gateway,
@@ -81,7 +82,7 @@ def _sync_locked_key(session: Session, project: Project, key: ProjectKey) -> Non
             verifier_hash = key.verifier_hash
             if verifier_hash is None:
                 raise ValueError("Pending Gateway key activation has no verifier")
-            environment = os.environ["VALKYRIE_STAGE"]
+            environment = gateway_project_environment()
             if owner_mode:
                 cap = session.get(ManagedKeyLimit, key.id)
                 if cap is not None and cap.limit_dollars == 0:

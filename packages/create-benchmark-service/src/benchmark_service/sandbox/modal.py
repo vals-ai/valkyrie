@@ -19,9 +19,10 @@ from modal.exception import Error as ModalError
 from modal.exception import ImageBuildError as ModalImageBuildError
 from modal.exception import InvalidError as ModalInvalidError
 from modal.exception import NotFoundError as ModalNotFoundError
+from modal.exception import PermissionDeniedError as ModalPermissionDeniedError
 from modal.exception import ResourceExhaustedError as ModalResourceExhaustedError
 from grpclib import Status
-from pydantic import Field
+from pydantic import Field, field_validator
 from grpclib.exceptions import GRPCError, ProtocolError, StreamTerminatedError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_fixed
 
@@ -108,6 +109,13 @@ class ModalProviderConfig(ProviderConfig[Literal["modal"]]):
     MODAL_TOKEN_ID: str
     MODAL_TOKEN_SECRET: str
 
+    @field_validator("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")
+    @classmethod
+    def _check_non_empty_credential(cls, value: str) -> str:
+        if not value or any(ch.isspace() for ch in value):
+            raise ValueError("must be non-empty and contain no whitespace")
+        return value
+
     @classmethod
     def from_env(cls) -> "ModalProviderConfig":
         token_id = os.environ.get("MODAL_TOKEN_ID")
@@ -155,6 +163,11 @@ def _sandbox_error(exc: Exception) -> SandboxError:
         return SandboxAccountRejectedError(
             f"Modal rejected the account credentials ({exc}). "
             "Check MODAL_TOKEN_ID and MODAL_TOKEN_SECRET in your sandbox provider secret."
+        )
+    if isinstance(exc, ModalPermissionDeniedError):
+        return SandboxAccountRejectedError(
+            f"Modal denied permission for the account credentials ({exc}). "
+            "Grant the token access to the target Modal workspace and environment or update your sandbox provider secret."
         )
     if _is_transport_error(exc):
         return SandboxConnectionError(f"{type(exc).__name__}: {exc}")

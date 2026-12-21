@@ -23,6 +23,8 @@ from tracker.exceptions import SecretAccessDeniedError, SecretNotFoundError
 from tracker.local import config as local_config
 from tracker.outbound_security import validate_custom_service_destination, validate_service_url_syntax
 from tracker.repositories.benchmark import BenchmarkRepositoryDependency
+from tracker.repositories.provider_secret import ProviderSecretRepository, ProviderSecretRepositoryDependency
+from tracker.runtime.secrets import SecretValue, validate_sandbox_provider_secret
 from tracker.secret_access import (
     is_generated_project_gateway_secret_name,
     may_use_shared_secrets,
@@ -39,6 +41,13 @@ SecretName = Annotated[str, Path(pattern=r"^[A-Za-z0-9_+=.@-]{1,128}$")]
 _MAX_VALUE_BYTES = 65536
 _PROVIDER_URL_FIELDS = ("DAYTONA_API_URL", "MODEL_GATEWAY_URL", "VALS_SANDBOX_API_URL")
 ADMINS_ONLY = {"description": "Only organization admins can change secrets"}
+
+
+class UncheckedSecret:
+    pass
+
+
+UNCHECKED_SECRET = UncheckedSecret()
 
 
 class SecretUse(BaseModel):
@@ -93,6 +102,23 @@ def _check_provider_urls(value: str, org: Org) -> None:
             raise HTTPException(status_code=400, detail=f"{field} is not an allowed destination") from error
 
 
+def _check_mapped_provider_secret(name: str, value: str, org: Org, provider_secrets: ProviderSecretRepository) -> None:
+    reference = f"{tenant_secret_prefix(org.id)}{name}"
+    mapped_providers = [
+        provider
+        for provider, secret_name in provider_secrets.list_all(org.id).items()
+        if secret_name in {name, reference}
+    ]
+    if not mapped_providers:
+        return
+    try:
+        parsed: SecretValue = json.loads(value)
+    except ValueError:
+        parsed = value
+    for provider in mapped_providers:
+        validate_sandbox_provider_secret(parsed, provider, reference, pin_public_ips=AUTH_REQUIRED)
+
+
 def _reject_managed_gateway_secret(name: str) -> None:
     if is_generated_project_gateway_secret_name(name):
         raise HTTPException(
@@ -124,18 +150,19 @@ def secret_store(org: Org) -> SecretsManagerStore:
     return SecretsManagerStore(AWSClientProvider(resources.secrets_manager_region))
 
 
-async def require_own_secret(name: str, org: Org) -> None:
+async def require_own_secret(name: str, org: Org) -> SecretValue | UncheckedSecret:
     reference = resolve_secret_name(name, org_id=org.id, org_name=org.name, auth_required=AUTH_REQUIRED)
     try:
         reject_managed_secret(reference)
     except ValueError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
-    if not AUTH_REQUIRED or may_use_shared_secrets(org.name):
-        return
+    prefix = tenant_secret_prefix(org.id)
+    if not AUTH_REQUIRED or (may_use_shared_secrets(org.name) and not reference.startswith(prefix)):
+        return UNCHECKED_SECRET
     try:
-        if not reference.startswith(tenant_secret_prefix(org.id)):
+        if not reference.startswith(prefix):
             raise SecretNotFoundError(reference)
-        await secret_store(org).get(reference)
+        return await secret_store(org).get(reference)
     except (SecretNotFoundError, SecretAccessDeniedError) as error:
         raise HTTPException(
             status_code=404, detail=f"Secret '{name}' does not exist; create it with `valkyrie secret set {name}`"
@@ -202,6 +229,7 @@ def list_secret_uses(
 async def set_secret_endpoint(
     name: SecretName,
     body: SecretValueRequest,
+    provider_secrets: ProviderSecretRepositoryDependency,
     org: Org = Depends(require_secret_writer),
     identity: RequestIdentity = Depends(get_current_starter),
 ) -> SecretEntry:
@@ -213,6 +241,7 @@ async def set_secret_endpoint(
     if not 0 < size <= _MAX_VALUE_BYTES:
         raise HTTPException(status_code=400, detail=f"Secret values are 1 to {_MAX_VALUE_BYTES} bytes of UTF-8")
     _check_provider_urls(body.value, org)
+    _check_mapped_provider_secret(name, body.value, org, provider_secrets)
     reference = f"{tenant_secret_prefix(org.id)}{name}"
     try:
         await secret_store(org).put(

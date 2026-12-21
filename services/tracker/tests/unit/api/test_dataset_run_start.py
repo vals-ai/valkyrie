@@ -244,14 +244,77 @@ class TestDatasetRunRequest:
 
     @pytest.mark.description("An oracle run needs no agent in the library and runs the tasks solutions.")
     def test_an_oracle_run_needs_no_agent_in_the_library_and_runs_the_tasks_solutions(
-        self, hosted_tasks: list[str], mock_launcher: MockLauncher
+        self, local_tracker: None, mock_launcher: MockLauncher
     ) -> None:
+        assert _client.post("/v1/benchmarks", json={"name": "swe-bench"}).status_code == 201
+        assert _client.post("/v1/benchmarks/swe-bench/datasets", json={"name": "verified"}).status_code == 201
+        archives = {
+            name: zip_bytes({**_task_files(name), "solution/solve.sh": "#!/bin/bash\necho solved\n"})
+            for name in ["task-a", "task-b"]
+        }
+        publish_version(_client, "/v1/benchmarks/swe-bench/datasets/verified", archives, [])
+
         response = _client.post("/start-benchmark", json=_start(AgentContractRequest(name="oracle"), _HOSTED))
 
         assert response.status_code == 200, response.text
 
         queued = mock_launcher.queued_calls[0]["execution_context_json"]["start_benchmark_request"]
         assert queued["contract"]["run_cmd"] == ORACLE_CONTRACT.run_cmd
+
+    @pytest.mark.description("An oracle run fails with HTTP 400 when a selected task lacks `solution/solve.sh`.")
+    @pytest.mark.parametrize("hosted", [True, False], ids=["hosted", "local"])
+    def test_an_oracle_run_rejects_tasks_without_solution_script(
+        self, hosted_tasks: list[str], tmp_path: Path, hosted: bool
+    ) -> None:
+        ref: DatasetRef = _HOSTED if hosted else LocalDataset(path=str(_folder(tmp_path / "local", ["task-a"])))
+
+        response = _client.post("/start-benchmark", json=_start(AgentContractRequest(name="oracle"), ref))
+
+        assert response.status_code == 400
+        assert "solution/solve.sh" in response.json()["detail"]
+
+    @pytest.mark.description(
+        "A dataset run checks `[verifier].models` syntax and requires a Model Gateway token only when an effective step uses models."
+    )
+    @pytest.mark.parametrize(
+        ("toml", "expected_status", "expected"),
+        [
+            (
+                '[environment]\ndocker_image = "ubuntu:24.04"\n[verifier]\nmodels = ["openai/test-model"]\n',
+                400,
+                "Model Gateway grading token",
+            ),
+            (
+                '[environment]\ndocker_image = "ubuntu:24.04"\n[verifier]\nmodels = ["bad model"]\n',
+                400,
+                "non-empty model names without whitespace",
+            ),
+            (
+                '[environment]\ndocker_image = "ubuntu:24.04"\n'
+                '[verifier]\nmodels = ["openai/test-model"]\n'
+                '[[steps]]\nname = "step-1"\n[steps.verifier]\nmodels = []\n',
+                200,
+                "",
+            ),
+        ],
+        ids=["missing-gateway-token", "invalid-verifier-model", "step-clears-verifier-models"],
+    )
+    def test_dataset_run_rejects_verifier_models_without_gateway_or_with_invalid_syntax(
+        self, contract: AgentContractRequest, tmp_path: Path, toml: str, expected_status: int, expected: str
+    ) -> None:
+        task_root = tmp_path / "verifier-models"
+        files = {**_task_files("task-a"), "task.toml": toml}
+        if "[[steps]]" in toml:
+            files["steps/step-1/instruction.md"] = "Step 1."
+        for path, text in files.items():
+            (task_root / "task-a" / path).parent.mkdir(parents=True, exist_ok=True)
+            (task_root / "task-a" / path).write_text(text)
+
+        response = _client.post("/start-benchmark", json=_start(contract, LocalDataset(path=str(task_root))))
+
+        assert response.status_code == expected_status, response.text
+        if expected:
+            assert expected in response.json()["detail"]
 
     @pytest.mark.description("An oracle run requires a dataset and cannot replace its built-in agent with a release.")
     @pytest.mark.parametrize("exact_release", [False, True])

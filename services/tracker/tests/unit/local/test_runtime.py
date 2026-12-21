@@ -84,9 +84,9 @@ async def test_provider_file_and_legacy_dotenv(
 ) -> None:
     source = tmp_path / "provider"
     source.write_text(
-        json.dumps({"MODAL_TOKEN_ID": "id", "MODAL_TOKEN_SECRET": "secret"})
+        json.dumps({"MODAL_TOKEN_ID": "ak-id", "MODAL_TOKEN_SECRET": "as-secret"})
         if json_file
-        else "MODAL_TOKEN_ID=id\nMODAL_TOKEN_SECRET=secret\n"
+        else "MODAL_TOKEN_ID=ak-id\nMODAL_TOKEN_SECRET=as-secret\n"
     )
     if json_file:
         monkeypatch.setenv("SANDBOX_PROVIDER_FILE", str(source))
@@ -98,7 +98,7 @@ async def test_provider_file_and_legacy_dotenv(
     provider = await runtime.get_sandbox_provider_config()
 
     assert provider.type == "modal"
-    assert provider.model_dump()["MODAL_TOKEN_ID"] == "id"
+    assert provider.model_dump()["MODAL_TOKEN_ID"] == "ak-id"
 
 
 @pytest.mark.description("A provider file must use an absolute path and must exist.")

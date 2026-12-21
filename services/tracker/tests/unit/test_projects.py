@@ -157,6 +157,13 @@ def project_service_api(
     }
 
     async def read_secret(_self: SecretsManagerStore, name: str) -> dict[str, str]:
+        if name == "provider-secret":
+            return {
+                "DAYTONA_API_KEY": "test-key",
+                "DAYTONA_API_URL": "https://app.daytona.io/api",
+                "DAYTONA_ORGANIZATION_ID": "test-organization",
+                "DAYTONA_TARGET": "us",
+            }
         if name not in secrets:
             raise SecretNotFoundError(name)
         return {"MODEL_GATEWAY_URL": "https://model-gateway.example", "MODEL_GATEWAY_API_KEY": secrets[name]}
@@ -2420,7 +2427,17 @@ async def test_recreated_project_starts_after_a_completed_lookup(
     monkeypatch.setenv("MODEL_GATEWAY_PROJECT_KEYS_MODE", mode)
     monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_single_task_id)
     minted = f"valkyrie/tenants/{TEST_ORG_ID}/projects/gateway-keys/{gateway_api.key_id}"
-    stored = {minted: json.dumps({"MODEL_GATEWAY_API_KEY": "project-gateway-key"})}
+    stored = {
+        minted: json.dumps({"MODEL_GATEWAY_API_KEY": "project-gateway-key"}),
+        "provider-secret": json.dumps(
+            {
+                "DAYTONA_API_KEY": "test-key",
+                "DAYTONA_API_URL": "https://app.daytona.io/api",
+                "DAYTONA_ORGANIZATION_ID": "test-organization",
+                "DAYTONA_TARGET": "us",
+            }
+        ),
+    }
 
     async def put_secret(_self: SecretsManagerStore, name: str, value: str, *, tags: dict[str, str]) -> None:
         stored[name] = value

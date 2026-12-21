@@ -23,6 +23,16 @@ _GENERATED_GATEWAY_SECRET = re.compile(
     rf"(?:^|/)(?:{GATEWAY_SECRET_NAME_PREFIX}|{PROJECT_SERVICE_GATEWAY_SECRET_PREFIX})"
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
+_SECRET_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def validate_secret_env_names(secrets: Mapping[str, str]) -> None:
+    invalid = [name for name in secrets if _SECRET_ENV_NAME.fullmatch(name) is None]
+    if invalid:
+        names = ", ".join(repr(name) for name in invalid)
+        raise ValueError(
+            f"Invalid secret environment variable name(s): {names}. Each name must match ^[A-Za-z_][A-Za-z0-9_]*$."
+        )
 
 
 def is_generated_project_gateway_secret_name(name: str) -> bool:

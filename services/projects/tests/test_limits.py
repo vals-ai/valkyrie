@@ -539,15 +539,21 @@ class TestGatewayClient:
         }
 
     @pytest.mark.description("A push reads the Gateway settings once, and a 409 stays unconfirmed with a warning.")
+    @pytest.mark.parametrize(("stage", "environment"), [("bench", "bench"), ("smith", "prod")])
     def test_a_refusal_stays_unconfirmed(
-        self, client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+        self,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        stage: str,
+        environment: str,
     ) -> None:
         sent: list[httpx.Request] = []
         refused = httpx.MockTransport(lambda request: sent.append(request) or httpx.Response(409))
         monkeypatch.setattr(httpx, "Client", partial(httpx.Client, transport=refused))
         monkeypatch.setenv("MODEL_GATEWAY_URL", "https://gateway.test")
         monkeypatch.setenv("MODEL_GATEWAY_MACHINE_API_KEY", "machine-key")
-        monkeypatch.setenv("VALKYRIE_STAGE", "bench")
+        monkeypatch.setenv("VALKYRIE_STAGE", stage)
         gateway.gateway.cache_clear()
         assert _set(client, _project(client), "80") == 200
         assert gateway.gateway() is gateway.gateway()
@@ -555,7 +561,7 @@ class TestGatewayClient:
 
         assert [
             (r.url.host, r.headers["Authorization"], json.loads(r.content)["project_environment"]) for r in sent
-        ] == [("gateway.test", "Bearer machine-key", "bench")]
+        ] == [("gateway.test", "Bearer machine-key", environment)]
         assert _limits() == [(Decimal(80), None)]
         assert "Gateway budget push failed" in caplog.text
 

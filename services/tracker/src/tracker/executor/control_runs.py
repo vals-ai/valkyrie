@@ -41,6 +41,8 @@ class RunSnapshot(BaseModel):
     benchmark_service_woken: bool
     arguments: dict[str, Any]
     uses_default_sandbox_provider: bool = False
+    started_by_id: str | None = None
+    started_by_email: str | None = None
 
 
 class ReadRunStateRequest(BaseModel):

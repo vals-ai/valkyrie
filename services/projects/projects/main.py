@@ -36,6 +36,7 @@ from projects.gateway import (
     SecretStore,
     VerifierOutcome,
     gateway,
+    gateway_project_environment,
     gateway_serves_project_environment,
     new_secret,
     projects_own_keys,
@@ -163,7 +164,7 @@ KEY_LIMITS_NOT_ENFORCED = "key limits are not enforced on this stage yet"
 
 def _key_sweep_ready() -> bool:
     return all(os.environ.get(name) for name in KEY_SWEEP_SETTINGS) and gateway_serves_project_environment(
-        os.environ["GATEWAY_STAGE"], os.environ["VALKYRIE_STAGE"]
+        os.environ["GATEWAY_STAGE"], gateway_project_environment()
     )
 
 

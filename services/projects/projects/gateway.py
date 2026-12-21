@@ -356,17 +356,26 @@ def gateway_serves_project_environment(gateway_stage: str | None, environment: s
     return gateway_stage == environment or (gateway_stage, environment) == ("dev", "bench")
 
 
+SHARED_GATEWAY_PROJECT_ENVIRONMENTS = {"smith": "prod"}
+
+
+def gateway_project_environment() -> str:
+    stage = os.environ["VALKYRIE_STAGE"]
+
+    return SHARED_GATEWAY_PROJECT_ENVIRONMENTS.get(stage, stage)
+
+
 @cache
 def registry_gateway() -> GatewayClient:
     return GatewayClient(os.environ["MODEL_GATEWAY_URL"], os.environ["MODEL_GATEWAY_PROJECT_AUTH_KEY"])
 
 
 def get_active_gateway_keys() -> list[ActiveGatewayKey]:
-    return registry_gateway().active_keys(os.environ["VALKYRIE_STAGE"])
+    return registry_gateway().active_keys(gateway_project_environment())
 
 
 def put_project_budget(project: Project, limit: ProjectLimit) -> None:
-    gateway().put_project_budget(project, os.environ["VALKYRIE_STAGE"], limit)
+    gateway().put_project_budget(project, gateway_project_environment(), limit)
 
 
 def set_project_archived(project_id: UUID, archived: bool) -> None:

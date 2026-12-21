@@ -6216,7 +6216,7 @@
             "description": "Secret does not exist"
           },
           "400": {
-            "description": "Daytona credentials in the secret cannot read the account's sandbox costs"
+            "description": "Secret value is invalid for this sandbox provider or Daytona credentials cannot read costs"
           },
           "422": {
             "description": "Validation Error",

@@ -253,6 +253,7 @@ def read_task(
             status=benchmark.status,
             concurrency=_reported_concurrency(benchmark, dispatch, repository, states),
             contract_name=benchmark.arguments.contract.name,
+            started_by_id=benchmark.started_by_id,
         ),
     )
     return complete_response(session, response)

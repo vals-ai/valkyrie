@@ -6042,6 +6042,42 @@ class TestUploadAgentArtifacts:
         with pytest.raises(SandboxNotFoundError):
             await upload_agent_artifacts(AsyncMock(), contract, "bench-123", store)
 
+    @pytest.mark.description(
+        "Unavailable `curl` or `unzip` falls back to direct artifact upload using the bundle bytes."
+    )
+    @pytest.mark.parametrize(
+        "stdout",
+        [
+            "/dev/fd/9: line 1: curl: command not found",
+            "E: Unable to locate package curl",
+        ],
+        ids=["missing-curl", "apt-failure"],
+    )
+    async def test_upload_agent_artifacts_falls_back_to_direct_upload_on_exit_127(
+        self,
+        contract: AgentContractRequest,
+        monkeypatch: pytest.MonkeyPatch,
+        aws_runtime: AWSRuntime,
+        stdout: str,
+    ) -> None:
+        store = _mock_object_store()
+        store.temporary_download_url = AsyncMock(return_value="https://example.com/presigned")
+        store.get_bytes = AsyncMock(return_value=b"zip-bytes")
+        mock_sandbox = AsyncMock()
+        mock_sandbox.name = "test-sandbox"
+        exec_mock = AsyncMock(return_value=ExecResult(exit_code=127, output=stdout))
+        direct_upload = AsyncMock()
+        monkeypatch.setattr(sandbox_module, "_exec", exec_mock)
+        monkeypatch.setattr("tracker.local.artifacts.upload_local_agent_artifacts", direct_upload)
+
+        await upload_agent_artifacts(mock_sandbox, contract, "bench-123", store)
+
+        script = exec_mock.await_args.args[1]
+        assert "/usr/bin:/sbin:/bin" in script
+        assert "|| exit 127" in script
+        store.get_bytes.assert_awaited_once()
+        direct_upload.assert_awaited_once_with(mock_sandbox, b"zip-bytes")
+
 
 @pytest.mark.description("Tracker-side replacement of the sandbox egress policy.")
 class TestEgressPolicy:

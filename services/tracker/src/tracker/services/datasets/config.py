@@ -368,6 +368,13 @@ class VerifierConfig(NetworkSettings):
     models: list[str] = Field(default_factory=list)
     passthrough: bool = False
 
+    @field_validator("models")
+    @classmethod
+    def check_models(cls, value: list[str]) -> list[str]:
+        if any(not model.strip() or any(ch.isspace() for ch in model) for model in value):
+            raise ValueError("[verifier].models entries must be non-empty model names without whitespace.")
+        return value
+
     @field_validator("result_file")
     @classmethod
     def check_result_file(cls, value: str | None) -> str | None:

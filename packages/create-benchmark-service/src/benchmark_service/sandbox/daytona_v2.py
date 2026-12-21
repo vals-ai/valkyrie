@@ -124,6 +124,13 @@ class DaytonaV2ProviderConfig(ProviderConfig[Literal["daytona_v2"]]):
     DAYTONA_V2_REGION: str | None = Field(default=None, exclude_if=lambda value: value is None)
     DAYTONA_V2_SPOT: bool = False
 
+    @field_validator("DAYTONA_V2_API_KEY")
+    @classmethod
+    def _check_api_key(cls, value: str) -> str:
+        if not value or any(ch.isspace() for ch in value):
+            raise ValueError("must be non-empty and contain no whitespace")
+        return value
+
     @field_validator("DAYTONA_V2_API_URL")
     @classmethod
     def _normalize_api_url(cls, value: str) -> str:

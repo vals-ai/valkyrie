@@ -6,12 +6,12 @@ from starlette.concurrency import run_in_threadpool
 
 from tracker import config
 from tracker.api import secrets
-from tracker.api.secrets import ADMINS_ONLY, require_own_secret, require_secret_writer
+from tracker.api.secrets import ADMINS_ONLY, UncheckedSecret, require_own_secret, require_secret_writer
 from tracker.auth.identity import get_current_org
 from tracker.database.models import Org
 from tracker.logging import get_logger
 from tracker.repositories.provider_secret import ProviderSecretRepository, ProviderSecretRepositoryDependency
-from tracker.runtime.secrets import validate_provider_secret_type
+from tracker.runtime.secrets import validate_provider_secret_type, validate_sandbox_provider_secret
 from tracker.sandbox_cost import DAYTONA_PROVIDER, DaytonaUsageAccessError, check_daytona_usage_access
 from tracker.secret_access import may_use_shared_secrets, resolve_secret_name, validate_secret_names
 from tracker.types import ProviderName, ProviderSecretRequest, ProvidersResponse
@@ -102,7 +102,9 @@ async def list_providers(
     responses={
         403: ADMINS_ONLY,
         404: {"description": "Secret does not exist"},
-        400: {"description": "Daytona credentials in the secret cannot read the account's sandbox costs"},
+        400: {
+            "description": "Secret value is invalid for this sandbox provider or Daytona credentials cannot read costs"
+        },
     },
     description="Use the named secret for this sandbox provider's runs. A Daytona secret must be able to read sandbox costs.",
 )
@@ -116,7 +118,9 @@ async def set_provider(
         body.secret_name, org_id=org.id, org_name=org.name, auth_required=config.AUTH_REQUIRED
     )
     validate_provider_secret_type(provider, reference, org.id, operator_approved=may_use_shared_secrets(org.name))
-    await require_own_secret(body.secret_name, org)
+    secret_value = await require_own_secret(body.secret_name, org)
+    if not isinstance(secret_value, UncheckedSecret):
+        validate_sandbox_provider_secret(secret_value, provider, reference)
     if provider == DAYTONA_PROVIDER:
         await _require_daytona_usage_access(org, body.secret_name)
     repository.set(org.id, provider, body.secret_name)

@@ -22,7 +22,9 @@ from modal.exception import Error as ModalError
 from modal.exception import ImageBuildError as ModalImageBuildError
 from modal.exception import InvalidError as ModalInvalidError
 from modal.exception import NotFoundError as ModalNotFoundError
+from modal.exception import PermissionDeniedError as ModalPermissionDeniedError
 from modal.exception import ResourceExhaustedError as ModalResourceExhaustedError
+from pydantic import ValidationError
 
 import benchmark_service.sandbox.modal as modal_module
 from benchmark_service.sandbox import sandbox_provider_config_from_mapping
@@ -982,18 +984,39 @@ async def test_create_sandbox_reports_a_spent_workspace_limit_as_an_account_reje
     sleep.assert_not_awaited()
 
 
-async def test_create_sandbox_reports_auth_error_as_an_account_rejection(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (ModalAuthError("Token ID is malformed"), "Token ID is malformed"),
+        (
+            ModalPermissionDeniedError("User nanway-65467 does not have app_create access to environment main"),
+            "app_create access",
+        ),
+    ],
+    ids=["auth", "permission-denied"],
+)
+async def test_create_sandbox_reports_account_credential_errors_as_account_rejection(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, expected: str
 ) -> None:
     provider = ModalSandboxProvider(ModalProviderConfig(MODAL_TOKEN_ID="bad-token", MODAL_TOKEN_SECRET="secret"))
     monkeypatch.setattr(
         modal_module.Client,
         "from_credentials",
-        _aio(AsyncMock(side_effect=ModalAuthError("Token ID is malformed"))),
+        _aio(AsyncMock(side_effect=error)),
     )
 
-    with pytest.raises(SandboxAccountRejectedError, match="Token ID is malformed"):
+    with pytest.raises(SandboxAccountRejectedError, match=expected):
         await provider.create_sandbox(_request())
+
+
+@pytest.mark.parametrize(
+    ("token_id", "token_secret"),
+    [("", "secret"), ("id", ""), ("id with space", "secret"), ("id", "secret\n")],
+    ids=["empty-id", "empty-secret", "space-in-id", "newline-in-secret"],
+)
+def test_modal_provider_config_rejects_empty_or_whitespace_credentials(token_id: str, token_secret: str) -> None:
+    with pytest.raises(ValidationError, match="non-empty and contain no whitespace"):
+        ModalProviderConfig(MODAL_TOKEN_ID=token_id, MODAL_TOKEN_SECRET=token_secret)
 
 
 async def test_create_sandbox_maps_a_failed_registry_image_build_to_a_build_error(

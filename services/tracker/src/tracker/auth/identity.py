@@ -28,6 +28,7 @@ from tracker.repositories.organization import OrganizationRepository
 from tracker.services.access_keys import access_key_usage
 from tracker.database.session import database_call, get_session
 from tracker.logging import add_request_fields, get_logger
+from tracker.observability.sentry import set_user_context
 
 logger = get_logger(__name__)
 
@@ -333,6 +334,7 @@ async def _identity_from_credentials(credentials: _Credentials | None, session: 
     if credentials is None:
         org = await database_call(lambda: get_default_org(session))
         add_request_fields(auth_method="none", org=org.name)
+        set_user_context(org_id=org.id)
         return RequestIdentity(org=org)
     if credentials.existing_org_only:
         org = await database_call(lambda: OrganizationRepository(session).get_by_name(credentials.tenant_name))
@@ -344,6 +346,11 @@ async def _identity_from_credentials(credentials: _Credentials | None, session: 
         auth_method=_auth_method(credentials),
         actor=credentials.user_id or credentials.access_key_id or credentials.oidc_role,
         org=org.name,
+    )
+    set_user_context(
+        org_id=org.id,
+        user_id=credentials.user_id or credentials.access_key_id or credentials.oidc_role,
+        email=credentials.email,
     )
     if credentials.access_key_id and credentials.record_key_usage:
         access_key_usage.record(org.name, credentials.access_key_id)
@@ -409,16 +416,18 @@ async def get_current_login(request: Request) -> LoginIdentity:
     organizations = descope.user_tenant_roles(user)
     permissions = await platform_permissions(management, user)
     organization = _chosen_organization(list(organizations), credential.tenant, claims)
+    email = descope.string_claim(user, "email", lowercase=True) if user.get("verifiedEmail") is True else None
     add_request_fields(
         auth_method="session", actor=user_id, org=organization if organization in organizations else None
     )
+    set_user_context(user_id=user_id, email=email)
     return LoginIdentity(
         personal_key_issuer=claims.get("iss")
         if user.get("status") == "enabled" and user.get("userId") == user_id
         else None,
         user_id=user_id,
         login_id=descope.primary_login_id(user) or user_id,
-        email=descope.string_claim(user, "email", lowercase=True) if user.get("verifiedEmail") is True else None,
+        email=email,
         organizations=organizations,
         organization=organization,
         permissions=tuple(sorted(permissions)),
@@ -470,6 +479,7 @@ def get_current_starter(identity: RequestIdentity = Depends(get_current_identity
     if identity.email is None and identity.user_id is not None:
         profile = descope.load_user_profile(identity.user_id)
         identity = replace(identity, email=profile.email, name=identity.name or profile.name)
+        set_user_context(org_id=identity.org.id, user_id=identity.user_id, email=profile.email)
     return identity
 
 

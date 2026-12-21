@@ -394,6 +394,16 @@ def test_cli_selects_and_retries_exact_agent(
     monkeypatch.setattr("tracker.aws.s3.S3ObjectStore.put_bytes", put_bytes)
     monkeypatch.setattr("tracker.aws.s3.S3ObjectStore.exists", exists)
     monkeypatch.setattr("tracker.aws.s3.S3ObjectStore.list_objects", list_objects)
+    monkeypatch.setattr(
+        "tracker.aws.secrets.SecretsManagerStore.get",
+        AsyncMock(
+            return_value={
+                "DAYTONA_API_KEY": "test-key",
+                "DAYTONA_API_URL": "https://app.daytona.io/api",
+                "DAYTONA_TARGET": "us",
+            }
+        ),
+    )
     project = cli_runner.invoke(
         cli,
         [

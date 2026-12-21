@@ -74,6 +74,16 @@ def http_admission_client(
     monkeypatch.setattr(BenchmarkServiceClient, "close", AsyncMock(return_value=None))
     monkeypatch.setattr(tracker_main, "copy_agent_to_benchmark", AsyncMock(return_value=None))
     monkeypatch.setattr("tracker.aws.s3.S3ObjectStore.exists", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        "tracker.aws.secrets.SecretsManagerStore.get",
+        AsyncMock(
+            return_value={
+                "DAYTONA_API_KEY": "test-key",
+                "DAYTONA_API_URL": "https://app.daytona.io/api",
+                "DAYTONA_TARGET": "us",
+            }
+        ),
+    )
     monkeypatch.setattr(tracker_main, "_launch_executor_dispatch", AsyncMock(return_value=None))
 
     def client(org: Org) -> httpx.AsyncClient:

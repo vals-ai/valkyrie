@@ -226,13 +226,14 @@ from tracker.middleware import (
     RequestInputValidationMiddleware,
     RequestSizeLimitMiddleware,
 )
-from tracker.observability import configure_observability
+from tracker.observability import configure_observability, set_run_context
 from tracker.secret_access import (
     OrgSecretStore,
     may_use_shared_secrets,
     reject_managed_secret,
     resolve_secret_name,
     validate_contract_secrets,
+    validate_secret_env_names,
     validate_secret_names,
 )
 from tracker.run_access_keys import IssuedKeys, IssuedRunKey, run_service_key
@@ -286,6 +287,7 @@ from tracker.scheduler.coordinator import SharedPoolScheduler
 from tracker.scheduler.service_capacity import API_WAKE_SECONDS, ServiceCapacityScheduler, wake_benchmark_service
 from tracker.secret_access import (
     PROJECT_SERVICE_GATEWAY_SECRET_PREFIX,
+    selected_project_gateway_reference,
     tenant_secret_prefix,
 )
 from tracker.services.benchmarks import (
@@ -1028,7 +1030,10 @@ async def _resolve_contract_from_s3(request: StartBenchmarkRequest, object_store
     except FileNotFoundError as error:
         raise HTTPException(status_code=404, detail=f"Agent '{request.contract.name}' not found") from error
     agent_config = AgentConfig(model=request.contract.model, kwargs=dict(request.contract.kwargs))
-    resolved = get_contract_from_zip_bytes(request.contract.name, zip_bytes, agent_config)
+    try:
+        resolved = get_contract_from_zip_bytes(request.contract.name, zip_bytes, agent_config)
+    except BundlerError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     if request.contract.secrets:
         resolved.secrets = {**resolved.secrets, **request.contract.secrets}
     resolved.inference_settings_attested = True
@@ -1085,6 +1090,10 @@ def _authorize_secret_names(
     provider_secret_names: Iterable[str] = (),
     allowed_gateway_secrets: Mapping[str, str] | None = None,
 ) -> StartBenchmarkRequest:
+    try:
+        validate_secret_env_names(request.contract.secrets)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     secrets = {env_name: _resolve_secret_name(name, org) for env_name, name in request.contract.secrets.items()}
     uses_default_provider_secret = is_default_sandbox_provider_secret(request.sandbox_provider_secret_name)
     service_auth_secret_name = request.service_auth_secret_name and _resolve_secret_name(
@@ -1483,7 +1492,14 @@ async def _resolve_hosted_dataset(
 
 
 async def _verify_dataset_task_ids(
-    ref: DatasetRef, bind: Engine | Connection, objects: ObjectStore, task_ids: list[str] | None, slice_str: str | None
+    ref: DatasetRef,
+    bind: Engine | Connection,
+    objects: ObjectStore,
+    task_ids: list[str] | None,
+    slice_str: str | None,
+    *,
+    oracle: bool = False,
+    has_grading_gateway: bool = True,
 ) -> VerifyTaskIdsResponse:
     try:
         tasks = await dataset_tasks(bind, ref) if isinstance(ref, HostedDataset) else None
@@ -1492,7 +1508,7 @@ async def _verify_dataset_task_ids(
     service = dataset_service(ref, objects, tasks=tasks)
     try:
         verified = await service.verify_task_ids(task_ids, slice_str)
-        await service.validate_local_tasks(verified.task_ids)
+        await service.validate_run_preflight(verified.task_ids, oracle=oracle, has_grading_gateway=has_grading_gateway)
         return verified
     except (InvalidTaskError, TaskSelectionError, FileNotFoundError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -1528,6 +1544,7 @@ async def _start_run(
     run_starter: RequestIdentity,
     membership: RunMembership | None,
 ) -> StartBenchmarkResponse:
+    set_run_context(request)
     oracle = request.contract.name == ORACLE_AGENT
     if oracle and request.contract.agent_release is not None:
         raise HTTPException(status_code=400, detail="The oracle agent cannot select an agent release")
@@ -1575,6 +1592,7 @@ async def _start_run(
         if configured_default is not None
         else org_provider_secrets,
     )
+    set_run_context(request)
     if request.custom_benchmark_service is not None:
         await _authorize_custom_benchmark_destination_async(request.custom_benchmark_service, run_starter.org)
     _authorize_lambda_function(request.lambda_function, run_starter.org)
@@ -1583,6 +1601,7 @@ async def _start_run(
         await require_service_secret_admin(run_starter, auth_required=AUTH_REQUIRED)
     try:
         validate_agent_name(request.contract.name)
+        validate_secret_env_names(request.contract.secrets)
         validate_service_headers(request.service_headers)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1730,6 +1749,21 @@ async def _start_run(
         update={"contract": request.contract.model_copy(update={"inference_settings_attested": False})}
     )
 
+    provider_config = provider_file_config
+    if request.sandbox_provider != "docker":
+        if request.environment == "local":
+            provider_config = provider_file_config or await runtime.get_sandbox_provider_config()
+        else:
+            provider_secret_name = request.sandbox_provider_secret_name
+            assert provider_secret_name is not None
+            provider_config = await fetch_sandbox_provider_config(
+                provider_secret_name,
+                runtime.secrets,
+                request.sandbox_provider,
+                run_starter.org.id,
+                operator_approved=may_use_shared_secrets(run_starter.org.name),
+            )
+
     resolved_queue_pool_id: str | None = None
     if not SANDBOX_QUEUE_ENABLED:
         if request.priority is not None:
@@ -1744,18 +1778,7 @@ async def _start_run(
                 detail="Queue priority requires a sandbox provider configured for admission",
             )
     else:
-        if request.environment == "local":
-            provider_config = provider_file_config or await runtime.get_sandbox_provider_config()
-        else:
-            provider_secret_name = request.sandbox_provider_secret_name
-            assert provider_secret_name is not None
-            provider_config = await fetch_sandbox_provider_config(
-                provider_secret_name,
-                runtime.secrets,
-                request.sandbox_provider,
-                run_starter.org.id,
-                operator_approved=may_use_shared_secrets(run_starter.org.name),
-            )
+        assert provider_config is not None
         provider = provider_config.create_provider()
         try:
             provider_pool_id = provider.admission_pool_id
@@ -1777,8 +1800,15 @@ async def _start_run(
             request = request.model_copy(
                 update={"contract": await resolve_agent_release(object_store, request.contract)}
             )
+        try:
+            validate_secret_env_names(request.contract.secrets)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if aws_runtime is not None:
-            validate_managed_execution_request(request)
+            try:
+                validate_managed_execution_request(request)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not reads_secrets_file(request.properties):
             request = _authorize_secret_names(
                 request,
@@ -1800,6 +1830,10 @@ async def _start_run(
 
     if request.contract.agent_release is None and not request.contract.install_cmd and not request.contract.run_cmd:
         request = request.model_copy(update={"contract": await _resolve_contract_from_s3(request, object_store)})
+        try:
+            validate_secret_env_names(request.contract.secrets)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if aws_runtime is not None:
             try:
                 validate_managed_execution_request(request)
@@ -1902,7 +1936,21 @@ async def _start_run(
             else await _resolve_hosted_dataset(request.dataset_ref, bind, run_starter.org.id)
         )
         verify_response = await _verify_dataset_task_ids(
-            execution_request.dataset_ref, bind, object_store, request.task_ids, request.slice_str
+            execution_request.dataset_ref,
+            bind,
+            object_store,
+            request.task_ids,
+            request.slice_str,
+            oracle=oracle,
+            has_grading_gateway=selected_project_gateway_reference(
+                request.contract.secrets,
+                run_starter.org,
+                request.contract.secrets.get(MODEL_GATEWAY_API_KEY) if selected_project_gateway_root else None,
+                request.benchmark_name,
+                request.custom_benchmark_service,
+                dataset_task=True,
+            )
+            is not None,
         )
 
     benchmark_row = start_benchmark_request_to_benchmark(

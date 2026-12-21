@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from sqlmodel import Session
 
 import tracker.api.secrets as secrets_api
 from tracker import config
@@ -15,7 +16,7 @@ from tests.utils import TEST_ORG_ID
 from tracker.auth.identity import RequestIdentity, get_current_org, get_current_starter
 import tracker.auth.descope as auth_descope
 import tracker.auth.identity as auth_identity
-from tracker.database.models import Org
+from tracker.database.models import Org, OrgProviderSecret
 from tracker.exceptions import SecretAccessDeniedError, SecretDecryptionError, SecretNotFoundError, SecretsError
 from tracker.local import config as local_config
 from tracker.local.resources import LocalResources
@@ -471,4 +472,61 @@ def test_set_validates_model_gateway_url(
     if expected_status == 200:
         store.put.assert_awaited_once()
     else:
+        store.put.assert_not_awaited()
+
+
+@pytest.mark.description(
+    "Updating a secret mapped to a sandbox provider rejects malformed provider values with HTTP 400."
+)
+@pytest.mark.parametrize(
+    ("provider", "mapped_name", "value", "expected_status", "expected_detail"),
+    [
+        ("daytona_v2", "provider-secret", "not-json", 400, "JSON object"),
+        ("daytona_v2", "provider-secret", json.dumps({"DAYTONA_API_KEY": "wrong-key"}), 400, "DAYTONA_V2_API_KEY"),
+        (
+            "modal",
+            f"{_PREFIX}provider-secret",
+            json.dumps({"MODAL_TOKEN_ID": "bad-id", "MODAL_TOKEN_SECRET": "as-ok"}),
+            400,
+            "ak-",
+        ),
+        (
+            "modal",
+            "provider-secret",
+            json.dumps({"MODAL_TOKEN_ID": "ak-ok", "MODAL_TOKEN_SECRET": "bad-secret"}),
+            400,
+            "as-",
+        ),
+        ("modal", "provider-secret", json.dumps({"MODAL_TOKEN_ID": "ak-ok", "MODAL_TOKEN_SECRET": "as-ok"}), 200, ""),
+        (None, "provider-secret", "plain-api-key", 200, ""),
+    ],
+    ids=[
+        "non-json",
+        "missing-daytona-v2-key",
+        "qualified-bad-modal-id",
+        "bad-modal-secret",
+        "valid-modal",
+        "unmapped",
+    ],
+)
+def test_set_validates_mapped_sandbox_provider_secrets(
+    store: MagicMock,
+    database_session: Session,
+    provider: str | None,
+    mapped_name: str,
+    value: str,
+    expected_status: int,
+    expected_detail: str,
+) -> None:
+    if provider is not None:
+        database_session.add(OrgProviderSecret(org_id=TEST_ORG_ID, provider=provider, secret_name=mapped_name))
+        database_session.commit()
+
+    response = _client.put("/secrets/provider-secret", json={"value": value})
+
+    assert response.status_code == expected_status, response.text
+    if expected_status == 200:
+        store.put.assert_awaited_once()
+    else:
+        assert expected_detail in response.json()["detail"]
         store.put.assert_not_awaited()

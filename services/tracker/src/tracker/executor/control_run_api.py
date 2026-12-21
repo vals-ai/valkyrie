@@ -244,6 +244,8 @@ def read_run_state(body: ReadRunStateRequest, request: Request, session: Session
         benchmark_service_woken=wake_recorded(session, benchmark.name),
         arguments=benchmark.arguments.model_dump(mode="json"),
         uses_default_sandbox_provider=benchmark.arguments.uses_default_sandbox_provider,
+        started_by_id=benchmark.started_by_id,
+        started_by_email=benchmark.started_by_email,
     )
     session.commit()
     return complete_response(session, snapshot)

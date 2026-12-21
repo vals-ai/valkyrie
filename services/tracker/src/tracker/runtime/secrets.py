@@ -3,7 +3,7 @@ import re
 from typing import Protocol, TypeAlias
 from uuid import UUID
 
-from benchmark_service import SandboxProviderConfig, sandbox_provider_config_from_mapping
+from benchmark_service import ModalProviderConfig, SandboxProviderConfig, sandbox_provider_config_from_mapping
 from pydantic import ValidationError
 
 from tracker import config
@@ -63,6 +63,16 @@ def validate_provider_secret_type(
     raise SecretConfigurationError("Sandbox provider secrets do not support this provider for this organization.")
 
 
+def _validate_modal_token_format(provider_config: ModalProviderConfig) -> None:
+    problems: list[str] = []
+    if not provider_config.MODAL_TOKEN_ID.startswith("ak-"):
+        problems.append("MODAL_TOKEN_ID must start with 'ak-'")
+    if not provider_config.MODAL_TOKEN_SECRET.startswith("as-"):
+        problems.append("MODAL_TOKEN_SECRET must start with 'as-'")
+    if problems:
+        raise InvalidSandboxConfigurationError(f"Invalid modal settings: {'; '.join(problems)}")
+
+
 def sandbox_provider_config_from_secret(
     secret: SecretValue, provider_type: str, *, pin_public_ips: bool = False
 ) -> SandboxProviderConfig:
@@ -70,19 +80,43 @@ def sandbox_provider_config_from_secret(
         raise InvalidSandboxConfigurationError("Expected sandbox provider secret to be a JSON object")
     mapping = {**secret, "type": provider_type}
     try:
-        if provider_type == "vals_sandbox" and pin_public_ips:
-            return PublicValsSandboxProviderConfig.model_validate(mapping)
-        return sandbox_provider_config_from_mapping(mapping)
+        provider_config = (
+            PublicValsSandboxProviderConfig.model_validate(mapping)
+            if provider_type == "vals_sandbox" and pin_public_ips
+            else sandbox_provider_config_from_mapping(mapping)
+        )
     except ValidationError as error:
         details = "; ".join(
             f"{'.'.join(map(str, detail['loc']))}: {detail['msg']}" for detail in error.errors(include_input=False)
         )
         raise InvalidSandboxConfigurationError(f"Invalid {provider_type} settings: {details}") from None
+    if isinstance(provider_config, ModalProviderConfig):
+        _validate_modal_token_format(provider_config)
+    return provider_config
 
 
 class SecretStore(Protocol):
     async def get(self, name: str) -> SecretValue:
         raise NotImplementedError
+
+
+def validate_sandbox_provider_secret(
+    secret: SecretValue,
+    provider_type: str,
+    secret_name: str,
+    *,
+    pin_public_ips: bool | None = None,
+) -> SandboxProviderConfig:
+    if config.AUTH_REQUIRED and is_vals_sandbox_credential(secret_name):
+        url = config.MANAGED_VALS_SANDBOX_URL
+        if not url or not isinstance(secret, dict) or secret.get("VALS_SANDBOX_API_URL", url) != url:
+            raise SecretConfigurationError("Vals Sandbox requires the deployment's configured API URL.")
+        secret = {**secret, "VALS_SANDBOX_API_URL": url}
+    return sandbox_provider_config_from_secret(
+        secret,
+        provider_type,
+        pin_public_ips=config.AUTH_REQUIRED if pin_public_ips is None else pin_public_ips,
+    )
 
 
 async def fetch_sandbox_provider_config(
@@ -94,13 +128,7 @@ async def fetch_sandbox_provider_config(
     operator_approved: bool = False,
 ) -> SandboxProviderConfig:
     validate_provider_secret_type(provider_type, secret_name, managed_org_id, operator_approved=operator_approved)
-    secret = await secret_store.get(secret_name)
-    if config.AUTH_REQUIRED and is_vals_sandbox_credential(secret_name):
-        url = config.MANAGED_VALS_SANDBOX_URL
-        if not url or not isinstance(secret, dict) or secret.get("VALS_SANDBOX_API_URL", url) != url:
-            raise SecretConfigurationError("Vals Sandbox requires the deployment's configured API URL.")
-        secret = {**secret, "VALS_SANDBOX_API_URL": url}
-    return sandbox_provider_config_from_secret(secret, provider_type, pin_public_ips=config.AUTH_REQUIRED)
+    return validate_sandbox_provider_secret(await secret_store.get(secret_name), provider_type, secret_name)
 
 
 async def resolve_secrets(secrets: dict[str, str], secret_store: SecretStore) -> dict[str, str]:

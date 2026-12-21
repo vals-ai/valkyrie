@@ -657,6 +657,9 @@ async def create_sandbox(
         await finish_cleanup(asyncio.create_task(delete_task_sandbox()))
 
 
+_UPLOAD_DEPS_UNAVAILABLE_EXIT_CODE = 127
+
+
 @retry(
     retry=retry_if_exception_type(SandboxError) & retry_if_not_exception_type(SandboxSetupError),
     reraise=True,
@@ -698,7 +701,8 @@ async def upload_agent_artifacts(
     quoted_url = shlex.quote(presigned_url)
 
     install_deps = (
-        "NEED='';"
+        'PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";'
+        " NEED='';"
         " command -v curl >/dev/null 2>&1 || NEED='curl';"
         ' command -v unzip >/dev/null 2>&1 || NEED="$NEED unzip";'
         ' if [ -n "$NEED" ]; then'
@@ -708,8 +712,10 @@ async def upload_agent_artifacts(
         "  elif command -v dnf >/dev/null 2>&1; then dnf install -y $NEED;"
         "  elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm $NEED;"
         "  elif command -v zypper >/dev/null 2>&1; then zypper install -y $NEED;"
-        "  fi;"
-        " fi"
+        "  else false;"
+        f"  fi || exit {_UPLOAD_DEPS_UNAVAILABLE_EXIT_CODE};"
+        " fi;"
+        f" command -v curl >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 || exit {_UPLOAD_DEPS_UNAVAILABLE_EXIT_CODE}"
     )
 
     steps = [
@@ -727,6 +733,18 @@ async def upload_agent_artifacts(
         result = await _exec(sandbox, script)
     except SandboxError as e:
         raise SandboxError(f"Failed to upload contract {contract.name} to sandbox {sandbox.name}: {e}") from e
+
+    if result.exit_code == _UPLOAD_DEPS_UNAVAILABLE_EXIT_CODE:
+        from tracker.local.artifacts import upload_local_agent_artifacts
+
+        logger.warning(
+            "curl/unzip unavailable in sandbox %s (%s); falling back to direct upload for contract %s",
+            sandbox.name,
+            result.stdout.strip(),
+            contract.name,
+        )
+        await upload_local_agent_artifacts(sandbox, await object_store.get_bytes(contract_s3_key))
+        return
 
     error_message: str = (
         f"Failed to upload contract {contract.name} to sandbox {sandbox.name}: "

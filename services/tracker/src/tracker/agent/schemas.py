@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, ValidationError, create_model, field_vali
 
 from tracker.egress import EgressPolicy
 from tracker.exceptions import ContractValidationError
+from tracker.secret_access import validate_secret_env_names
 from tracker.types import AgentTurns, OutputArtifact, OutputArtifactSpec
 
 
@@ -90,6 +91,12 @@ class AgentContract(BaseModel):
     @classmethod
     def validate_name(cls, v: str) -> str:
         return validate_agent_name(v)
+
+    @field_validator("secrets")
+    @classmethod
+    def validate_secrets(cls, v: dict[str, str]) -> dict[str, str]:
+        validate_secret_env_names(v)
+        return v
 
     @field_validator("run_cmd")
     @classmethod

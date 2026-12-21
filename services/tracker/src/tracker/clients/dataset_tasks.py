@@ -203,17 +203,47 @@ class DatasetTaskService:
         return VerifyTaskIdsResponse(task_ids=available)
 
     async def validate_local_tasks(self, task_ids: list[str]) -> None:
-        if not isinstance(self.source, LocalFolderSource):
+        await self.validate_run_preflight(task_ids)
+
+    async def validate_run_preflight(
+        self, task_ids: list[str], *, oracle: bool = False, has_grading_gateway: bool = True
+    ) -> None:
+        if isinstance(self.source, LocalFolderSource):
+
+            def validate(source: LocalFolderSource) -> None:
+                folders = source.task_folders()
+                for task_id in task_ids:
+                    if task_id not in folders:
+                        raise FileNotFoundError(f"Task {task_id!r} is no longer in the dataset")
+                    task_dir = folders[task_id]
+                    config = self._config(task_id, task_dir)
+                    if oracle:
+                        _check_oracle_solution(task_id, task_dir, config)
+                    _check_grading_gateway_available(task_id, config, has_grading_gateway=has_grading_gateway)
+
+            await asyncio.to_thread(validate, self.source)
             return
+        if not oracle and has_grading_gateway:
+            return
+        parts = (f"{SOLUTION_DIR}/{SOLVE_SCRIPT}", f"{STEPS_DIR}/*/{SOLUTION_DIR}/*") if oracle else ()
 
-        def validate(source: LocalFolderSource) -> None:
-            folders = source.task_folders()
-            for task_id in task_ids:
-                if task_id not in folders:
-                    raise FileNotFoundError(f"Task {task_id!r} is no longer in the dataset")
-                self._config(task_id, folders[task_id])
+        async def check(task_id: str) -> None:
+            async with self.source.open_task(task_id, parts) as task_dir:
+                config = self._config(task_id, task_dir)
+                if oracle:
+                    _check_oracle_solution(task_id, task_dir, config)
+                _check_grading_gateway_available(task_id, config, has_grading_gateway=has_grading_gateway)
 
-        await asyncio.to_thread(validate, self.source)
+        for batch in batched(task_ids, REGRADE_CHECK_CONCURRENCY):
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for task_id in batch:
+                        group.create_task(check(task_id))
+            except ExceptionGroup as failed:
+                error = failed.exceptions[0]
+                if isinstance(error, (DockerfileLimitError, UnsafeArchiveError)):
+                    raise InvalidTaskError(str(error)) from error
+                raise error from None
 
     async def retrieve_task(
         self, task_id: str, skip_validation: bool = False, dataset: str | None = None
@@ -842,6 +872,33 @@ def _services(outer: Sandbox, source: SandboxSource, config: TaskConfig) -> dict
     named = {MAIN_SERVICE, *(hook.service for hook in config.verifier.collect)}
     named |= {artifact.service for artifact in config.artifacts if artifact.service}
     return {name: ComposeSandbox(outer, source.model_copy(update={"service": name})) for name in named}
+
+
+def _check_oracle_solution(task_id: str, task_dir: Path, config: TaskConfig) -> None:
+    if not config.steps:
+        if not (task_dir / SOLUTION_DIR / SOLVE_SCRIPT).is_file():
+            raise InvalidTaskError(f"Task {task_id!r} has no {SOLUTION_DIR}/{SOLVE_SCRIPT} for the oracle to run")
+        return
+    for step in config.steps:
+        step_solution = f"{STEPS_DIR}/{step.name}/{SOLUTION_DIR}"
+        solution = step_solution if (task_dir / step_solution).is_dir() else SOLUTION_DIR
+        if not (task_dir / solution / SOLVE_SCRIPT).is_file():
+            raise InvalidTaskError(f"Task {task_id!r} has no {solution}/{SOLVE_SCRIPT} for the oracle to run")
+
+
+def _check_grading_gateway_available(task_id: str, config: TaskConfig, *, has_grading_gateway: bool) -> None:
+    if has_grading_gateway:
+        return
+    needs_gateway = (
+        any(step_verifier(config, step).models for step in config.steps)
+        if config.steps
+        else bool(config.verifier.models)
+    )
+    if needs_gateway:
+        raise InvalidSandboxConfigurationError(
+            f"Task {task_id!r} lists [verifier].models, but this run has no Model Gateway grading token. "
+            "Start the run in a project that has a Gateway key."
+        )
 
 
 def _grading_gateway(

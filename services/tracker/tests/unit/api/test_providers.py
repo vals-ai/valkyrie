@@ -39,12 +39,26 @@ def store(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     return secret_store
 
 
-def _stored(store: MagicMock, *names: str) -> None:
+_VALID_PROVIDER_SECRET = {
+    "DAYTONA_API_KEY": "key",
+    "DAYTONA_API_URL": "https://app.daytona.io/api",
+    "DAYTONA_TARGET": "us",
+    "DAYTONA_V2_API_KEY": "key",
+    "MODAL_TOKEN_ID": "ak-test",
+    "MODAL_TOKEN_SECRET": "as-test",
+    "VALS_SANDBOX_API_KEY": "key",
+}
 
-    def get(reference: str) -> dict[str, str]:
-        if reference not in {f"{_PREFIX}{name}" for name in names}:
+
+def _stored(store: MagicMock, *names: str, values: dict[str, object] | None = None) -> None:
+    stored_values = {f"{_PREFIX}{name}": _VALID_PROVIDER_SECRET for name in names}
+    if values:
+        stored_values.update({f"{_PREFIX}{name}": value for name, value in values.items()})
+
+    def get(reference: str) -> object:
+        if reference not in stored_values:
             raise SecretNotFoundError(f"Secret '{reference}' does not exist")
-        return {}
+        return stored_values[reference]
 
     store.get.side_effect = get
 
@@ -158,7 +172,7 @@ async def test_managed_sandbox_mapping(store: MagicMock, monkeypatch: pytest.Mon
     monkeypatch.setattr(
         config, "MANAGED_VALS_SANDBOX_SECRETS", {f"valkyrie/tenants/{TEST_ORG_ID}/vals-sandbox-valsmith-dev"}
     )
-    monkeypatch.setattr(config, "MANAGED_VALS_SANDBOX_URL", "https://sandbox.example.com")
+    monkeypatch.setattr(config, "MANAGED_VALS_SANDBOX_URL", "https://1.1.1.1")
     _stored(store, "vals-sandbox-valsmith-dev", "other")
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
@@ -326,3 +340,51 @@ def test_platform_default_provider_authorization_and_billing(monkeypatch: pytest
     with pytest.raises(SecretConfigurationError, match="connect your own secret"):
         validate_provider_destination(authorized, tracker_main.BenchmarkServiceDestination.CUSTOM, org.name)
     validate_provider_destination(authorized, tracker_main.BenchmarkServiceDestination.HOSTED, org.name)
+
+
+@pytest.mark.description("Mapping a provider to a malformed secret returns HTTP 400 and saves no mapping.")
+@pytest.mark.parametrize(
+    ("provider", "secret_name", "secret_value", "shared_tenant", "expected"),
+    [
+        ("daytona_v2", "bad-secret", "not-json", False, "JSON object"),
+        ("daytona_v2", "bad-secret", None, False, "JSON object"),
+        ("daytona_v2", "bad-secret", {"DAYTONA_API_KEY": "wrong-key"}, False, "DAYTONA_V2_API_KEY"),
+        ("modal", "bad-secret", {"MODAL_TOKEN_ID": "bad-token", "MODAL_TOKEN_SECRET": "as-valid"}, False, "ak-"),
+        ("modal", "bad-secret", {"MODAL_TOKEN_ID": "ak-valid", "MODAL_TOKEN_SECRET": "bad-secret"}, False, "as-"),
+        ("modal", "bad-secret", {"MODAL_TOKEN_ID": "ak-valid ", "MODAL_TOKEN_SECRET": "as-valid"}, False, "whitespace"),
+        (
+            "modal",
+            f"{_PREFIX}bad-secret",
+            {"MODAL_TOKEN_ID": "bad-token", "MODAL_TOKEN_SECRET": "as-valid"},
+            True,
+            "ak-",
+        ),
+    ],
+    ids=[
+        "non-json",
+        "json-null",
+        "missing-daytona-v2-key",
+        "bad-modal-id",
+        "bad-modal-secret",
+        "whitespace-modal-id",
+        "shared-tenant-explicit-ref",
+    ],
+)
+def test_mapping_a_provider_to_a_malformed_secret_is_refused(
+    store: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    secret_name: str,
+    secret_value: object,
+    shared_tenant: bool,
+    expected: str,
+) -> None:
+    if shared_tenant:
+        monkeypatch.setattr(config, "AWS_SHARED_SECRET_TENANTS", "default")
+    _stored(store, values={"bad-secret": secret_value})
+
+    response = _client.put(f"/sandbox-providers/{provider}", json={"secret_name": secret_name})
+
+    assert response.status_code == 400
+    assert expected in response.json()["detail"]
+    assert _client.get("/sandbox-providers").json() == {"providers": {}}

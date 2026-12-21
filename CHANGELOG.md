@@ -1,5 +1,16 @@
 # Changelog
 
+## v2026.12.21
+
+### Tracker
+
+- Fix project budgets that failed to save on deployments sharing a Model Gateway environment.
+- Fall back to direct artifact upload when curl or unzip is unavailable in a sandbox.
+- Validate secret environment variable names at run start and return HTTP 400.
+- Reject malformed sandbox provider secrets when saved, mapped, or used to start a run.
+- Fail fast with 400 on missing oracle solutions, bad verifier models, or bad agent zips.
+- Report Modal permission errors as account rejections instead of retrying.
+
 ## v2026.12.19.2
 
 ### Tracker

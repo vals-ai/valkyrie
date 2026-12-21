@@ -137,7 +137,13 @@ from tracker.logging import get_logger
 from tracker.logging.events import LogEvent
 from tracker.logging.context import sandbox_provider_var
 from tracker.observability import TaskOutcome, error_span, incr, record_task_outcome
-from tracker.observability.sentry import capture_exception, clear_sandbox_context, task_scope
+from tracker.observability.sentry import (
+    capture_exception,
+    clear_sandbox_context,
+    set_run_context,
+    set_user_context,
+    task_scope,
+)
 from tracker.observability.tracing import observability_span
 from tracker.secret_access import selected_project_gateway_reference
 from tracker.remote_grader_services import WORKER_SERVICE_FOR_BENCHMARK
@@ -887,8 +893,8 @@ async def _process_task_attempt(
     sandbox_provider: SandboxProvider | None = None,
     queue_context: SandboxQueueContext | None = None,
 ) -> dict[str, dict[str, Any] | None]:
-    sentry_sdk.set_tag("benchmark_name", start_benchmark_request.benchmark_name)
-    sentry_sdk.set_tag("agent_name", start_benchmark_request.contract.name)
+    set_user_context(org_id=org.id)
+    set_run_context(start_benchmark_request, sandbox_provider=getattr(sandbox_provider_config, "type", None))
 
     phase = FailurePhase.ADMISSION
     sandbox_source: str | None = None
@@ -897,6 +903,7 @@ async def _process_task_attempt(
     read_result = await control.read(TaskRef(org_id=task_row.org_id, task_row_id=task_row.id, task_id=task_row.task_id))
     task_row = read_result.task
     benchmark_row = read_result.benchmark
+    set_user_context(org_id=org.id, user_id=benchmark_row.started_by_id, email=benchmark_row.started_by_email)
     if _normalized_attempt_time(task_row.started_at) != _normalized_attempt_time(requested_attempt_started_at):
         return {task_id: None}
     attempt_started_at = task_row.started_at

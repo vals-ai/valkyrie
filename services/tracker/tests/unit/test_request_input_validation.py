@@ -248,3 +248,19 @@ async def test_secrets_manager_validation_exception_is_configuration_error() -> 
 
     with pytest.raises(SecretConfigurationError, match="is not valid"):
         await SecretsManagerStore(provider).get("..%2F..%2Fbad")
+
+
+@pytest.mark.description("Malformed agent contract zips from S3 return HTTP 400 instead of HTTP 500.")
+async def test_resolve_contract_from_s3_returns_400_on_bundler_error() -> None:
+    object_store = MagicMock()
+    object_store.get_bytes = AsyncMock(return_value=b"not-a-zip")
+    request = tracker_main.StartBenchmarkRequest(
+        benchmark_name="swebench",
+        contract=tracker_main.AgentContractRequest(name="broken-agent"),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await tracker_main._resolve_contract_from_s3(request, object_store)
+
+    assert exc_info.value.status_code == 400
+    assert "Failed to load contract from zip" in str(exc_info.value.detail)

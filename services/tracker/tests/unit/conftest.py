@@ -286,6 +286,11 @@ def mock_secret_store(monkeypatch: pytest.MonkeyPatch) -> None:
             "DAYTONA_API_URL": "https://app.daytona.io/api",
             "DAYTONA_ORGANIZATION_ID": "test-organization",
             "DAYTONA_TARGET": "us",
+            "DAYTONA_V2_API_KEY": "test-v2-key",
+            "MODAL_TOKEN_ID": "ak-test",
+            "MODAL_TOKEN_SECRET": "as-test",
+            "VALS_SANDBOX_API_KEY": "test-vals-key",
+            "VALS_SANDBOX_API_URL": "https://1.1.1.1",
         }
 
     monkeypatch.setattr("tracker.aws.secrets.SecretsManagerStore.get", get)

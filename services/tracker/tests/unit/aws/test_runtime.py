@@ -33,8 +33,8 @@ async def test_runtime_resolves_provider_configuration_when_requested(
     monkeypatch.setattr("tracker.config.AUTH_REQUIRED", True)
     resolve = AsyncMock(
         return_value={
-            "MODAL_TOKEN_ID": "id",
-            "MODAL_TOKEN_SECRET": "secret",
+            "MODAL_TOKEN_ID": "ak-id",
+            "MODAL_TOKEN_SECRET": "as-secret",
             "type": "vals_sandbox",
             "VALS_SANDBOX_API_URL": "http://internal",
         }
@@ -51,8 +51,8 @@ async def test_runtime_resolves_provider_configuration_when_requested(
 
     resolve.assert_awaited_once_with("provider-reference")
     assert isinstance(config, ModalProviderConfig)
-    assert config.MODAL_TOKEN_ID == "id"
-    assert config.MODAL_TOKEN_SECRET == "secret"
+    assert config.MODAL_TOKEN_ID == "ak-id"
+    assert config.MODAL_TOKEN_SECRET == "as-secret"
 
 
 @pytest.mark.description("Loading a historical run cannot turn a tenant secret into a sandbox server connection.")
