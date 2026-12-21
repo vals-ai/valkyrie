@@ -119,6 +119,12 @@ class ValkyrieApp(App[None]):
     def notify_terminal(self, title: str, body: str) -> None:
         write_osc(self, osc_notify(title, body, caps=self.terminal_caps))
 
+    def action_help_quit(self) -> None:
+        for key, active_binding in self.active_bindings.items():
+            if active_binding.binding.action in ("quit", "app.quit"):
+                self.notify(f"Press {key} to quit.", title="Do you want to quit?")
+                return
+
     def notify(
         self,
         message: str,

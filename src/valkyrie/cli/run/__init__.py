@@ -24,7 +24,7 @@ from valkyrie.cli.lazy import LazyGroup
         "rescore": ("valkyrie.cli.run.rescore:rescore", "Score a finished dataset run again with its metric script."),
         "regrade": (
             "valkyrie.cli.run.regrade:regrade",
-            "Regrade a finished run into a new run on another dataset.",
+            "Regrade a finished or errored run into a new run.",
         ),
         "resume": ("valkyrie.cli.run.resume:resume", "Resume a run's stopped tasks by its ID."),
         "retry": ("valkyrie.cli.run.resume:retry_command", "Retry a run's errored tasks by its ID."),

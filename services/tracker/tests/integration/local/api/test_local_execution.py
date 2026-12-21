@@ -818,7 +818,9 @@ def test_regrade_copies_saved_states_into_a_new_run(
     "A dataset run's regrade copies its graded tasks onto the pinned version and points them at the saved artifacts, "
     "keeps the source's Gateway key, and an ambiguous version is refused."
 )
+@pytest.mark.parametrize("source_status", [BenchmarkStatus.FINISHED, BenchmarkStatus.ERROR])
 def test_a_dataset_run_regrade_points_graded_tasks_at_saved_artifacts(
+    source_status: BenchmarkStatus,
     local_tracker: TestClient,
     control_postgres_session: Session,
     tmp_path: Path,
@@ -846,7 +848,7 @@ def test_a_dataset_run_regrade_points_graded_tasks_at_saved_artifacts(
         )
         digest = asyncio.run(store_archive(objects, dataset.id, archive))
         versions.publish(dataset.id, {task_id: (digest, len(archive)) for task_id in task_ids}, [], None)
-    source.status = BenchmarkStatus.FINISHED
+    source.status = source_status
     gateway_ref = f"{tenant_secret_prefix(source.org_id)}project-gateway"
     source.arguments = source.arguments.model_copy(
         update={
@@ -1230,14 +1232,22 @@ def test_regrade_run_refuses_agent_reruns(
         "\n"
         "Test cases:\n"
         "- The source run is still in progress.\n"
+        "- The source run was stopped.\n"
+        "- The source run errored without saved evaluation state.\n"
         "- The target dataset lacks a copied task.\n"
         "- The source run's project is archived."
     )
 )
 @pytest.mark.parametrize(
     ("case", "status_code"),
-    [("unfinished", 409), ("missing-task", 400), ("archived-project", 409)],
-    ids=["unfinished", "missing-task", "archived-project"],
+    [
+        ("unfinished", 409),
+        ("stopped", 409),
+        ("error-without-state", 400),
+        ("missing-task", 400),
+        ("archived-project", 409),
+    ],
+    ids=["unfinished", "stopped", "error-without-state", "missing-task", "archived-project"],
 )
 def test_regrade_refuses_without_creating_a_run(
     case: str,
@@ -1252,9 +1262,13 @@ def test_regrade_refuses_without_creating_a_run(
     response = _start(local_tracker, "daytona")
     source = (
         _benchmark(control_postgres_session, response)
-        if case == "unfinished"
+        if case in ("unfinished", "error-without-state")
         else _finished_source(control_postgres_session, response)
     )
+    if case in ("stopped", "error-without-state"):
+        source.status = BenchmarkStatus.STOPPED if case == "stopped" else BenchmarkStatus.ERROR
+        control_postgres_session.add(source)
+        control_postgres_session.commit()
     if case == "archived-project":
         project = Project(
             org_id=source.org_id,
@@ -1278,6 +1292,10 @@ def test_regrade_refuses_without_creating_a_run(
     response = local_tracker.post(f"/regrade-benchmark/{source.id}", json={"dataset": "target-dataset"})
 
     assert response.status_code == status_code, response.text
+    if case == "error-without-state":
+        assert response.json()["detail"] == f"Run {source.id} has no tasks with saved evaluation state."
+    if case == "stopped":
+        assert response.json()["detail"].startswith(f"Run {source.id} is STOPPED;")
     assert _snapshot(control_postgres_session, source.id) == before
     assert len(control_postgres_session.exec(select(Benchmark)).all()) == 1
 

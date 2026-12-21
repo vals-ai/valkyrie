@@ -1,5 +1,17 @@
 # Changelog
 
+## v2026.12.21.2
+
+### CLI
+
+- Upgrade the TUI trace view with a step heatmap, formatted tool calls, and deduplicated output.
+
+### Tracker
+
+- Allow regrading runs that ended in `ERROR` when their tasks have saved grading state.
+- On the `smith` stage, Gateway key requests and run cost sums use the `prod` Gateway environment.
+- Run smith Projects and Tracker in Gateway owner mode, without the personal key owner sweep.
+
 ## v2026.12.21
 
 ### Tracker

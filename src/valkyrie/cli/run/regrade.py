@@ -9,7 +9,7 @@ from valkyrie.cli.run.progress import echo_next_steps
 
 @click.command(
     help=(
-        "Regrade a finished run's saved task states into a new run on another dataset.\n"
+        "Regrade a finished or errored run's saved task states into a new run on another dataset.\n"
         "\n"
         "The source run, its tasks and its evaluation stay unchanged. Tasks without saved evaluation state are skipped.\n"
         "\n"
@@ -18,7 +18,7 @@ from valkyrie.cli.run.progress import echo_next_steps
         "Example:\n"
         "    valkyrie run regrade 123e4567-e89b-12d3-a456-426614174000 --dataset terminal-bench-4.1 --concurrency 16"
     ),
-    short_help="Regrade a finished run into a new run on another dataset.",
+    short_help="Regrade a finished or errored run into a new run.",
 )
 @click.argument("run_id", type=UUID)
 @click.option(

@@ -3568,10 +3568,10 @@ def _regrade_source(session: Session, org: Org, source_run_id: UUID, *, for_upda
         repository.lock(org.id, source_run_id) if for_update else repository.get(org.id, source_run_id), org
     )
     _validate_run_sandbox_provider(source.arguments, org)
-    if source.status != BenchmarkStatus.FINISHED:
+    if source.status not in (BenchmarkStatus.FINISHED, BenchmarkStatus.ERROR):
         raise HTTPException(
             status_code=409,
-            detail=f"Run {source_run_id} is {source.status.value}; only a finished run can be regraded.",
+            detail=f"Run {source_run_id} is {source.status.value}; only runs in FINISHED or ERROR can be regraded.",
         )
     dataset_ref = source.arguments.dataset_ref
     tasks = regrade_tasks(repository.list_tasks(org.id, source.id), source.id if dataset_ref is not None else None)
@@ -3763,7 +3763,7 @@ async def _dataset_regrade(
 @app.post(
     "/regrade-benchmark/{benchmark_id}",
     description=(
-        "Regrade a finished run's saved task states into a new run on another dataset.\n"
+        "Regrade a finished or errored run's saved task states into a new run on another dataset.\n"
         "\n"
         "The source run, its tasks and its evaluation stay unchanged. Tasks without saved evaluation state are skipped and listed on the new run.\n"
         "\n"

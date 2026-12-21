@@ -27,6 +27,8 @@ _RUN_SUMS_RETRY_BASE_SECONDS = 0.5
 
 logger = logging.getLogger(__name__)
 
+SHARED_GATEWAY_PROJECT_ENVIRONMENTS = {"smith": "prod"}
+
 
 class ProjectGatewayKeysMode(str, Enum):
     MANUAL = "manual"
@@ -72,6 +74,10 @@ def validate_enabled_project_gateway() -> None:
         raise ValueError("Set VALKYRIE_STAGE to the environment used for this deployment's model Gateway project keys.")
 
 
+def gateway_project_environment() -> str:
+    return SHARED_GATEWAY_PROJECT_ENVIRONMENTS.get(VALKYRIE_STAGE, VALKYRIE_STAGE)
+
+
 def gateway_client() -> httpx.AsyncClient:
     url, machine_key = project_gateway_configuration()
     return httpx.AsyncClient(base_url=url, headers={"Authorization": f"Bearer {machine_key}"})
@@ -88,7 +94,7 @@ async def request_project_gateway_key(project: Project, budget: Decimal, budget_
             json={
                 "project_id": str(project.id),
                 "project_organization_id": str(project.org_id),
-                "project_environment": VALKYRIE_STAGE,
+                "project_environment": gateway_project_environment(),
                 "display_name": project.name,
                 "description": f"Valkyrie project {project.handle}",
                 "requested_budget": str(budget),
@@ -146,7 +152,7 @@ async def run_sums(run_ids: list[UUID], project_id: UUID | None) -> RunSums:
         payload = {
             "run_ids": [str(run_id) for run_id in batch],
             "project_id": str(project_id) if index == 0 and project_id else None,
-            "project_environment": VALKYRIE_STAGE,
+            "project_environment": gateway_project_environment(),
         }
         for attempt in range(_RUN_SUMS_ATTEMPTS):
             try:

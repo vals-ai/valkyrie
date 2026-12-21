@@ -14159,7 +14159,7 @@
     "/regrade-benchmark/{benchmark_id}": {
       "post": {
         "summary": "Regrade Benchmark",
-        "description": "Regrade a finished run's saved task states into a new run on another dataset.\n\nThe source run, its tasks and its evaluation stay unchanged. Tasks without saved evaluation state are skipped and listed on the new run.\n\nA dataset run's graded tasks are graded again from their saved artifacts in a fresh separate verifier.",
+        "description": "Regrade a finished or errored run's saved task states into a new run on another dataset.\n\nThe source run, its tasks and its evaluation stay unchanged. Tasks without saved evaluation state are skipped and listed on the new run.\n\nA dataset run's graded tasks are graded again from their saved artifacts in a fresh separate verifier.",
         "operationId": "regrade_benchmark",
         "parameters": [
           {

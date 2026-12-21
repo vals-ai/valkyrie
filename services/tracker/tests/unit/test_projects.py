@@ -511,14 +511,23 @@ _HANDLE_RULE = "must be lowercase letters, digits and hyphens, at most 64 charac
 
 
 @pytest.mark.description(
-    "Creating a Vals project files one gateway key request and keeps gateway fields out of the response."
+    "Creating a Vals project files one gateway key request and keeps gateway fields out of the response. "
+    "Smith shares the prod Gateway, so it files the request for prod."
 )
+@pytest.mark.parametrize(("stage", "environment"), [("dev", "dev"), ("smith", "prod")])
 def test_vals_project_creation_requests_gateway_key_with_generated_description(
+    monkeypatch: MonkeyPatch,
     database_session: Session,
     gateway_api: GatewayAPI,
     vals_org: Org,
     project_service: MockProjectRoutes,
+    stage: str,
+    environment: str,
 ) -> None:
+    from tracker.clients.model_gateway import machine
+
+    monkeypatch.setattr(machine, "VALKYRIE_STAGE", stage)
+
     response = client.post("/projects", json={**_BLOG, **_BUDGET})
     assert response.status_code == 200, response.text
     (project,) = project_service.projects()
@@ -535,7 +544,7 @@ def test_vals_project_creation_requests_gateway_key_with_generated_description(
         {
             "project_id": str(project.id),
             "project_organization_id": str(project.org_id),
-            "project_environment": "dev",
+            "project_environment": environment,
             "display_name": "Blog",
             "description": "Valkyrie project blog",
             "requested_budget": "300",

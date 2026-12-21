@@ -178,6 +178,23 @@ class TestPersonalKeySweepHandoff:
         sweep.stop()
         assert not checked.is_set()
 
+    @pytest.mark.description("After Gateway retirement the sweep starts unless `PERSONAL_KEY_OWNER_SWEEP` is `false`.")
+    @pytest.mark.parametrize(("setting", "starts"), [(None, True), ("true", True), ("false", False)])
+    def test_the_sweep_setting_turns_it_off(self, monkeypatch: MonkeyPatch, setting: str | None, starts: bool) -> None:
+        monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", "true")
+        if setting is None:
+            monkeypatch.delenv("PERSONAL_KEY_OWNER_SWEEP", raising=False)
+        else:
+            monkeypatch.setenv("PERSONAL_KEY_OWNER_SWEEP", setting)
+        started = Event()
+        monkeypatch.setattr(personal_key_sweep, "run_personal_key_sweep_loop", lambda *_, **__: started.set())
+        sweep = personal_key_sweep.AutomaticPersonalKeySweep()
+
+        sweep.start()
+
+        assert started.wait(5 if starts else 0.2) is starts
+        sweep.stop()
+
     @pytest.mark.description("Without login lookup credentials the sweep still starts and logs an error.")
     def test_the_sweep_starts_and_logs_an_error(self, monkeypatch: MonkeyPatch) -> None:
         monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", "true")

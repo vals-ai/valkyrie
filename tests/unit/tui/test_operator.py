@@ -249,3 +249,75 @@ def test_catalog_cache_stale_while_revalidate(tmp_path: object) -> None:
     reloaded = CatalogCache("prod", cache_dir=cache_dir, ttl=60.0)
     assert reloaded.read(now=120.0) == (["swebench-lite"], ["openhands"], ["gpt-5.2"], False)
     assert reloaded.read(now=170.0) == (["swebench-lite"], ["openhands"], ["gpt-5.2"], True)
+
+
+@pytest.mark.description("Trace rendering shows a heatmap strip, formats bash calls, and deduplicates echoed answers.")
+def test_render_trace_heatmap_and_deduplication() -> None:
+    from valkyrie.tui.source import TaskTrace
+
+    answer = "Apply on Form SSA-11."
+    trace = TaskTrace(
+        path="task-1/atif/trajectory.json",
+        agent={"name": "openhands"},
+        final_metrics={"total_steps": 3},
+        steps=[
+            {
+                "step_id": 1,
+                "source": "agent",
+                "metrics": {"extra": {"vals": {"duration_seconds": 3.5}}},
+                "tool_calls": [{"tool_call_id": "c1", "function_name": "bash", "arguments": {"command": "pytest"}}],
+                "observation": {
+                    "results": [{"source_call_id": "c1", "content": "1 failed", "extra": {"vals": {"exit_code": 1}}}]
+                },
+            },
+            {
+                "step_id": 2,
+                "source": "agent",
+                "tool_calls": [
+                    {
+                        "tool_call_id": "e1",
+                        "function_name": "edit_file",
+                        "arguments": {"path": "a.py", "old_str": "old", "new_str": "new"},
+                    },
+                    {
+                        "tool_call_id": "e2",
+                        "function_name": "edit_file",
+                        "arguments": {"path": "b.py", "old_str": "x", "new_str": "y"},
+                    },
+                ],
+                "observation": {
+                    "results": [
+                        {"source_call_id": "e1", "content": "Edited."},
+                        {"source_call_id": "e2", "content": "Edited."},
+                    ]
+                },
+            },
+            {
+                "step_id": 3,
+                "source": "agent",
+                "message": answer,
+                "tool_calls": [
+                    {
+                        "tool_call_id": "c2",
+                        "function_name": "submit_final_result",
+                        "arguments": {"final_result": answer},
+                    }
+                ],
+                "observation": {
+                    "results": [
+                        {"source_call_id": None, "content": answer},
+                        {"source_call_id": "c2", "content": answer},
+                    ]
+                },
+            },
+        ],
+    )
+    rendered = _plain(render_trace(trace))
+    expanded = _plain(render_trace(trace, expanded=True))
+    assert "■" in rendered
+    assert "1 failed" in rendered
+    assert "$ pytest" in rendered
+    assert "exit 1" in rendered
+    assert rendered.count(answer) == 1
+    assert rendered.count("Edited.") == 2
+    assert "old_str" in expanded and "new_str" in expanded

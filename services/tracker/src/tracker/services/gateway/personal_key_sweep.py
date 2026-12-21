@@ -37,6 +37,13 @@ class DescopeUser(BaseModel, hide_input_in_errors=True):
     permissions: list[str] = Field(default_factory=list)
 
 
+def personal_key_owner_sweep_enabled() -> bool:
+    value = os.environ.get("PERSONAL_KEY_OWNER_SWEEP", "")
+    if value not in ("", "false", "true"):
+        raise ValueError("Set PERSONAL_KEY_OWNER_SWEEP to true or false.")
+    return value != "false"
+
+
 async def sweep_personal_key_owners(session: Session) -> None:
     projects = ProjectRepository(session)
     owners = projects.personal_key_owners()
@@ -102,7 +109,7 @@ class AutomaticPersonalKeySweep:
         )
 
     def start(self) -> None:
-        if not legacy_gateway_retired():
+        if not legacy_gateway_retired() or not personal_key_owner_sweep_enabled():
             return
         if not descope.personal_key_owner_lookup_configured():
             _logger.error(UNCONFIGURED_EVENT, extra={"event": UNCONFIGURED_EVENT})
