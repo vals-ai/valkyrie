@@ -4,6 +4,7 @@ from typing import Protocol, TypeAlias
 from uuid import UUID
 
 from benchmark_service import ModalProviderConfig, SandboxProviderConfig, sandbox_provider_config_from_mapping
+from benchmark_service.sandbox.vals_sandbox import ValsSandboxProviderConfig
 from pydantic import ValidationError
 
 from tracker import config
@@ -50,6 +51,8 @@ def validate_provider_secret_type(
 ) -> None:
     if not config.AUTH_REQUIRED:
         return
+    if provider_type == config.VALS_SANDBOX_POOL_PROVIDER:
+        provider_type = "vals_sandbox"
     if is_vals_sandbox_credential(secret_name):
         if (
             provider_type == "vals_sandbox"
@@ -100,6 +103,13 @@ class SecretStore(Protocol):
         raise NotImplementedError
 
 
+def require_host_pool(provider_config: SandboxProviderConfig | None) -> None:
+    if not isinstance(provider_config, ValsSandboxProviderConfig) or provider_config.VALS_SANDBOX_BACKEND != "hostpool":
+        raise InvalidSandboxConfigurationError(
+            f"A {config.VALS_SANDBOX_POOL_PROVIDER} secret must set VALS_SANDBOX_BACKEND to hostpool"
+        )
+
+
 def validate_sandbox_provider_secret(
     secret: SecretValue,
     provider_type: str,
@@ -107,6 +117,12 @@ def validate_sandbox_provider_secret(
     *,
     pin_public_ips: bool | None = None,
 ) -> SandboxProviderConfig:
+    if provider_type == config.VALS_SANDBOX_POOL_PROVIDER:
+        provider_config = validate_sandbox_provider_secret(
+            secret, "vals_sandbox", secret_name, pin_public_ips=pin_public_ips
+        )
+        require_host_pool(provider_config)
+        return provider_config
     if config.AUTH_REQUIRED and is_vals_sandbox_credential(secret_name):
         url = config.MANAGED_VALS_SANDBOX_URL
         if not url or not isinstance(secret, dict) or secret.get("VALS_SANDBOX_API_URL", url) != url:

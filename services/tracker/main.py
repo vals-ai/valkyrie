@@ -141,6 +141,7 @@ from tracker.config import (
     ENVIRONMENT,
     PLATFORM_ORIGINS,
     SANDBOX_QUEUE_ENABLED,
+    VALS_SANDBOX_POOL_PROVIDER,
     BenchmarkServiceDestination,
     classify_benchmark_service_destination,
     create_benchmark_service_url,
@@ -279,6 +280,7 @@ from tracker.runtime.secrets import (
     fetch_sandbox_provider_config,
     is_vals_sandbox_credential,
     resolve_secrets,
+    require_host_pool,
     validate_provider_secret_type,
 )
 from tracker.runtime.services import RuntimeServices
@@ -946,17 +948,26 @@ def _verify_task_ids_failure(benchmark_name: str, exc: Exception) -> HTTPExcepti
     return HTTPException(status_code=502, detail="Failed to verify task ids")
 
 
-def _sanitize_validation_value(value: Any) -> Any:
+_MAX_VALIDATION_ERROR_DEPTH = 32
+
+
+def _sanitize_validation_value(value: Any, *, _depth: int = 0) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
     if isinstance(value, str):
         return value.encode("utf-8", errors="replace").decode("utf-8")
-    if isinstance(value, dict):
-        return {_sanitize_validation_value(k): _sanitize_validation_value(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_sanitize_validation_value(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_sanitize_validation_value(item) for item in value)
+    if isinstance(value, (dict, list, tuple)):
+        if _depth >= _MAX_VALIDATION_ERROR_DEPTH:
+            return "<max depth exceeded>"
+        next_depth = _depth + 1
+        if isinstance(value, dict):
+            return {
+                _sanitize_validation_value(k, _depth=next_depth): _sanitize_validation_value(v, _depth=next_depth)
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [_sanitize_validation_value(item, _depth=next_depth) for item in value]
+        return tuple(_sanitize_validation_value(item, _depth=next_depth) for item in value)
     return value
 
 
@@ -1602,6 +1613,11 @@ async def _start_run(
         if configured_default is not None
         else org_provider_secrets,
     )
+    pool_selected = (
+        request.sandbox_provider == VALS_SANDBOX_POOL_PROVIDER and request.sandbox_provider_secret_name is not None
+    )
+    if pool_selected:
+        request.sandbox_provider = "vals_sandbox"
     set_run_context(request)
     if request.custom_benchmark_service is not None:
         await _authorize_custom_benchmark_destination_async(request.custom_benchmark_service, run_starter.org)
@@ -1773,6 +1789,8 @@ async def _start_run(
                 run_starter.org.id,
                 operator_approved=may_use_shared_secrets(run_starter.org.name),
             )
+    if pool_selected:
+        require_host_pool(provider_config)
 
     resolved_queue_pool_id: str | None = None
     if not SANDBOX_QUEUE_ENABLED:

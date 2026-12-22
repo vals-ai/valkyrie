@@ -8,7 +8,9 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 
+from tracker.api import usage_export
 from tracker.clients.model_gateway import machine
+from tracker.exceptions import GatewayUnavailableError
 
 RUN = UUID("66666666-7777-8888-9999-000000000000")
 PROJECT = UUID("11111111-2222-3333-4444-555555555555")
@@ -101,35 +103,65 @@ class TestRunSums:
 
         assert (cancelled, sent < 12) == (sent - 1, True)
 
-    @pytest.mark.description("Transient 503 responses from run-sums are retried before failing.")
-    async def test_retries_transient_503(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.description(
+        "Retryable statuses honor `Retry-After` within the retry budget, while over-budget waits and 500 fail fast."
+    )
+    @pytest.mark.parametrize(
+        ("status_code", "headers", "expected_attempts", "expected_sleeps", "succeeds"),
+        [
+            (503, None, 3, [0.0, 0.0], True),
+            (503, {"Retry-After": "0"}, 3, [0.0, 0.0], True),
+            (429, {"Retry-After": "4"}, 3, [4.0, 4.0], True),
+            (503, {"Retry-After": "8"}, 2, [8.0], False),
+            (503, {"Retry-After": "60"}, 1, [], False),
+            (500, None, 1, [], False),
+        ],
+    )
+    async def test_retry_policy_and_retry_after(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        status_code: int,
+        headers: dict[str, str] | None,
+        expected_attempts: int,
+        expected_sleeps: list[float],
+        succeeds: bool,
+    ) -> None:
         attempts = 0
+        sleeps: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
 
         def handler(request: httpx.Request) -> httpx.Response:
             nonlocal attempts
             attempts += 1
-            if attempts < 3:
-                return httpx.Response(503)
-            return httpx.Response(
-                200,
-                json={
-                    "runs": [{"run_id": str(RUN), "amount_usd": "2.0"}],
-                    "project_key": [],
-                    "through": "2026-11-19T17:45:00+00:00",
-                },
-            )
+            if succeeds and attempts == 3:
+                return httpx.Response(
+                    200,
+                    json={
+                        "runs": [{"run_id": str(RUN), "amount_usd": "2.0"}],
+                        "project_key": [],
+                        "through": "2026-11-19T17:45:00+00:00",
+                    },
+                )
+            return httpx.Response(status_code, headers=headers)
 
         monkeypatch.setattr(machine, "_RUN_SUMS_RETRY_BASE_SECONDS", 0)
+        monkeypatch.setattr(machine.asyncio, "sleep", fake_sleep)
         monkeypatch.setattr(
             machine,
             "gateway_client",
             lambda: httpx.AsyncClient(base_url="https://gateway.test", transport=httpx.MockTransport(handler)),
         )
 
-        sums = await machine.run_sums([RUN], None)
+        if succeeds:
+            sums = await machine.run_sums([RUN], None)
+            assert sums.runs[0].amount_usd == Decimal("2.0")
+        else:
+            with pytest.raises(machine.GatewayUnavailableError):
+                await machine.run_sums([RUN], None)
 
-        assert attempts == 3
-        assert sums.runs[0].amount_usd == Decimal("2.0")
+        assert (attempts, sleeps) == (expected_attempts, expected_sleeps)
 
     @pytest.mark.description("Read timeouts from run-sums are not retried past the caller deadline.")
     async def test_read_timeout_is_not_retried(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -151,3 +183,43 @@ class TestRunSums:
             await machine.run_sums([RUN], None)
 
         assert attempts == 1
+
+
+class TestGatewayCooldown:
+    @pytest.mark.description(
+        "The usage export cooldown opens once per outage window, honors capped `Retry-After`, and closes after expiry."
+    )
+    def test_cooldown_lifecycle_and_retry_after(self) -> None:
+        now = 100.0
+        cooldown = usage_export._GatewayCooldown(clock=lambda: now)
+
+        assert not cooldown.is_open()
+        assert cooldown.trip(15.0) is True
+        assert cooldown.is_open()
+        assert cooldown.trip(10.0) is False
+
+        now = 114.9
+        assert cooldown.is_open()
+        now = 115.0
+        assert not cooldown.is_open()
+        assert cooldown.trip(15.0) is True
+
+        request = httpx.Request("POST", "https://gateway.test/run-sums")
+        with_retry_after = GatewayUnavailableError("503")
+        with_retry_after.__cause__ = httpx.HTTPStatusError(
+            "503", request=request, response=httpx.Response(503, headers={"Retry-After": "25"}, request=request)
+        )
+        capped = GatewayUnavailableError("503")
+        capped.__cause__ = httpx.HTTPStatusError(
+            "503", request=request, response=httpx.Response(503, headers={"Retry-After": "120"}, request=request)
+        )
+        assert usage_export._outage_cooldown_seconds(with_retry_after) == 25.0
+        assert usage_export._outage_cooldown_seconds(capped) == 30.0
+        assert usage_export._outage_cooldown_seconds(GatewayUnavailableError("down")) == 15.0
+        assert (
+            machine.retry_after_seconds(
+                httpx.Response(503, headers={"Retry-After": "Sat, 19 Dec 2026 08:30:20 GMT"}),
+                now=datetime(2026, 12, 19, 8, 30, 0, tzinfo=UTC),
+            )
+            == 20.0
+        )

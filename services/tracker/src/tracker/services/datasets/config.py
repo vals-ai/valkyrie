@@ -268,7 +268,7 @@ class CollectConfig(BaseModel):
 
     command: str
     service: str = MAIN_SERVICE
-    timeout_sec: float = 60.0
+    timeout_sec: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     user: SandboxUser | None = None
 
     @field_validator("service")
@@ -278,13 +278,13 @@ class CollectConfig(BaseModel):
 
 
 class AgentConfig(NetworkSettings):
-    timeout_sec: float | None = None
+    timeout_sec: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     user: SandboxUser | None = None
 
 
 class EnvironmentConfig(NetworkSettings):
     network_mode: NetworkMode | None = None
-    build_timeout_sec: float = 600.0
+    build_timeout_sec: float = Field(default=600.0, gt=0, allow_inf_nan=False)
     docker_image: str | None = None
     snapshot: str | None = None
     snapshot_target: str | None = None
@@ -313,6 +313,23 @@ class EnvironmentConfig(NetworkSettings):
         if value is not None and not SNAPSHOT_REFERENCE.fullmatch(value):
             raise ValueError(f"{info.field_name} must be a name or ID without spaces. Got: {value!r}")
         return value
+
+    @field_validator("workdir", "skills_dir")
+    @classmethod
+    def check_sandbox_path(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is None:
+            return None
+        normalized = value.removesuffix("/")
+        if (
+            not normalized.startswith("/")
+            or normalized.startswith("//")
+            or normalized == "/"
+            or posixpath.normpath(normalized) != normalized
+            or "\\" in normalized
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in normalized)
+        ):
+            raise ValueError(f"{info.field_name} must be a normalized absolute path such as '/app'. Got: {value!r}")
+        return normalized
 
     @model_validator(mode="after")
     def a_snapshot_is_the_only_source(self) -> Self:
@@ -359,7 +376,7 @@ class EnvironmentConfig(NetworkSettings):
 
 class VerifierConfig(NetworkSettings):
     result_file: str | None = None
-    timeout_sec: float = 600.0
+    timeout_sec: float = Field(default=600.0, gt=0, allow_inf_nan=False)
     env: dict[str, str] = Field(default_factory=dict)
     user: SandboxUser | None = None
     environment_mode: VerifierEnvironmentMode | None = None

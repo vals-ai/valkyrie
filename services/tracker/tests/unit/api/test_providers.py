@@ -166,6 +166,23 @@ def test_operator_approved_organization_maps_vals_sandbox(store: MagicMock, monk
     assert _client.get("/sandbox-providers").json() == {"providers": {"vals_sandbox": "mine"}}
 
 
+@pytest.mark.description("The pool provider maps only a Vals Sandbox secret that selects the host pool.")
+def test_pool_provider_mapping(store: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(config, "AWS_SHARED_SECRET_TENANTS", "default")
+    url = "https://sandbox.example.com"
+    secret = {"VALS_SANDBOX_API_URL": url, "VALS_SANDBOX_API_KEY": "key"}
+    _stored(store, values={"default": secret, "pool": {**secret, "VALS_SANDBOX_BACKEND": "hostpool"}})
+
+    refused = _client.put("/sandbox-providers/vals_sandbox_pool", json={"secret_name": f"{_PREFIX}default"})
+    mapped = _client.put("/sandbox-providers/vals_sandbox_pool", json={"secret_name": f"{_PREFIX}pool"})
+
+    assert refused.status_code == 400
+    assert "VALS_SANDBOX_BACKEND" in refused.json()["detail"]
+    assert mapped.status_code == 200, mapped.text
+    assert mapped.json() == {"providers": {"vals_sandbox_pool": f"{_PREFIX}pool"}}
+
+
 @pytest.mark.description("A runner can map its existing Vals Sandbox key but cannot select a different credential.")
 async def test_managed_sandbox_mapping(store: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "AUTH_REQUIRED", True)

@@ -237,6 +237,28 @@ class TestBlobs:
         assert "tests/test.sh is missing" in refused.json()["detail"]
         assert _blob_files(datasets_root) == []
 
+    @pytest.mark.description("Malformed archives and pathological TOML return 4xx instead of 500.")
+    @pytest.mark.parametrize(
+        ("files", "expected_status"),
+        [
+            ({**TASK, "tests/test.sh/": b""}, 400),
+            ({**TASK, "tests/./test.sh": b"#!/bin/bash\n"}, 400),
+            ({**TASK, "task.toml": f"x = {'9' * 5000}".encode()}, 422),
+            ({**TASK, "task.toml": f"x = {'[' * 2000}{']' * 2000}".encode()}, 422),
+        ],
+        ids=["file-dir-collision", "normalized-dup", "oversized-toml-int", "deeply-nested-toml"],
+    )
+    def test_malformed_archive_and_toml_return_client_error(
+        self, datasets_root: Path, files: dict[str, bytes], expected_status: int
+    ) -> None:
+        body = zip_bytes(files)
+        digest = archive_digest_of(_archive()) if expected_status == 400 else archive_digest_of(body)
+
+        refused = _client.put(f"{_BASE}/blobs/{digest}", content=body, headers=_ZIP)
+
+        assert refused.status_code == expected_status
+        assert _blob_files(datasets_root) == []
+
     @pytest.mark.description("Tasks that exceed Dockerfile expansion limits are rejected before publication.")
     @pytest.mark.parametrize("path", ["environment/Dockerfile", "tests/Dockerfile"])
     def test_dockerfile_expansion_limit(self, datasets_root: Path, path: str) -> None:

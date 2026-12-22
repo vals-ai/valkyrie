@@ -22,7 +22,9 @@ The caller (usually the Tracker) creates each task's sandbox and sends its `inst
 
 #### Host pool opt-in
 
-- Add `"VALS_SANDBOX_BACKEND": "hostpool"` to a separate `vals_sandbox` provider secret. Select that secret only for runs that need the pool.
+- Add `"VALS_SANDBOX_BACKEND": "hostpool"` to a separate secret, and map it with `valkyrie provider set vals_sandbox_pool SECRET`.
+- Start a run on the pool with `--provider vals_sandbox_pool`. The `vals_sandbox` mapping and its runs do not change.
+- The run is saved as a `vals_sandbox` run with the pool secret, so its retries, stops and costs stay on the pool.
 - Upgrade Tracker and each service that creates sandboxes to a provider version with this option. Older providers can ignore it.
 - Use a cell with an active x86_64 host pool and access to the private ECR images. Pin each agent and verifier image by SHA-256 digest.
 - GPU requests, built templates, Dockerfiles, root wrappers and Compose sources cannot use this route.
@@ -30,7 +32,7 @@ The caller (usually the Tracker) creates each task's sandbox and sends its `inst
 - The server decides whether a host has room. The provider does not select Spot or On-Demand hosts.
 - The provider skips MicroVM image preparation and sends `vals-sandbox:backend=hostpool` in create metadata.
 - The running sandbox must retain the label and report `hostpool`. If placement is wrong, the provider requests deletion only if the label confirms ownership.
-- Check the reported backend and cleanup on a small run first. Select the original secret to restore default placement for new runs.
+- Check the reported backend and cleanup on a small run first. Use `--provider vals_sandbox` for default placement.
 
 #### Default placement
 

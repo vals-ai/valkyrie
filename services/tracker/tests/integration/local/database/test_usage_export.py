@@ -66,6 +66,7 @@ def contact_org(postgres_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Eng
     monkeypatch.setattr(config_module, "USAGE_EXPORT_TOKEN", TOKEN)
     monkeypatch.setattr(usage_export, "held_now", lambda: NOW)
     monkeypatch.setattr(run_holds, "held_now", lambda: NOW)
+    usage_export._gateway_cooldown.reset()
     price.markup.cache_clear()
     with Session(postgres_engine) as session:
         session.add(Org(id=TEST_ORG_ID, name="default"))
@@ -357,9 +358,9 @@ class TestRunHolds:
         assert stopped[0] in runs
 
     @pytest.mark.description(
-        "A Gateway outage is reported to Sentry once per export request while BYOK orgs still get priced."
+        "A Gateway outage is reported to Sentry once across export requests during cooldown while BYOK orgs still get priced."
     )
-    def test_gateway_outage_is_captured_once_per_export_request(
+    def test_gateway_outage_is_captured_once_during_cooldown(
         self, client: TestClient, contact_org: Engine, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         other_org = uuid4()
@@ -367,6 +368,7 @@ class TestRunHolds:
             session.add(Org(id=other_org, name="other"))
             session.commit()
         _run(contact_org, gateway=True)
+        _run(contact_org, org_id=other_org, gateway=True)
         byok_run = _run(contact_org, org_id=other_org, gateway=False)
         _cost(contact_org, byok_run, 4.0)
         gateway_calls = 0
@@ -380,11 +382,12 @@ class TestRunHolds:
         monkeypatch.setattr("tracker.services.wallet.charges.read_model_spend", failing_spend)
         monkeypatch.setattr(usage_export.sentry_sdk, "capture_exception", captured.append)
 
-        result = _usage(client, TEST_ORG_ID, other_org)
+        first = _usage(client, TEST_ORG_ID)
+        second = _usage(client, other_org)
 
-        by_id = {org.org_id: org for org in result.orgs}
-        assert len(result.orgs) == 2
+        assert len(first.orgs) == 1
+        assert len(second.orgs) == 1
         assert gateway_calls == 1
         assert len(captured) == 1
         assert isinstance(captured[0], GatewayUnavailableError)
-        assert by_id[other_org].total_usd == Decimal("4.0")
+        assert second.orgs[0].total_usd == Decimal("4.0")

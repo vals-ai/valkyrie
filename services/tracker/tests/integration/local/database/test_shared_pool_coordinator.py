@@ -115,7 +115,8 @@ def _grant(
         lambda *_: pytest.fail(),
         {},
         claim_limit=lambda: limit,
-        can_start=lambda _: True,
+        waits={},
+        can_start=lambda *_: True,
     )
     session.commit()
     return granted
@@ -281,7 +282,8 @@ def test_batch_grants_preserve_payloads_and_session_state_atomically(
                 lambda *_: pytest.fail(),
                 {},
                 claim_limit=lambda: 3,
-                can_start=lambda _: True,
+                waits={},
+                can_start=lambda *_: True,
             )
             == 3
         )
@@ -1615,9 +1617,45 @@ async def test_slow_accepted_orphan_cleanup_does_not_block_new_grants(
                 await asyncio.gather(active, return_exceptions=True)
 
 
-@pytest.mark.description(
-    "A stalled policy holds the known-enabled queue head but preserves legacy scheduling for unknown models."
-)
+@pytest.mark.description("Refreshing capacity after a Budget denial reaches the next run without retrying the head.")
+@pytest.mark.usefixtures("budget_service")
+async def test_capacity_refresh_preserves_budget_wait(
+    postgres_engine: Engine,
+    postgres_session: Session,
+    bound_controls: Callable[..., dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+    budget_cycle: BudgetCycle,
+) -> None:
+    provider = f"daytona:{uuid4()}"
+    pool = _pool_id(provider)
+    org, run, (head,) = _run(postgres_session, pool, [("head", TaskStatus.PENDING, _ATTEMPT)], priority=0)
+    _, _, (tail,) = _run(postgres_session, pool, [("tail", TaskStatus.PENDING, _ATTEMPT)], priority=1)
+    dispatch = bind_budget_dispatch(postgres_session, run)
+    _prepare(postgres_session, pool, head, dispatch_id=dispatch.id)
+    _prepare(postgres_session, pool, tail)
+    ModelBudgetRepository(postgres_session).remember({"test-model"}, True)
+    postgres_session.commit()
+
+    events: list[str] = []
+    context = _context(bound_controls, postgres_session, run, provider, events)
+    owner = _owner(postgres_engine, context, org, run)
+    cache = coordinator.CapacityCache(context.provider, postgres_engine)
+    monkeypatch.setattr(coordinator, "monotonic", lambda: 3.0 if "reserve" in events else 0.0)
+
+    def deny(_request: Mapping[str, object]) -> Mapping[str, object]:
+        events.append("reserve")
+        return {"admitted": False, "reason": "merged_fit"}
+
+    budget_cycle(deny)
+    states = {"test-model": budget_policy.BudgetState.ON}
+    with postgres_engine.connect() as connection:
+        assert await owner.admit(connection, _pool_context(context, postgres_engine), cache, states=states) == 1
+    assert events == ["read_capacity", "reserve", "read_capacity"]
+    postgres_session.refresh(tail)
+    assert tail.status == TaskStatus.BUILDING
+
+
+@pytest.mark.description("A stalled policy holds only known-enabled work and lets the other run advance.")
 @pytest.mark.parametrize("known_enabled", [True, False])
 @pytest.mark.usefixtures("budget_service")
 async def test_reserved_grants_bound_policy_preflight(
@@ -1681,8 +1719,8 @@ async def test_reserved_grants_bound_policy_preflight(
         polling = asyncio.create_task(owner.admit(lock.connection, _pool_context(context, postgres_engine), cache))
         try:
             assert await asyncio.to_thread(policy_started.wait, 5)
-            assert await asyncio.wait_for(asyncio.shield(polling), timeout=3) == (0 if known_enabled else 2)
-            assert _task(postgres_engine, fast).status == (TaskStatus.PENDING if known_enabled else TaskStatus.BUILDING)
+            assert await asyncio.wait_for(asyncio.shield(polling), timeout=3) == (1 if known_enabled else 2)
+            assert _task(postgres_engine, fast).status == TaskStatus.BUILDING
             assert models == []
             stalled = _task(postgres_engine, slow)
             assert stalled.status == (TaskStatus.PENDING if known_enabled else TaskStatus.BUILDING)

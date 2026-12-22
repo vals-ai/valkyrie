@@ -25,6 +25,7 @@ PROVIDER_SPLIT_BENCHMARKS = frozenset(
     name.strip() for name in os.environ.get("PROVIDER_SPLIT_BENCHMARKS", "").split(",") if name.strip()
 )
 PROVIDER_SPLIT_PROVIDERS = ("daytona", "daytona_v2", "modal")
+VALS_SANDBOX_POOL_PROVIDER = "vals_sandbox_pool"
 MANAGED_VALS_SANDBOX_SECRETS = frozenset(filter(None, os.environ.get("MANAGED_VALS_SANDBOX_SECRETS", "").split(",")))
 MANAGED_VALS_SANDBOX_URL = os.environ.get("MANAGED_VALS_SANDBOX_URL")
 DEFAULT_SANDBOX_PROVIDER = os.environ.get("DEFAULT_SANDBOX_PROVIDER", "").strip()

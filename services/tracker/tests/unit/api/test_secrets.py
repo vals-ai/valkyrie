@@ -23,6 +23,11 @@ from tracker.local.resources import LocalResources
 
 _client = TestClient(app)
 _PREFIX = f"valkyrie/tenants/{TEST_ORG_ID}/"
+_POOL_SECRET = {
+    "VALS_SANDBOX_API_URL": "https://sandbox.example.com",
+    "VALS_SANDBOX_API_KEY": "key",
+    "VALS_SANDBOX_BACKEND": "hostpool",
+}
 
 
 @pytest.mark.description(
@@ -498,6 +503,14 @@ def test_set_validates_model_gateway_url(
             "as-",
         ),
         ("modal", "provider-secret", json.dumps({"MODAL_TOKEN_ID": "ak-ok", "MODAL_TOKEN_SECRET": "as-ok"}), 200, ""),
+        ("vals_sandbox_pool", "provider-secret", json.dumps(_POOL_SECRET), 200, ""),
+        (
+            "vals_sandbox_pool",
+            "provider-secret",
+            json.dumps({**_POOL_SECRET, "VALS_SANDBOX_BACKEND": None}),
+            400,
+            "VALS_SANDBOX_BACKEND",
+        ),
         (None, "provider-secret", "plain-api-key", 200, ""),
     ],
     ids=[
@@ -506,6 +519,8 @@ def test_set_validates_model_gateway_url(
         "qualified-bad-modal-id",
         "bad-modal-secret",
         "valid-modal",
+        "valid-pool",
+        "pool-without-backend",
         "unmapped",
     ],
 )

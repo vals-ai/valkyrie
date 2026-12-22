@@ -1,10 +1,15 @@
 import asyncio
 import hmac
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
 
+import httpx
 import sentry_sdk
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from pydantic import AwareDatetime, BaseModel, Field
@@ -12,6 +17,7 @@ from sqlalchemy import Engine
 from sqlmodel import Session
 
 import tracker.config as config
+from tracker.clients.model_gateway.machine import retry_after_seconds
 from tracker.database.session import engine
 from tracker.exceptions import GatewayUnavailableError
 from tracker.logging import get_logger
@@ -28,6 +34,42 @@ from tracker.services.wallet.charges import charge_runs
 logger = get_logger(__name__)
 
 RECENT_RUNS = 50
+_GATEWAY_COOLDOWN_SECONDS = 15.0
+_GATEWAY_COOLDOWN_MAX_SECONDS = 30.0
+
+
+@dataclass
+class _GatewayCooldown:
+    until: float = 0.0
+    clock: Callable[[], float] = time.monotonic
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def is_open(self) -> bool:
+        with self._lock:
+            return self.clock() < self.until
+
+    def trip(self, seconds: float) -> bool:
+        with self._lock:
+            now = self.clock()
+            was_open = now < self.until
+            self.until = max(self.until, now + seconds)
+            return not was_open
+
+    def reset(self) -> None:
+        with self._lock:
+            self.until = 0.0
+
+
+_gateway_cooldown = _GatewayCooldown()
+
+
+def _outage_cooldown_seconds(error: GatewayUnavailableError) -> float:
+    cause = error.__cause__
+    if isinstance(cause, httpx.HTTPStatusError):
+        header_delay = retry_after_seconds(cause.response, maximum=_GATEWAY_COOLDOWN_MAX_SECONDS)
+        if header_delay is not None:
+            return max(header_delay, _GATEWAY_COOLDOWN_SECONDS)
+    return _GATEWAY_COOLDOWN_SECONDS
 
 
 def usage_export_caller(authorization: Annotated[str, Header()] = "") -> None:
@@ -131,12 +173,17 @@ async def _org_usage(
         return None, False
     gateway_failed = False
     try:
-        for run_id, error in (await charge_runs(bind, org, query.since, now, skip_gateway=skip_gateway)).items():
+        for run_id, error in (
+            await charge_runs(bind, org, query.since, now, skip_gateway=skip_gateway or _gateway_cooldown.is_open())
+        ).items():
             logger.error("Pricing a run failed", extra={"run_id": str(run_id)}, exc_info=error)
     except GatewayUnavailableError as error:
         gateway_failed = True
-        logger.error("Pricing an org's runs failed", extra={"org_id": str(org.id)}, exc_info=error)
-        sentry_sdk.capture_exception(error)
+        if _gateway_cooldown.trip(_outage_cooldown_seconds(error)):
+            logger.error("Pricing an org's runs failed", extra={"org_id": str(org.id)}, exc_info=error)
+            sentry_sdk.capture_exception(error)
+        else:
+            logger.warning("Skipping Sentry capture during active Gateway outage", extra={"org_id": str(org.id)})
     except Exception as error:
         logger.error("Pricing an org's runs failed", extra={"org_id": str(org.id)}, exc_info=error)
         sentry_sdk.capture_exception(error)
@@ -163,24 +210,27 @@ async def _org_usage(
     )
 
 
-@router.post(
-    "/usage",
-    description="Price each org's runs since its start and return its all-time total with its newest runs. "
-    "Orgs that don't exist are listed in `unknown_org_ids`.",
-)
-def org_usage(request: UsageRequest, bind: Annotated[Engine, Depends(usage_engine)]) -> UsageResponse:
-    now = held_now()
+async def _export_usage(bind: Engine, queries: list[UsageQuery], now: datetime) -> UsageResponse:
     found: list[OrgUsage] = []
     unknown: list[UUID] = []
     gateway_down = False
-    for query in request.orgs:
-        usage, gateway_failed = asyncio.run(_org_usage(bind, query, now, skip_gateway=gateway_down))
+    for query in queries:
+        usage, gateway_failed = await _org_usage(bind, query, now, skip_gateway=gateway_down)
         gateway_down = gateway_down or gateway_failed
         if usage is None:
             unknown.append(query.org_id)
         else:
             found.append(usage)
     return UsageResponse(orgs=found, unknown_org_ids=unknown)
+
+
+@router.post(
+    "/usage",
+    description="Price each org's runs since its start and return its all-time total with its newest runs. "
+    "Orgs that don't exist are listed in `unknown_org_ids`.",
+)
+def org_usage(request: UsageRequest, bind: Annotated[Engine, Depends(usage_engine)]) -> UsageResponse:
+    return asyncio.run(_export_usage(bind, request.orgs, held_now()))
 
 
 @router.put(

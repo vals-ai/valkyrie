@@ -1,4 +1,5 @@
 import fnmatch
+import itertools
 import stat
 import zipfile
 from collections.abc import Collection
@@ -32,6 +33,8 @@ def check_archive(archive: zipfile.ZipFile, *, for_preview: bool = False) -> Non
     entries = archive.infolist()
     if len(entries) > MAX_ENTRIES:
         raise UnsafeArchiveError(f"The archive holds {len(entries)} entries, over the {MAX_ENTRIES} allowed")
+    seen: set[str] = set()
+    files: set[str] = set()
     for entry in entries:
         name = entry.filename
         path = PurePosixPath(name)
@@ -41,12 +44,29 @@ def check_archive(archive: zipfile.ZipFile, *, for_preview: bool = False) -> Non
             and any(len(path.parts) == pattern.count("/") + 1 and path.match(pattern) for pattern in TASK_CONFIG_FILES)
         ):
             raise ArchiveTooLargeError(f"{name} exceeds {MAX_CONFIG_BYTES} bytes")
-        if name.startswith("/") or "\\" in name or ":" in name or ".." in path.parts:
+        if (
+            name.startswith("/")
+            or "\\" in name
+            or ":" in name
+            or ".." in path.parts
+            or (not path.parts and not entry.is_dir())
+        ):
             raise UnsafeArchiveError(f"The archive holds an unsafe path: {name!r}")
         if stat.S_IFMT(entry.external_attr >> 16) not in ALLOWED_FILE_TYPES:
             raise UnsafeArchiveError(f"The archive holds a link or special file: {name!r}")
         if entry.compress_type not in ALLOWED_COMPRESSION:
             raise UnsafeArchiveError(f"The archive compresses {name!r} in a way that isn't accepted")
+        normalized = path.as_posix()
+        if normalized in seen and not (entry.is_dir() and normalized not in files):
+            raise UnsafeArchiveError(f"The archive holds {name!r} more than once")
+        seen.add(normalized)
+        if not entry.is_dir():
+            files.add(normalized)
+    if any(
+        first in files and second.startswith(f"{first}/")
+        for first, second in itertools.pairwise(sorted(seen, key=lambda name: f"{name}/"))
+    ):
+        raise UnsafeArchiveError("The archive uses a file path as a directory")
 
 
 def extract(archive: zipfile.ZipFile, prefixes: Collection[str], destination: Path) -> None:
@@ -55,17 +75,18 @@ def extract(archive: zipfile.ZipFile, prefixes: Collection[str], destination: Pa
         entry
         for entry in archive.infolist()
         if any(
-            entry.filename == prefix
-            or entry.filename.startswith(f"{prefix.rstrip('/')}/")
-            or fnmatch.fnmatchcase(entry.filename, prefix)
+            PurePosixPath(entry.filename).as_posix() == prefix
+            or PurePosixPath(entry.filename).as_posix().startswith(f"{prefix.rstrip('/')}/")
+            or fnmatch.fnmatchcase(PurePosixPath(entry.filename).as_posix(), prefix)
             for prefix in prefixes
         )
     ]
     seen: set[str] = set()
     for entry in selected:
-        if entry.filename in seen:
+        normalized = PurePosixPath(entry.filename).as_posix()
+        if normalized in seen:
             raise UnsafeArchiveError(f"The archive holds {entry.filename!r} more than once")
-        seen.add(entry.filename)
+        seen.add(normalized)
     _check_size(sum(entry.file_size for entry in selected))
     _write_entries(archive, selected, destination, mode="wb")
 

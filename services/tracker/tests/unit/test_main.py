@@ -178,6 +178,11 @@ def _save_service(session: Session, url: str, user_id: str = "local", **auth: st
     session.commit()
 
 
+def _vals_sandbox_secret(monkeypatch: MonkeyPatch, backend: str | None) -> None:
+    secret = {"VALS_SANDBOX_API_URL": "https://1.1.1.1", "VALS_SANDBOX_API_KEY": "key", "VALS_SANDBOX_BACKEND": backend}
+    monkeypatch.setattr("tracker.aws.secrets.SecretsManagerStore.get", AsyncMock(return_value=secret))
+
+
 def _as_user(monkeypatch: MonkeyPatch, user_id: str | None) -> None:
     monkeypatch.setattr(main_module, "AUTH_REQUIRED", True)
     monkeypatch.setattr("tracker.api.run_settings.AUTH_REQUIRED", True)
@@ -3771,6 +3776,69 @@ class TestTrackerAPI:
         queued = mock_launcher.queued_calls[0]["execution_context_json"]["start_benchmark_request"]
         assert queued["sandbox_provider"] == "vals_sandbox"
         assert queued["custom_benchmark_service"] == (_SAVED_URL if custom else None)
+
+    @pytest.mark.description("A run selects the pool secret by provider name and is saved as a Vals Sandbox run.")
+    @pytest.mark.parametrize(
+        ("provider", "secret"), [("vals_sandbox", "default-secret"), ("vals_sandbox_pool", "pool-secret")]
+    )
+    def test_pool_provider_selects_its_own_secret(
+        self,
+        contract: AgentContractRequest,
+        monkeypatch: MonkeyPatch,
+        database_session: Session,
+        mock_launcher: Any,
+        provider: str,
+        secret: str,
+    ) -> None:
+        _as_user(monkeypatch, "U-alice")
+        monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+        monkeypatch.setattr(config, "AWS_SHARED_SECRET_TENANTS", "acme.example")
+        for name, mapped in (("vals_sandbox", "default-secret"), ("vals_sandbox_pool", "pool-secret")):
+            database_session.add(OrgProviderSecret(org_id=TEST_ORG_ID, provider=name, secret_name=mapped))
+        database_session.commit()
+        _vals_sandbox_secret(monkeypatch, "hostpool" if provider == "vals_sandbox_pool" else None)
+
+        response = client.post("/start-benchmark", json=_start_body(contract, sandbox_provider=provider))
+
+        assert response.status_code == 200, response.text
+        saved = database_session.exec(select(Benchmark)).one().arguments
+        queued = mock_launcher.queued_calls[0]["execution_context_json"]["start_benchmark_request"]
+        assert saved.sandbox_provider == queued["sandbox_provider"] == "vals_sandbox"
+        assert saved.sandbox_provider_secret_name == queued["sandbox_provider_secret_name"]
+        assert str(saved.sandbox_provider_secret_name).endswith(secret)
+
+    @pytest.mark.description(
+        "A mapped pool secret that does not select the host pool fails the start and saves no run."
+    )
+    def test_pool_provider_rejects_a_secret_without_the_host_pool(
+        self, contract: AgentContractRequest, monkeypatch: MonkeyPatch, database_session: Session
+    ) -> None:
+        _as_user(monkeypatch, "U-alice")
+        monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+        monkeypatch.setattr(config, "AWS_SHARED_SECRET_TENANTS", "acme.example")
+        database_session.add(OrgProviderSecret(org_id=TEST_ORG_ID, provider="vals_sandbox_pool", secret_name="shared"))
+        database_session.commit()
+        _vals_sandbox_secret(monkeypatch, None)
+
+        response = client.post("/start-benchmark", json=_start_body(contract, sandbox_provider="vals_sandbox_pool"))
+
+        assert response.status_code == 400
+        assert "VALS_SANDBOX_BACKEND" in response.json()["detail"]
+        assert not database_session.exec(select(Benchmark)).all()
+
+    @pytest.mark.description("Without a pool secret, a run on the pool fails and does not use the default secret.")
+    def test_pool_provider_without_a_secret_does_not_fall_back(
+        self, contract: AgentContractRequest, monkeypatch: MonkeyPatch, database_session: Session
+    ) -> None:
+        _as_user(monkeypatch, "U-alice")
+        database_session.add(OrgProviderSecret(org_id=TEST_ORG_ID, provider="vals_sandbox", secret_name="mine"))
+        database_session.commit()
+
+        response = client.post("/start-benchmark", json=_start_body(contract, sandbox_provider="vals_sandbox_pool"))
+
+        assert response.status_code == 400
+        assert "No secret is set for provider vals_sandbox_pool" in response.json()["detail"]
+        assert not database_session.exec(select(Benchmark)).all()
 
     @pytest.mark.description("A run start without a provider secret returns 400.")
     async def test_start_without_a_provider_secret_is_a_400(

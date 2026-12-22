@@ -1384,7 +1384,8 @@ class _QueuedTask:
                 lambda *_: pytest.fail(),
                 {},
                 claim_limit=lambda: 1,
-                can_start=lambda _: True,
+                waits={},
+                can_start=lambda *_: True,
             )
             == 1
         )

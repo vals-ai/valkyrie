@@ -19,6 +19,7 @@ from tracker.api.remote_grader import _worker_service
 from tracker.aws.secrets import SecretsManagerStore
 from tracker.exceptions import BundlerError, InvalidSandboxConfigurationError, SecretConfigurationError
 from tracker.middleware import RequestInputValidationMiddleware
+from tracker.middleware.request_input import MAX_JSON_DEPTH
 
 
 def _build_middleware_app() -> FastAPI:
@@ -113,7 +114,10 @@ def test_middleware_allows_escaped_text_and_binary_uploads() -> None:
 
 
 @pytest.mark.description("Validation error handler serializes non-finite floats and lone surrogates as HTTP 422.")
-@pytest.mark.parametrize("bad_input", [float("-inf"), float("nan"), "\ud800"])
+@pytest.mark.parametrize(
+    "bad_input",
+    [float("-inf"), float("nan"), "\ud800", {"nested": [float("inf"), ("\ud800",)]}],
+)
 async def test_request_validation_handler_sanitizes_unencodable_inputs(bad_input: Any) -> None:
     request = MagicMock()
     request.url.path = "/v1/benchmarks/demo/datasets"
@@ -125,8 +129,55 @@ async def test_request_validation_handler_sanitizes_unencodable_inputs(bad_input
     )
 
     assert response.status_code == 422
-    payload = json.loads(response.body)
-    assert len(payload["detail"]) == 1
+    assert len(json.loads(response.body)["detail"]) == 1
+
+
+@pytest.mark.description("Validation error handler truncates deeply nested inputs instead of raising recursion errors.")
+@pytest.mark.parametrize("container", ["dict", "list", "tuple"])
+async def test_request_validation_handler_caps_deeply_nested_inputs(container: str) -> None:
+    nested: Any = "leaf"
+    for _ in range(1200):
+        if container == "dict":
+            nested = {"a": nested}
+        elif container == "list":
+            nested = [nested]
+        else:
+            nested = (nested,)
+    request = MagicMock()
+    request.url.path = "/v1/benchmarks/demo/datasets/test/versions"
+    response = await tracker_main.request_validation_error_handler(
+        request,
+        RequestValidationError(
+            [{"loc": ("body", "tasks"), "msg": "Input should be valid", "type": "value_error", "input": nested}]
+        ),
+    )
+
+    assert response.status_code == 422
+    assert "<max depth exceeded>" in response.body.decode("utf-8")
+
+
+@pytest.mark.description(
+    "Middleware rejects overly nested JSON bodies with HTTP 400 and allows valid depth or bracket strings."
+)
+@pytest.mark.parametrize(
+    ("raw_body", "expected_status"),
+    [
+        ((b'{"a":' * (MAX_JSON_DEPTH + 1)) + b"1" + (b"}" * (MAX_JSON_DEPTH + 1)), 400),
+        ((b"[" * 1200) + b'"\\u0000"' + (b"]" * 1200), 400),
+        ((b'{"a":' * MAX_JSON_DEPTH) + b"1" + (b"}" * MAX_JSON_DEPTH), 200),
+        (b'{"template": "\\"' + (b"{" * (MAX_JSON_DEPTH + 50)) + b'\\""}', 200),
+    ],
+)
+def test_middleware_enforces_json_nesting_depth(raw_body: bytes, expected_status: int) -> None:
+    response = TestClient(_build_middleware_app()).post(
+        "/items",
+        content=raw_body,
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == expected_status
+    if expected_status == 400:
+        assert "maximum depth" in response.json()["detail"]
 
 
 @pytest.mark.description("Sandbox configuration and bundler handlers return HTTP 400 without reporting to Sentry.")

@@ -11,7 +11,24 @@ from tracker.middleware.request_size import is_streaming_upload
 if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+MAX_JSON_DEPTH = 128
 _SUSPICIOUS_JSON_BYTES = re.compile(rb"\x00|\\[uU]0000|\\[uU][dD][89a-fA-F][0-9a-fA-F]{2}")
+_JSON_STRING_BYTES = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\|$)', re.DOTALL)
+_NON_BRACKET_BYTES = bytes(byte for byte in range(256) if byte not in b"{}[]")
+
+
+def _exceeds_json_depth(body: bytes, *, max_depth: int = MAX_JSON_DEPTH) -> bool:
+    if body.count(b"{") + body.count(b"[") <= max_depth:
+        return False
+    depth = 0
+    for byte in _JSON_STRING_BYTES.sub(b"", body).translate(None, _NON_BRACKET_BYTES):
+        if byte in (123, 91):
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif depth > 0:
+            depth -= 1
+    return False
 
 
 def _contains_surrogate(value: str) -> bool:
@@ -85,6 +102,12 @@ class RequestInputValidationMiddleware:
             return
 
         body = b"".join(chunks)
+        if _exceeds_json_depth(body):
+            await JSONResponse(
+                {"detail": f"Request JSON nesting exceeds maximum depth of {MAX_JSON_DEPTH}"},
+                status_code=400,
+            )(scope, receive, send)
+            return
         if _SUSPICIOUS_JSON_BYTES.search(body):
             try:
                 parsed = json.loads(body)

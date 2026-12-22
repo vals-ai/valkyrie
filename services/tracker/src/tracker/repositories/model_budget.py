@@ -237,15 +237,22 @@ class ModelBudgetRepository:
             )
         )
 
-    def enabled_quota_keys(self, model_keys: Collection[str]) -> dict[str, str]:
+    def enabled_quota_policies(self, model_keys: Collection[str]) -> dict[str, tuple[str, int | None]]:
         return {
-            model_key: quota_key or model_key
-            for model_key, quota_key in self._session.exec(
-                select(col(ModelBudgetPolicyState.model_key), col(ModelBudgetPolicyState.quota_key)).where(
+            model_key: (quota_key or model_key, policy_revision)
+            for model_key, quota_key, policy_revision in self._session.exec(
+                select(
+                    col(ModelBudgetPolicyState.model_key),
+                    col(ModelBudgetPolicyState.quota_key),
+                    col(ModelBudgetPolicyState.policy_revision),
+                ).where(
                     col(ModelBudgetPolicyState.model_key).in_(model_keys), col(ModelBudgetPolicyState.enabled).is_(True)
                 )
             )
         }
+
+    def enabled_quota_keys(self, model_keys: Collection[str]) -> dict[str, str]:
+        return {model_key: quota_key for model_key, (quota_key, _) in self.enabled_quota_policies(model_keys).items()}
 
     def set_quota_pause(self, quota_key: str, reason: str | None, *, deadline: float | None = None) -> bool:
         state = self._session.get(ModelBudgetPolicyState, quota_key, populate_existing=True, with_for_update=True)

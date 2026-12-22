@@ -23,6 +23,28 @@ from tracker.services.model_budgets import policy as budget_policy
 from tracker.types import AgentContractRequest, ModelBudgetBinding
 
 
+@pytest.mark.description("Independent Budget waits keep their own retry times across admission passes.")
+def test_pool_budget_reservation_waits_are_independent(monkeypatch: pytest.MonkeyPatch) -> None:
+    budget = budget_admission.PoolBudgetAdmission()
+    first, second = uuid4(), uuid4()
+    started = datetime(2026, 1, 1, tzinfo=UTC)
+    now = 0.0
+    monkeypatch.setattr(budget_admission, "monotonic", lambda: now)
+    budget.waits[first] = budget_admission.BudgetHeadWait(uuid4(), started, frozenset(), BudgetWaitReason.QUOTA)
+    now = 2.0
+    budget.waits[second] = budget_admission.BudgetHeadWait(uuid4(), started, frozenset(), BudgetWaitReason.QUOTA)
+
+    now = 4.0
+    budget.begin_pass()
+    assert set(budget.waits) == {first, second}
+    now = 5.0
+    budget.begin_pass()
+    assert set(budget.waits) == {second}
+    now = 7.0
+    budget.begin_pass()
+    assert not budget.waits
+
+
 def _offline(url: str, **_kwargs: object) -> httpx.Response:
     raise httpx.ConnectError("offline", request=httpx.Request("POST", url))
 

@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from pydantic import ValidationError
 
@@ -120,6 +122,70 @@ class TestTaskConfig:
     )
     def test_a_size_that_is_not_positive_is_rejected(self, setting: str, complaint: str) -> None:
         assert complaint in _rejection(f"[environment]\n{setting}")
+
+    @pytest.mark.description("Task timeouts reject zero, negative, infinite, and NaN values.")
+    @pytest.mark.parametrize(
+        ("toml", "complaint"),
+        [
+            ("[verifier]\ntimeout_sec = -1", "greater than 0"),
+            ("[verifier]\ntimeout_sec = 0", "greater than 0"),
+            ("[verifier]\ntimeout_sec = inf", "finite number"),
+            ("[verifier]\ntimeout_sec = nan", "finite number"),
+            ("[agent]\ntimeout_sec = -5", "greater than 0"),
+            ("[agent]\ntimeout_sec = nan", "finite number"),
+            ("[environment]\nbuild_timeout_sec = 0", "greater than 0"),
+            ("[environment]\nbuild_timeout_sec = inf", "finite number"),
+            ("[[verifier.collect]]\ncommand = 'sync'\ntimeout_sec = -1", "greater than 0"),
+            ("[[verifier.collect]]\ncommand = 'sync'\ntimeout_sec = nan", "finite number"),
+        ],
+    )
+    def test_non_positive_or_non_finite_timeouts_are_rejected(self, toml: str, complaint: str) -> None:
+        assert complaint in _rejection(toml)
+
+    @pytest.mark.description("Trailing slashes on normalized absolute `workdir` and `skills_dir` paths are stripped.")
+    @pytest.mark.parametrize("section", ["[environment]", "[verifier.environment]"])
+    @pytest.mark.parametrize("field", ["workdir", "skills_dir"])
+    @pytest.mark.parametrize(("path", "expected"), [("/app", "/app"), ("/app/", "/app"), ("/app/sub/", "/app/sub")])
+    def test_trailing_slashes_on_sandbox_paths_are_normalized(
+        self, section: str, field: str, path: str, expected: str
+    ) -> None:
+        config = TaskConfig.parse(f"{section}\n{field} = {json.dumps(path)}")
+        environment = config.environment if section == "[environment]" else config.verifier.environment
+
+        assert environment is not None
+        assert getattr(environment, field) == expected
+
+    @pytest.mark.description("Non-absolute or unnormalized `workdir` and `skills_dir` paths are rejected.")
+    @pytest.mark.parametrize("section", ["[environment]", "[verifier.environment]"])
+    @pytest.mark.parametrize("field", ["workdir", "skills_dir"])
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "",
+            "workspace",
+            "workspace/",
+            "./app",
+            "../../../../etc/passwd",
+            "/",
+            "//",
+            "/app//",
+            "//etc/passwd",
+            "/app/../etc/passwd",
+            "/app/..",
+            "/app/../",
+            "/app/./",
+            "/app/./sub",
+            "/app//sub",
+            "/app\\sub",
+            "/app\x00sub",
+            "/app\nsub",
+            "/app\rsub",
+            "/app\tsub",
+            "/app\x7fsub",
+        ],
+    )
+    def test_non_absolute_or_unnormalized_sandbox_paths_are_rejected(self, section: str, field: str, path: str) -> None:
+        assert f"{field} must be a normalized absolute path" in _rejection(f"{section}\n{field} = {json.dumps(path)}")
 
     @pytest.mark.description("Each stage can set its own network rules.")
     def test_each_stage_can_set_its_own_network_rules(self) -> None:

@@ -2468,7 +2468,7 @@ def _stub_reservation(
     monkeypatch.setattr(budget_client, "post_tracker", post)
 
 
-@pytest.mark.description("An unavailable Budget decision holds the queue head until Budget recovers.")
+@pytest.mark.description("An unavailable Budget decision leaves its task pending until Budget recovers.")
 @pytest.mark.parametrize(("with_disabled_work", "use_default_concurrency"), [(False, False), (True, True)])
 @pytest.mark.usefixtures("budget_service")
 def test_reserved_grant_recovers_after_budget_outage(
@@ -2525,15 +2525,16 @@ def test_reserved_grant_recovers_after_budget_outage(
             reserve_permission=_reserve_grant_permission(postgres_session, scheduler),
             states=budget_policy.preflight_budget_policies(budget_policy_keys(scheduler, pool_id), postgres_session),
             claim_limit=lambda: 1,
-            can_start=lambda _: True,
+            waits={},
+            can_start=lambda *_: True,
         )
         postgres_session.commit()
         return result
 
-    assert grant() == 0
+    assert grant() == int(with_disabled_work)
     if disabled_task is not None:
         postgres_session.refresh(disabled_task)
-        assert disabled_task.status == TaskStatus.PENDING
+        assert disabled_task.status == TaskStatus.BUILDING
         assert disabled_task.model_budget_grant_generation is None
     postgres_session.refresh(task)
     assert task.status == TaskStatus.PENDING
@@ -2552,10 +2553,7 @@ def test_reserved_grant_recovers_after_budget_outage(
     assert requests[0]["attempt_id"] == requests[1]["attempt_id"]
     assert running.status == TaskStatus.IN_PROGRESS
     assert running.model_budget_grant_generation is None
-    if disabled_task is not None:
-        assert grant() == 1
-        postgres_session.refresh(disabled_task)
-        assert disabled_task.status == TaskStatus.BUILDING
+    assert grant() == 0
 
 
 @pytest.mark.description("An executor clears its admission candidate while another transaction holds the task row.")
@@ -2587,16 +2585,17 @@ async def test_queue_clear_does_not_wait_for_task_lock(
     assert _candidate_count(postgres_engine, pool_id) == 0
 
 
-@pytest.mark.description("An unavailable managed head blocks both a healthy quota tail and a legacy tail.")
+@pytest.mark.description("Meter waits pause aliases but unavailable history does not.")
 @pytest.mark.parametrize(
     ("reason", "managed_count", "tail_model"),
     [
         ("shared_meter_unavailable", 2, "healthy"),
+        ("opening_history_unavailable", 1, "alias"),
         ("registry_snapshot_stale", 12, None),
     ],
 )
 @pytest.mark.usefixtures("budget_service")
-def test_unavailable_head_blocks_queue(
+def test_unavailable_dispatches_do_not_block_queue(
     postgres_session: Session,
     budget_cycle: BudgetCycle,
     reason: str,
@@ -2604,7 +2603,7 @@ def test_unavailable_head_blocks_queue(
     tail_model: str | None,
 ) -> None:
     pool_id = reserved_queue_pool_id(queue_pool_id(f"daytona:{uuid4()}"))
-    models = ["held"] * managed_count + [tail_model]
+    models = ["held", *(["alias"] * (managed_count - 1)), tail_model]
     keys = {model for model in models if model is not None}
     tasks = []
     for index, model in enumerate(models):
@@ -2612,20 +2611,28 @@ def test_unavailable_head_blocks_queue(
             postgres_session,
             pool_id,
             [(model if model is not None else "legacy", TaskStatus.PENDING, _ATTEMPT + timedelta(seconds=index))],
+            priority=0 if index == 0 else 1,
         )
         dispatch_id = bind_budget_dispatch(postgres_session, run, model).id if model is not None else None
         _prepare(postgres_session, pool_id, task, dispatch_id=dispatch_id)
         tasks.append(task)
-    ModelBudgetRepository(postgres_session).remember(keys, True)
+    budget_repository = ModelBudgetRepository(postgres_session)
+    budget_repository.remember({"held", "alias"}, True, quota_key="held")
+    if tail_model == "healthy":
+        budget_repository.remember({tail_model}, True)
     postgres_session.commit()
     requests: list[object] = []
     scheduler = SchedulerRepository(postgres_session)
+
+    history_wait = reason == "opening_history_unavailable"
 
     def decide(candidate: Mapping[str, object]) -> Mapping[str, object]:
         model = candidate["model_key"]
         requests.append(model)
         if model == "held":
-            return {"admitted": False, "shared_meter_unavailable": True, "reason": reason}
+            return {"admitted": False, "shared_meter_unavailable": not history_wait, "reason": reason}
+        if model == "alias":
+            return {"admitted": True, "valid_for": "PT30S", "quota_key": "held"}
         return {"admitted": True, "valid_for": "PT30S"}
 
     budget_cycle(decide)
@@ -2641,22 +2648,26 @@ def test_unavailable_head_blocks_queue(
             reserve_permission=permission,
             states=dict.fromkeys(keys, budget_policy.BudgetState.ON),
             claim_limit=lambda: 1,
-            can_start=lambda _: True,
+            waits={},
+            can_start=lambda *_: True,
         )
-        == 0
+        == 1
     )
     postgres_session.commit()
-    assert requests == ["held"]
-    permission.assert_called_once()
+    assert requests == ["held"] + ([tail_model] if tail_model is not None else [])
+    assert permission.call_count == len(requests)
     for task in tasks:
         postgres_session.refresh(task)
-    assert [task.status for task in tasks] == [TaskStatus.PENDING] * len(tasks)
-    assert [task.admission_wait_reason for task in tasks] == ["unreachable", *([None] * (len(tasks) - 1))]
+    assert [task.status for task in tasks] == [TaskStatus.PENDING] * managed_count + [TaskStatus.BUILDING]
+    assert [task.admission_wait_reason for task in tasks] == [
+        "history" if history_wait else "unreachable",
+        *([None] * managed_count),
+    ]
 
 
-@pytest.mark.description("A reservation expiring before admission leaves the head pending without granting the tail.")
+@pytest.mark.description("A reservation expiring before admission leaves the head pending and lets the tail advance.")
 @pytest.mark.usefixtures("budget_service")
-def test_expired_head_claim_stops_pass(postgres_session: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_expired_head_claim_does_not_stop_pass(postgres_session: Session, monkeypatch: pytest.MonkeyPatch) -> None:
     pool_id = reserved_queue_pool_id(queue_pool_id(f"daytona:{uuid4()}"))
     _, run, (held,) = _run(postgres_session, pool_id, [("held", TaskStatus.PENDING, _ATTEMPT)], priority=1)
     dispatch = bind_budget_dispatch(postgres_session, run)
@@ -2702,19 +2713,20 @@ def test_expired_head_claim_stops_pass(postgres_session: Session, monkeypatch: p
             permission,
             {"test-model": budget_policy.BudgetState.ON},
             claim_limit=lambda: 1,
-            can_start=lambda _: True,
+            waits={},
+            can_start=lambda *_: True,
         )
-        == 0
+        == 1
     )
     assert calls == [held.id]
     postgres_session.refresh(held)
     postgres_session.refresh(legacy)
     assert held.status == TaskStatus.PENDING
     assert held.model_budget_grant_binding is None
-    assert legacy.status == TaskStatus.PENDING
+    assert legacy.status == TaskStatus.BUILDING
 
 
-@pytest.mark.description("An unprepared tail retains precedence and a Budget wait stops the pass.")
+@pytest.mark.description("An unprepared task retains precedence even when a prepared task waits for Budget.")
 @pytest.mark.parametrize("mode", ["policy_outage", "reserve_outage", "healthy"])
 @pytest.mark.parametrize("managed_tail", [True, False])
 @pytest.mark.usefixtures("budget_service")
@@ -2767,7 +2779,8 @@ def test_budget_head_and_unprepared_tail_retain_precedence(
             else budget_policy.BudgetState.ON
         },
         claim_limit=lambda: 2,
-        can_start=lambda _: True,
+        waits={},
+        can_start=lambda *_: True,
     )
 
     postgres_session.refresh(held)
@@ -2775,6 +2788,74 @@ def test_budget_head_and_unprepared_tail_retain_precedence(
     assert granted == int(mode == "healthy")
     assert legacy.status == TaskStatus.PENDING
     assert held.status == (TaskStatus.BUILDING if mode == "healthy" else TaskStatus.PENDING)
+
+
+@pytest.mark.description("A Budget wait leaves its dispatch pending without consuming the next run's grant slot.")
+@pytest.mark.parametrize("state", [budget_policy.BudgetState.UNREACHABLE, budget_policy.BudgetState.ON])
+@pytest.mark.usefixtures("budget_service")
+def test_budget_wait_skips_dispatch(
+    postgres_session: Session,
+    postgres_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    state: budget_policy.BudgetState,
+) -> None:
+    pool_id = reserved_queue_pool_id(queue_pool_id(f"daytona:{uuid4()}"))
+    _, run, (head, sibling) = _run(
+        postgres_session,
+        pool_id,
+        [("head", TaskStatus.PENDING, _ATTEMPT), ("sibling", TaskStatus.PENDING, _ATTEMPT + timedelta(seconds=1))],
+        priority=0,
+        concurrency=2,
+    )
+    dispatch = bind_budget_dispatch(postgres_session, run)
+    for task in (head, sibling):
+        _prepare(postgres_session, pool_id, task, dispatch_id=dispatch.id)
+    _, alias_run, (alias_task,) = _run(postgres_session, pool_id, [("alias", TaskStatus.PENDING, _ATTEMPT)], priority=1)
+    _prepare(
+        postgres_session, pool_id, alias_task, dispatch_id=bind_budget_dispatch(postgres_session, alias_run, "alias").id
+    )
+    _, _, (legacy,) = _run(postgres_session, pool_id, [("legacy", TaskStatus.PENDING, _ATTEMPT)], priority=2)
+    _prepare(postgres_session, pool_id, legacy)
+    ModelBudgetRepository(postgres_session).remember({"test-model", "alias"}, True, quota_key="test-model")
+    postgres_session.commit()
+    _stub_reservation(
+        monkeypatch,
+        {"admitted": False, "shared_meter_unavailable": True, "reason": "shared_meter_unavailable"}
+        if state is budget_policy.BudgetState.ON
+        else None,
+    )
+    scheduler = SchedulerRepository(postgres_session)
+
+    assert (
+        grant_prepared_tasks(
+            postgres_session,
+            pool_id,
+            {
+                ("region-a", "sysbox"): _CAPACITY.model_copy(
+                    update={"cpu": ResourceCapacity(total=2 * _DEMAND.vcpu, used=0)}
+                )
+            },
+            scheduler.database_now(),
+            1,
+            _reserve_grant_permission(postgres_session, scheduler),
+            {"test-model": state, "alias": budget_policy.BudgetState.ON},
+            claim_limit=lambda: 1,
+            waits={},
+            can_start=lambda *_: True,
+        )
+        == 1
+    )
+
+    with Session(postgres_engine) as reader:
+        assert reader.get_one(Task, head.id).admission_wait_reason == "unreachable"
+    postgres_session.refresh(head)
+    postgres_session.refresh(sibling)
+    postgres_session.refresh(alias_task)
+    postgres_session.refresh(legacy)
+    assert head.status == sibling.status == alias_task.status == TaskStatus.PENDING
+    assert sibling.admission_wait_reason is None
+    assert alias_task.admission_wait_reason is None
+    assert legacy.status == TaskStatus.BUILDING
 
 
 def _reserved_budget_grants(
@@ -2794,13 +2875,14 @@ def _reserved_budget_grants(
         session.commit()
 
     def grant() -> int:
+        owner._budget_admission.begin_pass()
         with engine.connect() as connection:
-            return owner._commit_grants(connection, context, snapshot, states, 100, lambda _: True)
+            return owner._commit_grants(connection, context, snapshot, states, 100, lambda *_: True)
 
     return grant
 
 
-@pytest.mark.description("A blocked queue head is retried until granted, before probing the next head.")
+@pytest.mark.description("The legacy run advances while the blocked dispatch retries its first task before its next.")
 @pytest.mark.usefixtures("budget_service")
 @pytest.mark.parametrize("task_count", [10, 3])
 def test_reserved_pool_retries_head_then_resumes(
@@ -2838,14 +2920,14 @@ def test_reserved_pool_retries_head_then_resumes(
     budget_cycle(decide)
     grant = _reserved_budget_grants(postgres_engine, org, run, provider_pool, "test-model")
     now = 0.0
-    monkeypatch.setattr(coordinator, "monotonic", lambda: now)
+    monkeypatch.setattr(budget_admission, "monotonic", lambda: now)
 
-    assert grant() == 0
+    assert grant() == 1
     now = 5.0
     assert grant() == 0
     assert requests == [tasks[0].task_id] * 2
     postgres_session.refresh(legacy)
-    assert legacy.status == TaskStatus.PENDING
+    assert legacy.status == TaskStatus.BUILDING
     allow_first = True
     now = 10.0
     assert grant() == 1
@@ -2853,7 +2935,8 @@ def test_reserved_pool_retries_head_then_resumes(
     for task in [*tasks, legacy]:
         postgres_session.refresh(task)
 
-    assert all(task.status == TaskStatus.PENDING for task in [*tasks[1:], legacy])
+    assert all(task.status == TaskStatus.PENDING for task in tasks[1:])
+    assert legacy.status == TaskStatus.BUILDING
     assert tasks[0].status == TaskStatus.BUILDING
     assert tasks[0].model_budget_grant_generation == 1
 
@@ -2965,7 +3048,8 @@ def test_reserved_never_seen_model_at_default_cap(postgres_session: Session, mon
             reserve,
             states,
             claim_limit=lambda: 1,
-            can_start=lambda _: True,
+            waits={},
+            can_start=lambda *_: True,
         )
         == 0
     )
@@ -2982,7 +3066,8 @@ def test_reserved_never_seen_model_at_default_cap(postgres_session: Session, mon
             reserve,
             states,
             claim_limit=lambda: 1,
-            can_start=lambda _: True,
+            waits={},
+            can_start=lambda *_: True,
         )
         == 1
     )
@@ -3041,7 +3126,8 @@ def test_uncapped_budget_respects_priority_and_capacity(
             _reserve_grant_permission(postgres_session, scheduler),
             {"test-model": budget_policy.BudgetState.ON},
             claim_limit=lambda: 2,
-            can_start=lambda _: True,
+            waits={},
+            can_start=lambda *_: True,
         )
         == 1
     )
@@ -3975,7 +4061,8 @@ async def test_promotion_database_error_cleans_up_before_releasing_ownership(
                     lambda *_: pytest.fail(),
                     {},
                     claim_limit=lambda: 1,
-                    can_start=lambda _: True,
+                    waits={},
+                    can_start=lambda *_: True,
                 ) == (0 if delete_fails else 1)
             else:
                 assert SchedulerRepository(session).eligible_task_is(

@@ -10,8 +10,9 @@ from tracker.database.models import SandboxAdmissionCandidate, Task, TaskStatus
 from tracker.domain import BudgetWaitReason
 from tracker.executor.control_store import dispatch_is_live
 from tracker.executor.dispatch_control import dispatch_can_grant_attempt
+from tracker.repositories.model_budget import ModelBudgetRepository
 from tracker.repositories.scheduler import SchedulerRepository
-from tracker.services.model_budgets.admission import BudgetAttempt, attempt_identity, mark_budget_wait
+from tracker.services.model_budgets.admission import BudgetAttempt, BudgetHeadWait, attempt_identity, mark_budget_wait
 from tracker.services.model_budgets.delivery import record_model_grant, retire_attempt_authority
 from tracker.services.model_budgets.policy import (
     BudgetState,
@@ -70,7 +71,8 @@ def grant_prepared_tasks(
     states: Mapping[str, BudgetState],
     *,
     claim_limit: Callable[[], int],
-    can_start: Callable[[int], bool],
+    can_start: Callable[[int, bool], bool],
+    waits: dict[UUID, BudgetHeadWait],
 ) -> int:
     if limit <= 0:
         return 0
@@ -78,12 +80,35 @@ def grant_prepared_tasks(
     enforce = budget_configured()
     uncapped_runs = uncapped_budget_runs(repository, pool_id, states)
     statement = repository.admission_candidate_statement(pool_id, uncapped_runs)
+    waited = False
+
+    def state_for_key(key: str) -> BudgetState:
+        return states.get(key, BudgetState.UNREACHABLE)
 
     def state_for(scope: ModelBudgetDispatchScope | None) -> BudgetState:
-        return scope_budget_state(scope, lambda key: states.get(key, BudgetState.UNREACHABLE))
+        return scope_budget_state(scope, state_for_key)
+
+    def active_keys(scope: ModelBudgetDispatchScope | None) -> set[str]:
+        return {key for key in scope_budget_keys(scope) if state_for_key(key) is not BudgetState.OFF}
 
     def packed(size: int) -> Iterator[SandboxAdmissionCandidate]:
-        return repository.packed_admission_candidates(pool_id, capacities, capacity_read_at, size, statement)
+        blocked_quotas: set[str] = set()
+
+        def skip(candidate: SandboxAdmissionCandidate) -> bool:
+            dispatch_id = candidate.executor_dispatch_id
+            if blocked_quotas and any(quota in blocked_quotas for _, _, quota, _ in policies.get(dispatch_id, ())):
+                return True
+            wait = waits.get(dispatch_id)
+            if wait is None or wait.task_id != candidate.task_row_id or wait.started_at != candidate.attempt_started_at:
+                return False
+            if wait.reason in (BudgetWaitReason.QUOTA, BudgetWaitReason.UNREACHABLE):
+                blocked_quotas.update(quota for _, _, quota, _ in wait.policies)
+            return True
+
+        waiting = [(dispatch_id, wait.task_id, wait.started_at) for dispatch_id, wait in waits.items()]
+        return repository.packed_admission_candidates(
+            pool_id, capacities, capacity_read_at, size, statement, skip=skip, waiting=waiting
+        )
 
     def attempt_key(candidate: SandboxAdmissionCandidate) -> tuple[UUID, datetime, UUID]:
         return candidate.task_row_id, candidate.attempt_started_at, candidate.executor_dispatch_id
@@ -117,16 +142,32 @@ def grant_prepared_tasks(
         return candidate, task, scope, state
 
     granted_count = processed = 0
-    off_dispatches = (
-        {
-            dispatch_id
-            for dispatch_id, scope in repository.pool_budget_scopes(pool_id)
-            if state_for(scope) is BudgetState.OFF
-        }
+    keys_by_dispatch = (
+        {dispatch_id: active_keys(scope) for dispatch_id, scope in repository.pool_budget_scopes(pool_id)}
         if enforce
-        else set()
+        else {}
     )
-    while processed < limit and can_start(processed):
+    off_dispatches = {dispatch_id for dispatch_id, keys in keys_by_dispatch.items() if not keys}
+    model_keys = {key for keys in keys_by_dispatch.values() for key in keys}
+    enabled = ModelBudgetRepository(session).enabled_quota_policies(model_keys) if model_keys else {}
+    policies = {
+        dispatch_id: frozenset((key, state_for_key(key), *enabled.get(key, (key, None))) for key in keys)
+        for dispatch_id, keys in keys_by_dispatch.items()
+    }
+
+    for dispatch_id, cached in tuple(waits.items()):
+        if cached.policies != policies.get(dispatch_id):
+            del waits[dispatch_id]
+
+    def defer(task: Task, dispatch_id: UUID, reason: str) -> None:
+        nonlocal waited
+        mark_budget_wait(task, reason)
+        wait = BudgetHeadWait(task.id, task.started_at, policies[dispatch_id], reason)
+        session.commit()
+        waits[dispatch_id] = wait
+        waited = True
+
+    while processed < limit and can_start(processed, waited):
         remaining = limit - processed
         prefix: list[SandboxAdmissionCandidate] = []
         head = None
@@ -159,7 +200,7 @@ def grant_prepared_tasks(
                 ) not in selected or candidate.executor_dispatch_id not in locked_dispatches:
                     break
                 eligible.append(candidate)
-            if not eligible or not can_start(processed):
+            if not eligible or not can_start(processed, waited):
                 break
             claimed = repository.claim_pending_admissions(
                 [(candidate.task_row_id, candidate.attempt_started_at) for candidate in eligible]
@@ -193,15 +234,17 @@ def grant_prepared_tasks(
             break
         key = attempt_key(head)
         task_id, started_at, dispatch_id = key
+        if dispatch_id not in policies:
+            break
         locked = lock_head(key)
         if locked is None:
             break
         candidate, task, scope, state = locked
         if wait := budget_scope_wait(state):
-            mark_budget_wait(task, wait)
-            break
+            defer(task, dispatch_id, wait)
+            continue
 
-        if not can_start(processed):
+        if not can_start(processed, waited):
             break
         processed += 1
         model_grant: tuple[BudgetAttempt, datetime] | None = None
@@ -232,15 +275,18 @@ def grant_prepared_tasks(
                     continue
                 break
             if isinstance(permission, str):
-                mark_budget_wait(task, permission)
-                break
+                defer(task, dispatch_id, permission)
+                processed -= 1
+                continue
             model_grant = (model_attempt, permission)
 
         valid_until = model_grant[1] if model_grant is not None else None
         if not repository.claim_pending_admissions([(task_id, started_at)], valid_until=valid_until):
-            if model_grant is not None:
-                mark_budget_wait(task, BudgetWaitReason.PENDING)
-            break
+            if model_grant is None:
+                break
+            defer(task, dispatch_id, BudgetWaitReason.PENDING)
+            processed -= 1
+            continue
         if model_grant is None and not fence_budget_off(session, scope_budget_keys(scope)):
             session.rollback()
             break

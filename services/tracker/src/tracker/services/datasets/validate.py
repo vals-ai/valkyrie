@@ -59,6 +59,7 @@ UNSUPPORTED_ENVIRONMENT_KEYS = {"tpu"}
 ENVIRONMENT_TABLES = (("[environment]", ("environment",)), ("[verifier.environment]", ("verifier", "environment")))
 NEWEST_MAJOR_VERSIONS = {"0", "1"}
 ARCHIVE_TASK_ID = "task"
+ENV_VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 @dataclass(frozen=True)
@@ -230,10 +231,13 @@ def _env_problems(config: TaskConfig) -> list[str]:
         "[environment].env": config.environment.env,
         "[verifier].env": config.verifier.env,
         "[solution].env": config.solution.env,
+        **{f"{label}.env": environment.env for label, environment in _verifier_environments(config).items()},
         **{f"[steps.{step.name}.verifier].env": step.verifier.env for step in config.steps},
     }
     for label, env in envs.items():
         for key, value in env.items():
+            if ENV_VAR_NAME.fullmatch(key) is None:
+                problems.append(f"{label} {key!r} is not a valid environment variable name")
             if "${" in value and TEMPLATE.fullmatch(value) is None:
                 problems.append(
                     f"{label} {key} has a partial ${{...}}; a value is either a whole ${{NAME}} or plain text"
@@ -334,11 +338,11 @@ def validate_task(task_dir: Path) -> TaskReport:
         try:
             raw = tomllib.loads(config_path.read_text())
             config = TaskConfig.model_validate(raw)
-        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
-            errors.append(f"{CONFIG_FILE} is not valid TOML: {error}")
-            errors.extend(_step_problems(task_dir, None))
         except ValidationError as error:
             errors.extend(_invalid_fields(error))
+            errors.extend(_step_problems(task_dir, None))
+        except (ValueError, RecursionError) as error:
+            errors.append(f"{CONFIG_FILE} is not valid TOML: {error}")
             errors.extend(_step_problems(task_dir, None))
         else:
             errors.extend(_step_problems(task_dir, config))

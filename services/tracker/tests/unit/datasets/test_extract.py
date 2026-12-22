@@ -117,6 +117,27 @@ class TestExtract:
         with pytest.raises(UnsafeArchiveError, match="more than once"):
             extract(zipfile.ZipFile(buffer), ["tests"], tmp_path)
 
+    @pytest.mark.description("Colliding file, directory, and normalized archive paths are refused.")
+    @pytest.mark.parametrize(
+        "names",
+        [
+            ("tests/test.sh", "tests/test.sh/"),
+            ("tests/test.sh/", "tests/test.sh"),
+            ("tests/test.sh", "tests/./test.sh"),
+            ("tests/test.sh", "tests/test.sh/sub"),
+            ("tests", "tests/test.sh"),
+        ],
+        ids=["file-then-dir", "dir-then-file", "normalized-dup", "file-parent-sub", "file-parent-dir"],
+    )
+    def test_colliding_paths_are_refused(self, tmp_path: Path, names: tuple[str, str]) -> None:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as writer:
+            for name in names:
+                writer.writestr(name, b"" if name.endswith("/") else b"x")
+
+        with pytest.raises(UnsafeArchiveError):
+            extract(zipfile.ZipFile(buffer), ["tests", "tests/test.sh"], tmp_path)
+
     @pytest.mark.description("Executable bits survive and a file stays readable by its owner.")
     def test_executable_bits_survive_and_a_file_stays_readable_by_its_owner(self, tmp_path: Path) -> None:
         buffer = io.BytesIO()

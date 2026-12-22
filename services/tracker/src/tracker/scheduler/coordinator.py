@@ -5,7 +5,6 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from threading import Event
 from time import monotonic
 from typing import cast
@@ -52,7 +51,7 @@ from tracker.scheduler.admissions import (
     retire_expired_grants,
     uncapped_budget_runs,
 )
-from tracker.services.model_budgets.admission import PoolBudgetAdmission
+from tracker.services.model_budgets.admission import PoolBudgetAdmission, reserve_permission
 from tracker.services.model_budgets.policy import (
     BudgetState,
     apply_claim_cycle_policies,
@@ -431,6 +430,7 @@ class PoolCoordinator:
     ) -> int:
         granted = 0
         remaining = _ADMISSION_BATCH_SIZE
+        self._budget_admission.begin_pass()
         while remaining:
             if self.rate_per_minute and not await database_call(
                 lambda: self._rate_available(connection, context.pool_id)
@@ -455,13 +455,13 @@ class PoolCoordinator:
         cancelled = Event()
         remaining = 0
 
-        def can_start(processed: int) -> bool:
+        def can_start(processed: int, waited: bool) -> bool:
             nonlocal remaining
             if cancelled.is_set():
                 return False
             if cache.is_fresh(snapshot):
                 return True
-            if processed:
+            if processed or waited:
                 remaining = limit - processed
             return False
 
@@ -493,7 +493,7 @@ class PoolCoordinator:
         snapshot: CapacitySnapshot,
         states: Mapping[str, BudgetState] | None,
         limit: int,
-        can_start: Callable[[int], bool],
+        can_start: Callable[[int, bool], bool],
     ) -> int:
         if states is None:
             with Session(connection) as session:
@@ -521,12 +521,6 @@ class PoolCoordinator:
                     return 0
                 return available_limit()
 
-            previous_wait = self._budget_admission.wait
-
-            def can_continue(processed: int) -> bool:
-                self._budget_admission.clear_previous_wait(previous_wait, processed)
-                return can_start(processed)
-
             granted = grant_prepared_tasks(
                 session,
                 context.pool_id,
@@ -535,13 +529,13 @@ class PoolCoordinator:
                 available_limit(),
                 states=states,
                 claim_limit=claim_limit,
-                can_start=can_continue,
-                reserve_permission=partial(
-                    self._budget_admission.reserve, session, database_now=repository.database_now, clock=monotonic
+                can_start=can_start,
+                waits=self._budget_admission.waits,
+                reserve_permission=lambda task, attempt, dispatch_id, lock: reserve_permission(
+                    session, task, attempt, dispatch_id, database_now=repository.database_now, lock_current_task=lock
                 ),
             )
             session.commit()
-            self._budget_admission.clear_previous_wait(previous_wait, granted)
             return granted
 
 

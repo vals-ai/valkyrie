@@ -1,5 +1,18 @@
 # Changelog
 
+## v2026.12.22
+
+### Tracker
+
+- Skip Budget-paused dispatches in the shared queue so unrelated runs are not blocked.
+- Add the `vals_sandbox_pool` provider to choose the host pool for one run.
+- Avoid unnecessary scheduling delays during usage stream rotation.
+- Return HTTP 400/422 instead of 500 for deeply nested JSON request payloads.
+- Return HTTP 400 or 422 instead of 500 for colliding archive paths and invalid task TOML.
+- Reject non-positive or non-finite task timeouts and invalid task env names.
+- Reject non-absolute or unnormalized task workdir and skills_dir paths.
+- Normalize trailing slashes on absolute task workdir and skills_dir paths.
+
 ## v2026.12.21.3
 
 ### Tracker

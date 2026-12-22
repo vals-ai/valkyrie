@@ -760,7 +760,38 @@ class SchedulerRepository:
         capacity_read_at: datetime,
         limit: int | None,
         statement: Select[_CandidateRow],
+        *,
+        skip: Callable[[SandboxAdmissionCandidate], bool],
+        waiting: Collection[tuple[UUID, UUID, datetime]],
     ) -> Iterator[SandboxAdmissionCandidate]:
+        if waiting:
+            waiting_candidates = (
+                statement.order_by(None)
+                .with_only_columns(
+                    col(SandboxAdmissionCandidate.executor_dispatch_id).label("dispatch_id"),
+                    col(Task.id).label("task_id"),
+                    col(Task.started_at).label("started_at"),
+                )
+                .where(col(SandboxAdmissionCandidate.admission_ready).is_(True))
+                .where(
+                    tuple_(
+                        col(SandboxAdmissionCandidate.executor_dispatch_id),
+                        col(Task.id),
+                        col(Task.started_at),
+                    ).in_(waiting)
+                )
+                .subquery()
+            )
+            statement = statement.outerjoin(
+                waiting_candidates,
+                waiting_candidates.c.dispatch_id == col(SandboxAdmissionCandidate.executor_dispatch_id),
+            ).where(
+                waiting_candidates.c.dispatch_id.is_(None)
+                | (
+                    tuple_(col(Task.started_at), col(Task.id))
+                    <= tuple_(waiting_candidates.c.started_at, waiting_candidates.c.task_id)
+                )
+            )
         candidates = self._session.exec(statement)
         charged = {key: ActiveReservations(count=0, vcpu=0, memory=0, disk=0, gpu=0) for key in capacities}
         charged.update(self.charged_reservations_by_domain(pool_id, capacity_read_at))
@@ -776,6 +807,8 @@ class SchedulerRepository:
                 unknown_priority = rank
                 continue
             if not candidate.admission_ready:
+                continue
+            if skip(candidate):
                 continue
             build_demand = _reservation_demand(candidate)
             demands = (build_demand,) if grading is None else (build_demand, _reservation_demand(grading))

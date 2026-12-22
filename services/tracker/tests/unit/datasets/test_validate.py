@@ -339,9 +339,14 @@ class TestRequiredFiles:
 
         assert "is not a valid task ID" in problems(report)
 
-    @pytest.mark.description("Invalid toml is reported without other checks crashing.")
-    def test_invalid_toml_is_reported_without_other_checks_crashing(self, tmp_path: Path) -> None:
-        report = validate_task(write_task(tmp_path, "[environment\ncpus = "))
+    @pytest.mark.description("Invalid, oversized-integer, or deeply nested TOML is reported without crashing.")
+    @pytest.mark.parametrize(
+        "toml",
+        ["[environment\ncpus = ", f"x = {'9' * 5000}", f"x = {'[' * 2000}{']' * 2000}"],
+        ids=["syntax", "oversized-int", "deep-nesting"],
+    )
+    def test_invalid_toml_is_reported_without_other_checks_crashing(self, tmp_path: Path, toml: str) -> None:
+        report = validate_task(write_task(tmp_path, toml))
 
         assert "task.toml is not valid TOML" in problems(report)
 
@@ -507,6 +512,18 @@ class TestNotSupportedYet:
             (
                 "[verifier]\nmodels = ['openai/gpt-4o']\nenv = { MODEL_GATEWAY_API_KEY = '${KEY}' }",
                 "[verifier].env can't set MODEL_GATEWAY_API_KEY",
+            ),
+            (
+                '[environment]\nenv = { "BAD-KEY" = "1" }',
+                "[environment].env 'BAD-KEY' is not a valid environment variable name",
+            ),
+            (
+                '[verifier]\nenv = { "1BAD" = "1" }',
+                "[verifier].env '1BAD' is not a valid environment variable name",
+            ),
+            (
+                '[verifier.environment]\ndocker_image = "grader:1"\nenv = { "BAD KEY" = "1" }',
+                "[verifier.environment].env 'BAD KEY' is not a valid environment variable name",
             ),
             ("[verifier]\npassthrough = true", "[verifier].passthrough needs [verifier].models"),
         ],
@@ -768,3 +785,47 @@ class TestSchemaVersion:
 
         assert report.ok
         assert report.warnings == ("schema_version '2.0' is newer than this version reads, so settings may be ignored",)
+
+
+@pytest.mark.description("Task validation rejects relative or traversal sandbox paths in every environment table.")
+@pytest.mark.parametrize(
+    ("toml", "expected"),
+    [
+        (
+            '[environment]\ndocker_image = "ubuntu:24.04"\nworkdir = "../../../../etc/passwd"\n',
+            "[environment].workdir: workdir must be a normalized absolute path",
+        ),
+        (
+            '[environment]\ndocker_image = "ubuntu:24.04"\nskills_dir = "../skills"\n',
+            "[environment].skills_dir: skills_dir must be a normalized absolute path",
+        ),
+        (
+            '[environment]\ndocker_image = "ubuntu:24.04"\n'
+            '[verifier.environment]\ndocker_image = "grader:1"\nworkdir = "../../../../etc/passwd"\n',
+            "[verifier].environment.workdir: workdir must be a normalized absolute path",
+        ),
+        (
+            '[environment]\ndocker_image = "ubuntu:24.04"\n'
+            '[[steps]]\nname = "first"\n'
+            '[steps.verifier.environment]\ndocker_image = "grader:1"\nworkdir = "/app/../etc"\n',
+            "[steps].0.verifier.environment.workdir: workdir must be a normalized absolute path",
+        ),
+    ],
+    ids=["env-workdir", "env-skills-dir", "verifier-workdir", "step-verifier-workdir"],
+)
+def test_sandbox_paths_are_rejected_at_task_validation(tmp_path: Path, toml: str, expected: str) -> None:
+    report = validate_task(write_task(tmp_path, toml))
+
+    assert not report.ok
+    assert expected in problems(report)
+
+
+@pytest.mark.description("Task validation accepts trailing slashes on `workdir` and `skills_dir` and strips them.")
+def test_trailing_slashes_on_sandbox_paths_pass_task_validation(tmp_path: Path) -> None:
+    toml = '[environment]\ndocker_image = "ubuntu:24.04"\nworkdir = "/app/"\nskills_dir = "/skills/"\n'
+
+    report = validate_task(write_task(tmp_path, toml))
+
+    assert report.ok
+    assert report.config is not None
+    assert (report.config.environment.workdir, report.config.environment.skills_dir) == ("/app", "/skills")

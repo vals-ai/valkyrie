@@ -1,6 +1,7 @@
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -14,7 +15,7 @@ from tracker.database.models import Task
 from tracker.domain import BudgetWaitReason, TaskStatus
 from tracker.executor.control_queue import task_attempt_id
 from tracker.repositories.model_budget import ModelBudgetRepository
-from tracker.services.model_budgets.policy import remember_claim_policies
+from tracker.services.model_budgets.policy import BudgetState, remember_claim_policies
 from tracker.types import ModelBudgetDispatchScope, ModelBudgetGrantBinding
 
 _BUDGET_HEAD_RETRY_SECONDS = 5.0
@@ -244,9 +245,9 @@ def _wait_for_reservation(response: ReservationDecision) -> str:
         return BudgetWaitReason.UNREACHABLE
     if response.reason == OPENING_HISTORY_UNAVAILABLE:
         return BudgetWaitReason.HISTORY
-    if response.reason == "claim_expired" or (response.reason or "").startswith("quota_paused: "):
+    if response.reason == "claim_expired":
         return BudgetWaitReason.PENDING
-    if response.reason in {
+    if (response.reason or "").startswith("quota_paused: ") or response.reason in {
         "merged_fit",
         "pacing_bucket",
         "cache_accounting_in_use",
@@ -269,47 +270,18 @@ def bound_attempt(task: Task, binding: ModelBudgetGrantBinding) -> BudgetAttempt
 
 
 @dataclass(frozen=True)
-class _BudgetHeadWait:
-    attempt_id: str
-    dispatch_id: UUID
+class BudgetHeadWait:
+    task_id: UUID
+    started_at: datetime
+    policies: frozenset[tuple[str, BudgetState, str, int | None]]
     reason: str
-    retry_at: float
+    retry_at: float = field(default_factory=lambda: monotonic() + _BUDGET_HEAD_RETRY_SECONDS)
 
 
 @dataclass
 class PoolBudgetAdmission:
-    wait: _BudgetHeadWait | None = None
+    waits: dict[UUID, BudgetHeadWait] = field(default_factory=dict)
 
-    def clear_previous_wait(self, previous_wait: _BudgetHeadWait | None, advanced: int) -> None:
-        if advanced and self.wait is previous_wait:
-            self.wait = None
-
-    def reserve(
-        self,
-        session: Session,
-        task: Task,
-        attempt: BudgetAttempt,
-        dispatch_id: UUID,
-        lock_current_task: Callable[[], Task | None],
-        *,
-        database_now: Callable[[], datetime],
-        clock: Callable[[], float],
-    ) -> datetime | str | None:
-        wait = self.wait
-        if (
-            wait is not None
-            and wait.attempt_id == attempt.attempt_id
-            and wait.dispatch_id == dispatch_id
-            and clock() < wait.retry_at
-        ):
-            return wait.reason
-
-        result = reserve_permission(
-            session, task, attempt, dispatch_id, database_now=database_now, lock_current_task=lock_current_task
-        )
-        self.wait = (
-            _BudgetHeadWait(attempt.attempt_id, dispatch_id, result, clock() + _BUDGET_HEAD_RETRY_SECONDS)
-            if isinstance(result, str)
-            else None
-        )
-        return result
+    def begin_pass(self) -> None:
+        now = monotonic()
+        self.waits = {key: wait for key, wait in self.waits.items() if now < wait.retry_at}

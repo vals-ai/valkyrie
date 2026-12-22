@@ -1,8 +1,11 @@
 import asyncio
 import logging
+import math
 import os
-from datetime import datetime
+import random
+from datetime import UTC, datetime
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from enum import Enum
 from itertools import batched
 from uuid import UUID
@@ -24,6 +27,8 @@ _RUN_SUMS_TIMEOUT_SECONDS = 20
 _RUN_SUMS_CONCURRENCY = 8
 _RUN_SUMS_ATTEMPTS = 3
 _RUN_SUMS_RETRY_BASE_SECONDS = 0.5
+_RUN_SUMS_RETRY_BUDGET_SECONDS = 10.0
+_RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +150,34 @@ class RunSums(BaseModel):
     through: datetime
 
 
+def retry_after_seconds(
+    response: httpx.Response, *, maximum: float | None = None, now: datetime | None = None
+) -> float | None:
+    raw = response.headers.get("Retry-After")
+    if raw is None:
+        return None
+    value = raw.strip()
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        seconds = max(0.0, (retry_at - (now or datetime.now(UTC))).total_seconds())
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return min(seconds, maximum) if maximum is not None else seconds
+
+
+def _retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
+    if response is not None and (header_delay := retry_after_seconds(response)) is not None:
+        return header_delay
+    return _RUN_SUMS_RETRY_BASE_SECONDS * (2**attempt) * random.uniform(0.5, 1.0)
+
+
 async def run_sums(run_ids: list[UUID], project_id: UUID | None) -> RunSums:
     slots = asyncio.Semaphore(_RUN_SUMS_CONCURRENCY)
 
@@ -154,7 +187,10 @@ async def run_sums(run_ids: list[UUID], project_id: UUID | None) -> RunSums:
             "project_id": str(project_id) if index == 0 and project_id else None,
             "project_environment": gateway_project_environment(),
         }
-        for attempt in range(_RUN_SUMS_ATTEMPTS):
+        remaining_retry_budget = _RUN_SUMS_RETRY_BUDGET_SECONDS
+        attempt = 0
+        while True:
+            is_last = attempt + 1 >= _RUN_SUMS_ATTEMPTS
             try:
                 async with slots:
                     response = await client.post(
@@ -162,16 +198,25 @@ async def run_sums(run_ids: list[UUID], project_id: UUID | None) -> RunSums:
                         json=payload,
                         timeout=_RUN_SUMS_TIMEOUT_SECONDS,
                     )
-                if response.status_code >= 500 and attempt + 1 < _RUN_SUMS_ATTEMPTS:
-                    await asyncio.sleep(_RUN_SUMS_RETRY_BASE_SECONDS * (2**attempt))
-                    continue
-                _ = response.raise_for_status()
-                return RunSums.model_validate_json(response.content)
             except httpx.TransportError as error:
-                if isinstance(error, httpx.TimeoutException) or attempt + 1 >= _RUN_SUMS_ATTEMPTS:
+                if isinstance(error, httpx.TimeoutException) or is_last:
                     raise
-                await asyncio.sleep(_RUN_SUMS_RETRY_BASE_SECONDS * (2**attempt))
-        raise AssertionError("unreachable")
+                delay = _retry_delay(attempt)
+                if delay > remaining_retry_budget:
+                    raise
+                remaining_retry_budget -= delay
+                await asyncio.sleep(delay)
+                attempt += 1
+                continue
+            if response.status_code in _RETRYABLE_STATUS_CODES and not is_last:
+                delay = _retry_delay(attempt, response)
+                if delay <= remaining_retry_budget:
+                    remaining_retry_budget -= delay
+                    await asyncio.sleep(delay)
+                    attempt += 1
+                    continue
+            _ = response.raise_for_status()
+            return RunSums.model_validate_json(response.content)
 
     try:
         async with gateway_client() as client:
