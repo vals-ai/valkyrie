@@ -1308,13 +1308,23 @@ def _commit_start(
             gateway_minter_id,
             managed=model_key is not None and gateway_minter_id is not None,
         )
-        budget_uncapped = request.concurrency_was_omitted and (
-            budget_policy.scope_budget_state(
-                dispatch_scope(request.contract, benchmark.model_budget_binding),
-                lambda key: budget_policy.model_budget_state(key, session),
-            )
-            is budget_policy.BudgetState.ON
+        budget_state = budget_policy.scope_budget_state(
+            dispatch_scope(request.contract, benchmark.model_budget_binding),
+            lambda key: budget_policy.model_budget_state(key, session),
         )
+        if budget_state is not budget_policy.BudgetState.OFF:
+            try:
+                if not budget_client.has_opening_history(benchmark.name):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Benchmark '{benchmark.name}' has no usable Budget history from any model.",
+                    )
+            except (httpx.HTTPError, httpx.InvalidURL) as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Model Budget is unavailable; benchmark history could not be verified",
+                ) from exc
+        budget_uncapped = budget_policy.budget_controls_concurrency(benchmark, budget_state)
         try:
             repository = BenchmarkRepository(session)
             projects = ProjectRepository(session)

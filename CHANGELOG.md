@@ -1,5 +1,11 @@
 # Changelog
 
+## v2026.12.21.3
+
+### Tracker
+
+- A Vals Sandbox secret can select the host pool. The default placement does not change.
+
 ## v2026.12.21.2
 
 ### CLI

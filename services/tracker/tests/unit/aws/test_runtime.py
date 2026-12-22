@@ -117,7 +117,7 @@ async def test_managed_sandbox_credential(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(tracker_config, "AUTH_REQUIRED", True)
     monkeypatch.setattr(tracker_config, "MANAGED_VALS_SANDBOX_SECRETS", {reference})
     monkeypatch.setattr(tracker_config, "MANAGED_VALS_SANDBOX_URL", f"https://{stage}.example.com")
-    secret = {"VALS_SANDBOX_API_KEY": "first"}
+    secret = {"VALS_SANDBOX_API_KEY": "first", "VALS_SANDBOX_BACKEND": "hostpool"}
     resolve = AsyncMock(return_value=secret)
     monkeypatch.setattr(SecretsManagerStore, "get", resolve)
     org = OrgContext(id=TEST_ORG_ID, name="runner", storage_key="bucket")
@@ -144,6 +144,7 @@ async def test_managed_sandbox_credential(monkeypatch: pytest.MonkeyPatch) -> No
 
     assert isinstance(provider, ValsSandboxProviderConfig)
     assert provider.VALS_SANDBOX_API_URL == f"https://{stage}.example.com"
+    assert provider.VALS_SANDBOX_BACKEND == "hostpool"
 
     secret["VALS_SANDBOX_API_URL"] = "https://sandbox.example.com@169.254.169.254"
     with pytest.raises(SecretConfigurationError, match="API URL"):

@@ -13,6 +13,7 @@ from sqlalchemy import (
     DateTime,
     Numeric,
     and_,
+    bindparam,
     case,
     false,
     or_,
@@ -58,7 +59,8 @@ from tracker.scheduler.store import (
 from tracker.types import DEFAULT_RUN_CONCURRENCY, MAX_RUN_CONCURRENCY, ModelBudgetDispatchScope
 
 _Statement = TypeVar("_Statement", Select[Any], SelectOfScalar[Any])
-_ADMISSION_SCAN_CHUNK = 256
+_CandidateRow = tuple[UUID, SandboxAdmissionCandidate | None, SandboxGradingReservation | None, int | None, int]
+_ADMISSION_SCAN_CHUNK = 8
 _ACTIVE_STATUSES = (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
 
 _ARGUMENTS = type_coerce(col(Benchmark.arguments), JSON)
@@ -159,6 +161,35 @@ def _grading_attempt_in(statuses: Sequence[TaskStatus]):
         .correlate(SandboxGradingReservation)
         .exists()
     )
+
+
+def _charged_reservations(table: type[SandboxBuildReservation] | type[SandboxGradingReservation]):
+    return (
+        sa_select(
+            col(table.target_id),
+            col(table.sandbox_class),
+            func.count(col(table.task_row_id)),
+            func.sum(col(table.requested_vcpu)),
+            func.sum(col(table.requested_memory)),
+            func.sum(col(table.requested_disk)),
+            func.sum(col(table.requested_gpu)),
+        )
+        .where(col(table.pool_id) == bindparam("pool"))
+        .where(col(table.released_at).is_(None) | (col(table.released_at) > bindparam("cutoff")))
+        .group_by(col(table.target_id), col(table.sandbox_class))
+    )
+
+
+_CHARGED_RESERVATION_STATEMENTS = (
+    _charged_reservations(SandboxBuildReservation),
+    _charged_reservations(SandboxGradingReservation).where(_grading_attempt_in(_ACTIVE_STATUSES)),
+)
+_ADMISSIONS_SINCE_STATEMENT = (
+    sa_select(func.count(col(SandboxBuildReservation.task_row_id)))
+    .where(col(SandboxBuildReservation.pool_id) == bindparam("pool"))
+    .where(col(SandboxBuildReservation.reserved_at) >= bindparam("cutoff"))
+)
+_DATABASE_NOW_STATEMENT = sa_select(func.clock_timestamp())
 
 
 def _pending_tasks(statement: _Statement, open_runs: CTE) -> _Statement:
@@ -687,29 +718,13 @@ class SchedulerRepository:
             .where(~_current_candidate_attempt().exists())
         )
 
-    def packed_admission_candidates(
-        self,
-        pool_id: str,
-        capacities: Mapping[tuple[str, str], SandboxCapacity],
-        capacity_read_at: datetime,
-        limit: int | None,
-        *,
-        uncapped_runs: Collection[UUID] = (),
-    ) -> Iterator[SandboxAdmissionCandidate]:
-        arguments = type_coerce(col(Benchmark.arguments), JSON)
-        priority = arguments["priority"].as_integer()
+    @staticmethod
+    def admission_candidate_statement(pool_id: str, uncapped_runs: Collection[UUID]) -> Select[_CandidateRow]:
+        priority = _ARGUMENTS["priority"].as_integer()
         open_runs = _open_runs(pool_id, uncapped_runs)
-        statement = (
+        return (
             _pending_tasks(
-                Select[
-                    tuple[
-                        UUID,
-                        SandboxAdmissionCandidate | None,
-                        SandboxGradingReservation | None,
-                        int | None,
-                        int,
-                    ]
-                ](
+                Select[_CandidateRow](
                     col(Task.benchmark),
                     SandboxAdmissionCandidate,
                     SandboxGradingReservation,
@@ -737,6 +752,15 @@ class SchedulerRepository:
             .order_by(priority, col(Task.started_at), col(Task.id))
             .execution_options(yield_per=_ADMISSION_SCAN_CHUNK, populate_existing=True)
         )
+
+    def packed_admission_candidates(
+        self,
+        pool_id: str,
+        capacities: Mapping[tuple[str, str], SandboxCapacity],
+        capacity_read_at: datetime,
+        limit: int | None,
+        statement: Select[_CandidateRow],
+    ) -> Iterator[SandboxAdmissionCandidate]:
         candidates = self._session.exec(statement)
         charged = {key: ActiveReservations(count=0, vcpu=0, memory=0, disk=0, gpu=0) for key in capacities}
         charged.update(self.charged_reservations_by_domain(pool_id, capacity_read_at))
@@ -995,7 +1019,7 @@ class SchedulerRepository:
             self._retire_replaced_attempt(task, previous[task.id], now_utc, retire_attempt)
 
     def database_now(self) -> datetime:
-        return self._session.connection().execute(sa_select(func.clock_timestamp())).scalar_one()
+        return self._session.connection().execute(_DATABASE_NOW_STATEMENT).scalar_one()
 
     def reservation_instant(self, reserved_at: datetime) -> datetime:
         return self._session.connection().execute(sa_select(sa_cast(reserved_at, DateTime(timezone=True)))).scalar_one()
@@ -1021,63 +1045,26 @@ class SchedulerRepository:
     def charged_reservations_by_domain(
         self, pool_id: str, capacity_read_at: datetime
     ) -> dict[tuple[str, str], ActiveReservations]:
-        rows = self._session.connection().execute(
-            sa_select(
-                col(SandboxBuildReservation.target_id),
-                col(SandboxBuildReservation.sandbox_class),
-                func.count(col(SandboxBuildReservation.task_row_id)),
-                func.sum(col(SandboxBuildReservation.requested_vcpu)),
-                func.sum(col(SandboxBuildReservation.requested_memory)),
-                func.sum(col(SandboxBuildReservation.requested_disk)),
-                func.sum(col(SandboxBuildReservation.requested_gpu)),
-            )
-            .where(col(SandboxBuildReservation.pool_id) == queue_pool_lock_id(pool_id))
-            .where(
-                col(SandboxBuildReservation.released_at).is_(None)
-                | (col(SandboxBuildReservation.released_at) > capacity_read_at)
-            )
-            .group_by(col(SandboxBuildReservation.target_id), col(SandboxBuildReservation.sandbox_class))
-        )
-        grading_rows = self._session.connection().execute(
-            sa_select(
-                col(SandboxGradingReservation.target_id),
-                col(SandboxGradingReservation.sandbox_class),
-                func.count(col(SandboxGradingReservation.task_row_id)),
-                func.sum(col(SandboxGradingReservation.requested_vcpu)),
-                func.sum(col(SandboxGradingReservation.requested_memory)),
-                func.sum(col(SandboxGradingReservation.requested_disk)),
-                func.sum(col(SandboxGradingReservation.requested_gpu)),
-            )
-            .where(col(SandboxGradingReservation.pool_id) == queue_pool_lock_id(pool_id))
-            .where(_grading_attempt_in(_ACTIVE_STATUSES))
-            .where(
-                col(SandboxGradingReservation.released_at).is_(None)
-                | (col(SandboxGradingReservation.released_at) > capacity_read_at)
-            )
-            .group_by(col(SandboxGradingReservation.target_id), col(SandboxGradingReservation.sandbox_class))
-        )
+        connection = self._session.connection()
+        parameters = {"pool": queue_pool_lock_id(pool_id), "cutoff": capacity_read_at}
         charged: dict[tuple[str, str], ActiveReservations] = {}
-        for target_id, sandbox_class, count, vcpu, memory, disk, gpu in [*rows, *grading_rows]:
-            prior = charged.get(
-                (target_id, sandbox_class), ActiveReservations(count=0, vcpu=0, memory=0, disk=0, gpu=0)
-            )
-            charged[(target_id, sandbox_class)] = ActiveReservations(
-                count=prior.count + count,
-                vcpu=prior.vcpu + vcpu,
-                memory=prior.memory + memory,
-                disk=prior.disk + disk,
-                gpu=prior.gpu + gpu,
-            )
+        for statement in _CHARGED_RESERVATION_STATEMENTS:
+            for target_id, sandbox_class, count, vcpu, memory, disk, gpu in connection.execute(statement, parameters):
+                domain = (target_id, sandbox_class)
+                prior = charged.get(domain, ActiveReservations(count=0, vcpu=0, memory=0, disk=0, gpu=0))
+                charged[domain] = ActiveReservations(
+                    count=prior.count + count,
+                    vcpu=prior.vcpu + vcpu,
+                    memory=prior.memory + memory,
+                    disk=prior.disk + disk,
+                    gpu=prior.gpu + gpu,
+                )
         return charged
 
     def admissions_since(self, pool_id: str, since: datetime) -> int:
         return (
             self._session.connection()
-            .execute(
-                sa_select(func.count(col(SandboxBuildReservation.task_row_id)))
-                .where(col(SandboxBuildReservation.pool_id) == queue_pool_lock_id(pool_id))
-                .where(col(SandboxBuildReservation.reserved_at) >= since)
-            )
+            .execute(_ADMISSIONS_SINCE_STATEMENT, {"pool": queue_pool_lock_id(pool_id), "cutoff": since})
             .scalar_one()
         )
 

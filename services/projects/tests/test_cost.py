@@ -87,6 +87,15 @@ class UsageUpstream:
                     items = [{"rows": [], "asOf": self.as_of, "truncated": self.truncated} for _ in body["requests"]]
                 wrapped = [item if "status" in item else {"status": 200, "body": item} for item in items]
                 return httpx.Response(200, json={"results": wrapped})
+            if request.url.path == "/aggregate/windows":
+                dim = body["dimension"]
+                rows: list[dict[str, Any]] = []
+                if self.batch_results is not None:
+                    for window, item in zip(body["windows"], self.batch_results, strict=False):
+                        item_body = item["body"] if "body" in item else item
+                        for row in item_body.get("rows", []):
+                            rows.append({dim: window["value"], **row})
+                return httpx.Response(200, json={"rows": rows, "asOf": self.as_of, "truncated": self.truncated})
             return httpx.Response(200, json={"rows": self.rows, "asOf": self.as_of, "truncated": self.truncated})
         self.calls.append((request.method, url, headers, body))
         if url == _INTROSPECT:

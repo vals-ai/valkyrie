@@ -1,6 +1,6 @@
 [project]
 name = "create-benchmark-service"
-version = "0.85.3"
+version = "0.86.0"
 description = "Framework for building benchmark services"
 readme = "README.md"
 requires-python = ">=3.12"

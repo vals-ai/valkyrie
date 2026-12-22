@@ -20,7 +20,11 @@ from model_budget_wire import ClaimAttempt as AdmissionClaim
 from model_budget_wire import ClaimFinish as AttemptFinish
 from model_budget_wire import (
     ClaimOwner,
+    HistoryAttempt,
+    HistoryCursor,
+    HistoryPage,
     ModelPolicyResolutionRequest,
+    OpeningHistoryRequest,
 )
 from model_budget_wire import ModelPolicyCapacity as PolicyResolution
 from model_budget_wire import ReservationRequest as AdmissionCandidate
@@ -33,6 +37,7 @@ BUDGET_SERVICE_TOKEN = os.getenv("MODEL_BUDGET_SERVICE_TOKEN", "")
 TRACKER_ID = os.getenv("MODEL_BUDGET_TRACKER_ID", "")
 TRUSTED_GATEWAY_URL = os.getenv("MODEL_BUDGET_GATEWAY_URL", "").rstrip("/")
 GATEWAY_SOURCE = os.getenv("MODEL_BUDGET_GATEWAY_SOURCE", "")
+_DEFAULT_SSL_CONTEXT = httpx.create_ssl_context()
 _cycle_deadline: ContextVar[float | None] = ContextVar("model_budget_cycle_deadline", default=None)
 
 
@@ -97,7 +102,10 @@ def post_tracker(path: str, body: Mapping[str, object]) -> httpx.Response:
             if remaining <= 0:
                 raise httpx.TimeoutException("Model Budget admission cycle exceeded its deadline")
             try:
-                async with asyncio.timeout(remaining), httpx.AsyncClient(timeout=remaining) as client:
+                async with (
+                    asyncio.timeout(remaining),
+                    httpx.AsyncClient(timeout=remaining, verify=_DEFAULT_SSL_CONTEXT) as client,
+                ):
                     return await client.post(url, json=body, headers=headers)
             except TimeoutError as exc:
                 raise httpx.TimeoutException("Model Budget admission request exceeded its deadline") from exc
@@ -107,6 +115,19 @@ def post_tracker(path: str, body: Mapping[str, object]) -> httpx.Response:
     return response
 
 
+def send_history_page(cursor: HistoryCursor | None, attempts: list[HistoryAttempt]) -> HistoryCursor | None:
+    payload = post_tracker(
+        "/v1/history-page",
+        HistoryPage(
+            tracker_id=TRACKER_ID,
+            source=GATEWAY_SOURCE,
+            cursor=cursor,
+            attempts=attempts,
+        ).model_dump(mode="json"),
+    ).json()
+    return HistoryCursor.model_validate(payload) if payload is not None else None
+
+
 def request_reservation(request: AdmissionCandidate) -> ReservationDecision:
     deadline = monotonic() + 2.0
     if (cycle_deadline := _cycle_deadline.get()) is not None:
@@ -114,6 +135,13 @@ def request_reservation(request: AdmissionCandidate) -> ReservationDecision:
     with admission_cycle_deadline(deadline):
         response = post_tracker("/v1/reserve", request.model_dump(mode="json", exclude_unset=True))
     return ReservationDecision.model_validate_json(response.content)
+
+
+def has_opening_history(benchmark_name: str) -> bool:
+    return post_tracker(
+        "/v1/opening-history",
+        OpeningHistoryRequest(tracker_id=TRACKER_ID, benchmark_name=benchmark_name).model_dump(),
+    ).json()
 
 
 def next_budget_claim_sequence() -> int:

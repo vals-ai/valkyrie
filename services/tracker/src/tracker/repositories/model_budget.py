@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, func, select
 
-from model_budget_wire import ClaimFinish, ClaimOutcome, StartupHistoryFinish
+from model_budget_wire import ClaimFinish, ClaimOutcome, HistoryAttempt, HistoryCursor, StartupHistoryFinish
 from tracker.database.models import (
     Benchmark,
     BenchmarkStatus,
@@ -25,10 +25,37 @@ from tracker.database.models import (
 )
 from tracker.database.session import get_session
 from tracker.domain import RUNNABLE_TASK_STATUSES, TaskStatus
+from tracker.executor.control_queue import task_attempt_id
 from tracker.repositories.advisory_lock import advisory_lock_key
 from tracker.types import ModelBudgetDispatchScope, ModelBudgetGrantBinding
 
 _CLAIM_FENCE_KEY = 816376413065400731
+
+
+def history_attempts(session: Session, cursor: HistoryCursor, source: str) -> list[HistoryAttempt]:
+    rows = session.connection().execute(
+        text(
+            """SELECT t.id AS task_row_id, t.task_id, b.id::text AS run_id, b.name AS benchmark_name,
+                      t.started_at AT TIME ZONE 'UTC' AS started_at, t.finished_at AT TIME ZONE 'UTC' AS finished_at,
+                      b.arguments->'contract'->>'model' AS model_key
+               FROM task t JOIN benchmark b ON b.id = t.benchmark
+               WHERE t.status = 'FINISHED' AND t.started_at <= t.finished_at
+                 AND t.finished_at <= (:through AT TIME ZONE 'UTC')
+                 AND (t.finished_at, t.id) >
+                     (coalesce(CAST(:after_finished_at AS timestamptz) AT TIME ZONE 'UTC', '-infinity'),
+                      CAST(:after_task_id AS uuid))
+                 AND b.arguments->'contract'->>'model' <> ''
+                 AND (b.arguments->'contract'->'kwargs'->>'model' = b.arguments->'contract'->>'model') IS NOT FALSE
+                 AND (b.model_budget_binding->>'model_key' = b.arguments->'contract'->>'model') IS NOT FALSE
+                 AND (b.model_budget_binding->>'gateway_source' = :source) IS NOT FALSE
+               ORDER BY t.finished_at, t.id LIMIT 500"""
+        ),
+        {**cursor.model_dump(), "source": source},
+    )
+    return [
+        HistoryAttempt(**row, attempt_id=task_attempt_id(row["task_row_id"], row["started_at"]))
+        for row in rows.mappings()
+    ]
 
 
 class ModelBudgetRepository:

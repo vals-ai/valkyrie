@@ -18,7 +18,21 @@ The caller (usually the Tracker) creates each task's sandbox and sends its `inst
 
 ### Vals Sandbox
 
-`vals_sandbox` runs sandboxes on a [Vals Sandbox](https://github.com/vals-ai/vals-sandbox) server, which places them on AWS Lambda MicroVMs or EC2:
+`vals_sandbox` runs sandboxes on a [Vals Sandbox](https://github.com/vals-ai/vals-sandbox) server. By default, the server selects AWS Lambda MicroVMs or EC2.
+
+#### Host pool opt-in
+
+- Add `"VALS_SANDBOX_BACKEND": "hostpool"` to a separate `vals_sandbox` provider secret. Select that secret only for runs that need the pool.
+- Upgrade Tracker and each service that creates sandboxes to a provider version with this option. Older providers can ignore it.
+- Use a cell with an active x86_64 host pool and access to the private ECR images. Pin each agent and verifier image by SHA-256 digest.
+- GPU requests, built templates, Dockerfiles, root wrappers and Compose sources cannot use this route.
+- Tracker uses a separate queue for the host pool, even with the same org key. The `hostpool-x86_64` domain reserves no Lambda quota and does not measure free host capacity.
+- The server decides whether a host has room. The provider does not select Spot or On-Demand hosts.
+- The provider skips MicroVM image preparation and sends `vals-sandbox:backend=hostpool` in create metadata.
+- The running sandbox must retain the label and report `hostpool`. If placement is wrong, the provider requests deletion only if the label confirms ownership.
+- Check the reported backend and cleanup on a small run first. Select the original secret to restore default placement for new runs.
+
+#### Default placement
 
 - It needs only the server URL and an org API key, and no AWS credentials.
 - Each request's config must carry both. `ValsSandboxProviderConfig.from_env()` reads them from the environment, for a service's own provider.
@@ -40,7 +54,9 @@ The caller (usually the Tracker) creates each task's sandbox and sends its `inst
 - A sandbox that the server has ended raises `SandboxNotFoundError` on its next command, file transfer, or egress change.
 - Queued admission charges each MicroVM sandbox its baseline memory, a quarter of its peak, against the server's quota. A sandbox that goes to EC2 charges nothing.
 - Each server and org key gets its own admission pool, because a key sees only the sandboxes of its own org.
-- `delete_sandboxes(labels)` ends every live sandbox of the org with all the labels in one call, queued ones included.
+- Listing, lookup and cleanup use the create label to separate the pools even while a sandbox is queued. Upgrade all cleanup workers before sharing a key across pools.
+- `delete_sandboxes(labels)` ends every live match in the current pool in one server call. It requires at least one label.
+- A Vals Sandbox server without `without_labels` support also ends host pool matches when the default pool asks.
 
 - Configure the endpoint and org key in the Tracker. Services that connect directly must set their own `VALS_SANDBOX_API_URL` to the exact Tracker endpoint before accepting requests.
 - In a private cell, envd requests use the Sandbox API relay and authenticate with the same org key.

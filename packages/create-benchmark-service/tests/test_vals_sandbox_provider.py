@@ -283,6 +283,136 @@ def test_each_org_key_gets_its_own_admission_pool() -> None:
     assert "vals_sandbox" in priced_provider_types()
 
 
+class TestHostpool:
+    image = ImageSource(image="123456789012.dkr.ecr.us-east-1.amazonaws.com/task@sha256:" + "a" * 64)
+
+    @pytest.fixture
+    def fake(self) -> FakeVals:
+        return FakeVals()
+
+    @pytest.fixture
+    def provider(self, fake: FakeVals) -> ValsSandboxProvider:
+        return ValsSandboxProvider(
+            ValsSandboxProviderConfig(
+                VALS_SANDBOX_API_URL=API, VALS_SANDBOX_API_KEY="org-key", VALS_SANDBOX_BACKEND="hostpool"
+            ),
+            httpx.MockTransport(fake.handle),
+        )
+
+    @pytest.mark.description(
+        "The opted-in provider sends the pool label without changing task labels or network policy."
+    )
+    async def test_create(self, provider: ValsSandboxProvider, fake: FakeVals) -> None:
+        fake.views = [_view(backend="hostpool", labels={"vals-sandbox:backend": "hostpool"})]
+        request = _request(source=self.image, network_block_all=True)
+
+        await provider.prepare_image(request)
+        await provider.create_sandbox(request)
+
+        spec = json.loads(fake.sent("POST", "/v1/sandboxes")[0].content)["spec"]
+        assert spec["metadata"] == {"run-id": "r1", "cbs.name": "task-1", "vals-sandbox:backend": "hostpool"}
+        assert spec["network"] == {"type": "deny_all"}
+        assert request.labels == {"run-id": "r1"}
+        assert not fake.sent("POST", "/v1/templates")
+
+    @pytest.mark.description("A full Lambda quota blocks default placement but does not block the separate host pool.")
+    async def test_admission(self, provider: ValsSandboxProvider, fake: FakeVals) -> None:
+        fake.quotas = [{"arch": "x86_64", "total_gib": 10, "used_gib": 10}]
+        resources = Resources(vcpu=2, memory=4, disk=8)
+        default = fake.provider()
+
+        demand = await provider.reservable_demand(self.image, resources)
+        [domain] = await provider.get_capacity_domains()
+
+        assert provider.admission_pool_id != default.admission_pool_id
+        assert demand == SandboxReservationDemand(
+            target_id="vals-sandbox.test", sandbox_class="hostpool-x86_64", vcpu=0, memory=0, disk=0, gpu=0
+        )
+        assert (domain.target_id, domain.sandbox_class) == (demand.target_id, demand.sandbox_class)
+        assert await provider.get_capacity() is None
+        assert await provider.check_admission(self.image, resources)
+        assert not fake.requests
+        assert not await default.check_admission(self.image, resources)
+
+    @pytest.mark.description("The provider requests deletion when the server does not confirm pool placement.")
+    @pytest.mark.parametrize("backend", [None, "ec2"])
+    async def test_wrong_backend(self, provider: ValsSandboxProvider, fake: FakeVals, backend: str | None) -> None:
+        fake.views = [_view(backend=backend, labels={"vals-sandbox:backend": "hostpool"})]
+
+        with pytest.raises(UnsupportedSandboxConfigError, match="did not confirm"):
+            await provider.create_sandbox(_request(source=self.image))
+
+        assert fake.sent("DELETE", f"/v1/sandboxes/{SANDBOX_ID}")
+
+    @pytest.mark.description("Neither pool deletes a hostpool VM when its create label is missing.")
+    async def test_missing_label(self, provider: ValsSandboxProvider, fake: FakeVals) -> None:
+        fake.views = [_view(backend="hostpool")]
+
+        with pytest.raises(UnsupportedSandboxConfigError, match="admission pool"):
+            await provider.create_sandbox(_request(source=self.image))
+        with pytest.raises(SandboxNotFoundError):
+            await fake.provider().delete_sandbox(SANDBOX_ID)
+
+        assert not fake.sent("DELETE", f"/v1/sandboxes/{SANDBOX_ID}")
+
+    @pytest.mark.description("Cleanup with a shared key and name sees and deletes only the selected pool's sandbox.")
+    @pytest.mark.parametrize("opted_in", [False, True])
+    @pytest.mark.parametrize("state", ["queued", "creating", "running"])
+    async def test_cleanup(self, provider: ValsSandboxProvider, fake: FakeVals, opted_in: bool, state: str) -> None:
+        selected = provider if opted_in else fake.provider()
+        plain = _view(state, backend="microvm" if state == "running" else None)
+        pool = _view(state, backend="hostpool" if state == "running" else None)
+        pool["labels"]["vals-sandbox:backend"] = "hostpool"
+        own, other = (pool, plain) if opted_in else (plain, pool)
+        other["id"] = "sbx-" + "b" * 32
+        fake.pages = [{"items": [other], "next_cursor": "next"}, {"items": [own], "next_cursor": None}] * 3
+
+        assert [item.id async for item in selected.list_sandboxes(SandboxQuery(labels={}))] == [SANDBOX_ID]
+        assert (await selected.get_sandbox("task-1")).id == SANDBOX_ID
+        await selected.delete_sandboxes({"run-id": "r1"})
+
+        [bulk] = fake.sent("POST", "/v1/sandboxes:delete")
+        assert json.loads(bulk.content) == (
+            {"labels": {"run-id": "r1", "vals-sandbox:backend": "hostpool"}}
+            if opted_in
+            else {"labels": {"run-id": "r1"}, "without_labels": ["vals-sandbox:backend"]}
+        )
+        assert not [call for call in fake.requests if call.method == "DELETE"]
+        fake.views = [own]
+        await selected.delete_sandbox(SANDBOX_ID)
+
+        fake.views = [other | {"id": SANDBOX_ID}]
+        with pytest.raises(SandboxNotFoundError):
+            await selected.delete_sandbox(SANDBOX_ID)
+        assert len(fake.sent("DELETE", f"/v1/sandboxes/{SANDBOX_ID}")) == 1
+
+    @pytest.mark.description("Unsupported pool requests fail before any upload, build or create.")
+    @pytest.mark.parametrize(
+        "task",
+        [
+            _request(source=DockerfileSource(dockerfile="/missing/Dockerfile")),
+            _request(source=ImageSource(image="123456789012.dkr.ecr.us-east-1.amazonaws.com/task:latest")),
+            _request(source=image, resources=Resources(vcpu=2, memory=4, disk=8, gpu=1)),
+        ],
+    )
+    async def test_unsupported(self, provider: ValsSandboxProvider, fake: FakeVals, task: SandboxCreateRequest) -> None:
+        with pytest.raises(UnsupportedSandboxConfigError, match="Hostpool requires"):
+            await provider.create_sandbox(task)
+
+        assert not fake.requests
+
+    @pytest.mark.description("Neither task labels nor the host environment can opt a request config into the pool.")
+    async def test_reserved_label(self, fake: FakeVals, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("VALS_SANDBOX_BACKEND", "hostpool")
+
+        with pytest.raises(UnsupportedSandboxConfigError, match="task labels"):
+            await fake.provider().create_sandbox(
+                _request(source=self.image, labels={"vals-sandbox:backend": "hostpool"})
+            )
+
+        assert not fake.requests
+
+
 @pytest.mark.usefixtures("no_sleep")
 async def test_create_sends_the_spec_under_one_idempotency_key_and_waits_until_running() -> None:
     fake = FakeVals()
@@ -1143,13 +1273,14 @@ async def test_delete_ends_the_sandbox_and_reports_one_the_server_does_not_know(
     assert len(fake.sent("DELETE", f"/v1/sandboxes/{SANDBOX_ID}")) == 1
 
 
-async def test_delete_sandboxes_ends_every_live_sandbox_of_a_run_in_one_call() -> None:
+@pytest.mark.description("An empty label filter cannot delete the whole pool.")
+async def test_delete_sandboxes_requires_labels() -> None:
     fake = FakeVals()
 
-    await fake.provider().delete_sandboxes({"Benchmark": "b1", "Id": "r1"})
+    with pytest.raises(UnsupportedSandboxConfigError):
+        await fake.provider().delete_sandboxes({})
 
-    [request] = fake.sent("POST", "/v1/sandboxes:delete")
-    assert json.loads(request.content) == {"labels": {"Benchmark": "b1", "Id": "r1"}}
+    assert not fake.requests
 
 
 async def test_list_sandboxes_filters_by_label_and_creation_time_across_pages() -> None:

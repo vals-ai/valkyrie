@@ -57,6 +57,7 @@
             "pages": [
               "introduction/what-is-valkyrie",
               "get-started/quickstart",
+              "get-started/setup-with-an-agent",
               "get-started/configuration",
               "get-started/sandbox-providers"
             ]
@@ -147,6 +148,10 @@
   },
   "navbar": {
     "links": [
+      {
+        "label": "Web app",
+        "href": "https://valkyrie.vals.ai"
+      },
       {
         "type": "github",
         "href": "https://github.com/vals-ai/Valkyrie"

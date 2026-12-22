@@ -73,6 +73,12 @@ _PEAK_MULTIPLIER = 4
 _MIB_PER_VCPU = 2048
 _MAX_MICROVM_SECONDS = 8 * 60 * 60
 _SANDBOX_CLASS = "microvm-x86_64"
+_HOSTPOOL_CLASS = "hostpool-x86_64"
+_BACKEND_LABEL = "vals-sandbox:backend"
+_HOSTPOOL_IMAGE = re.compile(
+    r"[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9._/-]+"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}"
+)
 _MAX_CREATE_TIMEOUT_SECONDS = 1800
 _MAX_CONTEXT_BYTES = 64 << 20
 _MAX_BUILD_VCPU = 16
@@ -99,6 +105,7 @@ class ValsSandboxProviderConfig(ProviderConfig[Literal["vals_sandbox"]]):
     VALS_SANDBOX_API_KEY: str
     VALS_SANDBOX_TIMEOUT_SECONDS: int = 8 * 60 * 60
     VALS_SANDBOX_DEFAULT_EGRESS: str | None = None
+    VALS_SANDBOX_BACKEND: Literal["hostpool"] | None = None
 
     @classmethod
     def from_env(cls) -> ValsSandboxProviderConfig:
@@ -571,6 +578,7 @@ class ValsSandbox(Sandbox):
 class ValsSandboxProvider(SandboxProvider):
     def __init__(self, config: ValsSandboxProviderConfig, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.timeout_seconds = config.VALS_SANDBOX_TIMEOUT_SECONDS
+        self.backend = config.VALS_SANDBOX_BACKEND
         self.default_network: dict[str, Any] = {"type": "allow_all"}
         if config.VALS_SANDBOX_DEFAULT_EGRESS is not None:
             cidrs, domains = resolve_allowed_addresses(config.VALS_SANDBOX_DEFAULT_EGRESS.split(","))
@@ -625,7 +633,17 @@ class ValsSandboxProvider(SandboxProvider):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + request.provider_timeout
         network = {"type": "deny_all"} if request.network_block_all else self.default_network
+        if _BACKEND_LABEL in request.labels and request.labels[_BACKEND_LABEL] != self.backend:
+            raise UnsupportedSandboxConfigError("Set the backend in VALS_SANDBOX_BACKEND, not in task labels")
+        if self.backend == "hostpool" and (
+            not isinstance(request.source, ImageSource)
+            or not _HOSTPOOL_IMAGE.fullmatch(request.source.image)
+            or request.resources.gpu
+        ):
+            raise UnsupportedSandboxConfigError("Hostpool requires a private ECR image pinned by digest and no GPU")
         spec = _spec(request, await self._template(request, deadline), self.timeout_seconds, network)
+        if self.backend is not None:
+            spec["metadata"][_BACKEND_LABEL] = self.backend
         attempt = 1
         while True:
             view = await self._start(spec, deadline, request.provider_timeout)
@@ -671,6 +689,10 @@ class ValsSandboxProvider(SandboxProvider):
                     await asyncio.sleep(min(_OUTAGE_POLL_SECONDS, max(0.0, deadline - loop.time())))
                     continue
                 view = _View.model_validate(response.json())
+            if view.state == "running" and not self._owns(view):
+                raise UnsupportedSandboxConfigError(f"Sandbox {view.id} does not belong to this admission pool")
+            if self.backend is not None and view.state == "running" and view.backend != self.backend:
+                raise UnsupportedSandboxConfigError(f"Sandbox {view.id} did not confirm backend {self.backend}")
         except BaseException as error:
             # A POST that the server refused made no row. Any other stop leaves a sandbox the caller never gets, so
             # end it now and not at its deadline.
@@ -751,7 +773,8 @@ class ValsSandboxProvider(SandboxProvider):
         """Queue the server's template build of an image that runs on a MicroVM. The template has the source and the
         build resources of the create, so the later create of ``request`` finds the image built."""
         if (
-            not isinstance(request.source, ImageSource)
+            self.backend == "hostpool"
+            or not isinstance(request.source, ImageSource)
             or is_dind(request.source.image)
             or not _baseline_mib(request.resources, self.timeout_seconds)
         ):
@@ -771,24 +794,38 @@ class ValsSandboxProvider(SandboxProvider):
             try:
                 if view is None:
                     view = await post()
-                await self.delete_sandbox(view.id)
+                if self._owns(view):
+                    await self._delete_id(view.id)
                 return
             except _NoAnswer:
                 if loop.time() >= give_up:
                     raise
                 await asyncio.sleep(_OUTAGE_POLL_SECONDS)
 
+    def _owns(self, view: _View) -> bool:
+        return view.labels.get(_BACKEND_LABEL) == self.backend and (
+            self.backend is not None or view.backend != "hostpool"
+        )
+
     async def get_sandbox(self, instance_id: str) -> ValsSandbox:
         """By the server's sandbox ID, or by the CBS name: the Tracker looks up a queued build by the name it gave."""
         if _SANDBOX_ID.fullmatch(instance_id):
             response = await _api(self.api, "GET", f"/v1/sandboxes/{instance_id}")
-            return ValsSandbox(self, _View.model_validate(response.json()))
-        page = await self._page({NAME_KEY: instance_id}, limit=1, cursor=None)
-        if not page.items:
-            raise SandboxNotFoundError(f"no live Vals sandbox is named {instance_id!r}")
-        return ValsSandbox(self, page.items[0])
+            view = _View.model_validate(response.json())
+            if view.id != instance_id or not self._owns(view):
+                raise SandboxNotFoundError(f"no Vals sandbox {instance_id!r} in this admission pool")
+            return ValsSandbox(self, view)
+        async for sandbox in self.list_sandboxes(SandboxQuery(labels={NAME_KEY: instance_id})):
+            return sandbox
+        raise SandboxNotFoundError(f"no live Vals sandbox is named {instance_id!r}")
 
     async def delete_sandbox(self, instance_id: str) -> None:
+        if not _SANDBOX_ID.fullmatch(instance_id):
+            raise SandboxNotFoundError(f"{instance_id!r} is not a Vals sandbox ID")
+        await self.get_sandbox(instance_id)
+        await self._delete_id(instance_id)
+
+    async def _delete_id(self, instance_id: str) -> None:
         if pinned := self.pinned.pop(instance_id, None):
             await pinned.aclose()
         if not _SANDBOX_ID.fullmatch(instance_id):
@@ -796,7 +833,14 @@ class ValsSandboxProvider(SandboxProvider):
         await _api(self.api, "DELETE", f"/v1/sandboxes/{instance_id}")
 
     async def delete_sandboxes(self, labels: Mapping[str, str]) -> None:
-        await _api(self.api, "POST", "/v1/sandboxes:delete", json={"labels": dict(labels)})
+        if not labels:
+            raise UnsupportedSandboxConfigError("Sandbox deletion requires at least one label")
+        # One call, so the server ends every match at once. A server without ``without_labels`` ignores it, and ends the
+        # host pool's matches too.
+        body: dict[str, Any] = {"labels": dict(labels), "without_labels": [_BACKEND_LABEL]}
+        if self.backend is not None:
+            body = {"labels": {**labels, _BACKEND_LABEL: self.backend}}
+        await _api(self.api, "POST", "/v1/sandboxes:delete", json=body)
 
     async def _page(self, labels: Mapping[str, str], limit: int, cursor: str | None) -> _Page:
         """Live sandboxes that carry every one of ``labels``, newest first."""
@@ -806,11 +850,13 @@ class ValsSandboxProvider(SandboxProvider):
             params.append(("cursor", cursor))
         return _Page.model_validate((await _api(self.api, "GET", "/v1/sandboxes", params=params)).json())
 
-    async def list_sandboxes(self, query: SandboxQuery) -> AsyncGenerator[Sandbox, None]:
+    async def list_sandboxes(self, query: SandboxQuery) -> AsyncGenerator[ValsSandbox, None]:
         cursor: str | None = None
         while True:
             page = await self._page(query.labels, limit=min(query.page_size, _MAX_PAGE), cursor=cursor)
             for view in page.items:
+                if not self._owns(view) or not query.labels.items() <= view.labels.items():
+                    continue
                 if query.created_at_lte is None or view.created_at <= query.created_at_lte:
                     yield ValsSandbox(self, view)
             if page.next_cursor is None:
@@ -819,12 +865,16 @@ class ValsSandboxProvider(SandboxProvider):
 
     @property
     def admission_pool_id(self) -> str:
-        """One pool per server and org key: the Tracker cleans a pool's orphans with one key, which sees one org."""
-        return f"vals_sandbox:{self.host}:{self.key_digest}"
+        pool = f"vals_sandbox:{self.host}:{self.key_digest}"
+        return f"{pool}:hostpool" if self.backend == "hostpool" else pool
 
     async def reservable_demand(self, source: SandboxSource, resources: Resources) -> SandboxReservationDemand:
         """Lambda charges the quota with each MicroVM's baseline memory, a quarter of its peak. A sandbox that goes to
         EC2 charges it nothing: the server does not report the EC2 vCPU quota."""
+        if self.backend == "hostpool":
+            return SandboxReservationDemand(
+                target_id=self.host, sandbox_class=_HOSTPOOL_CLASS, vcpu=0, memory=0, disk=0, gpu=0
+            )
         baseline = _baseline_mib(resources, self.timeout_seconds)
         return SandboxReservationDemand(
             target_id=self.host,
@@ -836,7 +886,15 @@ class ValsSandboxProvider(SandboxProvider):
         )
 
     async def get_capacity_domains(self) -> list[SandboxCapacityDomain]:
-        """The baseline memory quota of the cell that serves the org. CPU follows memory at 1 vCPU per 2 GiB."""
+        if self.backend == "hostpool":
+            unmetered = ResourceCapacity(total=0, used=0)
+            return [
+                SandboxCapacityDomain(
+                    target_id=self.host,
+                    sandbox_class=_HOSTPOOL_CLASS,
+                    capacity=SandboxCapacity(cpu=unmetered, memory=unmetered, disk=unmetered),
+                )
+            ]
         capacity = _Capacity.model_validate((await _api(self.api, "GET", "/v1/capacity")).json())
         return [
             SandboxCapacityDomain(
@@ -852,7 +910,6 @@ class ValsSandboxProvider(SandboxProvider):
         ]
 
     async def get_capacity(self) -> SandboxCapacity | None:
-        """The Tracker reads one capacity: the x86_64 MicroVM quota, which every CBS sandbox uses."""
         domains = await self.get_capacity_domains()
         return next((domain.capacity for domain in domains if domain.sandbox_class == _SANDBOX_CLASS), None)
 

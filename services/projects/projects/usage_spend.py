@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -26,11 +27,14 @@ READER_SETTINGS = ("USAGE_API_URL",)
 SETTINGS = (*READER_SETTINGS, "GATEWAY_STAGE")
 TIMEOUT_SECONDS = 15
 BATCH_LIMIT = 20
+WINDOWS_LIMIT = 500
 _LAMBDA_URL_REGION = re.compile(r"\.lambda-url\.([a-z0-9-]+)\.on\.aws(?:/|$)")
 
 
 class AggregateRow(BaseModel):
+    bucket: datetime | None = None
     project: str | None = None
+    managed_key: str | None = Field(default=None, alias="managedKey")
     source: str | None = None
     attribution: str | None = None
     cost_category: str | None = Field(default=None, alias="costCategory")
@@ -162,46 +166,74 @@ class UsageSpend:
             raise SpendUnavailable("Usage API response was truncated")
         return response.as_of, response.rows
 
+    def _window_totals(
+        self,
+        dimension: str,
+        windows: Sequence[tuple[UUID, datetime]],
+        end_bound: datetime,
+        filters: dict[str, str],
+    ) -> dict[UUID, BudgetTotal | None]:
+        totals: dict[UUID, BudgetTotal | None] = {}
+        active: list[tuple[UUID, datetime]] = []
+        for target_id, start in windows:
+            start_utc = _as_utc(start)
+            if start_utc >= end_bound:
+                totals[target_id] = BudgetTotal(Decimal(0), end_bound)
+            else:
+                active.append((target_id, start_utc))
+        for chunk in batched(active, WINDOWS_LIMIT):
+            response = read_response(
+                self._post(
+                    "/aggregate/windows",
+                    {
+                        "environment": self.stage,
+                        "dimension": dimension,
+                        "end": end_bound.isoformat(),
+                        "filters": filters,
+                        "windows": [
+                            {"value": str(target_id), "start": start_utc.isoformat()} for target_id, start_utc in chunk
+                        ],
+                        "measures": ["cost"],
+                    },
+                ),
+                AggregateResponse,
+            )
+            if response.truncated or response.as_of is None:
+                logger.warning("Skipping incomplete Usage API %s window response", dimension)
+                for target_id, _ in chunk:
+                    totals[target_id] = None
+                continue
+            attr = "project" if dimension == "project" else "managed_key"
+            by_id = {
+                getattr(row, attr): row.cost or Decimal(0) for row in response.rows if getattr(row, attr) is not None
+            }
+            for target_id, _ in chunk:
+                totals[target_id] = BudgetTotal(by_id.get(str(target_id), Decimal(0)), response.as_of)
+        return totals
+
     def iter_budget_totals(
         self, projects: Sequence[LimitedProject], key_starts: Mapping[UUID, datetime], now: datetime
     ) -> Iterator[BudgetTotal | None]:
-        scopes = [
-            ("project", project.id, project.since, {"org": str(project.org_id), "project": str(project.id)})
-            for project in projects
-        ] + [("key", key_id, start, {"managedKey": str(key_id)}) for key_id, start in key_starts.items()]
-        last_day = _day_floor(now)
-        results = self._batch(
-            [
-                {
-                    "environment": self.stage,
-                    "range": _usage_range(start, last_day),
-                    "filters": filters,
-                    "measures": ["cost"],
-                }
-                for _, _, start, filters in scopes
-            ]
-        )
-        for (kind, target_id, _, _), item in zip(scopes, results, strict=True):
-            if item.status != 200:
-                logger.warning("Skipping Usage API spend response for %s %s: HTTP %s", kind, target_id, item.status)
-                yield None
-                continue
-            if item.body.get("truncated") is not False:
-                logger.warning("Skipping incomplete Usage API spend response for %s %s", kind, target_id)
-                yield None
-                continue
-            try:
-                response = AggregateResponse.model_validate(item.body)
-            except ValidationError as exc:
-                raise SpendUnavailable("Invalid Usage API budget total response") from exc
-            if response.as_of is None:
-                logger.warning(
-                    "Skipping Usage API spend response without an export watermark for %s %s", kind, target_id
+        end_bound = _day_floor(now) + timedelta(days=1)
+        by_org: dict[UUID, list[LimitedProject]] = defaultdict(list)
+        for project in projects:
+            by_org[project.org_id].append(project)
+        project_totals: dict[UUID, BudgetTotal | None] = {}
+        for org_id, org_projects in by_org.items():
+            project_totals.update(
+                self._window_totals(
+                    "project",
+                    [(project.id, project.since) for project in org_projects],
+                    end_bound,
+                    {"org": str(org_id)},
                 )
-                yield None
-                continue
-            total = sum((row.cost for row in response.rows if row.cost is not None), Decimal(0))
-            yield BudgetTotal(total, response.as_of)
+            )
+        for project in projects:
+            yield project_totals.get(project.id)
+        if key_starts:
+            key_totals = self._window_totals("managedKey", list(key_starts.items()), end_bound, {})
+            for key_id in key_starts:
+                yield key_totals.get(key_id)
 
     def grouped_budget_spend(
         self, projects: Sequence[LimitedProject], now: datetime | None = None

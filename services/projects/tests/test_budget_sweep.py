@@ -48,7 +48,7 @@ class Upstream:
     writes: list[httpx.Request] = field(default_factory=list)
 
     def respond(self, request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/aggregate/batch":
+        if request.url.path == "/aggregate/windows":
             return self.respond_spend(request)
         assert request.url.host == "gateway.test"
         assert request.method in ("PUT", "DELETE")
@@ -67,31 +67,27 @@ class Upstream:
         return httpx.Response(204)
 
     def respond_spend(self, request: httpx.Request) -> httpx.Response:
-        body: dict[str, list[dict[str, object]]] = json.loads(request.content)
-        self.spend_reads.append(body["requests"])
+        body: dict[str, object] = json.loads(request.content)
+        self.spend_reads.append([body])
         if self.spend_failure is not None:
             raise self.spend_failure
-        results: list[dict[str, object]] = []
-        for query in body["requests"]:
-            filters = cast(dict[str, str], query["filters"])
-            if "project" in filters:
-                project_id = UUID(filters["project"])
-                truncated = project_id in self.incomplete_projects
-            else:
-                assert filters == {"managedKey": str(KEY_ID)}
-                project_id = self.key_attributed_project
-                truncated = False
-            results.append(
-                {
-                    "status": 200,
-                    "body": {
-                        "asOf": (NOW - timedelta(minutes=self.age)).isoformat(),
-                        "truncated": truncated,
-                        "rows": [{"cost": str(self.spend.get(project_id, Decimal(0)))}],
-                    },
-                }
-            )
-        return httpx.Response(200, json={"results": results})
+        dimension = cast(str, body["dimension"])
+        windows = cast(list[dict[str, str]], body["windows"])
+        if dimension == "project":
+            requested = [UUID(w["value"]) for w in windows]
+            truncated = any(pid in self.incomplete_projects for pid in requested)
+            rows = [{"project": str(pid), "cost": str(self.spend.get(pid, Decimal(0)))} for pid in requested]
+        else:
+            assert dimension == "managedKey"
+            truncated = False
+            rows = [
+                {"managedKey": w["value"], "cost": str(self.spend.get(self.key_attributed_project, Decimal(0)))}
+                for w in windows
+            ]
+        return httpx.Response(
+            200,
+            json={"asOf": (NOW - timedelta(minutes=self.age)).isoformat(), "truncated": truncated, "rows": rows},
+        )
 
 
 def add_project(session: Session, pid: UUID, org_id: UUID, limit: Decimal | None) -> None:
@@ -271,17 +267,18 @@ def test_retagged_run_still_blocks_key(rig: Rig) -> None:
     upstream.key_attributed_project = OTHER_PID
 
     sweep(rig)
-    (requests,) = upstream.spend_reads
-    assert [request["filters"] for request in requests] == [
-        {"org": str(UUID(int=1)), "project": str(PID)},
-        {"org": str(UUID(int=1)), "project": str(OTHER_PID)},
-        {"managedKey": str(KEY_ID)},
+    (project_req,), (key_req,) = upstream.spend_reads
+    assert project_req["dimension"] == "project"
+    assert project_req["filters"] == {"org": str(UUID(int=1))}
+    assert project_req["end"] == "2026-11-26T00:00:00+00:00"
+    assert project_req["windows"] == [
+        {"value": str(PID), "start": imported_start.isoformat()},
+        {"value": str(OTHER_PID), "start": "2026-11-25T00:00:00+00:00"},
     ]
-    assert [request["range"] for request in requests] == [
-        {"start": imported_start.isoformat(), "end": "2026-11-26T00:00:00+00:00"},
-        {"start": "2026-11-25T00:00:00+00:00", "end": "2026-11-26T00:00:00+00:00"},
-        {"start": "2026-11-01T00:00:00+00:00", "end": "2026-11-26T00:00:00+00:00"},
-    ]
+    assert key_req["dimension"] == "managedKey"
+    assert key_req["filters"] == {}
+    assert key_req["end"] == "2026-11-26T00:00:00+00:00"
+    assert key_req["windows"] == [{"value": str(KEY_ID), "start": "2026-11-01T00:00:00+00:00"}]
     assert [(w.method, w.url.path, w.headers["Authorization"]) for w in upstream.writes] == [
         ("PUT", EXCEEDED_PATH.format(OTHER_PID), "Bearer test-project-key"),
         ("PUT", KEY_PATH.format(KEY_ID), "Bearer test-project-key"),
@@ -489,3 +486,55 @@ def test_limit_raise_clears_only_on_fresh_sweep(rig: Rig) -> None:
         sweeper.sweep_limit_exceeded(database)
         methods.append([w.method for w in upstream.writes])
     assert methods == [["PUT"], ["PUT", "DELETE"], ["PUT", "DELETE"]]
+
+
+@pytest.mark.description(
+    "`UsageSpend.iter_budget_totals` queries `/aggregate/windows` once per org and once for managed keys."
+)
+@pytest.mark.parametrize(
+    ("truncated", "expected_totals"),
+    [
+        (False, [Decimal(15), Decimal("8.5"), Decimal(0), Decimal(4)]),
+        (True, [None, None, None, None]),
+    ],
+    ids=["returns-totals", "truncated-yields-none"],
+)
+def test_iter_budget_totals_uses_windows_endpoint(
+    truncated: bool,
+    expected_totals: list[Decimal | None],
+) -> None:
+    org_id = UUID(int=1)
+    edge_since = datetime(2026, 11, 22, 14, 30, tzinfo=UTC)
+    projects = [
+        LimitedProject(PID, org_id, datetime(2026, 11, 20, tzinfo=UTC), Decimal(100)),
+        LimitedProject(OTHER_PID, org_id, edge_since, Decimal(100)),
+        LimitedProject(UNCAPPED_PID, org_id, datetime(2026, 11, 24, tzinfo=UTC), Decimal(100)),
+    ]
+    calls: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/aggregate/windows"
+        payload = cast(dict[str, object], json.loads(request.content))
+        calls.append(payload)
+        if payload["dimension"] == "project":
+            rows = [
+                {"project": str(PID), "cost": "15"},
+                {"project": str(OTHER_PID), "cost": "8.5"},
+            ]
+        else:
+            rows = [{"managedKey": str(KEY_ID), "cost": "4"}]
+        return httpx.Response(200, json={"asOf": NOW.isoformat(), "truncated": truncated, "rows": rows})
+
+    reader = UsageSpend(
+        url="https://example.lambda-url.us-east-1.on.aws",
+        stage="prod",
+        client=httpx.Client(transport=httpx.MockTransport(respond)),
+        session=boto3.Session(aws_access_key_id="k", aws_secret_access_key="s", region_name="us-east-1"),
+    )
+    totals = list(reader.iter_budget_totals(projects, {KEY_ID: datetime(2026, 11, 25, tzinfo=UTC)}, NOW))
+
+    assert [item.total if item else None for item in totals] == expected_totals
+    assert len(calls) == 2
+    assert calls[0]["dimension"] == "project"
+    assert calls[0]["filters"] == {"org": str(org_id)}
+    assert calls[1]["dimension"] == "managedKey"

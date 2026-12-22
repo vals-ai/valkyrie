@@ -80,6 +80,30 @@ class ClaimOwner(BaseModel):
     tracker_id: str
 
 
+class OpeningHistoryRequest(ClaimOwner):
+    benchmark_name: str
+
+
+class HistoryAttempt(AttemptKey):
+    task_row_id: UUID
+    model_key: str
+    benchmark_name: str
+    started_at: _WireDatetime
+    finished_at: _WireDatetime
+
+
+class HistoryCursor(BaseModel):
+    through: _WireDatetime
+    after_finished_at: _WireDatetime | None
+    after_task_id: UUID | None
+
+
+class HistoryPage(ClaimOwner):
+    source: Literal["dev", "prod"]
+    cursor: HistoryCursor | None
+    attempts: list[HistoryAttempt]
+
+
 class ClaimAttempt(AttemptKey):
     model_key: str
 

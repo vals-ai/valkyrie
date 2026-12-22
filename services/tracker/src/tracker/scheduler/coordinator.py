@@ -17,6 +17,7 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session
 
+from model_budget_wire import HistoryCursor
 from tracker.aws.resolver import resolve_run_aws_runtime
 from tracker.aws.services import CloudRuntimeFactory
 from tracker.clients import model_budget as budget_client
@@ -41,7 +42,7 @@ from tracker.local.runtime import LocalRuntimeFactory
 from tracker.logging import get_logger
 from tracker.repositories.advisory_lock import PostgresAdvisoryLock, task_build_lock_resource_id
 from tracker.repositories.executor_release import ExecutorReleaseRepository
-from tracker.repositories.model_budget import ModelBudgetRepository
+from tracker.repositories.model_budget import ModelBudgetRepository, history_attempts
 from tracker.repositories.scheduler import SchedulerRepository
 from tracker.sandbox import delete_sandbox
 from tracker.scheduler.admissions import (
@@ -567,6 +568,7 @@ class SharedPoolScheduler:
         self._leader_probe = asyncio.Lock()
         self._renewal: asyncio.Task[None] | None = None
         self._budget_cycle: asyncio.Task[None] | None = None
+        self._history_sync: asyncio.Task[None] | None = None
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run(), name="shared-pool-scheduler")
@@ -603,11 +605,12 @@ class SharedPoolScheduler:
                 raise
 
     async def _stop_renewal(self) -> None:
-        if self._renewal is not None:
-            if not self._renewal.cancelling():
-                self._renewal.cancel()
-            await asyncio.shield(asyncio.gather(self._renewal, return_exceptions=True))
-            self._renewal = None
+        for task in (self._renewal, self._history_sync):
+            if task is not None:
+                if not task.cancelling():
+                    task.cancel()
+                await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+        self._renewal = self._history_sync = None
 
     async def _stop_pools(self) -> None:
         tasks = list(self._pools.values())
@@ -809,6 +812,24 @@ class SharedPoolScheduler:
             await self._run_budget_admission_cycle_once(still_leading)
             await asyncio.sleep(max(0, started + _LEASE_RENEW_SECONDS - monotonic()))
 
+    def _send_history_page(self, cursor: HistoryCursor | None) -> HistoryCursor | None:
+        attempts = []
+        if cursor is not None:
+            with Session(self.engine) as session:
+                attempts = history_attempts(session, cursor, budget_client.GATEWAY_SOURCE)
+        return budget_client.send_history_page(cursor, attempts)
+
+    async def _sync_history_loop(self) -> None:
+        while True:
+            try:
+                cursor = await asyncio.to_thread(self._send_history_page, None)
+                while cursor is not None:
+                    cursor = await asyncio.to_thread(self._send_history_page, cursor)
+                return
+            except (httpx.HTTPError, DBAPIError):
+                logger.warning("Model Budget historical snapshot upload failed", exc_info=True)
+                await asyncio.sleep(_LEASE_RENEW_SECONDS)
+
     async def _run(self) -> None:
         try:
             while True:
@@ -821,6 +842,9 @@ class SharedPoolScheduler:
                         if self._renewal is None:
                             self._renewal = asyncio.create_task(
                                 self._renew_budget_loop(), name="model-budget-admission-cycle"
+                            )
+                            self._history_sync = asyncio.create_task(
+                                self._sync_history_loop(), name="model-budget-history-sync"
                             )
                     else:
                         await self._stop_renewal()

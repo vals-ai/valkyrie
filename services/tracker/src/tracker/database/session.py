@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
 import anyio.to_thread
-from sqlalchemy.engine import Engine, URL, make_url
+from sqlalchemy.engine import Engine, URL
 from sqlalchemy.pool import NullPool, QueuePool
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -20,8 +20,6 @@ engine = create_engine(build_database_url(), poolclass=NullPool)
 
 
 def create_budget_cycle_engine(url: str | URL) -> Engine:
-    url = make_url(url)
-    options = " ".join(url.normalized_query.get("options", ()))
     return create_engine(
         url,
         poolclass=QueuePool,
@@ -35,8 +33,6 @@ def create_budget_cycle_engine(url: str | URL) -> Engine:
             "keepalives_idle": 2,
             "keepalives_interval": 1,
             "keepalives_count": 2,
-            "options": f"{options} -c lock_timeout=1000 -c statement_timeout=2000"
-            " -c idle_in_transaction_session_timeout=2000",
         },
     )
 

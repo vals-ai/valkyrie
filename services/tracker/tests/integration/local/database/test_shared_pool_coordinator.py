@@ -81,6 +81,7 @@ from tracker.executor.control_tasks import TaskControl, TaskMutationRequest
 from tracker.repositories import advisory_lock
 from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.repositories.executor_release import ExecutorReleaseRepository
+from tracker.repositories.model_budget import ModelBudgetRepository
 from tracker.repositories.sandbox_build_reservation import SandboxBuildReservationRepository
 from tracker.repositories.scheduler import SchedulerRepository
 from tracker.scheduler.admissions import grant_prepared_tasks, retire_abandoned_builds, retire_expired_grants
@@ -2350,7 +2351,9 @@ def test_budget_cycle_limits_database_checkout(postgres_engine: Engine, monkeypa
     monkeypatch.setattr(coordinator, "budget_cycle_engine", engine)
     monkeypatch.setattr(coordinator, "next_budget_claim_sequence", lambda: 1)
     try:
-        with engine.connect() as connection:
+        with Session(engine) as session:
+            ModelBudgetRepository(session).set_cycle_timeouts()
+            connection = session.connection()
             assert connection.execute(text("SHOW statement_timeout")).scalar_one() == "2s"
             assert connection.execute(text("SHOW lock_timeout")).scalar_one() == "1s"
             assert connection.execute(text("SHOW idle_in_transaction_session_timeout")).scalar_one() == "2s"

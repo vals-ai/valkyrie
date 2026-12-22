@@ -77,14 +77,13 @@ def grant_prepared_tasks(
     repository = SchedulerRepository(session)
     enforce = budget_configured()
     uncapped_runs = uncapped_budget_runs(repository, pool_id, states)
+    statement = repository.admission_candidate_statement(pool_id, uncapped_runs)
 
     def state_for(scope: ModelBudgetDispatchScope | None) -> BudgetState:
         return scope_budget_state(scope, lambda key: states.get(key, BudgetState.UNREACHABLE))
 
     def packed(size: int) -> Iterator[SandboxAdmissionCandidate]:
-        return repository.packed_admission_candidates(
-            pool_id, capacities, capacity_read_at, size, uncapped_runs=uncapped_runs
-        )
+        return repository.packed_admission_candidates(pool_id, capacities, capacity_read_at, size, statement)
 
     def attempt_key(candidate: SandboxAdmissionCandidate) -> tuple[UUID, datetime, UUID]:
         return candidate.task_row_id, candidate.attempt_started_at, candidate.executor_dispatch_id
