@@ -1,0 +1,31 @@
+{
+  "files": [
+    "/app/cache.py",
+    "/app/test_cache.py",
+    "/app/NOTES.md"
+  ],
+  "test_command": [
+    "python3",
+    "-m",
+    "unittest",
+    "/app/test_cache.py"
+  ],
+  "criteria": [
+    {
+      "id": "monotonic_clock",
+      "description": "cache.py uses time.monotonic() for expiry instead of time.time() and purges expired entries accurately in get() and __len__()."
+    },
+    {
+      "id": "thread_safety",
+      "description": "cache.py guards all reads and mutations of the backing store with threading.Lock."
+    },
+    {
+      "id": "bounded_eviction",
+      "description": "TTLCache accepts maxsize (default 128), purges expired entries before evicting, and evicts the oldest entry when still at capacity."
+    },
+    {
+      "id": "tests_and_notes",
+      "description": "test_cache.py tests expiry, eviction, and concurrent access and passes; NOTES.md concisely explains the locking and eviction choices."
+    }
+  ]
+}

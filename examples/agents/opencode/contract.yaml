@@ -1,0 +1,25 @@
+name: opencode
+install_cmd: bash setup.sh
+run_cmd: opencode-run "{problem_statement_path}" "{model}" "{variant}"
+final_output: /logs/opencode
+output_artifacts:
+  - path: opencode/events.jsonl
+    source: /logs/opencode/events.jsonl
+    required: false
+  - path: opencode/session.json
+    source: /logs/opencode/session.json
+    required: false
+  - path: opencode/summary.json
+    source: /logs/opencode/summary.json
+    required: false
+defaults:
+  model:
+    type: str
+    required: true
+    description: Provider and model ID, for example anthropic/claude-sonnet-4-6.
+kwargs:
+  variant:
+    type: str
+    required: false
+    default: ""
+    description: Reasoning effort such as high. Empty keeps the provider default.

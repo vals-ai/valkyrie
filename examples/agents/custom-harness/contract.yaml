@@ -1,0 +1,35 @@
+name: custom-harness
+install_cmd: bash setup.sh
+run_cmd: >-
+  python3 /opt/custom-harness/harness.py "{problem_statement_path}"
+  --task-id "{task_id}" --model "{model}" --max-turns "{max_turns}"
+  --temperature "{temperature}" --base-url "{base_url}"
+final_output: /logs/custom-harness
+output_artifacts:
+  - path: custom-harness/trajectory.json
+    source: /logs/custom-harness/trajectory.json
+    required: false
+  - path: custom-harness/summary.json
+    source: /logs/custom-harness/summary.json
+    required: false
+defaults:
+  model:
+    type: str
+    required: true
+    description: Model ID passed to the chat completions endpoint, for example openai/gpt-4o.
+kwargs:
+  max_turns:
+    type: int
+    required: false
+    default: 15
+    description: Maximum number of rollout turns before stopping.
+  temperature:
+    type: float
+    required: false
+    default: 0.0
+    description: Sampling temperature for the model.
+  base_url:
+    type: str
+    required: false
+    default: ""
+    description: Optional OpenAI-compatible base URL overriding Gateway and OpenAI defaults.

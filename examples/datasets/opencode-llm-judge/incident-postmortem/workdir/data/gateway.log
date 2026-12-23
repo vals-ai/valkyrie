@@ -1,0 +1,9 @@
+2026-12-20T14:00:00Z INFO gateway upstream=billing status=200 latency_ms=42
+2026-12-20T14:01:00Z WARN gateway upstream=billing status=503 req_id=r1 attempt=1 sleep_s=1.0
+2026-12-20T14:01:00Z WARN gateway upstream=billing status=503 req_id=r2 attempt=1 sleep_s=1.0
+2026-12-20T14:01:01Z WARN gateway upstream=billing status=503 req_id=r1 attempt=2 sleep_s=2.0
+2026-12-20T14:01:01Z WARN gateway upstream=billing status=503 req_id=r2 attempt=2 sleep_s=2.0
+2026-12-20T14:01:03Z WARN gateway upstream=billing status=400 req_id=r3 attempt=1 sleep_s=1.0
+2026-12-20T14:01:04Z WARN gateway upstream=billing status=400 req_id=r3 attempt=2 sleep_s=2.0
+2026-12-20T14:01:06Z ERROR gateway upstream=billing status=503 req_id=r1 attempt=8 sleep_s=128.0
+2026-12-20T14:02:10Z INFO gateway upstream=billing status=200 recovered=true

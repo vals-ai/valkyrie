@@ -1,0 +1,11 @@
+[environment]
+docker_image = "python:3.12-slim"
+workdir = "/app"
+
+[agent]
+timeout_sec = 600.0
+
+[verifier]
+timeout_sec = 180.0
+models = ["openai/gpt-4o-mini"]
+passthrough = true

@@ -1,0 +1,6 @@
+{
+  "pass_rate": {
+    "unit": "percent",
+    "description": "Fraction of tasks whose verifier script exited 0 and wrote reward 1."
+  }
+}

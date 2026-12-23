@@ -1,0 +1,24 @@
+{
+  "files": [
+    "/app/src/retry.py",
+    "/app/postmortem.md"
+  ],
+  "criteria": [
+    {
+      "id": "retryable_statuses_only",
+      "description": "src/retry.py retries only 429, 500, 502, 503, and 504, and returns non-retryable statuses like 400 immediately without sleeping."
+    },
+    {
+      "id": "capped_backoff_with_jitter",
+      "description": "src/retry.py caps exponential backoff at max_delay (default 30.0 seconds) and applies bounded randomness/jitter to the sleep duration."
+    },
+    {
+      "id": "accurate_timeline_and_root_cause",
+      "description": "postmortem.md cites the timestamps/events from gateway.log (14:01:00Z 503 wave, synchronized retries, 400 retried, 128s uncapped sleep, 14:02:10Z recovery) and identifies the root cause in retry.py."
+    },
+    {
+      "id": "clear_fix_and_actions",
+      "description": "postmortem.md summarizes the fix and lists at least two concrete engineering follow-up actions."
+    }
+  ]
+}
