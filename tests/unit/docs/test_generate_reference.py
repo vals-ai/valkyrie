@@ -218,10 +218,13 @@ _EXPECTED_TYPES = {
         "UpdateBenchmarkConcurrencyRequest",
         "UpdateBenchmarkConcurrencyResponse",
         "BenchmarkStatus",
+        "ExecutionOutcome",
         "FailureCategory",
         "FailurePhase",
+        "GradingOutcome",
         "Order",
         "RetryMode",
+        "TaskIssue",
         "TaskStatus",
     ),
     "Groups": (

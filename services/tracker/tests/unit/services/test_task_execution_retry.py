@@ -48,10 +48,11 @@ from tracker.database.models import (
     EvaluationResult,
     ExecutorDispatch,
     Task,
+    TaskBreakdown,
 )
 from executor_protocol import ExecutorDispatchStatus
 from tracker.types import AgentContractRequest, ModelBudgetGrantBinding, ModelBudgetGrantHandoff
-from tracker.domain import FailureCategory, FailurePhase, TaskStatus
+from tracker.domain import AgentCausedExitReason, FailureCategory, FailurePhase, TaskStatus
 from tracker.egress import EgressPolicy
 from tracker.egress_proxy.settings import EgressProxyEndpoint
 from tracker.exceptions import (
@@ -2257,7 +2258,7 @@ class TestTaskExecutionRetry:
             == []
         )
 
-    @pytest.mark.description("An eval resume that loses its sandbox resumes again and the task ends `FINISHED`.")
+    @pytest.mark.description("Grading resumes after sandbox loss and keeps the original generation timeout.")
     async def test_eval_resume_loads_recovery_policy_before_handling_sandbox_loss(
         self,
         contract: AgentContractRequest,
@@ -2271,6 +2272,10 @@ class TestTaskExecutionRetry:
             control_postgres_session,
             bound_controls,
         )
+        breakdown = TaskBreakdown(agent_caused_exit_reason=AgentCausedExitReason.TIMEOUT)
+        control_postgres_session.add(breakdown)
+        control_postgres_session.flush()
+        task_row.task_breakdown = breakdown.id
         task_row.status = TaskStatus.EVALUATING
         task_row.eval_resume_state = {"artifact_prefix": "s3://bucket/run"}
         control_postgres_session.add(task_row)
@@ -2308,6 +2313,9 @@ class TestTaskExecutionRetry:
         assert resume_count == 2
         control_postgres_session.refresh(task_row)
         assert task_row.status == TaskStatus.FINISHED
+        query = select(EvaluationResult).where(EvaluationResult.task == task_row.id)
+        evaluation = control_postgres_session.exec(query).one()
+        assert evaluation.agent_caused_exit_reason == AgentCausedExitReason.TIMEOUT
 
     @pytest.mark.description(
         "A retried attempt keeps the replaced attempt's artifacts before its own work, and a failed copy does not stop it."

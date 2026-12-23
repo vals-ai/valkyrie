@@ -4,11 +4,11 @@ from uuid import UUID
 
 import click
 from pydantic import BaseModel
-from valkyrie.sdk.models import FetchTasksRequest, Order, TaskStatus
+from valkyrie.sdk.models import FetchTasksRequest, Order, SingleTaskResponse, TaskStatus
 
 from valkyrie.cli.client import call
 from valkyrie.cli.display import emit, json_option, format_table, one_line, short_local_time
-from valkyrie.display import ago
+from valkyrie.display import ago, task_outcome_text
 
 
 @click.command(name="tasks", help="List tasks with their status and errors.")
@@ -69,6 +69,7 @@ def tasks(
         {
             "Task": one_line(task.task_id),
             "Status": task.status.value,
+            "Outcome": task_outcome_text(task),
             "Category": task.failure_category.value if task.failure_category else "",
             "Reason": one_line(task.error_message or task.admission_wait_reason or ""),
             "Started": short_local_time(task.started_at),
@@ -79,7 +80,7 @@ def tasks(
     ]
     format_table(
         rows,
-        ["Task", "Status", "Category", "Reason", "Started", "Last log", "Finished"],
+        ["Task", "Status", "Outcome", "Category", "Reason", "Started", "Last log", "Finished"],
         total_count=response.total_count,
         item_name="task",
     )
@@ -101,6 +102,9 @@ def _print_detail(response: BaseModel, output_format: str) -> None:
     if output_format == "json":
         emit(response)
         return
-    for key, value in response.model_dump(mode="json").items():
+    values = response.model_dump(mode="json", exclude={"execution_outcome", "grading_outcome", "score"})
+    if isinstance(response, SingleTaskResponse) and (outcome := task_outcome_text(response)):
+        click.echo(f"outcome: {outcome}")
+    for key, value in values.items():
         rendered = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)
         click.echo(f"{key}: {one_line(rendered)}")

@@ -6,7 +6,33 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from valkyrie.sdk.models import FailureCategory
+    from valkyrie.sdk.models import FailureCategory, SingleTaskResponse, TaskSummary
+
+
+_EXECUTION_LABELS = {
+    "COMPLETED": "Completed",
+    "TIMEOUT": "Timed out",
+    "OS_KILLED": "Killed",
+    "FAILED": "Generation failed",
+    "STOPPED": "Stopped",
+}
+_GRADING_LABELS = {
+    "GRADED": "Graded",
+    "GRADING": "Grading",
+    "FAILED": "Grading failed",
+    "NOT_GRADED": "Not graded",
+}
+
+
+def task_outcome_text(task: TaskSummary | SingleTaskResponse) -> str:
+    parts: list[str] = []
+    if task.execution_outcome:
+        parts.append(_EXECUTION_LABELS[task.execution_outcome])
+    if task.grading_outcome:
+        parts.append(_GRADING_LABELS[task.grading_outcome])
+    if task.score is not None:
+        parts.append(f"{task.score:.2f}")
+    return " · ".join(parts)
 
 
 def ago(moment: datetime, now: datetime, *, compact: bool = False) -> str:

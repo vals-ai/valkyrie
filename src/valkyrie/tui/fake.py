@@ -19,8 +19,10 @@ from valkyrie.sdk.models import (
     DatasetResponse,
     DatasetTaskResponse,
     DocentReadingStatus,
+    ExecutionOutcome,
     FailureCategory,
     FetchBenchmarkResponse,
+    GradingOutcome,
     LogEvent,
     SingleTaskResponse,
     TaskArtifactsResponse,
@@ -246,10 +248,7 @@ class FakeSource:
         task = self._task(run, task_id)
         summary = self._summary(run, task)
         evaluation = self._evaluation(run, task) if task.status == TaskStatus.FINISHED else None
-        exit_reason = "exit_code_1" if task.error and task.error[0] == FailureCategory.AGENT else None
-        return SingleTaskResponse(
-            **summary.model_dump(), evaluation_result=evaluation, agent_caused_exit_reason=exit_reason
-        )
+        return SingleTaskResponse(**summary.model_dump(), evaluation_result=evaluation)
 
     async def trajectory(self, run_id: UUID, task_id: str) -> TaskTrace | None:
         self._advance()
@@ -598,6 +597,16 @@ class FakeSource:
 
     def _summary(self, run: _Run, task: _Task) -> TaskSummary:
         category, message = task.error or (None, None)
+        execution_outcome = {
+            TaskStatus.FINISHED: ExecutionOutcome.COMPLETED,
+            TaskStatus.STOPPED: ExecutionOutcome.STOPPED,
+        }.get(task.status)
+        grading_outcome = {
+            TaskStatus.EVALUATING: GradingOutcome.GRADING,
+            TaskStatus.FINISHED: GradingOutcome.GRADED,
+            TaskStatus.STOPPED: GradingOutcome.NOT_GRADED,
+        }.get(task.status)
+        score = (1.0 if task.resolved else 0.0) if grading_outcome == GradingOutcome.GRADED else None
         return TaskSummary(
             id=uuid5(NAMESPACE_URL, f"{run.row.id}/{task.task_id}"),
             task_id=task.task_id,
@@ -606,6 +615,9 @@ class FakeSource:
             finished_at=task.finished_at,
             error_message=message,
             failure_category=category,
+            execution_outcome=execution_outcome,
+            grading_outcome=grading_outcome,
+            score=score,
         )
 
     def _log(self, run: _Run, task: _Task) -> list[LogEvent]:

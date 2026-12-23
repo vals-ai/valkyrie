@@ -30,9 +30,17 @@ from tracker.database.models import (
     ExecutorRelease,
     FinalEvaluation,
     Org,
+    TaskBreakdown,
 )
 from tracker.database.session import get_session
-from tracker.domain import BenchmarkStatus, BudgetWaitReason, TaskStatus
+from tracker.domain import (
+    AgentCausedExitReason,
+    BenchmarkStatus,
+    BudgetWaitReason,
+    FailureCategory,
+    FailurePhase,
+    TaskStatus,
+)
 from tracker.local.resources import LocalResources
 from tracker.types import LocalBenchmarkArguments, ModelBudgetBinding
 
@@ -573,9 +581,10 @@ class TestBenchmarkTaskListing:
             normalized_statement = " ".join(statement.split())
             if normalized_statement.upper().startswith("SELECT") and " FROM task" in normalized_statement:
                 task_queries.append(normalized_statement)
-        assert len(task_queries) == 2
-        page_query = next(statement for statement in task_queries if " ORDER BY " in statement)
+        assert len(task_queries) == 3
+        page_query = next(statement for statement in task_queries if " OFFSET " in statement)
         count_query = next(statement for statement in task_queries if "COUNT(" in statement.upper())
+        assert "ORDER BY" in page_query.upper()
         assert "CASE WHEN" in page_query.upper()
         assert "COUNT(*)" in count_query.upper()
 
@@ -970,8 +979,87 @@ class TestBenchmarkTaskSearch:
         assert response_body["total_count"] == 1
         assert response_body["tasks"][0]["task_id"] == "astropy__13033"
 
+    @pytest.mark.description("Task lists and details agree on execution and grading outcomes.")
+    def test_get_benchmark_tasks_summarizes_overlapping_issues(
+        self, client: TestClient, database_session: Session
+    ) -> None:
+        benchmark = make_benchmark(name="outcomes-run", status=BenchmarkStatus.FINISHED, session=database_session)
+        breakdown = TaskBreakdown(agent_caused_exit_reason=AgentCausedExitReason.TIMEOUT)
+        database_session.add(breakdown)
+        database_session.flush()
+        timed_out = make_task(benchmark, "timed-out", status=TaskStatus.ERROR)
+        timed_out.task_breakdown = breakdown.id
+        killed = make_task(benchmark, "killed-zero", status=TaskStatus.FINISHED)
+        infrastructure = make_task(benchmark, "sandbox", status=TaskStatus.ERROR)
+        unknown = make_task(benchmark, "unknown", status=TaskStatus.PENDING)
+        database_session.add_all([timed_out, killed, infrastructure, unknown])
+        database_session.flush()
+        database_session.add_all(
+            [
+                ErrorResult(
+                    org_id=benchmark.org_id,
+                    task=timed_out.id,
+                    error_message="grading failed",
+                    category=FailureCategory.BENCHMARK_SERVICE,
+                    phase=FailurePhase.EVALUATION,
+                ),
+                EvaluationResult(
+                    org_id=benchmark.org_id,
+                    task=killed.id,
+                    agent_caused_exit_reason=AgentCausedExitReason.OS_KILLED,
+                    result={"rewards": {"reward": 0.0}},
+                ),
+                ErrorResult(
+                    org_id=benchmark.org_id,
+                    task=infrastructure.id,
+                    error_message="provider unavailable",
+                    category=FailureCategory.INFRASTRUCTURE,
+                    phase=FailurePhase.SANDBOX,
+                ),
+            ]
+        )
+        database_session.commit()
+
+        url = f"/benchmarks/{benchmark.id}/tasks"
+        headers = {"X-Api-Key": "fake"}
+        response = client.get(url, headers=headers).json()
+        listed = {task["task_id"]: task for task in response["tasks"]}
+        expected = {
+            timed_out.task_id: ("ERROR", "TIMEOUT", "FAILED"),
+            killed.task_id: ("FINISHED", "OS_KILLED", "GRADED"),
+            infrastructure.task_id: ("ERROR", None, "NOT_GRADED"),
+            unknown.task_id: ("PENDING", None, None),
+        }
+        assert response["issue_counts"] == {
+            "timed_out": 1,
+            "timed_out_graded": 0,
+            "killed": 1,
+            "grading_failed": 1,
+            "infrastructure": 1,
+        }
+        for task_id, outcomes in expected.items():
+            detail = client.get(f"{url}/{task_id}", headers=headers).json()
+            for task in (listed[task_id], detail):
+                assert (task["status"], task["execution_outcome"], task["grading_outcome"]) == outcomes
+        assert listed[timed_out.task_id]["failure_phase"] == "evaluation"
+        assert listed[timed_out.task_id]["error_message"] == "grading failed"
+        assert listed[infrastructure.task_id]["failure_phase"] == "sandbox"
+        assert listed[infrastructure.task_id]["error_message"] == "provider unavailable"
+
+        filtered = client.get(
+            url,
+            params={"issue": "killed", "outcome": "unsolved"},
+            headers=headers,
+        ).json()
+        (listed_killed,) = filtered["tasks"]
+        killed_detail = client.get(f"{url}/{killed.task_id}", headers=headers).json()
+        assert filtered["total_count"] == 1
+        assert listed_killed["task_id"] == killed_detail["task_id"] == killed.task_id
+        assert listed_killed["reward"] == killed_detail["reward"] == 0.0
+        assert listed_killed["score"] == killed_detail["score"] == 0.0
+
     @pytest.mark.description(
-        "Listing run tasks on Postgres returns rewards and stderr when stored JSON contains null bytes."
+        "Filtering graded timeouts on Postgres preserves rewards and stderr when stored JSON contains null bytes."
     )
     def test_get_benchmark_tasks_handles_null_bytes_in_postgres_json(
         self, client: TestClient, local_app: FastAPI
@@ -984,12 +1072,13 @@ class TestBenchmarkTaskSearch:
                 seed_session.commit()
                 benchmark = make_benchmark(name="null-byte-run", status=BenchmarkStatus.FINISHED, session=seed_session)
                 task = make_task(benchmark, "task-null", status=TaskStatus.FINISHED)
-                seed_session.add(task)
+                seed_session.add_all([task, make_task(benchmark, "task-pending")])
                 seed_session.flush()
                 seed_session.add(
                     EvaluationResult(
                         org_id=benchmark.org_id,
                         task=task.id,
+                        agent_caused_exit_reason=AgentCausedExitReason.TIMEOUT,
                         result={"rewards": {"reward": 1.0}, "rationale": "face amount \x00 tail"},
                     )
                 )
@@ -1011,7 +1100,7 @@ class TestBenchmarkTaskSearch:
             local_app.dependency_overrides[get_session] = postgres_request_session
             try:
                 response = client.get(
-                    f"/benchmarks/{benchmark.id}/tasks",
+                    f"/benchmarks/{benchmark.id}/tasks?issue=timed_out_graded",
                     headers={"X-Api-Key": "fake"},
                 )
             finally:
@@ -1025,4 +1114,6 @@ class TestBenchmarkTaskSearch:
             body = response.json()
             assert body["solved_count"] == 1
             assert body["score_stderr"] == 0.0
+            assert body["total_count"] == body["issue_counts"]["timed_out_graded"] == 1
             assert body["tasks"][0]["reward"] == 1.0
+            assert body["tasks"][0]["agent_caused_exit_reason"] == "TIMEOUT"

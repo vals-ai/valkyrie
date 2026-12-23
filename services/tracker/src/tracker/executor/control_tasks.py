@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 import httpx
 from pydantic import AwareDatetime, BaseModel, Field
 
-from tracker.domain import BenchmarkStatus, FailureCategory, FailurePhase, TaskStatus
+from tracker.domain import AgentCausedExitReason, BenchmarkStatus, FailureCategory, FailurePhase, TaskStatus
 from tracker.egress_proxy.resolve import AttemptStoppedError
 from tracker.exceptions import ExecutionAuthorityRevoked
 from tracker.executor.control_client import ControlClient
@@ -229,6 +229,7 @@ class TaskFailureRequest(BaseModel):
     expected_status: TaskStatus | None
     retry_scheduled: bool
     failed_attempt_number: int | None
+    agent_caused_exit_reason: AgentCausedExitReason | None = None
 
 
 class SourceRejectionRequest(BaseModel):
@@ -259,6 +260,7 @@ class TaskBreakdownRequest(BaseModel):
     attempt: AttemptRef
     sandbox_build_duration: float
     agent_run_duration: float
+    agent_caused_exit_reason: AgentCausedExitReason | None = None
 
 
 class NativeOutputRequest(BaseModel):
@@ -276,6 +278,18 @@ class SandboxLinkRequest(BaseModel):
     attempt_id: str | None = None
     task_row_id: UUID | None = None
     build_phase: PhaseRef | None = None
+
+
+class SandboxCheckpointRequest(BaseModel):
+    ref: DispatchRef
+    benchmark_id: UUID
+    attempt_id: str
+    provider: str
+    sandbox_id: str
+    kind: str
+    checkpoint_ref: str
+    reason: str
+    created_at: AwareDatetime
 
 
 class SandboxCostRequest(BaseModel):
@@ -484,6 +498,9 @@ class TaskControl:
             logger.exception(
                 "Failed to save run sandbox", extra={"sandbox_id": sandbox_id, "benchmark_id": str(link.benchmark_id)}
             )
+
+    async def record_checkpoint(self, request: SandboxCheckpointRequest) -> None:
+        await self.client.call("record_sandbox_checkpoint", request, TaskDecision)
 
     async def record_sandbox_cost(
         self, link: SandboxLink, sandbox_id: str, amount_usd: float, usage_end: datetime

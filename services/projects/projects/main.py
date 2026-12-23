@@ -127,7 +127,7 @@ logger = logging.getLogger(__name__)
 PUSH_INTERVAL_SECONDS = 30
 MAX_LIMIT_REQUESTS_PER_ORG = 50
 BUDGET_SWEEP_INTERVAL_SECONDS = 300
-KEY_AUTO_APPROVE_DOLLARS = Decimal(500)
+AUTO_APPROVE_LIMIT_DOLLARS = Decimal(500)
 MODEL_CATALOG_TTL_SECONDS = 300.0
 _model_catalog_cache: dict[bool, tuple[float, tuple[tuple[str, str | None], ...]]] = {}
 
@@ -885,14 +885,26 @@ def _save_limit(
     "/orgs/{org_id}/projects/{project_id}/limit-requests",
     status_code=201,
     dependencies=[Depends(machine_caller)],
-    description="File a request to change a project's limit, pending until it is approved or denied. "
-    "Returns 404 for an unknown project and 409 when the organization reaches its request limit.",
+    description="Request a new total for a project. Only increases to an existing limit with a new total of "
+    "$500 or less are approved automatically.",
+    responses={
+        404: {"model": dict[str, str], "description": "No live project with that ID exists in this organization."},
+        409: {
+            "model": dict[str, str],
+            "description": "The organization has reached its daily or pending request quota.",
+        },
+    },
 )
 def file_limit_request(
-    org_id: UUID, project_id: UUID, body: LimitRequestInput, bound: Annotated[Engine, Depends(engine)]
+    org_id: UUID,
+    project_id: UUID,
+    body: LimitRequestInput,
+    bound: Annotated[Engine, Depends(engine)],
+    background: BackgroundTasks,
 ) -> LimitRequestRecord:
     with Session(bound) as session:
-        _ = _project(session, org_id, project_id)
+        within_auto_approve_limit = body.limit_dollars <= AUTO_APPROVE_LIMIT_DOLLARS
+        _ = _project(session, org_id, project_id, lock=within_auto_approve_limit)
         if bound.dialect.name == "postgresql":
             _ = session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": f"limit-requests:{org_id}"}
@@ -912,16 +924,29 @@ def file_limit_request(
             is not None
         ):
             raise HTTPException(status_code=409, detail="Resolve a pending limit request before filing another")
+        previous = session.get(ProjectLimit, project_id) if within_auto_approve_limit else None
+        auto_approve = previous is not None and body.limit_dollars > previous.limit_dollars
         item = ProjectLimitRequest(
             id=uuid4(),
             project_id=project_id,
-            status=LimitRequestStatus.PENDING,
+            status=LimitRequestStatus.APPROVED if auto_approve else LimitRequestStatus.PENDING,
             created_at=now,
+            decided_at=now if auto_approve else None,
             **body.model_dump(),
         )
         session.add(item)
+        if auto_approve:
+            _save_limit(
+                session,
+                project_id,
+                LimitInput(limit_dollars=item.limit_dollars, reason=item.reason),
+                mode="raise_or_conflict",
+            )
         session.commit()
-        return LimitRequestRecord.model_validate(item)
+        record = LimitRequestRecord.model_validate(item)
+    if auto_approve and not projects_own_keys():
+        background.add_task(push_budgets, bound, project_id)
+    return record
 
 
 @app.get(
@@ -1139,7 +1164,7 @@ def file_key_request(
             )
             session.add(item)
             session.commit()
-        if item.status == LimitRequestStatus.PENDING and item.limit_dollars <= KEY_AUTO_APPROVE_DOLLARS:
+        if item.status == LimitRequestStatus.PENDING and item.limit_dollars <= AUTO_APPROVE_LIMIT_DOLLARS:
             item = _approve_key_request(session, bound, org_id, project_id, item.id, None, store)
         return LimitRequestRecord.model_validate(item)
 
@@ -1283,7 +1308,7 @@ def _approve_key_request(
     _save_limit(session, project_id, limit, mode="raise_or_noop")
     if (
         body is None
-        and session.get_one(ProjectLimit, project_id, populate_existing=True).limit_dollars > KEY_AUTO_APPROVE_DOLLARS
+        and session.get_one(ProjectLimit, project_id, populate_existing=True).limit_dollars > AUTO_APPROVE_LIMIT_DOLLARS
     ):
         return item
     if not os.environ.get("MODEL_GATEWAY_PROJECT_AUTH_KEY"):

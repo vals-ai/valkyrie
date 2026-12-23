@@ -39,9 +39,12 @@ from tracker.domain import (
     BenchmarkStatus,
     DatasetUploadStatus,
     DocentReadingStatus,
+    ExecutionOutcome,
     FailureCategory,
     FailurePhase,
+    GradingOutcome,
     SpendType,
+    TaskIssue,
     TaskStatus,
 )
 from tracker.egress import EgressPolicy
@@ -1653,8 +1656,14 @@ class TaskSummary(BaseModel):
     last_log_at: datetime | None = None
     error_message: str | None = None
     failure_category: FailureCategory | None = None
+    failure_phase: FailurePhase | None = None
     admission_wait_reason: str | None = None
+    agent_caused_exit_reason: str | None = None
     reward: float | None = Field(default=None, description="Headline reward from a finished task's latest evaluation.")
+    score: float | None = None
+    execution_outcome: ExecutionOutcome | None = None
+    grading_outcome: GradingOutcome | None = None
+    task_breakdown: TaskBreakdown | None = None
 
     @field_serializer("started_at")
     def _serialize_started_at(self, value: datetime) -> str:
@@ -1676,6 +1685,7 @@ class TasksResponse(BaseModel):
         default=None,
         description="Standard error of a final score that is the mean headline reward, counting unscored tasks as 0.",
     )
+    issue_counts: dict[TaskIssue, int] = Field(default_factory=dict)
 
 
 class TaskErrorEvent(BaseModel):
@@ -1715,29 +1725,10 @@ class TaskBreakdown(BaseModel):
     generation_elapsed_seconds: float | None
 
 
-class SingleTaskResponse(BaseModel):
-    id: UUID
-    task_id: str
-    status: TaskStatus
-    started_at: datetime
-    finished_at: datetime | None
-    last_log_at: datetime | None = None
-    error_message: str | None
-    failure_category: FailureCategory | None = None
-    admission_wait_reason: str | None = None
+class SingleTaskResponse(TaskSummary):
+    error_message: str | None = Field(default=...)
     evaluation_result: dict[str, Any] | None
-    agent_caused_exit_reason: str | None
-    task_breakdown: TaskBreakdown | None = None
-
-    @field_serializer("started_at")
-    def _serialize_started_at(self, value: datetime) -> str:
-        result = _serialize_utc(value)
-        assert result is not None
-        return result
-
-    @field_serializer("finished_at", "last_log_at")
-    def _serialize_optional_timestamp(self, value: datetime | None) -> str | None:
-        return _serialize_utc(value)
+    agent_caused_exit_reason: str | None = Field(default=...)
 
 
 class AgentEntry(BaseModel):

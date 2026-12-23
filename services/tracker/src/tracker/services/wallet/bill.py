@@ -10,6 +10,7 @@ from tracker.clients.model_gateway.machine import run_sums
 from tracker.database.models import Org, RunCost
 from tracker.exceptions import GatewayUnavailableError
 from tracker.repositories.cost import CostRepository, FinishedRun, InfrastructureFailure
+from tracker.secret_access import runs_on_own_sandbox_account
 from tracker.services.wallet.price import (
     ModelCalls,
     RunBill,
@@ -17,7 +18,6 @@ from tracker.services.wallet.price import (
     RunModelSpend,
     billed_by_row,
     price_run,
-    runs_on_own_sandbox_account,
     uses_gateway,
     waived_attempts,
 )
@@ -88,7 +88,7 @@ def _run_inputs(
         waived_attempts=waived_attempts(
             rows.failures[finished.id], (row.attempt_id for row in rows.cost_rows[finished.id] if row.attempt_id)
         ),
-        own_sandbox_account=runs_on_own_sandbox_account(finished.arguments, org),
+        own_sandbox_account=runs_on_own_sandbox_account(finished.arguments, org_id=org.id, org_name=org.name),
         model_spend=model_spend,
         model_calls=model_calls,
     )

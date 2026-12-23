@@ -16,8 +16,10 @@ The project service will own each project, its limit, its key secret and its tot
 - Set `MODEL_GATEWAY_URL` to the source Gateway and `MODEL_GATEWAY_ADMIN_TOKEN` to a Gateway admin session bearer. Add `--apply` only after reviewing the dry-run counts.
 - Import each effective allowance with its original start, filling missing starts on matching amounts.
 - A different amount or a conflicting start blocks that import.
-- `POST /orgs/{org_id}/projects/{project_id}/limit-requests` with `{"limit_dollars": "120", "reason": "full rerun"}` files a pending raise in `project_limit_request`, and `GET` on the same path lists a project's raises, newest first.
-- `GET /limit-requests?status=pending` lists every org's raises on live projects, newest first, each with its `org_id`; Tracker serves it to platform admins.
+- `POST /orgs/{org_id}/projects/{project_id}/limit-requests` with `{"limit_dollars": "120", "reason": "full rerun"}` records the requested total in `project_limit_request`.
+  - Projects automatically approves increases to an existing limit when the new total is at most $500. Other requests start pending.
+- `GET` on the same path lists the project's requests, newest first.
+- `GET /limit-requests?status=pending` lists pending limit requests across organizations for live projects, newest first, each with its `org_id`. Tracker serves it to platform admins.
 - `POST .../limit-requests/{request_id}/approve` saves the raise's limit as `PUT .../limit` does, and `.../deny` closes it without one. Tracker checks who may decide; this service trusts its token.
 - `POST /orgs/{org_id}/projects/{project_id}/key-requests` with the same body files the project's Gateway key request in `project_key_request`, or returns its open one. If the request or the existing project limit exceeds $500, approval requires an explicit decision.
 - `GET /key-requests?status=pending` lists every org's key requests, and `POST .../key-requests/{request_id}/approve` or `/deny` decides one.

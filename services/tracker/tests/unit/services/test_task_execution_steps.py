@@ -25,7 +25,7 @@ from tests.unit.services.task_execution_support import (
     run_process_task,
 )
 from tracker.database.models import ErrorResult, SandboxRecord, TaskBreakdown
-from tracker.domain import FailureCategory, TaskStatus
+from tracker.domain import AgentCausedExitReason, FailureCategory, TaskStatus
 from tracker.types import AgentContractRequest
 from tracker.services.failures import FailurePhase
 from tracker.services.datasets.config import MultiStepRewardStrategy
@@ -92,6 +92,7 @@ class StepRun:
         self.gateway_urls: list[str | None] = []
         self.evaluating_after: list[list[str]] = []
         self.failing_agent: str | None = None
+        self.exit_reason: AgentCausedExitReason | None = None
         self.agent_error: Exception = AgentRunFailedError("agent crashed")
         self.service = DatasetTaskService(LocalFolderSource(tmp_path))
         self._grades = iter(grades)
@@ -144,7 +145,7 @@ class StepRun:
         async def upload_agent_artifacts(*_args: Any) -> None:
             self.bundle_uploads += 1
 
-        async def run_agent(*_args: Any, **kwargs: Any) -> tuple[None, float]:
+        async def run_agent(*_args: Any, **kwargs: Any) -> tuple[AgentCausedExitReason | None, float]:
             self.events.append("agent")
             self.agent_envs.append(kwargs["extra_env"])
             self.agent_runs.append(
@@ -170,7 +171,7 @@ class StepRun:
                 deadline_controller=kwargs["deadline_controller"],
                 on_external_service_finalized=kwargs["on_external_service_finalized"],
             )
-            return None, 2.0
+            return self.exit_reason, 2.0
 
         record_breakdown = TaskControl.breakdown
 
@@ -582,16 +583,19 @@ class TestSteps:
         assert result["rewards"] == {"reward": 1.0}
         assert result["metadata"]["steps"][1]["problem"] == "not healthy"
 
-    @pytest.mark.description("A grader that crashes in a step errors the task.")
+    @pytest.mark.description("A step grader crash errors the task without losing the preceding agent exit.")
+    @pytest.mark.parametrize("exit_reason", [None, AgentCausedExitReason.TIMEOUT])
     async def test_a_grader_that_crashes_in_a_step_errors_the_task(
         self,
         stepped: StepStarter,
+        exit_reason: AgentCausedExitReason | None,
         contract: AgentContractRequest,
         database_session: Session,
         bound_controls: Any,
         runtime_services: RuntimeServices,
     ) -> None:
         run = stepped(_response("one"), [RuntimeError("grader crashed")])
+        run.exit_reason = exit_reason
         request, task_row, benchmark_id, control = create_task_environment(contract, database_session, bound_controls)
 
         result = await run_process_task(request, task_row, benchmark_id, runtime_services, control, service=run.service)
@@ -599,6 +603,9 @@ class TestSteps:
         database_session.refresh(task_row)
         assert result == {"task_0": None}
         assert task_row.status == TaskStatus.ERROR
+        breakdown = database_session.get(TaskBreakdown, task_row.task_breakdown)
+        assert breakdown is not None
+        assert breakdown.agent_caused_exit_reason == exit_reason
         assert run.events == ["setup", "prepare one", "agent", "grade one"]
 
     @pytest.mark.description(

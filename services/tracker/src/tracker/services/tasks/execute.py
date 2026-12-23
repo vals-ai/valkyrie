@@ -58,6 +58,12 @@ from tracker.services.gateway.tokens import (
     validate_gateway_model,
 )
 from tracker.runtime.task_logs import TaskLogBuffer
+from tracker.services.checkpoints.capture import (
+    KeptCheckpoint,
+    checkpoint_triggers,
+    configured_checkpoint_policy,
+    keep_checkpoints,
+)
 from tracker.runtime.run_egress import (
     RunAttempt,
     RunStageAccess,
@@ -87,6 +93,7 @@ from tracker.domain import (
 from tracker.executor.control_protocol import AttemptRef, PhaseRef, TaskRef
 from tracker.executor.control_tasks import (
     NativeOutputRequest,
+    SandboxCheckpointRequest,
     SandboxLink,
     TaskAccountingRequest,
     TaskBreakdownRequest,
@@ -145,7 +152,7 @@ from tracker.observability.sentry import (
     task_scope,
 )
 from tracker.observability.tracing import observability_span
-from tracker.secret_access import selected_project_gateway_reference
+from tracker.secret_access import runs_on_own_sandbox_account, selected_project_gateway_reference
 from tracker.remote_grader_services import WORKER_SERVICE_FOR_BENCHMARK
 from tracker.sandbox import (
     MODAL_ATTEMPT_TAG,
@@ -1282,6 +1289,7 @@ async def _process_task_attempt(
                 sandbox_source=_rejected_source(exc, sandbox_source) if phase is FailurePhase.SANDBOX else None,
             ),
             expected_status=expected_failure_status,
+            agent_caused_exit_reason=exit_reason,
             retry_scheduled=False,
             failed_attempt_number=task_row.auto_retries + grading_retries + 1,
         )
@@ -2099,8 +2107,8 @@ async def _process_task_attempt(
                     on_finalized: Callable[
                         [GenerationAccountingSummary], Awaitable[None]
                     ] = persist_generation_accounting_summary,
-                ) -> tuple[AgentCausedExitReason | None, float]:
-                    nonlocal agent_attempt_started, phase, redact_error
+                ) -> float:
+                    nonlocal agent_attempt_started, exit_reason, phase, redact_error
                     run_egress = stage_policy(run_egress, "run", step_name, "run" if step_name else None)
                     generation_gateway_url = (
                         EXTERNAL_SERVICE_GATEWAY_URL if run_controller.snapshot is not None else None
@@ -2149,43 +2157,79 @@ async def _process_task_attempt(
                             return previous_redactor(content) if previous_redactor is not None else content
 
                         redact_error = redact_with_egress_secrets
+                    checkpoint_policy = configured_checkpoint_policy()
+
+                    async def record_checkpoint(kept: KeptCheckpoint) -> None:
+                        await control.record_checkpoint(
+                            SandboxCheckpointRequest(
+                                ref=control.ref,
+                                benchmark_id=benchmark_id,
+                                attempt_id=attempt_id,
+                                provider=kept.checkpoint.provider,
+                                sandbox_id=kept.sandbox_id,
+                                kind=kept.checkpoint.kind,
+                                checkpoint_ref=kept.checkpoint.ref,
+                                reason=kept.reason,
+                                created_at=kept.created_at,
+                            )
+                        )
+
                     agent_attempt_started = True
                     phase = FailurePhase.AGENT
                     try:
-                        exit_reason, agent_run_time = await run_agent(
-                            agent_sandbox,
-                            start_benchmark_request.contract,
-                            task_data.problem_path,
-                            task_id,
-                            log_output,
-                            task_data.cwd,
-                            object_store=object_store,
-                            agent_output_s3_key=output_key,
-                            plan=run_plan,
-                            benchmark_id=str(benchmark_id),
-                            execution_is_current=execution_is_current,
-                            deadline_controller=run_controller,
-                            generation_gateway_url=generation_gateway_url,
-                            extra_env={**run_access.env_vars, **solution_env},
-                            log_line=task_logs.write_line,
-                            on_external_service_finalized=on_finalized,
-                            redact_error=redact_error,
-                            secret_env_names=secret_env_names,
-                            user=run_user,
-                            artifact_folder=output_folder,
-                            mcp_servers=task_data.mcp_servers,
-                            skills_dir=task_data.skills_dir,
-                            task_dir=task_data.task_dir,
-                            on_search_costs=lambda charges: save_search_costs(charges, step_name),
-                            safe_python_path=folder is None,
-                            on_output_archived=lambda archive_key: runtime.request_trajectory_conversion(
-                                archive_key,
-                                start_benchmark_request.contract.name,
-                                start_benchmark_request.contract.model,
-                                task_id,
-                                attempt_id,
+                        async with keep_checkpoints(
+                            sandbox,
+                            attempt_id=attempt_id,
+                            policy=checkpoint_policy,
+                            triggers=checkpoint_triggers(
+                                checkpoint_policy,
+                                sandbox_provider,
+                                task_data.source,
+                                customer_account=runs_on_own_sandbox_account(
+                                    {
+                                        "sandbox_provider_secret_name": start_benchmark_request.sandbox_provider_secret_name
+                                    },
+                                    org_id=org.id,
+                                    org_name=org.name,
+                                ),
                             ),
-                        )
+                            record=record_checkpoint,
+                        ):
+                            generation_exit, agent_run_time = await run_agent(
+                                agent_sandbox,
+                                start_benchmark_request.contract,
+                                task_data.problem_path,
+                                task_id,
+                                log_output,
+                                task_data.cwd,
+                                object_store=object_store,
+                                agent_output_s3_key=output_key,
+                                plan=run_plan,
+                                benchmark_id=str(benchmark_id),
+                                execution_is_current=execution_is_current,
+                                deadline_controller=run_controller,
+                                generation_gateway_url=generation_gateway_url,
+                                extra_env={**run_access.env_vars, **solution_env},
+                                log_line=task_logs.write_line,
+                                on_external_service_finalized=on_finalized,
+                                redact_error=redact_error,
+                                secret_env_names=secret_env_names,
+                                user=run_user,
+                                artifact_folder=output_folder,
+                                mcp_servers=task_data.mcp_servers,
+                                skills_dir=task_data.skills_dir,
+                                task_dir=task_data.task_dir,
+                                on_search_costs=lambda charges: save_search_costs(charges, step_name),
+                                safe_python_path=folder is None,
+                                on_output_archived=lambda archive_key: runtime.request_trajectory_conversion(
+                                    archive_key,
+                                    start_benchmark_request.contract.name,
+                                    start_benchmark_request.contract.model,
+                                    task_id,
+                                    attempt_id,
+                                ),
+                            )
+                            exit_reason = exit_reason or generation_exit
                     except AgentRunFailedError as agent_error:
                         gateway_url = generation_gateway_url or resolved_secrets.get(MODEL_GATEWAY_URL)
                         gateway_host = urlsplit(gateway_url).hostname if gateway_url else None
@@ -2202,10 +2246,10 @@ async def _process_task_attempt(
                             "task_id": task_row.task_id,
                             "sandbox_id": sandbox.id,
                             "sandbox_name": sandbox.name,
-                            "exit_reason": exit_reason.value if exit_reason else None,
+                            "exit_reason": generation_exit.value if generation_exit else None,
                         },
                     )
-                    return exit_reason, agent_run_time
+                    return agent_run_time
 
                 async def move_to_evaluating(agent_run_time: float) -> PhaseRef | None:
                     nonlocal phase
@@ -2223,6 +2267,7 @@ async def _process_task_attempt(
                                 attempt=task_row.ref,
                                 sandbox_build_duration=sandbox_build_duration,
                                 agent_run_duration=agent_run_time,
+                                agent_caused_exit_reason=exit_reason,
                             )
                         )
                     if not accepted:
@@ -2249,7 +2294,7 @@ async def _process_task_attempt(
                         step: StepPlan,
                         step_controller: ExternalServiceDeadlineController,
                         on_finalized: Callable[[GenerationAccountingSummary], Awaitable[None]],
-                    ) -> tuple[AgentCausedExitReason | None, float]:
+                    ) -> float:
                         return await run_generation(
                             replace(plan, allowance_seconds=step.agent_timeout),
                             step_controller,
@@ -2305,12 +2350,11 @@ async def _process_task_attempt(
                     if stepped.agent_failure is not None and folder.reward_strategy == MultiStepRewardStrategy.FINAL:
                         phase = FailurePhase.AGENT
                         raise stepped.agent_failure
-                    exit_reason = stepped.abnormal_exit
                     evaluation_result = combine_steps(task_id, folder.reward_strategy, stepped.outcomes)
                     evaluation_run_duration = stepped.evaluation_time
                 else:
                     async with AsyncExitStack() as generation_egress_stack:
-                        exit_reason, agent_run_time = await run_generation(
+                        agent_run_time = await run_generation(
                             plan,
                             deadline_controller,  # noqa: F821
                             run_egress_policy,

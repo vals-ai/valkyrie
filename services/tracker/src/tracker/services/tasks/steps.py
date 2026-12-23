@@ -8,7 +8,7 @@ from benchmark_service import SandboxProviderConfig, SandboxCreatedData
 from benchmark_service.schemas import EgressPolicy
 
 from tracker.clients.benchmark_service import run_benchmark_service_websocket
-from tracker.domain import AgentCausedExitReason, FailurePhase
+from tracker.domain import FailurePhase
 from tracker.services.datasets.healthcheck import HealthcheckError
 from tracker.services.datasets.retrieve_task import StepPlan, TaskFolderResponse
 from tracker.clients.dataset_tasks import DatasetTaskService
@@ -28,10 +28,7 @@ from tracker.runtime.task_logs import TaskLogBuffer
 logger = get_logger(__name__)
 
 AccountingSink = Callable[[GenerationAccountingSummary], Awaitable[None]]
-StepGeneration = Callable[
-    [StepPlan, ExternalServiceDeadlineController, AccountingSink],
-    Awaitable[tuple[AgentCausedExitReason | None, float]],
-]
+StepGeneration = Callable[[StepPlan, ExternalServiceDeadlineController, AccountingSink], Awaitable[float]]
 
 
 @dataclass
@@ -57,7 +54,6 @@ class StepRun:
 @dataclass
 class StepsResult:
     outcomes: list[StepOutcome] = field(default_factory=list)
-    abnormal_exit: AgentCausedExitReason | None = None
     agent_time: float = 0.0
     evaluation_time: float = 0.0
     agent_failure: Exception | None = None
@@ -124,7 +120,7 @@ async def run_steps(
             )
 
         try:
-            step_exit, step_run_time = await run.generate(step, step_controller, persist_accounting)
+            step_run_time = await run.generate(step, step_controller, persist_accounting)
         except (AgentRunFailedError, OutputArtifactError) as error:
             if index == 0:
                 raise
@@ -138,7 +134,6 @@ async def run_steps(
         accounting.append(step_controller.summary())
         remaining_credit_seconds -= step_controller.applied_credit_seconds()
         result.agent_time += step_run_time
-        result.abnormal_exit = result.abnormal_exit or step_exit
         run.set_phase(FailurePhase.EVALUATION)
         evaluation_started = time.perf_counter()
         logger.info(

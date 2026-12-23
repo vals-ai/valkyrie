@@ -7,7 +7,14 @@ from uuid import UUID
 
 import httpx
 from click.testing import CliRunner
-from valkyrie.sdk.models import FailureCategory, TaskStatus, TasksResponse, TaskSummary
+from valkyrie.sdk.models import (
+    ExecutionOutcome,
+    FailureCategory,
+    GradingOutcome,
+    TaskStatus,
+    TasksResponse,
+    TaskSummary,
+)
 
 from valkyrie.cli.run.tasks import tasks
 
@@ -36,11 +43,15 @@ def _invoke(tracker: MockTracker, response: TasksResponse, *arguments: str):
 @pytest.mark.description("The task table shows errors and pending admission waits under Reason.")
 def test_tasks_text_shows_category_column_and_blank_for_legacy_rows(tracker: MockTracker) -> None:
     pending = _summary(3).model_copy(update={"status": TaskStatus.PENDING, "admission_wait_reason": "quota wait"})
+    timed_out = _summary(2)
+    timed_out.execution_outcome = ExecutionOutcome.TIMEOUT
+    timed_out.grading_outcome = GradingOutcome.GRADED
+    timed_out.score = 0.0
     response = TasksResponse(
         tasks=[
             _summary(0, error="Agent command failed with exit code 2", category=FailureCategory.AGENT),
             _summary(1, error="legacy failure"),
-            _summary(2),
+            timed_out,
             pending,
         ],
         total_count=4,
@@ -50,7 +61,8 @@ def test_tasks_text_shows_category_column_and_blank_for_legacy_rows(tracker: Moc
 
     assert result.exit_code == 0, result.output
     header, *body = [line for line in result.output.splitlines() if line.strip()]
-    assert header.split() == ["Task", "Status", "Category", "Reason", "Started", "Last", "log", "Finished"]
+    assert header.split() == ["Task", "Status", "Outcome", "Category", "Reason", "Started", "Last", "log", "Finished"]
+    assert "Timed out · Graded · 0.00" in next(line for line in body if line.startswith("task-2"))
     category_start = header.index("Category")
     reason_start = header.index("Reason")
     rows = {line.split()[0]: line[category_start:reason_start].strip() for line in body if line.startswith("task-")}

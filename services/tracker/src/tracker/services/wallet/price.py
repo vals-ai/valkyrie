@@ -13,7 +13,7 @@ from uuid import UUID
 from tracker import config
 from tracker.database.models import Org, RunCost
 from tracker.repositories.cost import SANDBOX_COST_TYPE, SEARCH_COST_TYPE, FinishedRun, InfrastructureFailure
-from tracker.secret_access import resolve_secret_name, tenant_secret_prefix
+from tracker.secret_access import runs_on_own_sandbox_account
 from tracker.services.costs import as_utc
 
 GATEWAY_SECRETS = ("MODEL_GATEWAY_URL", "MODEL_GATEWAY_API_KEY")
@@ -134,18 +134,8 @@ def uses_gateway(arguments: Mapping[str, Any]) -> bool:
     return isinstance(secrets, Mapping) and all(name in secrets for name in GATEWAY_SECRETS)
 
 
-def runs_on_own_sandbox_account(arguments: Mapping[str, Any], org: Org) -> bool:
-    if arguments.get("uses_default_sandbox_provider") is True:
-        return False
-    secret_name = arguments.get("sandbox_provider_secret_name")
-    if not isinstance(secret_name, str) or config.is_default_sandbox_provider_secret(secret_name):
-        return False
-    resolved = resolve_secret_name(secret_name, org_id=org.id, org_name=org.name, auth_required=config.AUTH_REQUIRED)
-    return resolved.startswith(tenant_secret_prefix(org.id))
-
-
 def runs_on_own_keys(arguments: Mapping[str, Any], org: Org) -> bool:
-    return not uses_gateway(arguments) and runs_on_own_sandbox_account(arguments, org)
+    return not uses_gateway(arguments) and runs_on_own_sandbox_account(arguments, org_id=org.id, org_name=org.name)
 
 
 @dataclass(frozen=True)

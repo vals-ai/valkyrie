@@ -1060,12 +1060,20 @@
     "destination": "/reference/sdk/models/runs#dataset-version"
   },
   {
+    "source": "/reference/sdk/models/runs/execution-outcome",
+    "destination": "/reference/sdk/models/runs#execution-outcome"
+  },
+  {
     "source": "/reference/sdk/models/runs/failure-category",
     "destination": "/reference/sdk/models/runs#failure-category"
   },
   {
     "source": "/reference/sdk/models/runs/failure-phase",
     "destination": "/reference/sdk/models/runs#failure-phase"
+  },
+  {
+    "source": "/reference/sdk/models/runs/grading-outcome",
+    "destination": "/reference/sdk/models/runs#grading-outcome"
   },
   {
     "source": "/reference/sdk/models/groups/launch-benchmark",
@@ -1366,6 +1374,10 @@
   {
     "source": "/reference/sdk/models/benchmarks/task-summary",
     "destination": "/reference/sdk/models/benchmarks#task-summary"
+  },
+  {
+    "source": "/reference/sdk/models/runs/task-issue",
+    "destination": "/reference/sdk/models/runs#task-issue"
   },
   {
     "source": "/reference/sdk/models/runs/task-status",

@@ -70,8 +70,8 @@ def _limit(project_id: str) -> tuple[Decimal, str | None] | None:
 
 
 class TestLimitRequests:
-    @pytest.mark.description("Filing a raise records it as pending and leaves the limit and the Gateway alone.")
-    def test_filing_leaves_the_limit_alone(self, sent: list[Decimal]) -> None:
+    @pytest.mark.description("A request for a project's first limit leaves the project uncapped and the Gateway alone.")
+    def test_first_limit_request_stays_pending(self, sent: list[Decimal]) -> None:
         project_id = _project()
 
         filed = _file(project_id)
@@ -79,6 +79,40 @@ class TestLimitRequests:
         assert (filed["status"], Decimal(filed["limit_dollars"])) == ("pending", Decimal(120))
         assert filed["requested_by_email"] == RAISE["requested_by_email"]
         assert (_limit(project_id), sent) == (None, [])
+
+    @pytest.mark.description("Raising an existing limit to $500 takes effect immediately, but $500.01 needs review.")
+    @pytest.mark.usefixtures("sent")
+    def test_auto_approval_at_the_limit(self) -> None:
+        project_id = _project()
+        path = f"/orgs/{ORG}/projects/{project_id}"
+        assert client.put(f"{path}/limit", json={"limit_dollars": "490"}, headers=TOKEN).status_code == 200
+
+        response = client.post(f"{path}/limit-requests", json=RAISE | {"limit_dollars": "500"}, headers=TOKEN)
+
+        assert response.status_code == 201, response.text
+
+        approved: dict[str, str | None] = response.json()
+
+        assert approved["status"] == "approved"
+        assert approved["decided_at"] is not None
+        assert approved["decided_by_email"] is None
+        assert _limit(project_id) == (Decimal(500), RAISE["reason"])
+
+        response = client.post(f"{path}/limit-requests", json=RAISE | {"limit_dollars": "500.01"}, headers=TOKEN)
+
+        assert response.status_code == 201, response.text
+
+        pending: dict[str, str | None] = response.json()
+
+        assert pending["status"] == "pending"
+        assert pending["decided_at"] is None
+        assert pending["decided_by_email"] is None
+        assert _limit(project_id) == (Decimal(500), RAISE["reason"])
+
+        assert {item["id"]: item["status"] for item in _listed(project_id)} == {
+            approved["id"]: "approved",
+            pending["id"]: "pending",
+        }
 
     @pytest.mark.description("A full organization queue blocks new requests across projects until a decision.")
     @pytest.mark.usefixtures("sent")
@@ -135,7 +169,7 @@ class TestLimitRequests:
         (listed,) = _listed(project_id)
         assert (listed["status"], listed["decided_by_email"]) == ("approved", ADMIN["decided_by_email"])
 
-    @pytest.mark.parametrize("target", ["120", "200"])
+    @pytest.mark.parametrize("target", ["520", "600"])
     @pytest.mark.description(
         "A raise that no longer exceeds the limit answers 409 and stays pending without another push."
     )
@@ -145,7 +179,7 @@ class TestLimitRequests:
         assert client.put(f"{path}/limit", json={"limit_dollars": "80"}, headers=TOKEN).status_code == 200
         requests = [
             client.post(f"{path}/limit-requests", json=RAISE | {"limit_dollars": amount}, headers=TOKEN)
-            for amount in (target, "200")
+            for amount in (target, "600")
         ]
         assert all(response.status_code == 201 for response in requests)
         lower, higher = [response.json()["id"] for response in requests]
@@ -155,8 +189,8 @@ class TestLimitRequests:
 
         assert response.status_code == 409, response.text
         assert response.json()["detail"] == "Requested limit must exceed the project's current limit"
-        assert _limit(project_id) == (Decimal(200), "full rerun")
-        assert sent == [Decimal(80), Decimal(200)]
+        assert _limit(project_id) == (Decimal(600), "full rerun")
+        assert sent == [Decimal(80), Decimal(600)]
         assert {item["id"]: item["status"] for item in _listed(project_id)} == {lower: "pending", higher: "approved"}
         with Session(app.state.bound) as session:
             saved = session.get(ProjectLimit, UUID(project_id))

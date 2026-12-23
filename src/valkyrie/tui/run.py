@@ -40,7 +40,7 @@ from valkyrie.sdk.models import (
     TaskStatus,
     TaskSummary,
 )
-from valkyrie.display import ago
+from valkyrie.display import ago, task_outcome_text
 from valkyrie.palette import status_label
 from valkyrie.tui.actions import (
     PaletteAction,
@@ -768,7 +768,17 @@ class RunScreen(BrowseScreen[None]):
         def proceed() -> None:
             previous = task
             self._replace_task(
-                task.model_copy(update={"status": TaskStatus.BUILDING, "finished_at": None, "error_message": None})
+                task.model_copy(
+                    update={
+                        "status": TaskStatus.BUILDING,
+                        "finished_at": None,
+                        "error_message": None,
+                        "failure_category": None,
+                        "execution_outcome": None,
+                        "grading_outcome": None,
+                        "score": None,
+                    }
+                )
             )
 
             async def commit() -> None:
@@ -802,7 +812,16 @@ class RunScreen(BrowseScreen[None]):
 
             def proceed() -> None:
                 previous = task
-                self._replace_task(task.model_copy(update={"status": TaskStatus.STOPPED}))
+                self._replace_task(
+                    task.model_copy(
+                        update={
+                            "status": TaskStatus.STOPPED,
+                            "execution_outcome": None,
+                            "grading_outcome": None,
+                            "score": None,
+                        }
+                    )
+                )
 
                 async def commit() -> None:
                     message = await self.source.stop_run(self.run.id, task_ids=[task.task_id])
@@ -1074,7 +1093,10 @@ def _task_cells(task: TaskSummary, now: datetime) -> list[Text]:
         info = Text()
     else:
         info = Text(ago(task.started_at, task.finished_at or now, compact=True), style=palette().faint)
-    return [Text(glyph, style=color), Text(shown(task.task_id), style=palette().text), info]
+    name = Text(shown(task.task_id), style=palette().text, no_wrap=True)
+    if outcome := task_outcome_text(task):
+        name.append(f"\n{outcome}", style=palette().muted)
+    return [Text(glyph, style=color), name, info]
 
 
 def log_line(event: LogEvent) -> str:
@@ -1091,6 +1113,8 @@ def _detail(task: SingleTaskResponse, now: datetime) -> Text:
     status = Text(f"{glyph} {status_label(task.status.value)}", style=f"bold {color}")
     if task.failure_category:
         status.append(f" · {task.failure_category.value}", style=palette().error)
+    if outcome := task_outcome_text(task):
+        status.append(f"\n{outcome}", style=palette().text)
     timing = f"started {task.started_at.astimezone():%H:%M:%S}"
     if task.status != TaskStatus.PENDING:
         timing += f" · ran {ago(task.started_at, task.finished_at or now)}"

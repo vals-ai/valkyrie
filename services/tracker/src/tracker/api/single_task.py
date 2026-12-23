@@ -20,14 +20,11 @@ from tracker.auth.identity import get_current_org
 from tracker.runtime.logs import task_log_stream_name
 from tracker.aws.s3 import S3_BENCHMARKS_PREFIX
 from tracker.aws.services import CloudRuntimeServices
-from tracker.database.models import (
-    Benchmark,
-    Org,
-    Task,
-)
-from tracker.domain import TaskStatus, budget_wait_label
+from tracker.database.models import Org, Task
+from tracker.domain import TaskStatus, budget_wait_label, classify_task_outcomes
 from tracker.database.session import database_call, get_session
-from tracker.repositories.benchmark import BenchmarkRepository, BenchmarkRepositoryDependency
+from tracker.repositories.benchmark import BenchmarkRepository, BenchmarkRepositoryDependency, TaskResultRow
+from tracker.services.datasets.rewards import headline_reward
 from tracker.types import (
     ErrorMessage,
     ActiveNativeOutput,
@@ -59,17 +56,6 @@ MAX_TRAJECTORY_BYTES = 25 * 1024 * 1024
 _TRAJECTORY_PATH = re.compile(r"(?:steps/[^/]+/)?atif/(?:converted/(?:[^/]+/)?)?trajectory\.json")
 
 
-def _load_task_or_404(
-    benchmark_id: UUID, task_id: str, org: Org, repository: BenchmarkRepository
-) -> tuple[Benchmark, Task]:
-    benchmark = repository.get(org.id, benchmark_id)
-
-    if benchmark is None:
-        raise HTTPException(status_code=404, detail="Benchmark not found")
-
-    return benchmark, load_task_for_benchmark_or_404(benchmark, task_id, org, repository)
-
-
 def _task_prefix(benchmark_id: UUID, task_id: str) -> str:
     return f"{S3_BENCHMARKS_PREFIX}/{benchmark_id}/{task_id}/"
 
@@ -85,29 +71,55 @@ def get_single_task(
     task_id: str,
     org: Org = Depends(get_current_org),
 ) -> SingleTaskResponse:
-    _, task = _load_task_or_404(benchmark_id, task_id, org, repository)
+    if repository.get(org.id, benchmark_id) is None:
+        raise HTTPException(status_code=404, detail="Benchmark not found")
+    row = repository.task_result(org.id, benchmark_id, task_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return summarize_task(row)
 
-    eval_row = repository.latest_evaluation(org.id, task.id) if task.status == TaskStatus.FINISHED else None
-    error = repository.latest_error(org.id, task.id) if task.status == TaskStatus.ERROR else None
-    task_breakdown_row = repository.get_task_breakdown(task.task_breakdown) if task.task_breakdown is not None else None
 
+def _reported_score(result: dict[str, object]) -> float | None:
+    for key in ("reward", "score"):
+        value = result.get(key)
+        if isinstance(value, int | float) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def summarize_task(row: TaskResultRow) -> SingleTaskResponse:
+    task, breakdown, evaluation, error = row
+    agent_caused_exit_reason = (evaluation.agent_caused_exit_reason if evaluation else None) or (
+        breakdown.agent_caused_exit_reason if breakdown else None
+    )
+    execution_outcome, grading_outcome = classify_task_outcomes(
+        task.status,
+        agent_caused_exit_reason,
+        error.phase if error else None,
+        evaluation is not None,
+    )
+    reward = headline_reward(evaluation.result.get("rewards")) if evaluation else None
+    score = reward
+    if evaluation and score is None:
+        score = _reported_score(evaluation.result)
     return SingleTaskResponse(
+        evaluation_result=evaluation.result if evaluation else None,
         id=task.id,
         task_id=task.task_id,
         status=task.status,
         started_at=task.started_at,
         finished_at=task.finished_at,
         last_log_at=task.last_log_at,
-        error_message=error[0] if error else None,
-        failure_category=error[1] if error else None,
+        error_message=error.error_message if error else None,
+        failure_category=error.category if error else None,
+        failure_phase=error.phase if error else None,
         admission_wait_reason=budget_wait_label(task.status, task.admission_wait_reason),
-        evaluation_result=eval_row.result if eval_row else None,
-        agent_caused_exit_reason=(
-            eval_row.agent_caused_exit_reason.value if eval_row and eval_row.agent_caused_exit_reason else None
-        ),
-        task_breakdown=(
-            TaskBreakdownResponse.model_validate(task_breakdown_row) if task_breakdown_row is not None else None
-        ),
+        agent_caused_exit_reason=agent_caused_exit_reason,
+        reward=reward,
+        score=score,
+        execution_outcome=execution_outcome,
+        grading_outcome=grading_outcome,
+        task_breakdown=TaskBreakdownResponse.model_validate(breakdown) if breakdown is not None else None,
     )
 
 

@@ -1,5 +1,24 @@
 # Changelog
 
+## v2026.12.22.2
+
+### CLI
+
+- Show task outcomes in task lists and details, including zero scores.
+
+### SDK 0.54.3
+
+- Expose task outcomes, scores and run-wide issue counts.
+
+### Tracker
+
+- Auto-approve existing project limit increases to $500 or less and require review above $500.
+- Remove the one-time smith migration tooling. The smith stage is unchanged.
+- Smith operator secrets refuse reads and policy changes from roles outside smith.
+- SMITH_SECRET_READER_ROLE_ARNS lets named admin roles read only Smith operator secrets.
+- Report generation and grading outcomes separately, including graded timeouts.
+- Retry Daytona v2 sandbox calls after a bad gateway response.
+
 ## v2026.12.22
 
 ### Tracker

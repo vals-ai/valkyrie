@@ -118,6 +118,59 @@ class FailurePhase(str, Enum):
     EVALUATION = "evaluation"
 
 
+class ExecutionOutcome(str, Enum):
+    COMPLETED = "COMPLETED"
+    TIMEOUT = "TIMEOUT"
+    OS_KILLED = "OS_KILLED"
+    FAILED = "FAILED"
+    STOPPED = "STOPPED"
+
+
+class GradingOutcome(str, Enum):
+    GRADED = "GRADED"
+    GRADING = "GRADING"
+    FAILED = "FAILED"
+    NOT_GRADED = "NOT_GRADED"
+
+
+def classify_task_outcomes(
+    status: TaskStatus,
+    agent_caused_exit_reason: AgentCausedExitReason | None,
+    failure_phase: FailurePhase | None,
+    evaluation_present: bool,
+) -> tuple[ExecutionOutcome | None, GradingOutcome | None]:
+    if agent_caused_exit_reason is not None:
+        execution = ExecutionOutcome(agent_caused_exit_reason.value)
+    elif status == TaskStatus.FINISHED and evaluation_present:
+        execution = ExecutionOutcome.COMPLETED
+    elif status == TaskStatus.STOPPED:
+        execution = ExecutionOutcome.STOPPED
+    elif status == TaskStatus.ERROR and failure_phase == FailurePhase.AGENT:
+        execution = ExecutionOutcome.FAILED
+    else:
+        execution = None
+
+    if evaluation_present:
+        grading = GradingOutcome.GRADED
+    elif failure_phase == FailurePhase.EVALUATION:
+        grading = GradingOutcome.FAILED
+    elif status == TaskStatus.EVALUATING:
+        grading = GradingOutcome.GRADING
+    elif status in (TaskStatus.FINISHED, TaskStatus.ERROR, TaskStatus.STOPPED):
+        grading = GradingOutcome.NOT_GRADED
+    else:
+        grading = None
+    return execution, grading
+
+
+class TaskIssue(str, Enum):
+    TIMED_OUT = "timed_out"
+    TIMED_OUT_GRADED = "timed_out_graded"
+    KILLED = "killed"
+    GRADING_FAILED = "grading_failed"
+    INFRASTRUCTURE = "infrastructure"
+
+
 class SandboxResource(str, Enum):
     CPU = "cpu"
     MEMORY = "memory"

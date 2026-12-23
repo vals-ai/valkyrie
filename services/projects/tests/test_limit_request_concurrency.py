@@ -6,7 +6,7 @@ from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema, DropSchema
@@ -32,7 +32,9 @@ def test_simultaneous_submissions(monkeypatch: pytest.MonkeyPatch) -> None:
     def submit(key: UUID) -> int:
         ready.wait()
         try:
-            _ = file_limit_request(org, key, LimitRequestInput(limit_dollars=Decimal(10), reason="run"), bound)
+            _ = file_limit_request(
+                org, key, LimitRequestInput(limit_dollars=Decimal(10), reason="run"), bound, BackgroundTasks()
+            )
         except HTTPException as exc:
             return exc.status_code
         return 201

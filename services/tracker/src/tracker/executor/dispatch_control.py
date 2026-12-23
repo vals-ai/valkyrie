@@ -433,6 +433,7 @@ def _terminalize_dispatch_tasks(
                 if not retire_unaccepted_grant(session, task):
                     reset_attempt_budget(session, task, task.started_at)
                 task.status = TaskStatus.PENDING
+                task.task_breakdown = None
             task.started_at = retry_attempt_at
             task.last_log_at = None
             task.build_phase_dispatch_id = None

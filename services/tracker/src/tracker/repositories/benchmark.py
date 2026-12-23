@@ -11,7 +11,7 @@ from sqlalchemy import JSON, ColumnElement, String, case, label, literal, text, 
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import select as sa_select
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.orm import selectinload
 from sqlmodel import Session, SQLModel, asc, col, desc, func, or_, select, update
 from sqlmodel.sql.expression import Select, SelectOfScalar
 
@@ -39,12 +39,16 @@ from tracker.domain import (
     RUNNABLE_TASK_STATUSES,
     SANDBOX_REJECTED_CAUSE,
     BudgetWaitReason,
+    ExecutionOutcome,
+    GradingOutcome,
+    classify_task_outcomes,
     failure_cause_key,
 )
 from tracker.executor.control_queue import is_reserved_queue_pool_id
 from tracker.repositories.advisory_lock import advisory_lock_key
 from tracker.repositories.cost import later_of
 from tracker.repositories.fuzzy import fuzzy_column_match, fuzzy_terms, session_dialect
+from tracker.services.datasets.rewards import headline_reward
 from tracker.types import BenchmarkFilters, Order, TaskErrorEvent
 
 
@@ -89,6 +93,17 @@ class TaskFact(NamedTuple):
     finished_at: datetime | None
     updated_at: datetime
     failed_attempt_causes: list[str]
+
+
+TaskResultRow = tuple[Task, TaskBreakdown | None, EvaluationResult | None, ErrorResult | None]
+
+
+class TaskOutcome(NamedTuple):
+    task_id: str
+    failure_category: FailureCategory | None
+    reward: float | None
+    execution_outcome: ExecutionOutcome | None
+    grading_outcome: GradingOutcome | None
 
 
 UNCATEGORIZED_FAILURE = "uncategorized"
@@ -766,7 +781,7 @@ class BenchmarkRepository:
         offset: int,
         task_ids: Collection[str] | None = None,
         excluded_task_ids: Collection[str] = (),
-    ) -> tuple[Sequence[tuple[Task, str | None, FailureCategory | None]], int]:
+    ) -> tuple[Sequence[TaskResultRow], int]:
         base_filters = [
             col(Task.benchmark) == benchmark_id,
             col(Task.org_id) == org_id,
@@ -782,20 +797,6 @@ class BenchmarkRepository:
             dialect = session_dialect(self._session)
             base_filters.extend(fuzzy_column_match(col(Task.task_id), term, dialect=dialect) for term in terms)
 
-        latest_error = aliased(ErrorResult)
-        latest_error_id = (
-            select(latest_error.id)
-            .where(latest_error.task == Task.id)
-            .where(latest_error.org_id == org_id)
-            .where(col(latest_error.retry_scheduled).is_(False))
-            .order_by(desc(latest_error.created_at))
-            .limit(1)
-            .scalar_subquery()
-        )
-        terminal_error_id = case(
-            (col(Task.status) == TaskStatus.ERROR, latest_error_id),
-            else_=None,
-        )
         sort_expr = {
             "task_id": col(Task.task_id),
             "started_at": col(Task.started_at),
@@ -809,15 +810,8 @@ class BenchmarkRepository:
             col(Task.started_at).desc(),
             col(Task.id),
         ]
-
-        rows = self._session.exec(
-            select(Task, col(ErrorResult.error_message), col(ErrorResult.category))
-            .outerjoin(ErrorResult, col(ErrorResult.id) == terminal_error_id)
-            .where(*base_filters)
-            .order_by(*order_by)
-            .limit(limit)
-            .offset(offset)
-        ).all()
+        page = self._task_results(org_id).where(*base_filters).order_by(*order_by).limit(limit).offset(offset)
+        rows = self._session.exec(page).all()
         total = self._session.exec(select(func.count()).select_from(Task).where(*base_filters)).one()
         return rows, total
 
@@ -1188,21 +1182,64 @@ class BenchmarkRepository:
             for task_row_id, task_id, status in task_rows
         }
 
-    def task_rewards(self, org_id: UUID, benchmark_id: UUID) -> dict[str, object]:
-        rows = self._session.exec(
-            select(Task.task_id, col(EvaluationResult.result))
-            .select_from(EvaluationResult)
-            .join(Task, col(EvaluationResult.task) == col(Task.id))
-            .where(col(Task.benchmark) == benchmark_id)
-            .where(col(Task.org_id) == org_id)
-            .where(col(Task.status) == TaskStatus.FINISHED)
-            .where(col(EvaluationResult.org_id) == org_id)
-            .order_by(col(EvaluationResult.task), desc(EvaluationResult.created_at), desc(EvaluationResult.id))
-        ).all()
-        rewards: dict[str, object] = {}
-        for task_id, result in rows:
-            rewards.setdefault(task_id, result.get("rewards") if isinstance(result, Mapping) else None)
-        return rewards
+    def _task_results(self, org_id: UUID) -> Select[TaskResultRow]:
+        latest_error = (
+            select(ErrorResult.id)
+            .where(ErrorResult.task == Task.id, ErrorResult.org_id == org_id)
+            .where(col(ErrorResult.retry_scheduled).is_(False))
+            .order_by(desc(ErrorResult.created_at), desc(ErrorResult.id))
+            .limit(1)
+            .correlate(Task)
+            .scalar_subquery()
+        )
+        latest_evaluation = (
+            select(EvaluationResult.id)
+            .where(EvaluationResult.task == Task.id, EvaluationResult.org_id == org_id)
+            .order_by(desc(EvaluationResult.created_at), desc(EvaluationResult.id))
+            .limit(1)
+            .correlate(Task)
+            .scalar_subquery()
+        )
+        return cast(
+            Select[TaskResultRow],
+            select(Task, TaskBreakdown, EvaluationResult, ErrorResult)
+            .select_from(Task)
+            .outerjoin(TaskBreakdown, col(Task.task_breakdown) == col(TaskBreakdown.id))
+            .outerjoin(ErrorResult, col(ErrorResult.id) == case((col(Task.status) == TaskStatus.ERROR, latest_error)))
+            .outerjoin(
+                EvaluationResult,
+                col(EvaluationResult.id) == case((col(Task.status) == TaskStatus.FINISHED, latest_evaluation)),
+            )
+            .where(col(Task.org_id) == org_id),
+        )
+
+    def task_result(self, org_id: UUID, benchmark_id: UUID, task_id: str) -> TaskResultRow | None:
+        query = self._task_results(org_id).where(col(Task.benchmark) == benchmark_id, col(Task.task_id) == task_id)
+        return self._session.exec(query).one_or_none()
+
+    def task_outcomes(self, org_id: UUID, benchmark_id: UUID) -> Sequence[TaskOutcome]:
+        run_tasks = self._task_results(org_id).where(col(Task.benchmark) == benchmark_id)
+        statement = run_tasks.with_only_columns(
+            col(Task.task_id),
+            col(Task.status),
+            col(EvaluationResult.result),
+            func.coalesce(col(EvaluationResult.agent_caused_exit_reason), col(TaskBreakdown.agent_caused_exit_reason)),
+            col(ErrorResult.category),
+            col(ErrorResult.phase),
+        )
+        outcomes: list[TaskOutcome] = []
+        for name, status, result, reason, category, phase in self._session.exec(cast(Select[Any], statement)):
+            execution, grading = classify_task_outcomes(status, reason, phase, result is not None)
+            outcomes.append(
+                TaskOutcome(
+                    task_id=name,
+                    failure_category=category,
+                    reward=headline_reward(result.get("rewards")) if result is not None else None,
+                    execution_outcome=execution,
+                    grading_outcome=grading,
+                )
+            )
+        return outcomes
 
     def list_in_progress_with_pending_tasks(self) -> Sequence[Benchmark]:
         return self._session.exec(
@@ -1230,33 +1267,17 @@ class BenchmarkRepository:
             .execution_options(synchronize_session=False)
         )
 
-    def attach_task_breakdown(self, task: Task, task_breakdown: TaskBreakdown) -> None:
+    def get_or_create_task_breakdown(self, task: Task) -> TaskBreakdown:
+        if task.task_breakdown is not None:
+            return self._session.get_one(TaskBreakdown, task.task_breakdown)
+        task_breakdown = TaskBreakdown()
         self._session.add(task_breakdown)
         self._session.flush()
         task.task_breakdown = task_breakdown.id
+        return task_breakdown
 
     def get_task_breakdown(self, task_breakdown_id: UUID) -> TaskBreakdown | None:
         return self._session.get(TaskBreakdown, task_breakdown_id)
-
-    def latest_evaluation(self, org_id: UUID, task_id: UUID) -> EvaluationResult | None:
-        return self._session.exec(
-            select(EvaluationResult)
-            .where(EvaluationResult.task == task_id, EvaluationResult.org_id == org_id)
-            .order_by(desc(EvaluationResult.created_at))
-            .limit(1)
-        ).first()
-
-    def latest_error(self, org_id: UUID, task_id: UUID) -> tuple[str, FailureCategory | None] | None:
-        return cast(
-            tuple[str, FailureCategory | None] | None,
-            self._session.exec(
-                select(ErrorResult.error_message, ErrorResult.category)
-                .where(col(ErrorResult.retry_scheduled).is_(False))
-                .where(ErrorResult.task == task_id, ErrorResult.org_id == org_id)
-                .order_by(desc(ErrorResult.created_at))
-                .limit(1)
-            ).first(),
-        )
 
     def save(self, *rows: SQLModel) -> None:
         self._session.add_all(rows)

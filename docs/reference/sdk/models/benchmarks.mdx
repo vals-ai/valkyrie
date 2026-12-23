@@ -207,7 +207,7 @@ Benchmarks model · 21 fields
 
 Detailed state and evaluation output for one task.
 
-Benchmarks model · 12 fields
+Benchmarks model · 17 fields
 
 **Fields**
 
@@ -244,11 +244,11 @@ Benchmarks model · 12 fields
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
-  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"admission_wait_reason"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · str | None · default: <code>{"None"}</code></span></div>
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"failure_phase"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <a href="/reference/sdk/models/runs#failure-phase"><code>FailurePhase</code></a> | None · default: <code>{"None"}</code></span></div>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
-  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"evaluation_result"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · dict[str, Any] | None</span></div>
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"admission_wait_reason"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · str | None · default: <code>{"None"}</code></span></div>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
@@ -256,7 +256,28 @@ Benchmarks model · 12 fields
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"reward"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · float | None · default: <code>{"None"}</code></span></div>
+  <p className="mb-0 mt-1">{"Headline reward from a finished task's latest evaluation."}</p>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"score"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · float | None · default: <code>{"None"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"execution_outcome"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <a href="/reference/sdk/models/runs#execution-outcome"><code>ExecutionOutcome</code></a> | None · default: <code>{"None"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"grading_outcome"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <a href="/reference/sdk/models/runs#grading-outcome"><code>GradingOutcome</code></a> | None · default: <code>{"None"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"task_breakdown"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · TaskBreakdown | None · default: <code>{"None"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"evaluation_result"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · dict[str, Any] | None</span></div>
 </div>
 
 ---
@@ -377,7 +398,7 @@ Benchmarks model · 11 fields
 
 Paginated task summaries for one run.
 
-Benchmarks model · 5 fields
+Benchmarks model · 6 fields
 
 **Fields**
 
@@ -404,13 +425,17 @@ Benchmarks model · 5 fields
   <p className="mb-0 mt-1">{"Standard error of a final score that is the mean headline reward, counting unscored tasks as 0."}</p>
 </div>
 
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"issue_counts"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · dict[<a href="/reference/sdk/models/runs#task-issue"><code>TaskIssue</code></a>, int] · default: <code>{"{}"}</code></span></div>
+</div>
+
 ---
 
 ## `TaskSummary` {#task-summary}
 
 Summary information for one task in a paginated run.
 
-Benchmarks model · 10 fields
+Benchmarks model · 16 fields
 
 **Fields**
 
@@ -447,10 +472,34 @@ Benchmarks model · 10 fields
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"failure_phase"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <a href="/reference/sdk/models/runs#failure-phase"><code>FailurePhase</code></a> | None · default: <code>{"None"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"admission_wait_reason"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · str | None · default: <code>{"None"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"agent_caused_exit_reason"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · str | None · default: <code>{"None"}</code></span></div>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
   <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"reward"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · float | None · default: <code>{"None"}</code></span></div>
   <p className="mb-0 mt-1">{"Headline reward from a finished task's latest evaluation."}</p>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"score"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · float | None · default: <code>{"None"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"execution_outcome"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <a href="/reference/sdk/models/runs#execution-outcome"><code>ExecutionOutcome</code></a> | None · default: <code>{"None"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"grading_outcome"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <a href="/reference/sdk/models/runs#grading-outcome"><code>GradingOutcome</code></a> | None · default: <code>{"None"}</code></span></div>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"task_breakdown"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · TaskBreakdown | None · default: <code>{"None"}</code></span></div>
 </div>

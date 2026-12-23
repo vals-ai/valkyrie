@@ -288,7 +288,7 @@ class TestSandboxProviderIntegration:
             labels={"test": "modal-gpu-runtime"},
             env_vars={},
             auto_stop_interval=5,
-            create_timeout=120,
+            create_timeout=360,
         )
         try:
             sandbox = await provider.create_sandbox(request)

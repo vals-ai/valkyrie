@@ -1,6 +1,6 @@
 import re
 from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from tracker import config
@@ -69,6 +69,16 @@ def resolve_secret_name(name: str, *, org_id: UUID, org_name: str, auth_required
     if not auth_required or may_use_shared_secrets(org_name) or name.startswith(TENANT_SECRET_ROOT):
         return name
     return f"{tenant_secret_prefix(org_id)}{name}"
+
+
+def runs_on_own_sandbox_account(arguments: Mapping[str, Any], *, org_id: UUID, org_name: str) -> bool:
+    if arguments.get("uses_default_sandbox_provider") is True:
+        return False
+    secret_name = arguments.get("sandbox_provider_secret_name")
+    if not isinstance(secret_name, str) or config.is_default_sandbox_provider_secret(secret_name):
+        return False
+    resolved = resolve_secret_name(secret_name, org_id=org_id, org_name=org_name, auth_required=config.AUTH_REQUIRED)
+    return resolved.startswith(tenant_secret_prefix(org_id))
 
 
 def secret_name_candidates(name: str, *, org_id: UUID, org_name: str, auth_required: bool) -> list[str]:

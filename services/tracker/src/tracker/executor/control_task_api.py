@@ -11,8 +11,8 @@ from tracker.database.models import (
     EvaluationResult,
     ExecutorAdmission,
     ExecutorDispatch,
+    SandboxCheckpointRecord,
     Task,
-    TaskBreakdown,
 )
 from tracker.database.session import get_session
 from tracker.domain import AgentCausedExitReason, BenchmarkStatus, TaskStatus
@@ -38,6 +38,7 @@ from tracker.executor.control_tasks import (
     NativeOutputRequest,
     RemoteGraderGrantRequest,
     RemoteGraderGrantResponse,
+    SandboxCheckpointRequest,
     SandboxCostRequest,
     SandboxLinkRequest,
     SourceRejectionRequest,
@@ -76,6 +77,7 @@ from tracker.repositories.egress_policy import EgressPolicyRepository
 from tracker.repositories.model_budget import ModelBudgetRepository
 from tracker.repositories.remote_grader import RemoteGraderRepository
 from tracker.repositories.sandbox_build_reservation import SandboxBuildReservationRepository
+from tracker.repositories.sandbox_checkpoint import SandboxCheckpointRepository
 from tracker.repositories.scheduler import SchedulerRepository
 from tracker.search_cost import search_cost_source_id
 from tracker.secret_access import selected_project_gateway_reference
@@ -560,6 +562,7 @@ def admit_direct_task(
         return complete_response(session, DirectAdmissionResponse(admitted=None, phase=None))
     task.status = TaskStatus.BUILDING
     if new_build_phase:
+        task.task_breakdown = None
         task.build_phase_token = uuid4()
         task.build_phase_dispatch_id = body.ref.dispatch_id
     phase = _begin_direct_phase(
@@ -635,6 +638,8 @@ def transition_task(
     if body.to_status in (TaskStatus.PENDING, TaskStatus.EVALUATING, TaskStatus.STOPPED):
         task.build_phase_dispatch_id = None
         task.build_phase_token = None
+    if body.to_status == TaskStatus.PENDING:
+        task.task_breakdown = None
     if body.to_status in (TaskStatus.PENDING, TaskStatus.STOPPED):
         task.evaluation_phase_dispatch_id = None
         task.evaluation_phase_token = None
@@ -775,7 +780,7 @@ def _claim_task_evaluation(
 @router.post(
     "/write_task_breakdown",
     response_model=TaskDecision,
-    description="Record build and agent durations for an owned task attempt.",
+    description="Record generation timing and exit reason before grading an owned task attempt.",
 )
 def write_task_breakdown(
     body: TaskBreakdownRequest,
@@ -788,12 +793,10 @@ def write_task_breakdown(
     if task.status != TaskStatus.IN_PROGRESS:
         return complete_response(session, TaskDecision(accepted=False))
     repository = BenchmarkRepository(session)
-    breakdown = repository.get_task_breakdown(task.task_breakdown) if task.task_breakdown else None
-    if breakdown is None:
-        breakdown = TaskBreakdown()
-        repository.attach_task_breakdown(task, breakdown)
+    breakdown = repository.get_or_create_task_breakdown(task)
     breakdown.sandbox_build_duration = body.sandbox_build_duration
     breakdown.agent_run_duration = body.agent_run_duration
+    breakdown.agent_caused_exit_reason = body.agent_caused_exit_reason
     task.status = TaskStatus.EVALUATING
     task.build_phase_token = None
     repository.save(task)
@@ -816,10 +819,7 @@ def write_task_accounting(
     if task.status == TaskStatus.STOPPED:
         return complete_response(session, TaskDecision(accepted=False))
     repository = BenchmarkRepository(session)
-    breakdown = repository.get_task_breakdown(task.task_breakdown) if task.task_breakdown else None
-    if breakdown is None:
-        breakdown = TaskBreakdown()
-        repository.attach_task_breakdown(task, breakdown)
+    breakdown = repository.get_or_create_task_breakdown(task)
     summary = body.summary
     for key in (
         "accounting_id",
@@ -877,18 +877,19 @@ def finish_task_evaluation(
     if task.status not in (TaskStatus.EVALUATING, TaskStatus.ERROR):
         return complete_response(session, TaskDecision(accepted=False))
     repository = BenchmarkRepository(session)
+    breakdown = repository.get_task_breakdown(task.task_breakdown) if task.task_breakdown else None
+    exit_reason = AgentCausedExitReason(body.agent_caused_exit_reason) if body.agent_caused_exit_reason else None
+    if body.resumed and exit_reason is None and breakdown is not None:
+        exit_reason = breakdown.agent_caused_exit_reason
     repository.save(
         EvaluationResult(
             org_id=task.org_id,
             task=task.id,
             instance_id=body.instance_id,
-            agent_caused_exit_reason=AgentCausedExitReason(body.agent_caused_exit_reason)
-            if body.agent_caused_exit_reason
-            else None,
+            agent_caused_exit_reason=exit_reason,
             result=body.result,
         )
     )
-    breakdown = repository.get_task_breakdown(task.task_breakdown) if task.task_breakdown else None
     if breakdown is not None:
         breakdown.evaluation_run_duration = body.evaluation_run_duration
         if body.sandbox_run_duration is not None:
@@ -935,6 +936,8 @@ def fail_task(
     )
     failure = body.failure
     repository = BenchmarkRepository(session)
+    if body.agent_caused_exit_reason is not None and task.status == TaskStatus.IN_PROGRESS:
+        repository.get_or_create_task_breakdown(task).agent_caused_exit_reason = body.agent_caused_exit_reason
     repository.save(
         ErrorResult(
             org_id=task.org_id,
@@ -1032,6 +1035,35 @@ def record_link(
             body.provider,
             body.sandbox_id,
         )
+    session.commit()
+    return complete_response(session, TaskDecision(accepted=True))
+
+
+@router.post(
+    "/record_sandbox_checkpoint",
+    response_model=TaskDecision,
+    description="Record a sandbox checkpoint taken for an attempt in an owned run.",
+)
+def record_checkpoint(
+    body: SandboxCheckpointRequest,
+    invocation: Invocation = Depends(authenticated_invocation),
+    session: Session = Depends(get_session),
+) -> TaskDecision:
+    if body.benchmark_id != body.ref.benchmark_id:
+        raise HTTPException(status_code=403)
+    _owned_dispatch(session, invocation, body.ref, live=False, admission=False, shared=True)
+    SandboxCheckpointRepository(session).record(
+        SandboxCheckpointRecord(
+            provider=body.provider,
+            ref=body.checkpoint_ref,
+            benchmark_id=body.benchmark_id,
+            attempt_id=body.attempt_id,
+            sandbox_id=body.sandbox_id,
+            kind=body.kind,
+            reason=body.reason,
+            created_at=body.created_at,
+        )
+    )
     session.commit()
     return complete_response(session, TaskDecision(accepted=True))
 

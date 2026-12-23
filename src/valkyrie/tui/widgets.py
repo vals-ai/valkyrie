@@ -173,15 +173,16 @@ class Table(DataTable[Text]):
             self.update_cell(key, column, cell)
 
     def show_rows(self, rows: Mapping[str, list[Text]]) -> None:
+        heights = {key: max(cell.plain.count("\n") + 1 for cell in cells) for key, cells in rows.items()}
         with self.app.batch_update():
-            if list(rows) == [row.value for row in self.rows]:
+            if list(heights.items()) == [(key.value, row.height) for key, row in self.rows.items()]:
                 for key, cells in rows.items():
                     self.update_row(key, cells)
                 return
             highlighted = self.highlighted_key()
             self.clear()
             for key, cells in rows.items():
-                self.add_row(*cells, key=key)
+                self.add_row(*cells, key=key, height=heights[key])
             if highlighted is not None and highlighted in rows:
                 self.move_cursor(row=self.get_row_index(highlighted))
 

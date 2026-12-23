@@ -309,6 +309,7 @@ from tracker.services.failures import is_rejected_request
 from tracker.services.final_views import create_final_view, final_view_s3_key, stored_final_view_key, upload_final_view
 from tracker.services.gateway.keys import prepare_project_gateway_key, selects_project_gateway_key
 from tracker.services.gateway.personal_key_sweep import AutomaticPersonalKeySweep
+from tracker.services.checkpoints.sweep import AutomaticCheckpointSweep
 from tracker.services.gateway.tokens import requires_scoped_gateway, scoped_gateway_url, validate_gateway_models
 from tracker.services.model_budgets import binding as budget_binding
 from tracker.services.model_budgets import policy as budget_policy
@@ -481,6 +482,7 @@ async def tracker_lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     dispatch_recovery = AutomaticDispatchRecovery()
     sandbox_cost = AutomaticSandboxCost()
     personal_key_sweep = AutomaticPersonalKeySweep()
+    checkpoint_sweep = AutomaticCheckpointSweep()
     run_holds = AutomaticRunHolds(_stop_held_run, _cleanup_wallet_run)
     scheduler = SharedPoolScheduler()
     service_capacity = ServiceCapacityScheduler()
@@ -492,6 +494,7 @@ async def tracker_lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     dispatch_recovery.start()
     sandbox_cost.start()
     personal_key_sweep.start()
+    checkpoint_sweep.start()
     run_holds.start()
     scheduler.start()
     service_capacity.start()
@@ -507,6 +510,7 @@ async def tracker_lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         run_holds.stop()
         sandbox_cost.stop()
         personal_key_sweep.stop()
+        checkpoint_sweep.stop()
         dispatch_recovery.stop()
         retirement.stop()
         run_limits_refresh.stop()

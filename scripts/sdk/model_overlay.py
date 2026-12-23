@@ -116,7 +116,11 @@ MODELS: dict[str, ModelOverlay] = {
         "doc": "Summary information for one task in a paginated run.",
         "fields": {"started_at": {**DATETIME}, "finished_at": {**DATETIME}, "last_log_at": {**DATETIME}},
     },
-    "TasksResponse": {"module": "benchmarks", "doc": "Paginated task summaries for one run."},
+    "TasksResponse": {
+        "module": "benchmarks",
+        "doc": "Paginated task summaries for one run.",
+        "fields": {"issue_counts": {"default": {}}},
+    },
     "TaskErrorEvent": {
         "module": "benchmarks",
         "doc": "One task failure and whether Valkyrie scheduled an automatic retry.",
@@ -341,7 +345,10 @@ MODELS: dict[str, ModelOverlay] = {
         "drop": ("archived_at",),
     },
     "DatasetVersion": {"module": "runs", "doc": "Exact dataset release saved for a run."},
+    "ExecutionOutcome": {"module": "runs", "doc": "How generation ended for the current task attempt."},
     "FailureCategory": {"module": "runs", "doc": "Coarse classification of a task or run failure."},
+    "GradingOutcome": {"module": "runs", "doc": "Grading state independent of the generation outcome."},
+    "TaskIssue": {"module": "runs", "doc": "A categorized issue affecting one benchmark task."},
     "FetchBenchmarkMetadataResponse": {
         "module": "runs",
         "doc": "Stored launch metadata for one run.",

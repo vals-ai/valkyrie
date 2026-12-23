@@ -89,6 +89,16 @@ class DatasetVersion(ResponseModel):
     label: Annotated[str | None, Field(max_length=256)]
 
 
+class ExecutionOutcome(str, Enum):
+    """How generation ended for the current task attempt."""
+
+    COMPLETED = "COMPLETED"
+    TIMEOUT = "TIMEOUT"
+    OS_KILLED = "OS_KILLED"
+    FAILED = "FAILED"
+    STOPPED = "STOPPED"
+
+
 class FailureCategory(str, Enum):
     """Coarse classification of a task or run failure."""
 
@@ -98,6 +108,25 @@ class FailureCategory(str, Enum):
     AGENT = "agent"
     CANCELLED = "cancelled"
     UNKNOWN = "unknown"
+
+
+class GradingOutcome(str, Enum):
+    """Grading state independent of the generation outcome."""
+
+    GRADED = "GRADED"
+    GRADING = "GRADING"
+    FAILED = "FAILED"
+    NOT_GRADED = "NOT_GRADED"
+
+
+class TaskIssue(str, Enum):
+    """A categorized issue affecting one benchmark task."""
+
+    TIMED_OUT = "timed_out"
+    TIMED_OUT_GRADED = "timed_out_graded"
+    KILLED = "killed"
+    GRADING_FAILED = "grading_failed"
+    INFRASTRUCTURE = "infrastructure"
 
 
 class FetchBenchmarksResponse(ResponseModel):

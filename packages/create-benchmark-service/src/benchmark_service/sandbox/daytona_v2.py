@@ -70,12 +70,14 @@ from benchmark_service.sandbox.types import (
     SandboxQuery,
     SandboxRejectedError,
     SandboxSource,
+    SavedCheckpoint,
     SnapshotSource,
     provider_details,
     validate_command_env,
 )
 
 DEFAULT_DAYTONA_V2_API_URL = "https://api.daytona.com"
+_CHECKPOINT_PAGE_SIZE = 200
 MIB_PER_GIB = 1024
 VCPUS_PER_CORE = 2
 MEMORY_GIB_PER_CORE = 8
@@ -239,7 +241,7 @@ def _error(exc: DaytonaError | httpx.HTTPError, what: str) -> SandboxError:
     return SandboxError(f"{what}: Daytona v2 returned {status or 'an error'}: {detail[:500]}")
 
 
-_HELD_BACK_STATUS_CODES = (429, 503)
+_HELD_BACK_STATUS_CODES = (429, 502, 503)
 
 
 def _held_back_status(exc: BaseException) -> bool:
@@ -531,18 +533,25 @@ class DaytonaV2Sandbox(Sandbox):
     ) -> AsyncProcessHandle:
         process = self._sandbox.process
         tag = uuid4().hex
-        start = partial(process.start, command, cwd=cwd, env=env, execution_timeout=timeout, name=tag, tag=tag)
-        try:
-            return await _patient(start)
-        except DaytonaConnectionError:
-            tagged = partial(process.list, tag=tag)
-            listed = await _patient(tagged, retry_on=_rate_limited_or_dropped)
-            if not listed.items:
-                try:
-                    return await _patient(start)
-                except NameConflictError:
-                    listed = await _patient(tagged, retry_on=_rate_limited_or_dropped)
-            return process.connect(listed.items[0].id)
+        submitted = False
+
+        async def find() -> AsyncProcessHandle | None:
+            listed = await process.list(tag=tag)
+            return process.connect(listed.items[0].id) if listed.items else None
+
+        async def attempt() -> AsyncProcessHandle:
+            nonlocal submitted
+            if submitted and (running := await find()):
+                return running
+            submitted = True
+            try:
+                return await process.start(command, cwd=cwd, env=env, execution_timeout=timeout, name=tag, tag=tag)
+            except NameConflictError:
+                if running := await find():
+                    return running
+                raise
+
+        return await _patient(attempt, retry_on=_rate_limited_or_dropped)
 
     async def _stream(
         self, command: str, cwd: str | None, timeout: float | None, env: Mapping[str, str] | None
@@ -765,7 +774,23 @@ class DaytonaV2SandboxProvider(SandboxProvider):
 
     @property
     def capabilities(self) -> SandboxCapabilities:
-        return SandboxCapabilities(checkpoints=frozenset(CheckpointKind), fork=True)
+        return SandboxCapabilities(
+            checkpoints=frozenset(CheckpointKind),
+            checkpoint_listing=frozenset({CheckpointKind.MEMORY}),
+            fork=True,
+        )
+
+    async def list_checkpoints(self, kind: CheckpointKind, name_prefix: str) -> AsyncIterator[SavedCheckpoint]:
+        if kind != CheckpointKind.MEMORY:
+            raise SandboxError("Daytona v2 names only memory checkpoints, so only those can be listed")
+        with _errors("list checkpoints"):
+            async for snapshot in self._client.snapshots.iter(limit=_CHECKPOINT_PAGE_SIZE):
+                if snapshot.name.startswith(name_prefix):
+                    yield SavedCheckpoint(
+                        checkpoint=Checkpoint(provider="daytona_v2", kind=kind, ref=snapshot.id),
+                        name=snapshot.name,
+                        created_at=snapshot.created_at,
+                    )
 
     async def delete_checkpoint(self, checkpoint: Checkpoint) -> None:
         if checkpoint.provider != "daytona_v2":

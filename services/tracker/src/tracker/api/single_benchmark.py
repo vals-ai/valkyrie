@@ -1,23 +1,36 @@
 from __future__ import annotations
 
 from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from tracker.api.parsing import parse_csv
 from tracker.api.dependencies import RunBenchmarkDependency
+from tracker.api.parsing import parse_csv
+from tracker.api.single_task import summarize_task
 from tracker.auth.identity import get_current_org
 from tracker.aws.cloudwatch_logs import CloudWatchBenchmarkLogLocations
 from tracker.aws.resolver import resolve_run_metadata_aws_runtime
 from tracker.aws.s3 import create_benchmark_url
 from tracker.database.models import Org
-from tracker.domain import TaskStatus, budget_wait_label, count_finished_tasks
-from tracker.repositories.cost import CostRepositoryDependency
-from tracker.services.costs import RunCosts, run_spend
-from tracker.services.datasets.rewards import headline_reward
+from tracker.domain import (
+    ExecutionOutcome,
+    FailureCategory,
+    GradingOutcome,
+    TaskIssue,
+    TaskStatus,
+    count_finished_tasks,
+)
 from tracker.repositories.benchmark import BenchmarkRepositoryDependency, TaskSort
+from tracker.repositories.cost import CostRepositoryDependency
 from tracker.repositories.model_budget import ModelBudgetRepositoryDependency
+from tracker.services.costs import RunCosts, run_spend
 from tracker.services.results import run_admission_waits
-from tracker.types import OrgContext, RunErrorHistoryPage, SingleBenchmarkResponse, TasksResponse, TaskSummary
+from tracker.types import (
+    OrgContext,
+    RunErrorHistoryPage,
+    SingleBenchmarkResponse,
+    TasksResponse,
+)
 
 router = APIRouter(prefix="/benchmarks")
 
@@ -141,20 +154,34 @@ def get_benchmark_tasks(
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0, le=2**63 - 1),
     outcome: Literal["solved", "unsolved", "unscored"] | None = Query(default=None),
+    issue: TaskIssue | None = Query(default=None),
     org: Org = Depends(get_current_org),
 ) -> TasksResponse:
     try:
         statuses = parse_csv(status, TaskStatus)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    rewards = {
-        task_id: headline_reward(task_rewards)
-        for task_id, task_rewards in repository.task_rewards(org.id, benchmark.id).items()
-    }
-    outcomes = {
-        "solved": {task_id for task_id, reward in rewards.items() if reward is not None and reward >= 1},
-        "unsolved": {task_id for task_id, reward in rewards.items() if reward is not None and reward < 1},
-    }
+    solved: set[str] = set()
+    unsolved: set[str] = set()
+    issues: dict[TaskIssue, set[str]] = {key: set() for key in TaskIssue}
+    for result in repository.task_outcomes(org.id, benchmark.id):
+        task_id = result.task_id
+        if result.reward is not None:
+            (solved if result.reward >= 1 else unsolved).add(task_id)
+        if result.execution_outcome == ExecutionOutcome.TIMEOUT:
+            issues[TaskIssue.TIMED_OUT].add(task_id)
+            if result.grading_outcome == GradingOutcome.GRADED:
+                issues[TaskIssue.TIMED_OUT_GRADED].add(task_id)
+        elif result.execution_outcome == ExecutionOutcome.OS_KILLED:
+            issues[TaskIssue.KILLED].add(task_id)
+        if result.grading_outcome == GradingOutcome.FAILED:
+            issues[TaskIssue.GRADING_FAILED].add(task_id)
+        if result.failure_category == FailureCategory.INFRASTRUCTURE:
+            issues[TaskIssue.INFRASTRUCTURE].add(task_id)
+
+    task_ids = {"solved": solved, "unsolved": unsolved}.get(outcome) if outcome else None
+    if issue is not None:
+        task_ids = issues[issue] if task_ids is None else task_ids & issues[issue]
     rows, total = repository.page_tasks(
         org.id,
         benchmark.id,
@@ -164,28 +191,15 @@ def get_benchmark_tasks(
         sort_dir,
         limit,
         offset,
-        outcomes[outcome] if outcome in outcomes else None,
-        outcomes["solved"] | outcomes["unsolved"] if outcome == "unscored" else (),
+        task_ids,
+        solved | unsolved if outcome == "unscored" else (),
     )
 
     return TasksResponse(
-        tasks=[
-            TaskSummary(
-                id=task.id,
-                task_id=task.task_id,
-                status=task.status,
-                started_at=task.started_at,
-                finished_at=task.finished_at,
-                last_log_at=task.last_log_at,
-                error_message=error_message if task.status == TaskStatus.ERROR else None,
-                failure_category=category if task.status == TaskStatus.ERROR else None,
-                admission_wait_reason=budget_wait_label(task.status, task.admission_wait_reason),
-                reward=rewards.get(task.task_id),
-            )
-            for task, error_message, category in rows
-        ],
+        tasks=[summarize_task(row) for row in rows],
         total_count=total,
-        solved_count=len(outcomes["solved"]),
-        unsolved_count=len(outcomes["unsolved"]),
+        solved_count=len(solved),
+        unsolved_count=len(unsolved),
         score_stderr=repository.final_score_stderr(benchmark),
+        issue_counts={key: len(ids) for key, ids in issues.items()},
     )

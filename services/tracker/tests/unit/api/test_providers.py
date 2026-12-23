@@ -20,8 +20,8 @@ from tracker.aws.secrets import SecretsManagerStore
 from tracker.database.models import Org, OrgProviderSecret
 from tracker.exceptions import SecretConfigurationError, SecretNotFoundError
 from tracker.sandbox_cost import DaytonaUsageAccessError
+from tracker.secret_access import runs_on_own_sandbox_account
 from tracker.services.runs.providers import validate_provider_destination
-from tracker.services.wallet.price import runs_on_own_sandbox_account
 from tracker.types import AgentContractRequest, RunSettingsResponse, StartBenchmarkRequest
 
 _client = TestClient(app)
@@ -326,12 +326,15 @@ def test_platform_default_provider_authorization_and_billing(monkeypatch: pytest
 
     authorized = tracker_main._authorize_secret_names(request, org)
     assert authorized.sandbox_provider_secret_name == "valkyrie/default-sandbox-provider"
-    assert not runs_on_own_sandbox_account({"sandbox_provider_secret_name": "valkyrie/default-sandbox-provider"}, org)
+    assert not runs_on_own_sandbox_account(
+        {"sandbox_provider_secret_name": "valkyrie/default-sandbox-provider"}, org_id=org.id, org_name=org.name
+    )
     assert not runs_on_own_sandbox_account(
         {"sandbox_provider_secret_name": "valkyrie/previous-default-provider", "uses_default_sandbox_provider": True},
-        org,
+        org_id=org.id,
+        org_name=org.name,
     )
-    assert runs_on_own_sandbox_account({"sandbox_provider_secret_name": "org-v2"}, org)
+    assert runs_on_own_sandbox_account({"sandbox_provider_secret_name": "org-v2"}, org_id=org.id, org_name=org.name)
 
     stolen = StartBenchmarkRequest(
         benchmark_name="swebench",

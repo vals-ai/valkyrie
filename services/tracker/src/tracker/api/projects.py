@@ -718,8 +718,8 @@ def _limit_org(
     status_code=201,
     response_model=LimitRequest,
     responses={400: {"model": ErrorMessage, "description": "The login has no selected organization."}},
-    description="File a request to raise a project's limit in the project service, pending a decision by an org admin "
-    "or a platform admin.",
+    description="Request a new project limit. An org or platform admin decides unless the request raises an "
+    "existing limit to $500 or less, which Projects approves automatically.",
 )
 def file_limit_request(
     project_id: UUID,

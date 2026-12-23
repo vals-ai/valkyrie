@@ -283,6 +283,7 @@ def reset_to_in_progress_status(
             task.status = TaskStatus.EVALUATING if resume_evaluation else TaskStatus.PENDING
             if task.status == TaskStatus.PENDING:
                 task.credited_wall_deadline_at = None
+                task.task_breakdown = None
             task.auto_retries_counted_from = task.started_at
             task.finished_at = None
             task.last_log_at = None

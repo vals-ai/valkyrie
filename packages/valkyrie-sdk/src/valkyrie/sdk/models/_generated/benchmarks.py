@@ -91,10 +91,18 @@ class SingleTaskResponse(ResponseModel):
     last_log_at: UTCDateTime | None = None
     error_message: str | None
     failure_category: runs.FailureCategory | None = None
+    failure_phase: runs.FailurePhase | None = None
     admission_wait_reason: str | None = None
-    evaluation_result: dict[str, Any] | None
     agent_caused_exit_reason: str | None
+    reward: Annotated[
+        float | None,
+        Field(description="Headline reward from a finished task's latest evaluation."),
+    ] = None
+    score: float | None = None
+    execution_outcome: runs.ExecutionOutcome | None = None
+    grading_outcome: runs.GradingOutcome | None = None
     task_breakdown: TaskBreakdown | None = None
+    evaluation_result: dict[str, Any] | None
 
 
 class TaskSummary(ResponseModel):
@@ -108,11 +116,17 @@ class TaskSummary(ResponseModel):
     last_log_at: UTCDateTime | None = None
     error_message: str | None = None
     failure_category: runs.FailureCategory | None = None
+    failure_phase: runs.FailurePhase | None = None
     admission_wait_reason: str | None = None
+    agent_caused_exit_reason: str | None = None
     reward: Annotated[
         float | None,
         Field(description="Headline reward from a finished task's latest evaluation."),
     ] = None
+    score: float | None = None
+    execution_outcome: runs.ExecutionOutcome | None = None
+    grading_outcome: runs.GradingOutcome | None = None
+    task_breakdown: TaskBreakdown | None = None
 
 
 class TasksResponse(ResponseModel):
@@ -128,6 +142,7 @@ class TasksResponse(ResponseModel):
             description="Standard error of a final score that is the mean headline reward, counting unscored tasks as 0."
         ),
     ] = None
+    issue_counts: dict[runs.TaskIssue, int] = {}
 
 
 class TaskErrorEvent(ResponseModel):

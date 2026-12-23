@@ -5,12 +5,13 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import ANY
 
 import httpx
 import pytest
-from tenacity import wait_fixed, wait_none
+from tenacity import wait_chain, wait_fixed, wait_none
 from daytona.v2._core import error_from_response
 from daytona.v2 import (
     ConflictError,
@@ -42,6 +43,7 @@ from benchmark_service.sandbox import (
     SandboxError,
     SandboxNotFoundError,
     SandboxRejectedError,
+    SavedCheckpoint,
     priced_provider_types,
     sandbox_provider_config_from_mapping,
 )
@@ -70,6 +72,9 @@ class FakeProcess:
     async def start(self, command: str, **kwargs: Any) -> FakeProcess:
         self.started.append({"command": command, **kwargs})
         return self
+
+    async def list(self, *, tag: str) -> SimpleNamespace:
+        return SimpleNamespace(items=[])
 
     async def logs(self, *, cursor: str | None = None) -> SimpleNamespace:
         items = self.frames if cursor is None else []
@@ -151,6 +156,14 @@ class FakeArtifacts:
         self.deleted: list[str] = []
         self.delete_errors: list[DaytonaError] = []
         self.pulled: list[tuple[str, dict[str, Any]]] = []
+        self.listed: list[SimpleNamespace] = []
+        self.list_error: DaytonaError | None = None
+
+    async def iter(self, **kwargs: Any) -> AsyncIterator[SimpleNamespace]:
+        if self.list_error is not None:
+            raise self.list_error
+        for item in self.listed:
+            yield item
 
     async def pull(self, image: str, **kwargs: Any) -> SimpleNamespace:
         self.pulled.append((image, kwargs))
@@ -515,14 +528,13 @@ async def test_rate_limited_calls_are_retried(monkeypatch: pytest.MonkeyPatch) -
     assert len(client.calls) > 1
 
 
-@pytest.mark.description("A Daytona v2 HTTP 503 response is retried until it recovers or exhausts its retry budget.")
-async def test_service_unavailable_calls_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.description(
+    "A Daytona v2 gateway or service unavailable response is retried until recovery or exhaustion."
+)
+@pytest.mark.parametrize(("status", "code"), [(502, "BAD_GATEWAY"), (503, "SERVICE_UNAVAILABLE")])
+async def test_transient_calls_are_retried(monkeypatch: pytest.MonkeyPatch, status: int, code: str) -> None:
     client = FakeClient()
-    unavailable = error_from_response(
-        503,
-        b'{"code": "SERVICE_UNAVAILABLE", "message": "network_policy_v2_capable_runner_unavailable"}',
-        content_type="application/json",
-    )
+    unavailable = DaytonaError("no runner available", status_code=status, code=code)
     attempts = 0
 
     async def create(image: str, **kwargs: Any) -> FakeSandbox:
@@ -540,7 +552,7 @@ async def test_service_unavailable_calls_are_retried(monkeypatch: pytest.MonkeyP
     assert attempts == 3
 
     monkeypatch.setattr(daytona_v2, "_RATE_LIMIT_SECONDS", 0.05)
-    responses = iter([httpx.Response(503), httpx.Response(200, json={})])
+    responses = iter([httpx.Response(status), httpx.Response(200, json={})])
     provider._http = httpx.AsyncClient(  # pyright: ignore[reportPrivateUsage]
         base_url="https://api.daytona.com", transport=httpx.MockTransport(lambda request: next(responses))
     )
@@ -548,7 +560,7 @@ async def test_service_unavailable_calls_are_retried(monkeypatch: pytest.MonkeyP
 
     exhausted = FakeClient()
     exhausted.create_error = unavailable
-    with pytest.raises(SandboxConnectionError, match="HTTP 503 SERVICE_UNAVAILABLE"):
+    with pytest.raises(SandboxConnectionError, match=f"HTTP {status} {code}"):
         await _provider(monkeypatch, exhausted).create_sandbox(_request())
     assert len(exhausted.calls) > 1
 
@@ -877,12 +889,17 @@ async def test_exec_rereads_the_log_after_a_dropped_connection(monkeypatch: pyte
     assert (result.exit_code, result.output) == (0, "hi")
 
 
-@pytest.mark.description("An exec whose start loses its connection runs its command exactly once.")
+@pytest.mark.description("An exec whose start drops or gets a bad gateway response runs its command exactly once.")
+@pytest.mark.parametrize(
+    "error",
+    [daytona_v2.DaytonaConnectionError("ConnectionTerminated"), DaytonaError("bad gateway", status_code=502)],
+    ids=["dropped", "bad-gateway"],
+)
 @pytest.mark.parametrize(("landed", "restarts"), [("listed", 1), ("live", 2), ("lost", 2)])
-async def test_exec_start_after_a_dropped_connection(
-    monkeypatch: pytest.MonkeyPatch, landed: str, restarts: int
+async def test_exec_start_after_an_ambiguous_failure(
+    monkeypatch: pytest.MonkeyPatch, landed: str, restarts: int, error: DaytonaError
 ) -> None:
-    monkeypatch.setattr(daytona_v2, "_backoff", wait_fixed(0))
+    monkeypatch.setattr(daytona_v2, "_backoff", wait_chain(wait_fixed(0), wait_fixed(3600)))
 
     class DroppingProcess(FakeProcess):
         connected: str | None = None
@@ -890,7 +907,7 @@ async def test_exec_start_after_a_dropped_connection(
         async def start(self, command: str, **kwargs: Any) -> FakeProcess:
             await super().start(command, **kwargs)
             if len(self.started) == 1:
-                raise daytona_v2.DaytonaConnectionError("ConnectionTerminated")
+                raise error
             if landed == "live":
                 raise NameConflictError("a live process with that name already exists")
             return self
@@ -1110,7 +1127,7 @@ def test_has_ended_follows_state(state: str, ended: bool) -> None:
 def test_daytona_v2_is_priced_from_rates_and_it_checkpoints_and_forks(monkeypatch: pytest.MonkeyPatch) -> None:
     assert priced_provider_types() == ["daytona_v2", "vals_sandbox"]
     assert _provider(monkeypatch, FakeClient()).capabilities == SandboxCapabilities(
-        checkpoints=frozenset(CheckpointKind), fork=True
+        checkpoints=frozenset(CheckpointKind), checkpoint_listing=frozenset({CheckpointKind.MEMORY}), fork=True
     )
 
 
@@ -1270,6 +1287,33 @@ async def test_delete_checkpoint_waits_out_conflicts_and_ignores_missing(monkeyp
     client.images.delete_errors = [NotFoundError("gone", status_code=404)]
     await provider.delete_checkpoint(Checkpoint(provider="daytona_v2", kind=CheckpointKind.FILES, ref="img-1"))
     assert client.images.deleted == []
+
+
+@pytest.mark.description(
+    "Listing memory checkpoints yields only snapshots whose name has the prefix, and an API failure is a `SandboxError`."
+)
+async def test_list_checkpoints_filters_by_name_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = FakeClient()
+    provider = _provider(monkeypatch, client)
+    created = datetime(2026, 12, 1, tzinfo=UTC)
+    client.snapshots.listed = [
+        SimpleNamespace(id="snap-1", name="valkyrie-a-1", created_at=created),
+        SimpleNamespace(id="snap-2", name="cbs-memory-test", created_at=created),
+    ]
+    listed = [saved async for saved in provider.list_checkpoints(CheckpointKind.MEMORY, "valkyrie-")]
+    assert listed == [
+        SavedCheckpoint(
+            checkpoint=Checkpoint(provider="daytona_v2", kind=CheckpointKind.MEMORY, ref="snap-1"),
+            name="valkyrie-a-1",
+            created_at=created,
+        )
+    ]
+
+    with pytest.raises(SandboxError, match="memory"):
+        _ = [saved async for saved in provider.list_checkpoints(CheckpointKind.FILES, "valkyrie-")]
+    client.snapshots.list_error = NotFoundError("gone", status_code=404)
+    with pytest.raises(SandboxError, match="list checkpoints"):
+        _ = [saved async for saved in provider.list_checkpoints(CheckpointKind.MEMORY, "valkyrie-")]
 
 
 @pytest.mark.description("Daytona V2 and Vals Sandbox are registered as priced providers.")

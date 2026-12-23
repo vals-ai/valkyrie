@@ -1000,15 +1000,10 @@ class TestRunRecovery:
             benchmark=benchmark_row.id,
             status=TaskStatus.FINISHED,
         )
-        task_breakdown = TaskBreakdown(
-            sandbox_build_duration=1.0,
-            agent_run_duration=2.0,
-            evaluation_run_duration=3.0,
-            sandbox_run_duration=4.0,
-        )
-        database_session.add(task_breakdown)
+        previous = TaskBreakdown(agent_caused_exit_reason=AgentCausedExitReason.OS_KILLED)
+        database_session.add(previous)
         database_session.flush()
-        task_result.task_breakdown = task_breakdown.id
+        task_result.task_breakdown = previous.id
         database_session.add_all([task_error, task_result])
         database_session.flush()
         for result_row in (
@@ -1041,7 +1036,17 @@ class TestRunRecovery:
         )
 
         assert verified_task_ids == ["task_error", "task_result"]
+        assert task_result.task_breakdown is None
 
+        task_breakdown = TaskBreakdown(
+            sandbox_build_duration=1.0,
+            agent_run_duration=2.0,
+            evaluation_run_duration=3.0,
+            sandbox_run_duration=4.0,
+        )
+        database_session.add(task_breakdown)
+        database_session.flush()
+        task_result.task_breakdown = task_breakdown.id
         for task in database_session.exec(select(Task).where(Task.benchmark == benchmark_row.id)).all():
             task.status = TaskStatus.FINISHED
             database_session.add(task)

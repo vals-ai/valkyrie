@@ -1,6 +1,9 @@
 import asyncio
+import os
+import subprocess
 import sys
 import time
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -9,6 +12,28 @@ import pytest
 from tracker.config import ENVIRONMENT
 from tracker.executor import entrypoint
 from tracker.executor.control_protocol import ClaimDispatchResponse, DispatchRef
+
+_SOURCE = Path(__file__).resolve().parents[3] / "src"
+_IMPORT_WITHOUT_DATABASE = """
+import sys
+
+sys.modules.update(dict.fromkeys(("sqlmodel", "sqlalchemy", "psycopg2", "alembic")))
+
+import tracker.executor.entrypoint
+"""
+
+
+@pytest.mark.description("The executor entrypoint imports without the `database` dependency group.")
+def test_entrypoint_imports_without_database_packages() -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", _IMPORT_WITHOUT_DATABASE],
+        env={**os.environ, "PYTHONPATH": str(_SOURCE)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.description("The executor entrypoint runs the dispatch and flushes telemetry.")

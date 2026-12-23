@@ -293,7 +293,7 @@ ROUTES = (
     (
         "/benchmarks/{benchmark_id}/tasks",
         "get",
-        "benchmark_id status task_id_search sort sort_dir limit offset outcome",
+        "benchmark_id status task_id_search sort sort_dir limit offset outcome issue",
     ),
     ("/benchmarks/{benchmark_id}/tasks/{task_id}", "get", "benchmark_id task_id"),
     ("/benchmarks/{benchmark_id}/tasks/{task_id}/artifacts", "get", "benchmark_id task_id"),

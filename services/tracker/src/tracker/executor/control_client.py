@@ -63,6 +63,7 @@ RETRYABLE_OPERATIONS = frozenset(
         "read_run_state",
         "read_source_rejection",
         "read_task",
+        "record_sandbox_checkpoint",
         "record_sandbox_cost",
         "record_sandbox_link",
         "revoke_egress_policy",

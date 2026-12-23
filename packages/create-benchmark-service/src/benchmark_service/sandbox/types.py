@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from datetime import datetime
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -72,6 +72,14 @@ class Checkpoint(BaseModel):
     ref: str
 
 
+class SavedCheckpoint(BaseModel):
+    """A checkpoint the provider still holds, as `SandboxProvider.list_checkpoints` reports it."""
+
+    checkpoint: Checkpoint
+    name: str
+    created_at: AwareDatetime
+
+
 def files_checkpoint_source(checkpoint: Checkpoint, provider: str) -> SnapshotSource:
     """The snapshot behind a FILES checkpoint, for providers that restore checkpoints as snapshots."""
     if checkpoint.provider != provider or checkpoint.kind != CheckpointKind.FILES:
@@ -85,6 +93,7 @@ class SandboxCapabilities(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     checkpoints: frozenset[CheckpointKind] = frozenset()
+    checkpoint_listing: frozenset[CheckpointKind] = frozenset()
     fork: bool = False
 
 
@@ -494,6 +503,13 @@ class SandboxProvider(ABC):
     async def delete_checkpoint(self, checkpoint: Checkpoint) -> None:
         """Delete a checkpoint made by `Sandbox.checkpoint`; a missing one is a no-op."""
         raise SandboxError("Sandbox provider does not support checkpoints")
+
+    def list_checkpoints(self, kind: CheckpointKind, name_prefix: str) -> AsyncIterator[SavedCheckpoint]:
+        """Yield the account's saved checkpoints of `kind` whose name starts with `name_prefix`.
+
+        Only providers that name saved state can list it, and `capabilities.checkpoint_listing` says which do.
+        """
+        raise SandboxError("Sandbox provider does not list checkpoints")
 
     @property
     def admission_pool_id(self) -> str | None:

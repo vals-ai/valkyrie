@@ -328,6 +328,26 @@ class SandboxRecord(SQLModel, table=True):
     attempt_id: str | None = None
 
 
+class SandboxCheckpointRecord(SQLModel, table=True):
+    __tablename__ = "sandbox_checkpoint"
+    __table_args__ = (
+        Index("ix_sandbox_checkpoint_benchmark_id_attempt_id", "benchmark_id", "attempt_id"),
+        Index("ix_sandbox_checkpoint_created_at", "created_at"),
+        Index("ix_sandbox_checkpoint_expiry", "expires_at", postgresql_where=text("deleted_at IS NULL")),
+    )
+
+    provider: str = Field(primary_key=True)
+    ref: str = Field(primary_key=True)
+    benchmark_id: UUID = Field(foreign_key="benchmark.id")
+    attempt_id: str
+    sandbox_id: str
+    kind: str
+    reason: str
+    created_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+    expires_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    deleted_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+
+
 class ModelBudgetAttemptFinish(SQLModel, table=True):
     __tablename__ = "model_budget_attempt_finish"
 
@@ -1141,6 +1161,7 @@ class TaskBreakdown(SQLModel, table=True):
     id: UUID = Field(default_factory=uuid4, primary_key=True, exclude=True)
     sandbox_build_duration: float | None = Field(default=None)
     agent_run_duration: float | None = Field(default=None)
+    agent_caused_exit_reason: AgentCausedExitReason | None = Field(default=None, exclude=True)
     evaluation_run_duration: float | None = Field(default=None)
     sandbox_run_duration: float | None = Field(default=None)
     accounting_id: str | None = Field(default=None)

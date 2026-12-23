@@ -5474,6 +5474,22 @@
               ],
               "title": "Outcome"
             }
+          },
+          {
+            "name": "issue",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/TaskIssue"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Issue"
+            }
           }
         ],
         "responses": {
@@ -7700,7 +7716,7 @@
     "/projects/by-id/{project_id}/limit-requests": {
       "post": {
         "summary": "File Limit Request",
-        "description": "File a request to raise a project's limit in the project service, pending a decision by an org admin or a platform admin.",
+        "description": "Request a new project limit. An org or platform admin decides unless the request raises an existing limit to $500 or less, which Projects approves automatically.",
         "operationId": "file_limit_request",
         "parameters": [
           {
@@ -19580,6 +19596,17 @@
         ],
         "title": "ErrorMessage"
       },
+      "ExecutionOutcome": {
+        "type": "string",
+        "enum": [
+          "COMPLETED",
+          "TIMEOUT",
+          "OS_KILLED",
+          "FAILED",
+          "STOPPED"
+        ],
+        "title": "ExecutionOutcome"
+      },
       "ExploreBreakdownRow": {
         "properties": {
           "key": {
@@ -20799,6 +20826,16 @@
           "expires_at"
         ],
         "title": "GatewaySessionResponse"
+      },
+      "GradingOutcome": {
+        "type": "string",
+        "enum": [
+          "GRADED",
+          "GRADING",
+          "FAILED",
+          "NOT_GRADED"
+        ],
+        "title": "GradingOutcome"
       },
       "HTTPValidationError": {
         "properties": {
@@ -27439,6 +27476,16 @@
               }
             ]
           },
+          "failure_phase": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FailurePhase"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "admission_wait_reason": {
             "anyOf": [
               {
@@ -27449,18 +27496,6 @@
               }
             ],
             "title": "Admission Wait Reason"
-          },
-          "evaluation_result": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Evaluation Result"
           },
           "agent_caused_exit_reason": {
             "anyOf": [
@@ -27473,6 +27508,49 @@
             ],
             "title": "Agent Caused Exit Reason"
           },
+          "reward": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reward",
+            "description": "Headline reward from a finished task's latest evaluation."
+          },
+          "score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          },
+          "execution_outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "grading_outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GradingOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "task_breakdown": {
             "anyOf": [
               {
@@ -27482,6 +27560,18 @@
                 "type": "null"
               }
             ]
+          },
+          "evaluation_result": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evaluation Result"
           }
         },
         "type": "object",
@@ -27492,8 +27582,8 @@
           "started_at",
           "finished_at",
           "error_message",
-          "evaluation_result",
-          "agent_caused_exit_reason"
+          "agent_caused_exit_reason",
+          "evaluation_result"
         ],
         "title": "SingleTaskResponse"
       },
@@ -28318,6 +28408,17 @@
         ],
         "title": "TaskErrorEvent"
       },
+      "TaskIssue": {
+        "type": "string",
+        "enum": [
+          "timed_out",
+          "timed_out_graded",
+          "killed",
+          "grading_failed",
+          "infrastructure"
+        ],
+        "title": "TaskIssue"
+      },
       "TaskStatus": {
         "type": "string",
         "enum": [
@@ -28392,6 +28493,16 @@
               }
             ]
           },
+          "failure_phase": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FailurePhase"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "admission_wait_reason": {
             "anyOf": [
               {
@@ -28402,6 +28513,17 @@
               }
             ],
             "title": "Admission Wait Reason"
+          },
+          "agent_caused_exit_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Caused Exit Reason"
           },
           "reward": {
             "anyOf": [
@@ -28414,6 +28536,47 @@
             ],
             "title": "Reward",
             "description": "Headline reward from a finished task's latest evaluation."
+          },
+          "score": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score"
+          },
+          "execution_outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "grading_outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GradingOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "task_breakdown": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskBreakdown"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -28486,6 +28649,16 @@
             ],
             "title": "Score Stderr",
             "description": "Standard error of a final score that is the mean headline reward, counting unscored tasks as 0."
+          },
+          "issue_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "propertyNames": {
+              "$ref": "#/components/schemas/TaskIssue"
+            },
+            "type": "object",
+            "title": "Issue Counts"
           }
         },
         "type": "object",
