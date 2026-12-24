@@ -264,6 +264,20 @@ def test_fetch_jsonl_terminal_snapshot_includes_the_complete_event(
     assert len(tracker.requests) == 2
 
 
+@pytest.mark.description("Text fetch prints the score with no unit, on a 0 to 1 or a 0 to 100 scale.")
+@pytest.mark.parametrize(("final_score", "text"), [(1.0, "1.00"), (0.513, "0.51"), (88.89, "88.89")])
+def test_show_prints_score_without_unit(
+    tracker: MockTracker, cli_runner: CliRunner, final_score: float, text: str
+) -> None:
+    serve_run(tracker, make_fetch_response(_RUN_ID, final_score=final_score), metadata=make_fetch_metadata(_RUN_ID))
+
+    result = cli_runner.invoke(fetch, [str(_RUN_ID)])
+
+    assert result.exit_code == 0, result.output
+    [line] = [line for line in result.output.splitlines() if "Final score" in line]
+    assert line.split()[-1] == text
+
+
 @pytest.mark.description("JSONL fetch writes the `RunSnapshot`, then each SDK stream event through the final one.")
 def test_fetch_jsonl_writes_the_snapshot_then_sdk_stream_events(tracker: MockTracker, cli_runner: CliRunner) -> None:
     finished = make_fetch_response(_RUN_ID, status=BenchmarkStatus.FINISHED, finished_tasks=4, final_score=75.0)

@@ -1,5 +1,20 @@
 # Changelog
 
+## v2026.12.23
+
+### CLI
+
+- Show run scores as the benchmark reports them, without a percent sign.
+
+### SDK 0.55.0
+
+- **Breaking:** Return period spend and remaining balance from `projects.budget` instead of lifetime costs.
+
+### Tracker
+
+- **Breaking:** Replace lifetime cost breakdowns with period balances in project budget responses.
+- Add an endpoint and a task page field that show an attempt's sandbox checkpoints.
+
 ## v2026.12.22.2
 
 ### CLI

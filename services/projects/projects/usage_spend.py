@@ -23,8 +23,7 @@ from projects.spend_upstreams import SpendUnavailable, read_response
 
 logger = logging.getLogger(__name__)
 
-READER_SETTINGS = ("USAGE_API_URL",)
-SETTINGS = (*READER_SETTINGS, "GATEWAY_STAGE")
+SETTINGS = ("USAGE_API_URL", "GATEWAY_STAGE")
 TIMEOUT_SECONDS = 15
 BATCH_LIMIT = 20
 WINDOWS_LIMIT = 500
@@ -81,6 +80,9 @@ class ProjectBudgetSpend(BaseModel):
 class BudgetTotal:
     total: Decimal
     data_through: datetime
+
+    def remaining(self, limit: Decimal | None) -> Decimal | None:
+        return None if limit is None else max(Decimal(0), limit - self.total)
 
 
 def _as_utc(value: datetime) -> datetime:

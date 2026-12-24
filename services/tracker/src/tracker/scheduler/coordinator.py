@@ -624,13 +624,36 @@ class SharedPoolScheduler:
             cancelled = Event()
         if cancelled.is_set() or (deadline is not None and monotonic() >= deadline):
             return
+        with Session(self._budget_engine) as session:
+            observed_at = SchedulerRepository(session).database_now()
         try:
-            sequence = next_budget_claim_sequence()
-        except httpx.TimeoutException:
+            if deadline is None:
+                self._exchange_budget_claims(cancelled, still_leading, None)
+                return
+            admission_deadline = deadline - min(_BUDGET_FAULT_WRITEBACK_SECONDS, _BUDGET_CYCLE_SECONDS / 4)
+            with budget_client.admission_cycle_deadline(admission_deadline):
+                self._exchange_budget_claims(cancelled, still_leading, admission_deadline)
+        except (
+            TimeoutError,
+            httpx.TransportError,
+            httpx.HTTPStatusError,
+            httpx.InvalidURL,
+            ValueError,
+            DBAPIError,
+        ) as error:
+            if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 409:
+                raise
+            if isinstance(error, DBAPIError) and getattr(error.orig, "pgcode", None) not in {"57014", "55P03"}:
+                raise
+            self._pause_unreachable_budget(
+                cancelled, still_leading, self._fault_writeback_deadline(deadline), observed_at=observed_at
+            )
             raise
-        except (httpx.TransportError, httpx.HTTPStatusError, httpx.InvalidURL, ValueError):
-            self._pause_unreachable_budget(cancelled, still_leading, self._fault_writeback_deadline(deadline))
-            raise
+
+    def _exchange_budget_claims(
+        self, cancelled: Event, still_leading: Callable[[], bool] | None, deadline: float | None
+    ) -> None:
+        sequence = next_budget_claim_sequence()
         if cancelled.is_set():
             return
         with Session(self._budget_engine, expire_on_commit=False) as session:
@@ -660,25 +683,18 @@ class SharedPoolScheduler:
             return
         if deadline is not None and monotonic() >= deadline:
             raise TimeoutError("Model Budget admission cycle exceeded its deadline")
-        try:
-            cycle = request_admission_cycle(
-                AdmissionCycleRequest(
-                    tracker_id=budget_client.TRACKER_ID,
-                    sequence=sequence,
-                    snapshot_captured_at=snapshot_captured_at,
-                    attempts=claims,
-                    finishes=[finish for _, finish in finishes],
-                    outcomes=[outcome for _, outcome in outcomes],
-                    outcomes_complete=outcomes_complete,
-                    model_keys=sorted(model_keys),
-                )
+        cycle = request_admission_cycle(
+            AdmissionCycleRequest(
+                tracker_id=budget_client.TRACKER_ID,
+                sequence=sequence,
+                snapshot_captured_at=snapshot_captured_at,
+                attempts=claims,
+                finishes=[finish for _, finish in finishes],
+                outcomes=[outcome for _, outcome in outcomes],
+                outcomes_complete=outcomes_complete,
+                model_keys=sorted(model_keys),
             )
-        except httpx.TimeoutException:
-            raise
-        except (httpx.TransportError, httpx.HTTPStatusError, httpx.InvalidURL, ValueError) as error:
-            if not isinstance(error, httpx.HTTPStatusError) or error.response.status_code != 409:
-                self._pause_unreachable_budget(cancelled, still_leading, self._fault_writeback_deadline(deadline))
-            raise
+        )
         if cancelled.is_set():
             return
         if deadline is not None and monotonic() >= deadline:
@@ -695,7 +711,9 @@ class SharedPoolScheduler:
                 repository.set_cycle_timeouts(deadline)
                 if cycle.outcomes_applied:
                     repository.acknowledge_outcomes([(row_id, outcome.attempt_id) for row_id, outcome in outcomes])
-                alerts = apply_claim_cycle_policies(session, repository, cycle.policies, model_keys, deadline=deadline)
+                alerts = apply_claim_cycle_policies(
+                    session, repository, cycle.policies, model_keys, observed_at=snapshot_captured_at, deadline=deadline
+                )
                 if not cancelled.is_set():
                     repository.set_cycle_timeouts(deadline)
                     session.flush()
@@ -731,7 +749,12 @@ class SharedPoolScheduler:
         report_quota_pauses(alerts)
 
     def _pause_unreachable_budget(
-        self, cancelled: Event, still_leading: Callable[[], bool] | None, deadline: float | None
+        self,
+        cancelled: Event,
+        still_leading: Callable[[], bool] | None,
+        deadline: float | None,
+        *,
+        observed_at: datetime,
     ) -> None:
         if (
             cancelled.is_set()
@@ -743,7 +766,10 @@ class SharedPoolScheduler:
             repository = ModelBudgetRepository(session)
             repository.set_cycle_timeouts(deadline)
             alerts = pause_unreachable_quotas(
-                repository, dispatch_budget_keys(repository.active_dispatch_scopes()), deadline=deadline
+                repository,
+                dispatch_budget_keys(repository.active_dispatch_scopes()),
+                observed_at=observed_at,
+                deadline=deadline,
             )
             repository.set_cycle_timeouts(deadline)
             session.flush()
@@ -755,21 +781,9 @@ class SharedPoolScheduler:
             return
         cancelled = Event()
         deadline = monotonic() + _BUDGET_CYCLE_SECONDS
-        admission_deadline = deadline - min(_BUDGET_FAULT_WRITEBACK_SECONDS, _BUDGET_CYCLE_SECONDS / 4)
-
-        def run() -> None:
-            try:
-                with budget_client.admission_cycle_deadline(admission_deadline):
-                    self._run_budget_admission_cycle(cancelled, still_leading, deadline=admission_deadline)
-            except (TimeoutError, httpx.TimeoutException):
-                self._pause_unreachable_budget(cancelled, still_leading, self._fault_writeback_deadline(deadline))
-                raise
-            except DBAPIError as error:
-                if getattr(error.orig, "pgcode", None) in {"57014", "55P03"}:
-                    self._pause_unreachable_budget(cancelled, still_leading, self._fault_writeback_deadline(deadline))
-                raise
-
-        cycle = asyncio.create_task(asyncio.to_thread(run))
+        cycle = asyncio.create_task(
+            asyncio.to_thread(self._run_budget_admission_cycle, cancelled, still_leading, deadline=deadline)
+        )
         self._budget_cycle = cycle
         try:
             async with asyncio.timeout(max(0, deadline - monotonic())):

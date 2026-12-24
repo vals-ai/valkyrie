@@ -12,7 +12,10 @@ class MockProjectRoutes:
         self.rows: dict[str, dict[str, Any]] = {}
         self.orgs: dict[str, str] = {}
         self.limits: dict[str, dict[str, Any]] = {}
+        self.budgets: dict[tuple[str, str], httpx.Response] = {}
         self.requests: list[str] = []
+        self.catalog_spend: dict[str, str] = {}
+        self.catalog_status = 200
         self.limit_status = 200
 
     def seed(self, *projects: Project) -> None:
@@ -43,7 +46,14 @@ class MockProjectRoutes:
         parts = request.url.path.split("/")
         body: dict[str, Any] = json.loads(request.content) if request.content else {}
         if request.url.path == "/projects":
+            include_spend = request.url.params.get("include_spend") == "true"
+            if include_spend and self.catalog_status != 200:
+                return httpx.Response(self.catalog_status)
             catalog = [row | {"org_id": self.orgs[row["id"]]} for row in self.rows.values()]
+            if include_spend:
+                for row in catalog:
+                    if row["id"] in self.catalog_spend:
+                        row["spend_usd"] = self.catalog_spend[row["id"]]
             return httpx.Response(200, json={"projects": [{"deleted_at": None} | row for row in catalog]})
         if parts[-1] == "limits":
             limited = [
@@ -72,6 +82,8 @@ class MockProjectRoutes:
         row = self.rows.get(parts[4])
         if row is None or self.orgs[parts[4]] != parts[2] or row.get("deleted_at") is not None:
             return httpx.Response(404, request=request)
+        if parts[-1] == "budget" and request.method == "GET":
+            return self.budgets[parts[4], request.url.params["environment"]]
         if parts[-1] == "limit" and request.method == "GET":
             unset = {"limit_dollars": None, "reason": None, "applied": False, "updated_at": None}
             return httpx.Response(200, json=self.limits.get(parts[4], unset))

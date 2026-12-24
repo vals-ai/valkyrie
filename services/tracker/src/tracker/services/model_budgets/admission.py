@@ -168,17 +168,18 @@ def reserve_permission(
     quota_key = (policy.quota_key or policy.model_key) if policy is not None else None
     if response is None:
         if fault == BudgetWaitReason.UNREACHABLE and quota_key is not None:
-            _record_quota_pause(session, repository, quota_key, "budget_unreachable")
+            _record_quota_pause(session, repository, quota_key, "budget_unreachable", requested_at)
         return fault
     if reconfirm_generation is None and response.quota_key is not None and response.quota_key != quota_key:
         return BudgetWaitReason.PENDING
-    if quota_key is not None and response.quota_key == quota_key and response.quota_pause is not None:
-        _record_quota_pause(session, repository, quota_key, response.quota_pause)
+    if quota_key is not None and response.quota_key == quota_key:
+        if response.quota_pause is not None or response.reason in {"merged_fit", "pacing_bucket"}:
+            _record_quota_pause(session, repository, quota_key, response.quota_pause, requested_at)
     if response.admitted and response.valid_for is not None:
         deadline = requested_at + response.valid_for
         if database_now() <= deadline:
             if quota_key is not None and response.quota_key == quota_key and response.quota_pause is None:
-                _record_quota_pause(session, repository, quota_key, None)
+                _record_quota_pause(session, repository, quota_key, None, requested_at)
             if reconfirm_generation is None and repository.quota_pauses({attempt.model_key}):
                 return BudgetWaitReason.PENDING
             return deadline
@@ -218,8 +219,6 @@ def _fail_pending_attempt(
         or (policy.quota_key or policy.model_key) != response.quota_key
     ):
         return BudgetWaitReason.PENDING
-    if response.quota_pause is not None:
-        _record_quota_pause(session, repository, response.quota_key, response.quota_pause)
     repository.fail_pending_attempt(
         task,
         attempt.attempt_id,
@@ -234,9 +233,9 @@ def _fail_pending_attempt(
 
 
 def _record_quota_pause(
-    session: Session, repository: ModelBudgetRepository, quota_key: str, reason: str | None
+    session: Session, repository: ModelBudgetRepository, quota_key: str, reason: str | None, observed_at: datetime
 ) -> None:
-    if repository.set_quota_pause(quota_key, reason) and reason is not None:
+    if repository.set_quota_pause(quota_key, reason, observed_at=observed_at) and reason is not None:
         session.info.setdefault("model_budget_quota_pauses", {})[quota_key] = reason
 
 

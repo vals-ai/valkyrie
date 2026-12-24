@@ -1,3 +1,6 @@
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -5,9 +8,9 @@ import httpx
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from projects import main
+from projects import main, usage_spend
 from projects.main import app
-from projects.models import Project
+from projects.models import Project, ProjectLimit
 from sqlalchemy.orm import Session
 from tests.conftest import ORG, ROUTER_BENCH, TOKEN
 
@@ -86,16 +89,52 @@ class TestListProjects:
         assert hidden == {"projects": []}
         assert [project["archived_at"] for project in shown["projects"]] == ["2026-11-02T12:00:00+00:00"]
 
-    @pytest.mark.description(
-        "The catalog lists every org's projects by org ID and handle, archived and deleted ones included."
-    )
-    def test_catalog_lists_every_project(self, client: TestClient) -> None:
+    @pytest.mark.description("The catalog lists all projects and only adds available budget spend on request.")
+    def test_catalog_lists_every_project(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
         other_org = UUID("00000000-0000-0000-0000-0000000000a0")
         live, archived, deleted = _row(), _row(handle="old", name="Old", archived_at="2026-11-02T12:00:00Z"), _row()
         _create(client, live)
         _create(client, archived, other_org)
         _create(client, deleted, other_org)
+        uncapped = _row(handle="uncapped", name="Uncapped")
+        _create(client, uncapped)
+        imported = datetime(2026, 11, 2, 10, 30, tzinfo=UTC)
+        with Session(app.state.bound) as session:
+            for row in (live, archived, deleted):
+                session.add(
+                    ProjectLimit(
+                        project_id=UUID(str(row["id"])),
+                        limit_dollars=Decimal("25"),
+                        gateway_started_at=imported if row is archived else None,
+                        version=1,
+                        updated_at=imported,
+                    )
+                )
+            session.commit()
         assert client.post(f"/orgs/{other_org}/projects/{deleted['id']}/delete", headers=TOKEN).status_code == 204
+
+        requests: list[dict[str, Any]] = []
+        truncated = False
+
+        def post(path: str, payload: dict[str, Any]) -> httpx.Response:
+            assert path == "/aggregate/windows"
+            requests.append(payload)
+            live_org = payload["filters"]["org"] == str(ORG)
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", f"http://usage.test{path}"),
+                json={
+                    "rows": [{"project": live["id"], "cost": "12.34"}] if live_org else [],
+                    "asOf": "2026-12-21T23:55:00Z",
+                    "truncated": live_org and truncated,
+                },
+            )
+
+        monkeypatch.setenv("USAGE_API_URL", "http://usage.test")
+        monkeypatch.setenv("GATEWAY_STAGE", "dev")
+        reader = usage_spend.UsageSpend()
+        monkeypatch.setattr(reader, "_post", post)
+        monkeypatch.setattr(usage_spend, "usage_spend", lambda: reader)
 
         catalog = client.get("/projects", headers=TOKEN).json()["projects"]
 
@@ -103,6 +142,7 @@ class TestListProjects:
             (archived["id"], str(other_org)),
             (deleted["id"], str(other_org)),
             (live["id"], str(ORG)),
+            (uncapped["id"], str(ORG)),
         ]
         assert catalog[0] == {
             "id": archived["id"],
@@ -113,10 +153,37 @@ class TestListProjects:
             "created_at": "2026-11-01T12:00:00+00:00",
             "archived_at": "2026-11-02T12:00:00+00:00",
             "deleted_at": None,
-            "limit_dollars": None,
-            "budget_started_at": None,
+            "limit_dollars": "25.0000000000",
+            "budget_started_at": "2026-11-02T10:30:00Z",
         }
         assert catalog[1]["deleted_at"] is not None
+        assert not requests
+        assert all("spend_usd" not in project for project in catalog)
+
+        response = client.get("/projects", params={"include_spend": True}, headers=TOKEN)
+
+        assert response.status_code == 200, response.text
+        assert response.json()["projects"] == [
+            catalog[0] | {"spend_usd": "0"},
+            catalog[1],
+            catalog[2] | {"spend_usd": "12.34"},
+            catalog[3],
+        ]
+        assert [(request["filters"], request["windows"]) for request in requests] == [
+            ({"org": str(other_org)}, [{"value": archived["id"], "start": imported.isoformat()}]),
+            ({"org": str(ORG)}, [{"value": live["id"], "start": "2026-11-01T00:00:00+00:00"}]),
+        ]
+
+        truncated = True
+        partial = client.get("/projects", params={"include_spend": True}, headers=TOKEN)
+
+        assert partial.status_code == 200, partial.text
+        assert partial.json()["projects"] == [
+            catalog[0] | {"spend_usd": "0"},
+            catalog[1],
+            catalog[2],
+            catalog[3],
+        ]
 
     @pytest.mark.description("Project routes return 401 without the project service token.")
     @pytest.mark.parametrize("path", [f"/orgs/{ORG}/projects", "/projects"])

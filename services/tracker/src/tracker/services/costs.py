@@ -12,12 +12,9 @@ from tracker.database.session import database_call
 from tracker.exceptions import GatewayUnavailableError
 from tracker.logging import get_logger
 from tracker.repositories.cost import CostRepository
-from tracker.repositories.project import ProjectRepository
-from tracker.types import ProjectBudget
 
 logger = get_logger(__name__)
 MODEL_COST_TYPE = "model"
-ALL_TIME = (datetime(1970, 1, 1, tzinfo=UTC), datetime(9999, 1, 1, tzinfo=UTC))
 
 
 class MonthModelCost(BaseModel):
@@ -207,51 +204,6 @@ async def run_spend(costs: CostRepository, run_id: UUID) -> RunCosts:
         total_usd=sum(by_type.values()),
         by_type_usd=by_type,
         resources=[RunResourceCost(**row._asdict()) for row in rows],
-        model_spend_available=model is not None,
-        model_grading_usd=model.grading if model else None,
-        model_through=model.through if model else None,
-    )
-
-
-async def project_model_total(costs: CostRepository, org_id: UUID, project_id: UUID) -> ModelSpend | None:
-    try:
-        model = await project_model_spend(costs, org_id, project_id, *ALL_TIME)
-    except GatewayUnavailableError as error:
-        cause = error.__cause__
-        logger.warning(
-            "Model Gateway is unavailable for project %s: %s status=%s",
-            project_id,
-            type(cause).__name__,
-            cause.response.status_code if isinstance(cause, httpx.HTTPStatusError) else None,
-        )
-        return None
-    gradings = [month.grading_usd for month in model.months] + [model.unattributed_grading_usd]
-    return ModelSpend(
-        sum(month.amount_usd for month in model.months) + model.unattributed_usd,
-        None if None in gradings else sum(grading for grading in gradings if grading is not None),
-        model.through,
-    )
-
-
-async def project_budget(
-    costs: CostRepository, projects: ProjectRepository, org_id: UUID, handle: str
-) -> ProjectBudget:
-    project = await database_call(lambda: projects.resolve(org_id, handle))
-    limit = await database_call(lambda: projects.limit(project))
-    rows = await database_call(lambda: costs.project_run_costs(org_id, project.id))
-    model = await project_model_total(costs, org_id, project.id)
-    by_type: dict[str, float] = {}
-    for row in rows:
-        if row.cost_type is not None:
-            by_type[row.cost_type] = by_type.get(row.cost_type, 0.0) + row.cost_usd
-    if model is not None:
-        by_type[MODEL_COST_TYPE] = by_type.get(MODEL_COST_TYPE, 0.0) + model.amount
-    return ProjectBudget(
-        limit_dollars=limit["limit_dollars"],
-        limit_reason=limit["reason"],
-        limit_applied=limit["applied"],
-        total_usd=sum(by_type.values()),
-        by_type_usd=by_type,
         model_spend_available=model is not None,
         model_grading_usd=model.grading if model else None,
         model_through=model.through if model else None,

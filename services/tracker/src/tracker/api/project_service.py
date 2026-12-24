@@ -498,6 +498,7 @@ class CatalogProject(BaseModel):
     deleted_at: datetime | None
     limit_dollars: Decimal | None
     budget_started_at: AwareDatetime | None
+    spend_usd: Decimal | None = None
 
 
 class ProjectCatalog(BaseModel):
@@ -506,8 +507,10 @@ class ProjectCatalog(BaseModel):
 
 @router.get(
     "/projects",
-    description="List every project in every org with its org ID, handle and name, archived and deleted ones included.",
+    response_model_exclude_unset=True,
+    description="List every project in every org with its org ID, handle and name, archived and deleted ones included. "
+    "Opt in to budget spend for nondeleted projects with limits.",
     responses={503: {"model": ErrorMessage, "description": "The project service is unavailable."}},
 )
-def project_catalog(repository: ProjectRepositoryDependency) -> ProjectCatalog:
-    return ProjectCatalog(projects=[CatalogProject.model_validate(row) for row in repository.catalog()])
+def project_catalog(repository: ProjectRepositoryDependency, include_spend: bool = False) -> ProjectCatalog:
+    return ProjectCatalog(projects=[CatalogProject.model_validate(row) for row in repository.catalog(include_spend)])

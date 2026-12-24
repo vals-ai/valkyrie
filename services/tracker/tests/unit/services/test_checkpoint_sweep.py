@@ -148,7 +148,13 @@ async def test_orphan_without_any_checkpoint_rows(database_session: Session) -> 
     run = _run(database_session)
     finished = _task(database_session, run, TaskStatus.FINISHED)
     database_session.add(
-        SandboxRecord(provider="daytona_v2", sandbox_id="sbx", benchmark_id=run.id, created_at=NOW - timedelta(days=2))
+        SandboxRecord(
+            provider="daytona_v2",
+            sandbox_id="sbx",
+            benchmark_id=run.id,
+            created_at=NOW - timedelta(days=2),
+            attempt_id=_attempt(finished),
+        )
     )
     database_session.commit()
     provider = FakeProvider(listing=[_saved(_attempt(finished), "first", age=timedelta(hours=24))])
@@ -189,7 +195,7 @@ async def test_missing_is_deleted_and_failure_is_retried(database_session: Sessi
 
 
 @pytest.mark.description(
-    "Snapshots that can't be deleted wait an hour, so the next sweep reaches the ones behind them."
+    "Snapshots that can't be deleted wait an hour behind newer ones, and each sweep counts them once overdue."
 )
 async def test_stuck_snapshots_do_not_block_later_ones(
     database_session: Session, monkeypatch: pytest.MonkeyPatch
@@ -204,10 +210,11 @@ async def test_stuck_snapshots_do_not_block_later_ones(
     bind = database_session.get_bind()
 
     first = await sweep_checkpoints(bind, now=NOW, open_provider=Opener(provider))
-    await sweep_checkpoints(bind, now=NOW + timedelta(minutes=1), open_provider=Opener(provider))
+    second = await sweep_checkpoints(bind, now=NOW + timedelta(minutes=1), open_provider=Opener(provider))
 
     assert (first["delete_failed"], first["deferred"]) == (2, 1)
     assert provider.deleted == ["healthy"]
+    assert (first["overdue"], second["overdue"]) == (3, 2)
 
 
 @pytest.mark.description("Orphan discovery never opens a customer's own sandbox account.")
@@ -262,19 +269,34 @@ async def test_sweep_is_bounded(database_session: Session, monkeypatch: pytest.M
     assert (outcomes["deleted"], outcomes["deferred"]) == (2, 3)
 
 
-@pytest.mark.description("Listing deletes only old, unrecorded checkpoints named for this deployment's ended attempts.")
+@pytest.mark.description(
+    "Listing deletes only old, unrecorded checkpoints of attempts whose sandbox this deployment recorded."
+)
 async def test_listing_deletes_only_our_old_unrecorded_checkpoints(database_session: Session) -> None:
     benchmark = _run(database_session)
     finished = _task(database_session, benchmark, TaskStatus.FINISHED)
-    running = _task(database_session, benchmark, TaskStatus.IN_PROGRESS)
-    _record(database_session, benchmark, _attempt(running), "snap-recorded", created_at=NOW)
+    leased = str(uuid4())
+    idle = _run(database_session)
+    older = _attempt(_task(database_session, idle, TaskStatus.FINISHED))
+    for run, attempt_id, days in ((benchmark, _attempt(finished), 2), (benchmark, leased, 2), (idle, older, 30)):
+        database_session.add(
+            SandboxRecord(
+                provider="daytona_v2",
+                sandbox_id=attempt_id,
+                benchmark_id=run.id,
+                created_at=NOW - timedelta(days=days),
+                attempt_id=attempt_id,
+            )
+        )
+    _record(database_session, benchmark, leased, "snap-recorded", created_at=NOW)
     old = sweep.CHECKPOINT_TTL + timedelta(minutes=1)
     provider = FakeProvider(
         listing=[
             _saved(_attempt(finished), "snap-orphan", age=old),
             _saved(_attempt(finished), "snap-young", age=timedelta(minutes=5), sequence=2),
-            _saved(_attempt(running), "snap-live", age=old),
-            _saved(_attempt(running), "snap-recorded", age=old, sequence=2),
+            _saved(leased, "snap-leased", age=old),
+            _saved(older, "snap-idle-run", age=timedelta(days=30)),
+            _saved(leased, "snap-recorded", age=old, sequence=2),
             _saved(f"{uuid4().hex}-1", "snap-other-deployment", age=old),
             SavedCheckpoint(
                 checkpoint=Checkpoint(provider="daytona_v2", kind=CheckpointKind.MEMORY, ref="snap-cbs"),
@@ -291,11 +313,8 @@ async def test_listing_deletes_only_our_old_unrecorded_checkpoints(database_sess
 
     outcomes = await sweep_checkpoints(database_session.get_bind(), now=NOW, open_provider=Opener(provider))
 
-    assert provider.deleted == ["snap-orphan"]
-    assert outcomes["unrecorded_deleted"] == 1
-    assert outcomes["unrecorded_young"] == 1
-    assert outcomes["unrecorded_live"] == 1
-    assert outcomes["unrecorded_foreign"] == 1
+    assert provider.deleted == ["snap-orphan", "snap-leased", "snap-idle-run"]
+    assert outcomes["orphan_deleted"] == 3
 
 
 @pytest.mark.description("A provider that cannot list checkpoints is skipped by the listing pass.")
@@ -311,13 +330,14 @@ async def test_listing_skips_providers_without_listing(database_session: Session
     outcomes = await sweep_checkpoints(database_session.get_bind(), now=NOW, open_provider=Opener(provider))
 
     assert provider.deleted == ["snap-recorded"]
-    assert outcomes["unrecorded_deleted"] == 0
+    assert outcomes["orphan_deleted"] == 0
 
 
 @pytest.mark.description("The attempt ID read back from a checkpoint name is the one the name was made from.")
 def test_named_attempt_reads_back_checkpoint_name() -> None:
     attempt_id = task_attempt_id(uuid4(), NOW)
-    assert named_attempt(checkpoint_name(attempt_id, 12)) == attempt_id
+    for made_from in (attempt_id, str(uuid4())):
+        assert named_attempt(checkpoint_name(made_from, 12)) == made_from
     assert named_attempt("valkyrie-test-snapshot") is None
     assert named_attempt(f"other-{attempt_id}-1") is None
 
@@ -326,5 +346,5 @@ def test_named_attempt_reads_back_checkpoint_name() -> None:
 def test_sweep_is_off_at_zero_interval() -> None:
     automatic = AutomaticCheckpointSweep(interval_seconds=0)
     automatic.start()
-    assert not automatic._thread.is_alive()  # pyright: ignore[reportPrivateUsage]
+    assert not automatic.thread.is_alive()
     automatic.stop()

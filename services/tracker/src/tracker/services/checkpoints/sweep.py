@@ -1,28 +1,24 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from collections import Counter
-from collections.abc import AsyncGenerator, Callable, Collection, Sequence
+from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from threading import Event, Thread
 from time import monotonic
 from uuid import UUID
 
-from benchmark_service import Checkpoint, CheckpointKind, SandboxNotFoundError, SandboxProvider, SavedCheckpoint
+from benchmark_service import Checkpoint, CheckpointKind, SandboxNotFoundError, SandboxProvider
 from sqlalchemy import Connection, Engine
 from sqlmodel import Session
 
 from tracker.config import SANDBOX_CHECKPOINT_SWEEP_INTERVAL_SECONDS
-from tracker.database.models import Benchmark, Org, SandboxCheckpointRecord, Task
-from tracker.database.session import database_call
-from tracker.domain import RUNNABLE_TASK_STATUSES
-from tracker.executor.control_queue import task_attempt_id
+from tracker.database.models import Benchmark, Org, SandboxCheckpointRecord
+from tracker.database.session import database_call, engine
+from tracker.leader_loop import LeaderLoop
 from tracker.logging import get_logger
-from tracker.repositories.advisory_lock import PostgresAdvisoryLock, sandbox_checkpoint_sweep_lock
-from tracker.repositories.benchmark import BenchmarkRepository
+from tracker.repositories.advisory_lock import sandbox_checkpoint_sweep_lock
 from tracker.repositories.sandbox_checkpoint import CHECKPOINT_TTL, SandboxCheckpointRepository
 from tracker.secret_access import runs_on_own_sandbox_account
 from tracker.services.checkpoints.capture import CHECKPOINT_NAME_PREFIX, named_attempt
@@ -36,6 +32,7 @@ DELETES_PER_SWEEP = 500
 SWEEP_TIME_BUDGET = timedelta(minutes=10)
 DELETE_TIMEOUT_SECONDS = 15.0
 DELETE_RETRY_DELAY = timedelta(hours=1)
+OVERDUE_AFTER = timedelta(hours=3)
 LISTING_TIMEOUT_SECONDS = 300.0
 SWEEP_COMPLETE_EVENT = "Sandbox checkpoint sweep complete"
 _SHUTDOWN_TIMEOUT_SECONDS = 5.0
@@ -45,12 +42,10 @@ OUTCOMES = (
     "delete_failed",
     "account_unavailable",
     "deferred",
-    "unrecorded_deleted",
-    "unrecorded_young",
-    "unrecorded_foreign",
-    "unrecorded_live",
-    "unrecorded_delete_failed",
+    "orphan_deleted",
+    "orphan_delete_failed",
     "listing_failed",
+    "overdue",
 )
 
 ProviderOpener = Callable[[Benchmark, Org], AbstractAsyncContextManager[SandboxProvider]]
@@ -96,21 +91,11 @@ def _customer_account(benchmark: Benchmark, org: Org) -> bool:
     )
 
 
-def _task_row_id(attempt_id: str) -> UUID | None:
-    try:
-        return UUID(attempt_id.split("-", 1)[0])
-    except ValueError:
-        return None
-
-
-def _attempts(tasks: Sequence[Task]) -> tuple[set[UUID], set[str]]:
-    live = {task_attempt_id(task.id, task.started_at) for task in tasks if task.status in RUNNABLE_TASK_STATUSES}
-    return {task.id for task in tasks}, live
-
-
-def _tasks(session: Session, attempt_ids: Collection[str]) -> tuple[set[UUID], set[str]]:
-    task_row_ids = {row_id for attempt_id in attempt_ids if (row_id := _task_row_id(attempt_id)) is not None}
-    return _attempts(BenchmarkRepository(session).tasks_by_row_ids(task_row_ids) if task_row_ids else [])
+@dataclass(frozen=True)
+class _ListedSnapshot:
+    checkpoint: Checkpoint
+    name: str
+    attempt_id: str
 
 
 @dataclass
@@ -133,6 +118,11 @@ def _plan(bind: Engine | Connection, now: datetime, discover: bool) -> _Plan:
     return _Plan(due, accounts, list(listed.values()))
 
 
+def _overdue(bind: Engine | Connection, now: datetime) -> int:
+    with Session(bind) as session:
+        return SandboxCheckpointRepository(session).count_undeleted(now - OVERDUE_AFTER)
+
+
 def _mark_deleted(bind: Engine | Connection, row: SandboxCheckpointRecord, deleted_at: datetime) -> None:
     with Session(bind) as session:
         SandboxCheckpointRepository(session).mark_deleted(row.provider, row.ref, deleted_at)
@@ -145,30 +135,15 @@ def _postpone(bind: Engine | Connection, row: SandboxCheckpointRecord, until: da
         session.commit()
 
 
-def _unrecorded_due(
-    bind: Engine | Connection, found: list[tuple[SavedCheckpoint, str]], outcomes: Counter[str]
-) -> list[tuple[SavedCheckpoint, str]]:
-    if not found:
+def _orphans(bind: Engine | Connection, snapshots: list[_ListedSnapshot]) -> list[_ListedSnapshot]:
+    if not snapshots:
         return []
     with Session(bind) as session:
-        recorded: set[str] = set()
-        for provider in {saved.checkpoint.provider for saved, _ in found}:
-            recorded |= SandboxCheckpointRepository(session).recorded_refs(
-                provider, [saved.checkpoint.ref for saved, _ in found if saved.checkpoint.provider == provider]
-            )
-        known, live = _tasks(session, {attempt_id for _, attempt_id in found})
-        session.commit()
-    due: list[tuple[SavedCheckpoint, str]] = []
-    for saved, attempt_id in found:
-        if saved.checkpoint.ref in recorded:
-            continue
-        if _task_row_id(attempt_id) not in known:
-            outcomes["unrecorded_foreign"] += 1
-        elif attempt_id in live:
-            outcomes["unrecorded_live"] += 1
-        else:
-            due.append((saved, attempt_id))
-    return due
+        orphaned = SandboxCheckpointRepository(session).orphaned_refs(
+            snapshots[0].checkpoint.provider,
+            {snapshot.checkpoint.ref: snapshot.attempt_id for snapshot in snapshots},
+        )
+    return [snapshot for snapshot in snapshots if snapshot.checkpoint.ref in orphaned]
 
 
 async def _delete(provider: SandboxProvider, checkpoint: Checkpoint, attempt_id: str) -> str:
@@ -211,8 +186,8 @@ class _CheckpointSweep:
                 "deleted",
                 "already_absent",
                 "delete_failed",
-                "unrecorded_deleted",
-                "unrecorded_delete_failed",
+                "orphan_deleted",
+                "orphan_delete_failed",
             )
         )
 
@@ -266,7 +241,7 @@ class _CheckpointSweep:
                 )
             self.outcomes[outcome] += 1
 
-    async def sweep_unrecorded(self, now: datetime) -> None:
+    async def sweep_orphans(self, now: datetime) -> None:
         for benchmark, org in self.plan.listed:
             if self.out_of_budget:
                 return
@@ -274,7 +249,7 @@ class _CheckpointSweep:
             if provider is None or CheckpointKind.MEMORY not in provider.capabilities.checkpoint_listing:
                 continue
             try:
-                found = await self._listing(provider, now - CHECKPOINT_TTL)
+                snapshots = await self._expired_snapshots(provider, now - CHECKPOINT_TTL)
             except Exception as error:
                 self.outcomes["listing_failed"] += 1
                 logger.warning(
@@ -282,36 +257,30 @@ class _CheckpointSweep:
                     extra={"org_id": str(org.id), "error_type": type(error).__name__},
                 )
                 continue
-            due = await database_call(lambda found=found: _unrecorded_due(self.bind, found, self.outcomes))
-            for saved, attempt_id in due:
+            for orphan in await database_call(lambda snapshots=snapshots: _orphans(self.bind, snapshots)):
                 if self.out_of_budget:
                     return
-                outcome = await _delete(provider, saved.checkpoint, attempt_id)
-                if outcome == "delete_failed":
-                    self.outcomes["unrecorded_delete_failed"] += 1
+                if await _delete(provider, orphan.checkpoint, orphan.attempt_id) == "delete_failed":
+                    self.outcomes["orphan_delete_failed"] += 1
                     continue
-                self.outcomes["unrecorded_deleted"] += 1
+                self.outcomes["orphan_deleted"] += 1
                 logger.info(
-                    "Deleted unrecorded sandbox checkpoint",
+                    "Deleted orphaned sandbox checkpoint",
                     extra={
-                        "checkpoint_ref": saved.checkpoint.ref,
-                        "checkpoint_name": saved.name,
-                        "attempt_id": attempt_id,
+                        "checkpoint_ref": orphan.checkpoint.ref,
+                        "checkpoint_name": orphan.name,
+                        "attempt_id": orphan.attempt_id,
                         "org_id": str(org.id),
                     },
                 )
 
-    async def _listing(self, provider: SandboxProvider, young_after: datetime) -> list[tuple[SavedCheckpoint, str]]:
-        found: list[tuple[SavedCheckpoint, str]] = []
+    async def _expired_snapshots(self, provider: SandboxProvider, created_before: datetime) -> list[_ListedSnapshot]:
         async with asyncio.timeout(min(LISTING_TIMEOUT_SECONDS, max(self.deadline - monotonic(), 0.0))):
-            async for saved in provider.list_checkpoints(CheckpointKind.MEMORY, CHECKPOINT_NAME_PREFIX):
-                if saved.checkpoint.kind != CheckpointKind.MEMORY or (attempt_id := named_attempt(saved.name)) is None:
-                    continue
-                if saved.created_at > young_after:
-                    self.outcomes["unrecorded_young"] += 1
-                    continue
-                found.append((saved, attempt_id))
-        return found
+            return [
+                _ListedSnapshot(saved.checkpoint, saved.name, attempt_id)
+                async for saved in provider.list_checkpoints(CheckpointKind.MEMORY, CHECKPOINT_NAME_PREFIX)
+                if saved.created_at <= created_before and (attempt_id := named_attempt(saved.name)) is not None
+            ]
 
 
 async def sweep_checkpoints(
@@ -325,7 +294,8 @@ async def sweep_checkpoints(
     async with AsyncExitStack() as stack:
         sweep = _CheckpointSweep(bind, plan, stack, open_provider)
         await sweep.sweep_recorded(now)
-        await sweep.sweep_unrecorded(now)
+        await sweep.sweep_orphans(now)
+    sweep.outcomes["overdue"] = await database_call(lambda: _overdue(bind, now))
     logger.info(
         SWEEP_COMPLETE_EVENT,
         extra={
@@ -337,63 +307,20 @@ async def sweep_checkpoints(
     return sweep.outcomes
 
 
-async def sweep_checkpoints_as_leader(
-    leader: PostgresAdvisoryLock,
-    bind: Engine,
-    *,
-    now: datetime,
-    open_provider: ProviderOpener = open_run_provider,
-    discover: bool = True,
-) -> Counter[str] | None:
-    if not await leader.still_held():
-        if not await leader.acquire():
-            logger.debug("Sandbox checkpoint sweep skipped because another worker leads")
-            return None
-        logger.info("Sandbox checkpoint sweep leadership acquired", extra={"pid": os.getpid()})
-    return await sweep_checkpoints(bind, now=now, open_provider=open_provider, discover=discover)
+class AutomaticCheckpointSweep(LeaderLoop):
+    name = "sandbox-checkpoint-sweep"
+    failure_message = "Sandbox checkpoint sweep failed"
 
-
-def run_checkpoint_sweep_loop(stop_event: Event, *, interval_seconds: float) -> None:
-    from tracker.database.session import engine
-
-    if engine.dialect.name != "postgresql":
-        return
-    leader = sandbox_checkpoint_sweep_lock(engine)
-    next_listing = 0.0
-    try:
-        while not stop_event.wait(interval_seconds):
-            try:
-                discover = monotonic() >= next_listing
-                outcomes = asyncio.run(
-                    sweep_checkpoints_as_leader(leader, engine, now=datetime.now(UTC), discover=discover)
-                )
-                if discover and outcomes is not None and not outcomes["deferred"]:
-                    next_listing = monotonic() + LISTING_INTERVAL.total_seconds()
-            except Exception:
-                logger.exception("Sandbox checkpoint sweep failed")
-    finally:
-        asyncio.run(leader.release())
-
-
-class AutomaticCheckpointSweep:
     def __init__(self, *, interval_seconds: float = SANDBOX_CHECKPOINT_SWEEP_INTERVAL_SECONDS) -> None:
-        self._interval_seconds = interval_seconds
-        self._stop_event = Event()
-        self._thread = Thread(
-            target=run_checkpoint_sweep_loop,
-            args=(self._stop_event,),
-            kwargs={"interval_seconds": interval_seconds},
-            name="sandbox-checkpoint-sweep",
-            daemon=True,
-        )
+        super().__init__(sandbox_checkpoint_sweep_lock(engine), interval_seconds=interval_seconds)
+        self._next_listing = 0.0
+
+    async def work(self) -> None:
+        discover = monotonic() >= self._next_listing
+        outcomes = await sweep_checkpoints(engine, now=datetime.now(UTC), discover=discover)
+        if discover and not outcomes["deferred"]:
+            self._next_listing = monotonic() + LISTING_INTERVAL.total_seconds()
 
     def start(self) -> None:
-        if self._interval_seconds > 0:
-            self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self._thread.is_alive():
-            self._thread.join(_SHUTDOWN_TIMEOUT_SECONDS)
-            if self._thread.is_alive():
-                logger.error("Sandbox checkpoint sweep thread did not stop before shutdown")
+        if self.interval_seconds > 0:
+            super().start()

@@ -21,7 +21,6 @@ from tracker.database.models import (
 )
 from tracker.domain import SandboxResource
 from tracker.modal_cost import modal_usage_window, read_modal_run_cost, sweep_modal_costs
-from tracker.repositories.advisory_lock import PostgresAdvisoryLock
 from tracker.repositories.cost import MODAL_PROVIDER, CostRepository
 
 NOW = datetime(2026, 10, 21, 18, tzinfo=UTC)
@@ -332,20 +331,16 @@ class TestReadModalRunCost:
         assert costs == {("attempt-1", SandboxResource.CPU): 3.0}
 
 
-class _Leader:
-    async def still_held(self) -> bool:
-        return True
-
-
 @pytest.mark.description("The leader's tick runs the Modal sweep beside the Daytona sweep.")
 class TestLeaderRunsBothSweeps:
-    @pytest.mark.description("A leading worker runs both sweeps and returns the rows both wrote.")
+    @pytest.mark.description("A leading worker runs both sweeps.")
     async def test_runs_both_sweeps(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(sandbox_cost, "sweep_sandbox_costs", AsyncMock(return_value=4))
-        monkeypatch.setattr(sandbox_cost, "sweep_modal_costs", AsyncMock(return_value=2))
+        daytona, modal = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(sandbox_cost, "sweep_sandbox_costs", daytona)
+        monkeypatch.setattr(sandbox_cost, "sweep_modal_costs", modal)
+        monkeypatch.setattr(sandbox_cost, "sweep_priced_sandbox_costs", AsyncMock())
 
-        written = await sandbox_cost.sweep_sandbox_costs_as_leader(
-            cast(PostgresAdvisoryLock, _Leader()), cast(Engine, None), now=NOW
-        )
+        await sandbox_cost.AutomaticSandboxCost().work()
 
-        assert written == 6
+        daytona.assert_awaited_once()
+        modal.assert_awaited_once()

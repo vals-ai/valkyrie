@@ -1,7 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
-from threading import Event, Thread
 from typing import Any
 
 import sentry_sdk
@@ -10,9 +9,10 @@ from sqlmodel import Session
 
 from tracker.database.models import Benchmark, Org, WalletStopCleanup
 from tracker.database.session import engine
+from tracker.leader_loop import LeaderLoop
 from tracker.logging import get_logger
 from tracker.observability.metrics import incr
-from tracker.repositories.advisory_lock import PostgresAdvisoryLock, run_hold_lock
+from tracker.repositories.advisory_lock import run_hold_lock
 from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.repositories.organization import OrganizationRepository
 from tracker.repositories.run_hold import RunHoldRepository
@@ -24,7 +24,6 @@ logger = get_logger(__name__)
 TICK_SECONDS = 60
 CLEANUP_BATCH_SIZE = 8
 CLEANUP_TIMEOUT_SECONDS = 15
-_SHUTDOWN_TIMEOUT_SECONDS = 5
 
 StopRun = Callable[[Benchmark, Org, str], Awaitable[None]]
 CleanupRun = Callable[[WalletStopCleanup, Benchmark, Org], Awaitable[None]]
@@ -104,54 +103,26 @@ async def stop_held_runs(bind: Engine, stop_run: StopRun) -> None:
             sentry_sdk.capture_exception(error)
 
 
-async def stop_as_leader(
-    leader: PostgresAdvisoryLock, bind: Engine, stop_run: StopRun, cleanup_run: CleanupRun | None = None
-) -> bool:
-    if not await leader.still_held() and not await leader.acquire():
-        return False
-    try:
-        await stop_held_runs(bind, stop_run)
-    finally:
-        await cleanup_pending(bind, cleanup_run)
-    return True
+class AutomaticRunHolds(LeaderLoop):
+    name = "run-holds"
+    failure_message = "Stopping held runs failed"
 
-
-def run_hold_loop(
-    stop_event: Event, stop_run: StopRun, *, tick_seconds: float, cleanup_run: CleanupRun | None = None
-) -> None:
-    leader = run_hold_lock(engine)
-    try:
-        while not stop_event.is_set():
-            try:
-                asyncio.run(stop_as_leader(leader, engine, stop_run, cleanup_run))
-            except Exception as error:
-                logger.error("Stopping held runs failed", exc_info=error)
-                sentry_sdk.capture_exception(error)
-            stop_event.wait(tick_seconds)
-    finally:
-        asyncio.run(leader.release())
-
-
-class AutomaticRunHolds:
     def __init__(
         self, stop_run: StopRun, cleanup_run: CleanupRun | None = None, *, tick_seconds: float = TICK_SECONDS
     ) -> None:
-        self._stop_event = Event()
-        self._thread = Thread(
-            target=run_hold_loop,
-            args=(self._stop_event, stop_run),
-            kwargs={"tick_seconds": tick_seconds, "cleanup_run": cleanup_run},
-            name="run-holds",
-            daemon=True,
-        )
+        super().__init__(run_hold_lock(engine), interval_seconds=tick_seconds)
+        self._stop_run = stop_run
+        self._cleanup_run = cleanup_run
 
-    def start(self) -> None:
-        self._thread.start()
+    async def work(self) -> None:
+        try:
+            await stop_held_runs(engine, self._stop_run)
+        finally:
+            await cleanup_pending(engine, self._cleanup_run)
 
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self._thread.is_alive():
-            self._thread.join(_SHUTDOWN_TIMEOUT_SECONDS)
+    def failed(self, error: Exception) -> None:
+        super().failed(error)
+        sentry_sdk.capture_exception(error)
 
 
 def held_now() -> datetime:

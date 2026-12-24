@@ -198,6 +198,7 @@ class ModelBudgetPolicyState(SQLModel, table=True):
     policy_revision: int | None = Field(default=None, sa_column=Column(BigInteger, nullable=True))
     quota_key: str | None = None
     pause_reason: str | None = None
+    pause_observed_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
 
 
 class ExecutorDispatch(SQLModel, table=True):
@@ -345,6 +346,7 @@ class SandboxCheckpointRecord(SQLModel, table=True):
     reason: str
     created_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
     expires_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    next_delete_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
     deleted_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
 
 

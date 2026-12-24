@@ -13,6 +13,7 @@ from sqlmodel import Session
 from tests.project_service import MockProjectRoutes
 from tests.factories import link_run_project, make_benchmark, make_project
 from tests.utils import TEST_ORG_ID
+from tracker import config
 import tracker.api.costs as costs_api
 from tracker.clients.model_gateway import machine
 from tracker.clients.model_gateway.machine import gateway_client
@@ -1452,11 +1453,11 @@ def fake_run_sums(monkeypatch: pytest.MonkeyPatch, database_session: Session) ->
 class TestProjectModelCosts:
     @pytest.mark.description(
         (
-            "The Gateway's grading dollars come back beside the model dollars on project, budget and run costs.\n"
+            "The Gateway's grading dollars come back beside the model dollars on project model costs and run costs.\n"
             "\n"
             "Test cases:\n"
             "- A month sums its runs' grading, and key spend on no run keeps its own grading.\n"
-            "- The budget and the run costs carry the grading subtotal.\n"
+            "- The run costs carry the grading subtotal.\n"
             "- A month with a run the Gateway reports no grading for reads as null."
         )
     )
@@ -1480,7 +1481,6 @@ class TestProjectModelCosts:
         window = {"project": "p", "start": "2026-10-01", "end": "2026-12-01"}
 
         model = client.get("/costs/project-model", params=window, headers={"X-Api-Key": "fake"}).json()
-        budget = client.get("/projects/p/budget", headers={"X-Api-Key": "fake"}).json()
         run = client.get(f"/benchmarks/{october}/costs", headers={"X-Api-Key": "fake"}).json()
         del fake_run_sums.grading[november]
         ungraded = client.get("/costs/project-model", params=window, headers={"X-Api-Key": "fake"}).json()
@@ -1490,7 +1490,6 @@ class TestProjectModelCosts:
             {"month": "2026-11", "amount_usd": 3.0, "grading_usd": 1.0},
         ]
         assert model["unattributed_grading_usd"] == pytest.approx(0.1)
-        assert budget["model_grading_usd"] == pytest.approx(1.85)
         assert run["model_grading_usd"] == 0.5
         assert [month["grading_usd"] for month in ungraded["months"]] == [0.75, None]
 
@@ -1846,34 +1845,23 @@ class TestRunCosts:
         assert (body["total_usd"], body["by_type_usd"], body["resources"]) == (0.0, {"model": 0.0}, [])
 
 
-def _report(session: Session, run: UUID, cost_type: str, amount: float) -> None:
-    session.add(
-        RunCost(
-            benchmark_id=run,
-            cost_type=cost_type,
-            provider="service",
-            amount_usd=amount,
-            source_id=str(uuid4()),
-            attempt_id="a1",
-            reporter="service",
-        )
-    )
-
-
-@pytest.mark.description("A project's limit from the project service and its all-time spend by cost type.")
+@pytest.mark.description("A project's budget from the Projects service.")
 class TestProjectBudget:
+    @pytest.fixture(autouse=True)
+    def set_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(config, "VALKYRIE_STAGE", "dev")
+
     @pytest.mark.description(
         (
-            "A budget joins the limit with Tracker's counted dollars and the Gateway's model dollars.\n"
+            "The budget mirrors Projects, even when Tracker has older run costs.\n"
             "\n"
             "Test cases:\n"
-            "- Sandbox and reported dollars on the project's runs count, whenever the run finished.\n"
-            "- A reported `model` cost is added to the Gateway's model dollars, never replaced by them.\n"
-            "- The project key's spend outside any run counts as model spend.\n"
-            "- A run moved to another project and another project's run are left out."
+            "- The canonical budget-period spend differs from Tracker's historical spend.\n"
+            "- The response carries only the four Projects budget fields.\n"
+            "- Tracker resolves the handle within the caller's org and never calls the Gateway."
         )
     )
-    def test_joins_the_limit_with_spend_by_type(
+    def test_returns_the_projects_budget_without_mixing_in_lifetime_costs(
         self,
         client: TestClient,
         database_session: Session,
@@ -1882,45 +1870,41 @@ class TestProjectBudget:
     ) -> None:
         utc = ZoneInfo("UTC")
         project = make_project(project_service, "p")
-        other = make_project(project_service, "other")
-        project_service.limits[str(project.id)] = {
-            "limit_dollars": "250",
-            "reason": "full rerun",
-            "applied": True,
-            "updated_at": "2026-11-18T10:00:00Z",
+        budget = {
+            "limit_usd": "7.00",
+            "spend_usd": "8.2500",
+            "remaining_usd": "0",
+            "data_through": "2026-11-16T12:00:00Z",
         }
-        old = _tagged_run(database_session, started_at=datetime(2024, 1, 5, tzinfo=utc), amounts=[1.0])
-        recent = _tagged_run(database_session, started_at=datetime(2026, 11, 2, tzinfo=utc), amounts=[2.0])
-        moved = _tagged_run(database_session, started_at=datetime(2026, 11, 3, tzinfo=utc), amounts=[50.0])
-        theirs = _tagged_run(database_session, started_at=datetime(2026, 11, 3, tzinfo=utc), amounts=[70.0])
-        _report(database_session, recent, "model", 0.5)
-        _report(database_session, recent, "judge", 0.25)
-        for run in (old, recent, moved):
-            link_run_project(database_session, run, project, created_at=datetime(2024, 1, 1, tzinfo=utc))
-        link_run_project(database_session, moved, other, created_at=datetime(2026, 11, 4, tzinfo=utc))
-        link_run_project(database_session, theirs, other, created_at=datetime(2026, 11, 4, tzinfo=utc))
+        project_service.budgets[str(project.id), "dev"] = httpx.Response(200, json=budget)
+        old = _tagged_run(database_session, started_at=datetime(2024, 1, 5, tzinfo=utc), amounts=[20.0])
+        link_run_project(database_session, old, project, created_at=datetime(2024, 1, 1, tzinfo=utc))
         database_session.commit()
-        fake_run_sums.returns(runs={old: "4", recent: "6"}, project_key=[(None, "0.75")])
+        project_service.requests.clear()
 
         response = client.get("/projects/p/budget", headers={"X-Api-Key": "fake"})
 
         assert response.status_code == 200, response.text
-        body = response.json()
-        assert (body["limit_dollars"], body["limit_reason"], body["limit_applied"]) == (250.0, "full rerun", True)
-        assert body["by_type_usd"] == pytest.approx({"sandbox": 3.0, "judge": 0.25, "model": 11.25})
-        assert body["total_usd"] == pytest.approx(14.5)
-        assert (body["model_spend_available"], body["model_through"]) == (True, "2026-11-16T12:00:00Z")
-        assert [sorted(call["run_ids"]) for call in fake_run_sums.calls] == [sorted([str(old), str(recent)])]
+        assert response.json() == budget
+        org_projects = f"/orgs/{TEST_ORG_ID}/projects"
+        assert project_service.requests == [org_projects, f"{org_projects}/{project.id}/budget"]
+        assert fake_run_sums.calls == []
 
-    @pytest.mark.description("With no limit and no runs, the budget reads a null limit and zero spend.")
-    def test_no_limit_and_no_runs(
-        self, client: TestClient, project_service: MockProjectRoutes, fake_run_sums: FakeRunSums
-    ) -> None:
-        _ = make_project(project_service, "p")
+    @pytest.mark.description("An uncapped project with no runs returns null limit and remaining dollars.")
+    def test_no_limit_and_no_runs(self, client: TestClient, project_service: MockProjectRoutes) -> None:
+        project = make_project(project_service, "p")
+        budget = {
+            "limit_usd": None,
+            "spend_usd": "0",
+            "remaining_usd": None,
+            "data_through": "2026-11-16T12:00:00Z",
+        }
+        project_service.budgets[str(project.id), "dev"] = httpx.Response(200, json=budget)
 
-        body = client.get("/projects/p/budget", headers={"X-Api-Key": "fake"}).json()
+        response = client.get("/projects/p/budget", headers={"X-Api-Key": "fake"})
 
-        assert (body["limit_dollars"], body["limit_applied"], body["total_usd"]) == (None, False, 0.0)
+        assert response.status_code == 200, response.text
+        assert response.json() == budget
 
     @pytest.mark.description(
         "The limits list reads the project service once and keeps archived projects but not deleted or unlimited ones."
@@ -1978,8 +1962,8 @@ class TestProjectBudget:
 
         assert (response.status_code, response.json()) == (503, {"detail": "Project service unavailable, try again."})
 
-    @pytest.mark.description("When the Gateway fails, Tracker's own spend and the limit still come back.")
-    def test_gateway_failure_leaves_out_model_spend(
+    @pytest.mark.description("If Projects cannot read spend, Tracker returns 503 without partial data.")
+    def test_failed_budget_read_returns_503(
         self,
         client: TestClient,
         database_session: Session,
@@ -1990,38 +1974,49 @@ class TestProjectBudget:
         run = _tagged_run(database_session, started_at=datetime(2026, 11, 2, tzinfo=ZoneInfo("UTC")), amounts=[2.0])
         link_run_project(database_session, run, project, created_at=datetime(2026, 11, 2, tzinfo=ZoneInfo("UTC")))
         database_session.commit()
-        fake_run_sums.answer = lambda _request: httpx.Response(503, json={"detail": "down"})
-
-        response = client.get("/projects/p/budget", headers={"X-Api-Key": "fake"})
-
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert (body["by_type_usd"], body["model_spend_available"], body["model_through"]) == (
-            {"sandbox": 2.0},
-            False,
-            None,
+        project_service.budgets[str(project.id), "dev"] = httpx.Response(
+            503, json={"detail": "A project spend source failed"}
         )
 
-    @pytest.mark.description("An archived project still reports its budget, and an unknown handle is 404.")
-    def test_archived_and_unknown_projects(
-        self, client: TestClient, project_service: MockProjectRoutes, fake_run_sums: FakeRunSums
-    ) -> None:
+        headers = {"X-Api-Key": "fake"}
+        by_handle = client.get("/projects/p/budget", headers=headers)
+        by_id = client.get(
+            f"/projects/by-id/{project.id}/budget", params={"org_id": str(project.org_id)}, headers=headers
+        )
+
+        assert (by_handle.status_code, by_handle.json()) == (503, {"detail": "Project service unavailable, try again."})
+        assert (by_id.status_code, by_id.json()) == (503, {"detail": "Project service unavailable, try again."})
+        assert fake_run_sums.calls == []
+
+    @pytest.mark.description("Archived projects stay readable, but another org's handle is not visible.")
+    def test_archived_and_unknown_projects(self, client: TestClient, project_service: MockProjectRoutes) -> None:
         project = make_project(project_service, "p")
         project_service.rows[str(project.id)]["archived_at"] = "2026-11-10T00:00:00Z"
+        project_service.budgets[str(project.id), "dev"] = httpx.Response(
+            200,
+            json={
+                "limit_usd": "10",
+                "spend_usd": "2",
+                "remaining_usd": "8",
+                "data_through": "2026-11-16T12:00:00Z",
+            },
+        )
+        _ = make_project(project_service, "private", org_id=uuid4())
 
         assert client.get("/projects/p/budget", headers={"X-Api-Key": "fake"}).status_code == 200
         assert client.get("/projects/nope/budget", headers={"X-Api-Key": "fake"}).status_code == 404
+        assert client.get("/projects/private/budget", headers={"X-Api-Key": "fake"}).status_code == 404
 
-    @pytest.mark.description("A project service outage on the limit is 503.")
+    @pytest.mark.description("A project service transport outage on the budget is 503.")
     def test_project_service_outage(
         self, client: TestClient, project_service: MockProjectRoutes, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _ = make_project(project_service, "p")
 
-        def unavailable(_client: ProjectServiceClient, _org_id: UUID, project_id: UUID) -> None:
+        def unavailable(_client: ProjectServiceClient, _org_id: UUID, project_id: UUID, _environment: str) -> None:
             raise httpx.ConnectError(f"refused for {project_id}")
 
-        monkeypatch.setattr(ProjectServiceClient, "limit", unavailable)
+        monkeypatch.setattr(ProjectServiceClient, "budget", unavailable)
 
         assert client.get("/projects/p/budget", headers={"X-Api-Key": "fake"}).status_code == 503
 

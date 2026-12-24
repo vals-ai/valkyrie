@@ -254,7 +254,14 @@ class ModelBudgetRepository:
     def enabled_quota_keys(self, model_keys: Collection[str]) -> dict[str, str]:
         return {model_key: quota_key for model_key, (quota_key, _) in self.enabled_quota_policies(model_keys).items()}
 
-    def set_quota_pause(self, quota_key: str, reason: str | None, *, deadline: float | None = None) -> bool:
+    def set_quota_pause(
+        self,
+        quota_key: str,
+        reason: str | None,
+        *,
+        observed_at: datetime,
+        deadline: float | None = None,
+    ) -> bool:
         state = self._session.get(ModelBudgetPolicyState, quota_key, populate_existing=True, with_for_update=True)
         if state is None and reason is not None:
             if deadline is not None:
@@ -265,10 +272,13 @@ class ModelBudgetRepository:
             if deadline is not None:
                 self.set_cycle_timeouts(deadline)
             state = self._session.get(ModelBudgetPolicyState, quota_key, populate_existing=True, with_for_update=True)
-        if state is None or state.pause_reason == reason:
+        if state is None:
+            return False
+        if state.pause_observed_at is not None and state.pause_observed_at >= observed_at:
             return False
         newly_paused = state.pause_reason is None and reason is not None
         state.pause_reason = reason
+        state.pause_observed_at = observed_at
         return newly_paused
 
     def quota_pauses(self, model_keys: Collection[str]) -> dict[str, str]:

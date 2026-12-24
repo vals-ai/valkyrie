@@ -26,6 +26,7 @@ from tracker.exceptions import (
 from tracker.repositories.advisory_lock import advisory_lock_key
 from tracker.types import (
     PersonalKeyOwner,
+    ProjectBudget,
     ProjectBudgetSpend,
     ProjectDirectoryResponse,
     ProjectKeyCapInput,
@@ -155,6 +156,19 @@ class ProjectRepository:
     def set_limit(self, project: Project, limit: ProjectLimit) -> None:
         try:
             self._service.set_limit(project.org_id, project.id, limit)
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+
+    def budget(self, org_id: UUID, handle: str, environment: str) -> ProjectBudget:
+        try:
+            project = self.resolve(org_id, handle)
+        except httpx.HTTPError as error:
+            raise ProjectServiceUnavailableError() from error
+        return self.budget_by_id(org_id, project.id, environment)
+
+    def budget_by_id(self, org_id: UUID, project_id: UUID, environment: str) -> ProjectBudget:
+        try:
+            return self._service.budget(org_id, project_id, environment)
         except httpx.HTTPError as error:
             raise ProjectServiceUnavailableError() from error
 
@@ -288,9 +302,9 @@ class ProjectRepository:
         except httpx.HTTPError as error:
             raise ProjectServiceUnavailableError() from error
 
-    def catalog(self) -> list[dict[str, Any]]:
+    def catalog(self, include_spend: bool) -> list[dict[str, Any]]:
         try:
-            return self._service.catalog()
+            return self._service.catalog(include_spend)
         except httpx.HTTPError as error:
             raise ProjectServiceUnavailableError() from error
 

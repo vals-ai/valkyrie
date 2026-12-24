@@ -356,7 +356,7 @@ def test_model_budget_migration_round_trip(migration_database_url: str) -> None:
     assert upgrade.returncode == 0, upgrade.stderr
     engine = create_engine(migration_database_url)
     before = _schema_snapshot(engine)
-    upgrade = _run_alembic(migration_database_url, "upgrade", revision.revision)
+    upgrade = _run_alembic(migration_database_url, "upgrade", "c194a7e2d610")
     assert upgrade.returncode == 0, upgrade.stderr
     inspector = inspect(engine)
     assert "model_budget_admission_candidate" not in inspector.get_table_names()

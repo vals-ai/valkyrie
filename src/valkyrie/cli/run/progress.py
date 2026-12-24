@@ -189,7 +189,7 @@ def format_benchmark_status(
             ("Started at", local_time(state.started_at)),
             (
                 "Final score",
-                f"{benchmark_response.final_score:.1f}%" if benchmark_response.final_score is not None else None,
+                f"{benchmark_response.final_score:.2f}" if benchmark_response.final_score is not None else None,
             ),
             ("Artifacts", benchmark_response.s3_bucket_url),
             ("Analysis", _format_docent_analysis(state, benchmark_response.benchmark_id)),

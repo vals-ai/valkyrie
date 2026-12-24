@@ -1,8 +1,8 @@
 import asyncio
 import re
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import aclosing, asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -22,7 +22,6 @@ from tracker.config import (
     SANDBOX_CHECKPOINT_RETAIN,
 )
 from tracker.logging import get_logger
-from tracker.services.checkpoints.triggers import CheckpointTrigger, TimerTrigger, merged_signals
 
 logger = get_logger(__name__)
 
@@ -31,7 +30,7 @@ _MAX_BACKOFF_DOUBLINGS = 10
 _FINAL_REFUSALS = (SandboxRejectedError, SandboxAccountRejectedError, SandboxNotFoundError)
 _NAME_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 CHECKPOINT_NAME_PREFIX = "valkyrie-"
-_NAMED_ATTEMPT = re.compile(rf"{CHECKPOINT_NAME_PREFIX}([0-9a-f]{{32}}-[0-9a-f]+)-[0-9]+")
+_NAMED_ATTEMPT = re.compile(rf"{CHECKPOINT_NAME_PREFIX}([0-9a-f-]+)-[0-9]+")
 
 
 @dataclass(frozen=True)
@@ -64,16 +63,16 @@ class KeptCheckpoint:
 RecordCheckpoint = Callable[[KeptCheckpoint], Awaitable[None]]
 
 
-def checkpoint_triggers(
+def takes_checkpoints(
     policy: CheckpointPolicy, provider: SandboxProvider | None, source: SandboxSource, *, customer_account: bool
-) -> list[CheckpointTrigger]:
-    if not policy.enabled or provider is None or customer_account:
-        return []
-    if CheckpointKind.MEMORY not in provider.capabilities.checkpoints:
-        return []
-    if isinstance(source, Checkpoint) and source.kind == CheckpointKind.FILES:
-        return []
-    return [TimerTrigger(policy.interval_seconds)]
+) -> bool:
+    return (
+        policy.enabled
+        and provider is not None
+        and not customer_account
+        and CheckpointKind.MEMORY in provider.capabilities.checkpoints
+        and not (isinstance(source, Checkpoint) and source.kind == CheckpointKind.FILES)
+    )
 
 
 def checkpoint_name(attempt_id: str, suffix: int) -> str:
@@ -97,47 +96,41 @@ class _Keeper:
     policy: CheckpointPolicy
     record: RecordCheckpoint
 
-    async def run(self, triggers: Sequence[CheckpointTrigger]) -> None:
-        last_capture: float | None = None
+    async def run(self) -> None:
         failures = 0
-        async with aclosing(merged_signals(triggers)) as signals:
-            async for reason in signals:
-                now = time.monotonic()
-                if last_capture is not None and now - last_capture < capture_delay(
-                    self.policy.cooldown_seconds, failures
-                ):
-                    continue
-                last_capture = now
-                try:
-                    await self._capture(reason)
-                except _FINAL_REFUSALS as error:
-                    logger.warning(
-                        "Sandbox checkpoints stopped for this attempt",
-                        extra={"attempt_id": self.attempt_id, "sandbox_id": self.sandbox.id, "error": str(error)},
-                    )
-                    return
-                except Exception as error:
-                    failures += 1
-                    logger.warning(
-                        "Sandbox checkpoint failed",
-                        extra={"attempt_id": self.attempt_id, "sandbox_id": self.sandbox.id, "error": str(error)},
-                    )
-                else:
-                    failures = 0
+        delay = self.policy.interval_seconds
+        while True:
+            await asyncio.sleep(delay)
+            try:
+                await self._capture()
+            except _FINAL_REFUSALS as error:
+                logger.warning(
+                    "Sandbox checkpoints stopped for this attempt",
+                    extra={"attempt_id": self.attempt_id, "sandbox_id": self.sandbox.id, "error": str(error)},
+                )
+                return
+            except Exception as error:
+                failures += 1
+                logger.warning(
+                    "Sandbox checkpoint failed",
+                    extra={"attempt_id": self.attempt_id, "sandbox_id": self.sandbox.id, "error": str(error)},
+                )
+            else:
+                failures = 0
+            delay = max(self.policy.interval_seconds, capture_delay(self.policy.cooldown_seconds, failures))
 
-    async def _capture(self, reason: str) -> None:
+    async def _capture(self) -> None:
         started = time.monotonic()
         checkpoint = await self.sandbox.checkpoint(
             CheckpointKind.MEMORY, checkpoint_name(self.attempt_id, time.time_ns())
         )
-        kept = KeptCheckpoint(checkpoint, self.sandbox.id, reason, datetime.now(UTC))
+        kept = KeptCheckpoint(checkpoint, self.sandbox.id, "timer", datetime.now(UTC))
         logger.info(
             "Sandbox checkpoint ready",
             extra={
                 "attempt_id": self.attempt_id,
                 "sandbox_id": self.sandbox.id,
                 "checkpoint_ref": checkpoint.ref,
-                "reason": reason,
                 "capture_seconds": round(time.monotonic() - started, 3),
             },
         )
@@ -150,14 +143,14 @@ async def keep_checkpoints(
     *,
     attempt_id: str,
     policy: CheckpointPolicy,
-    triggers: Sequence[CheckpointTrigger],
+    enabled: bool,
     record: RecordCheckpoint,
 ) -> AsyncGenerator[None]:
-    if not triggers:
+    if not enabled:
         yield
         return
     keeper = _Keeper(sandbox, attempt_id, policy, record)
-    capturing = asyncio.create_task(keeper.run(triggers), name=f"checkpoints-{attempt_id}")
+    capturing = asyncio.create_task(keeper.run(), name=f"checkpoints-{attempt_id}")
     try:
         yield
     finally:

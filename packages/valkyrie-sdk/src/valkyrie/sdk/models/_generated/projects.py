@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from decimal import Decimal
 from uuid import UUID
 from valkyrie.sdk.models._base import ResponseModel, UTCDateTime
+from datetime import datetime
 
 
 class ProjectCreateRequest(BaseModel):
@@ -58,16 +59,12 @@ class ProjectsResponse(ResponseModel):
 
 
 class ProjectBudget(ResponseModel):
-    """A project's limit and its all-time spend in total and per cost type."""
+    """A project's spend counted against its limit, remaining budget, and spend data watermark."""
 
-    limit_dollars: float | None
-    limit_reason: str | None
-    limit_applied: bool
-    total_usd: float
-    by_type_usd: dict[str, float]
-    model_spend_available: bool
-    model_grading_usd: float | None = None
-    model_through: UTCDateTime | None
+    limit_usd: Decimal | None
+    spend_usd: Decimal
+    remaining_usd: Decimal | None
+    data_through: datetime
 
 
 class GatewaySessionRequest(BaseModel):

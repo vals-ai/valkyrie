@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from decimal import Decimal
 from importlib.metadata import version
 from pathlib import Path
@@ -8,7 +9,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from tests.unit.sdk.conftest import SDKConfigFactory
+from tests.unit.sdk.conftest import ClientFactory, SDKConfigFactory
 from valkyrie.sdk import (
     AgentContractRequest,
     FetchBenchmarksRequest,
@@ -757,6 +758,34 @@ async def test_projects_get_update_and_delete_use_the_project_contract(make_clie
         "extra_tags": {"owner": "research"},
     }
     assert requests[0].content == requests[2].content == b""
+
+
+@pytest.mark.description("`client.projects.budget` returns decimal spend and the data watermark.")
+async def test_project_budget_reads_the_budget_period(make_client: ClientFactory) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert (request.method, request.url.path) == ("GET", "/projects/router-bench/budget")
+        return httpx.Response(200, json=load_sdk_fixture("project_budget.json")["over_limit"])
+
+    async with make_client(handler) as client:
+        budget = await client.projects.budget("router-bench")
+
+    assert budget.limit_usd == Decimal("100.00")
+    assert budget.spend_usd == Decimal("125.123456")
+    assert budget.remaining_usd == Decimal("0")
+    assert budget.data_through == datetime(2026, 12, 18, 12, tzinfo=UTC)
+
+
+@pytest.mark.description("`client.projects.budget` raises the Tracker error instead of returning partial spend.")
+async def test_project_budget_propagates_failed_reads(make_client: ClientFactory) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert (request.method, request.url.path) == ("GET", "/projects/router-bench/budget")
+        return httpx.Response(503, json={"detail": "Project service unavailable"})
+
+    async with make_client(handler) as client:
+        with pytest.raises(ValkyrieAPIError) as error:
+            await client.projects.budget("router-bench")
+
+    assert error.value.status_code == 503
 
 
 @pytest.mark.description("Project methods raise for an empty, `.`, or `..` handle and send nothing.")

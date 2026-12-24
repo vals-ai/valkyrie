@@ -26,7 +26,7 @@ from tracker.services.datasets.ref import LocalDataset
 def tracker_database(tracker_database: Session, monkeypatch: pytest.MonkeyPatch) -> Session:
     monkeypatch.setattr("tracker.sandbox_cost.engine", tracker_database.bind)
     monkeypatch.setattr("tracker.services.sandboxes.engine", tracker_database.bind)
-    monkeypatch.setattr("tracker.sandbox_cost.run_sandbox_cost_loop", lambda stop_event, **_: stop_event.wait())
+    monkeypatch.setattr("tracker.sandbox_cost.AutomaticSandboxCost.run", lambda loop: loop.stop_event.wait())
     inline_database_calls_in(monkeypatch)
     return tracker_database
 

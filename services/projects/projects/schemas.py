@@ -134,6 +134,7 @@ class CatalogProject(BaseModel):
     deleted_at: UTCDateTime | None
     limit_dollars: Decimal | None
     budget_started_at: AwareDatetime | None
+    spend_usd: Decimal | None = None
 
 
 class ProjectCatalog(BaseModel):

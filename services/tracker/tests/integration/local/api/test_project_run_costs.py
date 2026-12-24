@@ -969,6 +969,7 @@ def test_billing_markups_list_every_part(machine_client: TestClient) -> None:
     "\n"
     "Test cases:\n"
     "- Each project carries its org ID, handle, name, spend type and lifecycle times.\n"
+    "- Opting in passes through the project service's exact budget spend or its failure.\n"
     "- A caller without the project service token gets 401."
 )
 def test_project_catalog_lists_every_project(machine_client: TestClient, project_service: MockProjectRoutes) -> None:
@@ -986,6 +987,7 @@ def test_project_catalog_lists_every_project(machine_client: TestClient, project
     project_service.rows[str(live.id)].update(limit_dollars="12.50", budget_started_at="2026-10-20T10:30:00+00:00")
     project_service.rows[str(archived.id)].update(limit_dollars=None, budget_started_at=None)
     project_service.rows[str(archived.id)]["deleted_at"] = "2026-10-22T00:00:00Z"
+    project_service.catalog_spend[str(live.id)] = "12.3456789012"
 
     response = machine_client.get("/project-service/projects", headers=_AUTH)
 
@@ -1020,6 +1022,17 @@ def test_project_catalog_lists_every_project(machine_client: TestClient, project
         ]
     }
     assert machine_client.get("/project-service/projects").status_code == 401
+
+    response = machine_client.get("/project-service/projects?include_spend=true", headers=_AUTH)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["projects"][0]["spend_usd"] == "12.3456789012"
+    assert "spend_usd" not in response.json()["projects"][1]
+
+    project_service.catalog_status = 503
+    failed = machine_client.get("/project-service/projects?include_spend=true", headers=_AUTH)
+
+    assert failed.status_code == 503
 
 
 @pytest.mark.description(

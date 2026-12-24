@@ -105,6 +105,17 @@ def test_list_json_exhausts_cursor_pages_and_preserves_filters(tracker: MockTrac
         }
 
 
+@pytest.mark.description("`run list` prints the score with no unit.")
+def test_list_prints_score_without_unit(tracker: MockTracker) -> None:
+    row = make_row(0).model_copy(update={"final_score": 0.513})
+
+    result = invoke_with_pages(tracker, {"": FetchBenchmarksResponse(benchmarks=[row], total_count=1)}, [])
+
+    assert result.exit_code == 0, result.output
+    assert "0.51" in result.output
+    assert "0.51%" not in result.output
+
+
 @pytest.mark.description("`run list --json` prints `NaN` and infinite scores as `null`.")
 @pytest.mark.parametrize("final_score", [None, float("nan"), float("inf"), float("-inf")])
 def test_list_json_all_normalizes_non_finite_scores(tracker: MockTracker, final_score: float | None) -> None:

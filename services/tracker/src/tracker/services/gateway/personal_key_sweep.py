@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
-from threading import Event, Thread
 
 from pydantic import BaseModel, Field
 from sqlmodel import Session
@@ -11,8 +9,9 @@ from sqlmodel import Session
 from tracker.auth import descope
 from tracker.clients.model_gateway.machine import legacy_gateway_retired
 from tracker.database.session import engine
+from tracker.leader_loop import LeaderLoop
 from tracker.observability.metrics import incr
-from tracker.repositories.advisory_lock import PostgresAdvisoryLock, personal_key_sweep_lock
+from tracker.repositories.advisory_lock import personal_key_sweep_lock
 from tracker.repositories.project import ProjectRepository
 from tracker.types import PersonalKeyOwner
 
@@ -22,7 +21,6 @@ CHECK_FAILED_METRIC = "valkyrie.personal_key_sweep.check_failed"
 PASS_FAILED_EVENT = "personal_key_sweep_failed"
 PASS_FAILED_METRIC = "valkyrie.personal_key_sweep.pass_failed"
 UNCONFIGURED_EVENT = "personal_key_sweep_without_login_lookup"
-_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 _logger = logging.getLogger(__name__)
 
 
@@ -75,47 +73,24 @@ async def _eligible(owner: PersonalKeyOwner) -> bool:
     return user.status == "enabled" and any(item.tenantId == tenant for item in user.userTenants)
 
 
-async def sweep_personal_key_owners_as_leader(leader: PostgresAdvisoryLock, session: Session) -> bool:
-    if not await leader.still_held() and not await leader.acquire():
-        return False
-    await sweep_personal_key_owners(session)
-    return True
+class AutomaticPersonalKeySweep(LeaderLoop):
+    name = "personal-key-sweep"
+    failure_message = PASS_FAILED_EVENT
 
-
-def run_personal_key_sweep_loop(stop_event: Event, *, interval_seconds: float = SWEEP_INTERVAL_SECONDS) -> None:
-    leader = personal_key_sweep_lock(engine)
-    try:
-        while not stop_event.is_set():
-            try:
-                with Session(engine) as session:
-                    _ = asyncio.run(sweep_personal_key_owners_as_leader(leader, session))
-            except Exception:
-                _logger.exception(PASS_FAILED_EVENT, extra={"event": PASS_FAILED_EVENT})
-                incr(PASS_FAILED_METRIC)
-            stop_event.wait(interval_seconds)
-    finally:
-        asyncio.run(leader.release())
-
-
-class AutomaticPersonalKeySweep:
     def __init__(self, *, interval_seconds: float = SWEEP_INTERVAL_SECONDS) -> None:
-        self._stop_event = Event()
-        self._thread = Thread(
-            target=run_personal_key_sweep_loop,
-            args=(self._stop_event,),
-            kwargs={"interval_seconds": interval_seconds},
-            name="personal-key-sweep",
-            daemon=True,
-        )
+        super().__init__(personal_key_sweep_lock(engine), interval_seconds=interval_seconds)
+
+    async def work(self) -> None:
+        with Session(engine) as session:
+            await sweep_personal_key_owners(session)
+
+    def failed(self, error: Exception) -> None:
+        _logger.error(PASS_FAILED_EVENT, extra={"event": PASS_FAILED_EVENT}, exc_info=error)
+        incr(PASS_FAILED_METRIC)
 
     def start(self) -> None:
         if not legacy_gateway_retired() or not personal_key_owner_sweep_enabled():
             return
         if not descope.personal_key_owner_lookup_configured():
             _logger.error(UNCONFIGURED_EVENT, extra={"event": UNCONFIGURED_EVENT})
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self._thread.is_alive():
-            self._thread.join(_SHUTDOWN_TIMEOUT_SECONDS)
+        super().start()

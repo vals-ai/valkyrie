@@ -10,6 +10,7 @@ from tracker.config import project_service_configuration
 from tracker.database.models import Project
 from tracker.exceptions import ProjectCapConflictError, ProjectServiceNotFoundError
 from tracker.types import (
+    ProjectBudget,
     ProjectBudgetSpend,
     ProjectDirectoryResponse,
     ProjectKeyCapInput,
@@ -109,6 +110,12 @@ class ProjectServiceClient:
         response = self._client.put(path, json=limit.model_dump(mode="json"))
         self._raise_cap_conflict(response)
         _ = response.raise_for_status()
+
+    def budget(self, org_id: UUID, project_id: UUID, environment: str) -> ProjectBudget:
+        response = self._client.get(f"/orgs/{org_id}/projects/{project_id}/budget", params={"environment": environment})
+        if response.status_code == 404:
+            raise ProjectServiceNotFoundError(response.json()["detail"])
+        return ProjectBudget.model_validate_json(response.raise_for_status().content)
 
     def grouped_budget_spend(self, org_id: UUID, project_id: UUID) -> ProjectBudgetSpend:
         response = self._client.get(f"/orgs/{org_id}/projects/{project_id}/budget-spend")
@@ -231,8 +238,12 @@ class ProjectServiceClient:
         except (KeyError, TypeError, ValueError) as error:
             raise ProjectServiceUnavailableError("Project service returned an invalid project list") from error
 
-    def catalog(self) -> list[dict[str, Any]]:
-        return self._client.get("/projects").raise_for_status().json()["projects"]
+    def catalog(self, include_spend: bool) -> list[dict[str, Any]]:
+        return (
+            self._client.get("/projects", params={"include_spend": True} if include_spend else None)
+            .raise_for_status()
+            .json()["projects"]
+        )
 
     def models(self, *, include_internal: bool = False) -> tuple[list[str], dict[str, str]]:
         try:

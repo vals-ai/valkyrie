@@ -8,7 +8,7 @@ from decimal import Decimal
 from email.utils import format_datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
@@ -20,7 +20,6 @@ from daytona_analytics_api_client_async import UsageApi
 from daytona_analytics_api_client_async.exceptions import ApiException
 from daytona_analytics_api_client_async.rest import RESTResponse
 from daytona_api_client_async.exceptions import ApiException as DaytonaApiException
-from sqlalchemy import Engine
 from sqlmodel import Session, col, select
 
 import tracker.sandbox as sandbox_module
@@ -44,7 +43,6 @@ from tracker.database.models import (
 from tracker.domain import BenchmarkStatus
 from tracker.executor.control_tasks import SandboxLink
 from tracker.local.resources import LocalResources
-from tracker.repositories.advisory_lock import PostgresAdvisoryLock
 from tracker.sandbox import SandboxCreationState, create_sandbox
 from tracker.sandbox_cost import (
     ACCOUNTING_START,
@@ -56,7 +54,6 @@ from tracker.sandbox_cost import (
     USAGE_CALL_INTERVAL_STEP_SECONDS,
     USAGE_PAGE_SIZE,
     USAGE_SETTLE_LAG,
-    AutomaticSandboxCost,
     DaytonaUsageAccessError,
     HourReader,
     HourUsage,
@@ -1814,133 +1811,6 @@ class TestPeakScale:
         assert _rows_per_hour(database_session) == {
             hour: pytest.approx(daytona.billed(hour, owned=daytona.owned)) for hour in hours
         }
-
-
-class FakeLeaderLock:
-    def __init__(self, *, free: bool = True) -> None:
-        self.free = free
-        self.held = False
-        self.acquires = 0
-        self.releases = 0
-
-    async def still_held(self) -> bool:
-        return self.held
-
-    async def acquire(self) -> bool:
-        self.acquires += 1
-        self.held = self.free
-        return self.held
-
-    async def release(self) -> None:
-        self.releases += 1
-        self.held = False
-
-
-async def _tick(leader: FakeLeaderLock) -> int | None:
-    return await sandbox_cost.sweep_sandbox_costs_as_leader(
-        cast(PostgresAdvisoryLock, leader),
-        cast(Engine, None),
-        now=NOW,
-    )
-
-
-@pytest.mark.description("One tick of a worker's loop.")
-class TestSweepSandboxCostsAsLeader:
-    @pytest.mark.description(
-        "A worker that gets the free sweep lock holds it and returns the number of costs it wrote."
-    )
-    async def test_a_free_lock_makes_the_worker_lead_and_sweep(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        leader = FakeLeaderLock()
-
-        async def sweep(_bind: object, *, now: datetime) -> int:
-            return 4
-
-        monkeypatch.setattr(sandbox_cost, "sweep_sandbox_costs", sweep)
-
-        assert await _tick(leader) == 4
-        assert leader.held
-
-    @pytest.mark.description("A worker that already leads sweeps without taking the lock again.")
-    async def test_a_worker_that_already_leads_sweeps_without_acquiring_again(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        leader = FakeLeaderLock()
-        leader.held = True
-
-        async def sweep(_bind: object, *, now: datetime) -> int:
-            return 1
-
-        monkeypatch.setattr(sandbox_cost, "sweep_sandbox_costs", sweep)
-
-        assert await _tick(leader) == 1
-        assert leader.acquires == 0
-
-    @pytest.mark.description("A worker that cannot get the sweep lock does not sweep.")
-    async def test_a_worker_without_the_lock_skips_the_sweep(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        leader = FakeLeaderLock(free=False)
-        sweeps: list[str] = []
-
-        async def sweep(_bind: object, *, now: datetime) -> int:
-            sweeps.append("ran")
-            return 1
-
-        monkeypatch.setattr(sandbox_cost, "sweep_sandbox_costs", sweep)
-
-        assert await _tick(leader) is None
-        assert sweeps == []
-
-
-@pytest.mark.description("The Tracker thread that runs the sweep.")
-class TestAutomaticSandboxCost:
-    @pytest.mark.description("The cost sweep ticks every fifteen minutes.")
-    def test_ticks_every_fifteen_minutes(self) -> None:
-        assert sandbox_cost.run_sandbox_cost_loop.__kwdefaults__ == {"interval_seconds": 900.0}
-
-    @pytest.mark.description("The cost loop sweeps on start, leads until shutdown, and then releases the lock.")
-    def test_sweeps_on_start_leads_until_shutdown_and_then_releases(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        swept = threading.Event()
-        leader = FakeLeaderLock()
-
-        async def sweep(_bind: object, *, now: datetime) -> int:
-            swept.set()
-
-            return 0
-
-        monkeypatch.setattr(sandbox_cost, "sweep_sandbox_costs", sweep)
-        monkeypatch.setattr(sandbox_cost, "sandbox_cost_sweep_lock", lambda _engine: leader)
-        thread = AutomaticSandboxCost(interval_seconds=60, shutdown_timeout_seconds=5)
-
-        thread.start()
-        assert swept.wait(5)
-        assert leader.held
-        thread.stop()
-
-        assert not [alive for alive in threading.enumerate() if alive.name == "sandbox-cost"]
-        assert not leader.held
-        assert leader.releases == 1
-
-    @pytest.mark.description(
-        "After a sweep raises, the loop keeps running and keeps the lock without acquiring it again."
-    )
-    def test_a_failing_sweep_keeps_the_loop_and_the_lock(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        ticks = threading.Semaphore(0)
-        leader = FakeLeaderLock()
-
-        async def sweep(_bind: object, *, now: datetime) -> int:
-            ticks.release()
-            raise RuntimeError("daytona unavailable")
-
-        monkeypatch.setattr(sandbox_cost, "sweep_sandbox_costs", sweep)
-        monkeypatch.setattr(sandbox_cost, "sandbox_cost_sweep_lock", lambda _engine: leader)
-        thread = AutomaticSandboxCost(interval_seconds=0.01, shutdown_timeout_seconds=5)
-
-        thread.start()
-        assert ticks.acquire(timeout=5)
-        assert ticks.acquire(timeout=5)
-        assert leader.held
-        thread.stop()
-
-        assert leader.acquires == 1
 
 
 @pytest.mark.description(

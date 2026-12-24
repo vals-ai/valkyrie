@@ -5,6 +5,8 @@ The project service will own each project, its limit, its key secret and its tot
 - `GET /health` returns `{"status": "ok"}` when the service can query its Postgres database at `DATABASE_URL`, and 503 otherwise.
 - `GET /orgs/{org_id}/projects` lists an org's projects in Tracker's `GET /projects` body, and the per-project routes create, read, save, archive, unarchive and delete one project and set its Gateway IDs. Every project route needs `Authorization: Bearer $PROJECT_SERVICE_TOKEN`.
 - `GET /projects` lists every project in every org, archived and deleted ones included, for Tracker's analytics feed.
+  - `?include_spend=true` adds `spend_usd` from the Usage API for nondeleted projects with positive limits.
+  - If a total is missing, only that project's `spend_usd` is omitted; missing spend does not count as zero.
 - `PUT /orgs/{org_id}/projects/{project_id}/limit` with `{"limit_dollars": "80", "reason": "full rerun"}` saves a project's limit and its optional reason in `project_limit`, and each save raises the row's `version` by one.
 - `GET` on the same path returns the limit, null when none is set.
   `applied` reports legacy Gateway confirmation of the dollar limit (false after
@@ -36,11 +38,11 @@ The project service will own each project, its limit, its key secret and its tot
   - Gateway: `MODEL_GATEWAY_URL` and `MODEL_GATEWAY_PROJECT_AUTH_KEY`.
   - Usage API: `USAGE_API_URL` and `GATEWAY_STAGE`.
 - `GET /orgs/{org_id}/projects/{project_id}/cost?environment=` returns all-time Tracker run costs and model costs through `through`.
-- Projects reads project and sweep spend from the Usage API Function URL with AWS SigV4 when `USAGE_API_URL` is configured, and keeps the existing Tracker plus Gateway run-sums path on bench and prod until their Usage API URL is set.
+- Key spend counts when its run is not linked to any project. The body includes `tracker_by_type_usd`, `run_model_usd`, `key_model_usd` and `grading_model_usd` beside `total_usd`.
+- Projects reads project and sweep spend from the Usage API Function URL with AWS SigV4.
 - Single-project reads return HTTP 503 when the Usage API, its export watermark, or AWS credentials are unavailable, and HTTP 409 when `environment` does not match `VALKYRIE_STAGE`.
 - The sweep and limit list omit only the affected spend total when a batch item lacks a watermark. Missing spend does not count as zero.
 - `GET /orgs/{org_id}/projects/{project_id}/budget?environment=` returns the saved limit, Usage API spend total, and remaining spend floored at zero. The limit and remaining spend are null when no limit is saved.
-- Key spend counts when its run is not linked to any project. The body includes `tracker_by_type_usd`, `run_model_usd`, `key_model_usd` and `grading_model_usd` beside `total_usd`.
 - `PUT /orgs/{org_id}/raw-key-links` takes `provider`, `account`, `key_id`, and `project_handle`. It replaces the earlier link with the named live project in that org.
 - `GET` on the same path lists the org's links with each project's handle, and `DELETE` with the key as query parameters removes one.
 - `GET /orgs/{org_id}/projects/{project_id}/keys` and `GET /orgs/{org_id}/projects/{project_id}/keys/{key_id}` read a project's stored key records.

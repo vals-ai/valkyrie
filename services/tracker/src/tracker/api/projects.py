@@ -8,6 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlmodel import Session
 
+from tracker import config
 from tracker.audit import audited
 from tracker.auth.credentials import read_credential
 from tracker.auth.identity import (
@@ -35,7 +36,6 @@ from tracker.exceptions import (
     ProjectNameTakenError,
     ProjectServiceNotFoundError,
 )
-from tracker.repositories.cost import CostRepositoryDependency
 from tracker.repositories.fuzzy import fuzzy_matches
 from tracker.repositories.organization import OrganizationRepository, OrganizationRepositoryDependency
 from tracker.repositories.project import ProjectRepository, ProjectRepositoryDependency
@@ -45,7 +45,6 @@ from tracker.clients.model_gateway.machine import (
     request_project_gateway_key,
 )
 from tracker.clients.projects import ProjectServiceUnavailableError, RequestKind
-from tracker.services.costs import project_budget
 from tracker.services.gateway.keys import file_initial_key_request, hand_over_gateway_keys, requests_project_gateway_key
 from tracker.services.gateway.sessions import create_gateway_session
 from tracker.types import (
@@ -461,26 +460,17 @@ def get_project(
 @router.get(
     "/{handle}/budget",
     response_model=ProjectBudget,
-    description=(
-        "Return a project's limit and its all-time spend by cost type, archived projects included.\n"
-        "\n"
-        "Spend adds Tracker's sandbox, search and reported costs to the Gateway's model spend.\n"
-        "\n"
-        "`limit_dollars` is null when no limit is set. When the Gateway is unavailable, model spend is left out "
-        "and `model_spend_available` is false."
-    ),
+    description="Return a project's limit, spend counted against that limit and remaining dollars through the export "
+    "watermark. Archived projects are included.",
     responses={
         **PROJECT_NOT_FOUND,
         503: {"model": ErrorMessage, "description": "The project service is unavailable."},
     },
 )
-async def get_project_budget(
-    handle: str,
-    repository: ProjectRepositoryDependency,
-    costs: CostRepositoryDependency,
-    org: Org = Depends(get_current_org),
+def get_project_budget(
+    handle: str, repository: ProjectRepositoryDependency, org: Org = Depends(get_current_org)
 ) -> ProjectBudget:
-    return await project_budget(costs, repository, org.id, handle)
+    return repository.budget(org.id, handle, config.VALKYRIE_STAGE)
 
 
 @router.post(
@@ -571,6 +561,20 @@ async def budget_read_org(
     if org_id is None or org.id == org_id:
         return org
     return _limit_org(organizations, await get_current_login(request), None, org_id, allow_platform_admin=True)
+
+
+@router.get(
+    "/by-id/{project_id}/budget",
+    description="Return a project's limit, counted spend and remaining dollars through the export watermark.",
+    responses={
+        404: {"model": ErrorMessage, "description": "The organization has no project with this ID."},
+        503: {"model": ErrorMessage, "description": "The project service is unavailable."},
+    },
+)
+def get_project_budget_by_id(
+    project_id: UUID, repository: ProjectRepositoryDependency, org: Org = Depends(budget_read_org)
+) -> ProjectBudget:
+    return repository.budget_by_id(org.id, project_id, config.VALKYRIE_STAGE)
 
 
 @router.get(

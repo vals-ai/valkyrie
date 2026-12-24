@@ -65,10 +65,10 @@ class ProjectsResource:
         return await self._sdk.request_model("GET", _project_path(handle), ProjectResponse)
 
     async def budget(self, handle: str) -> ProjectBudget:
-        """Return a project's limit and its all-time spend in total and per cost type.
+        """Return the project's budget-period spend and limit for the current Tracker environment.
 
-        `limit_dollars` is None when no limit is set. When the Gateway is unavailable, model spend
-        is left out and `model_spend_available` is false.
+        `limit_usd` and `remaining_usd` are `None` for uncapped projects. `remaining_usd` never goes
+        below zero. `data_through` marks how current the spend is.
         """
         return await self._sdk.request_model("GET", f"{_project_path(handle)}/budget", ProjectBudget)
 

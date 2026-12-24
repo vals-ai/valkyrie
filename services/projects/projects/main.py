@@ -314,36 +314,52 @@ def list_models(include_internal: bool = False) -> ModelsResponse:
 @app.get(
     "/projects",
     dependencies=[Depends(machine_caller)],
-    description="List every project in every org by org ID and handle, archived and deleted ones included.",
+    response_model_exclude_unset=True,
+    description="List every project in every org by org ID and handle, archived and deleted ones included. "
+    "Opt in to available budget spend for nondeleted projects with positive limits.",
 )
-def project_catalog(bound: Annotated[Engine, Depends(engine)]) -> ProjectCatalog:
+def project_catalog(bound: Annotated[Engine, Depends(engine)], include_spend: bool = False) -> ProjectCatalog:
     with Session(bound) as session:
         rows = session.execute(
             select(Project, Nullable(ProjectLimit.limit_dollars), ProjectLimit.gateway_started_at)
             .outerjoin(ProjectLimit, ProjectLimit.project_id == Project.id)
             .order_by(Project.org_id, Project.handle, Project.created_at)
         )
-        return ProjectCatalog(
-            projects=[
-                CatalogProject(
-                    id=project.id,
-                    org_id=project.org_id,
-                    handle=project.handle,
-                    name=project.name,
-                    spend_type=project.spend_type,
-                    created_at=project.created_at,
-                    archived_at=project.archived_at,
-                    deleted_at=project.deleted_at,
-                    limit_dollars=limit_dollars,
-                    budget_started_at=(
-                        project_budget_start(project.created_at, gateway_started_at)
-                        if limit_dollars is not None
-                        else None
-                    ),
-                )
-                for project, limit_dollars, gateway_started_at in rows
-            ]
-        )
+        projects = [
+            CatalogProject(
+                id=project.id,
+                org_id=project.org_id,
+                handle=project.handle,
+                name=project.name,
+                spend_type=project.spend_type,
+                created_at=project.created_at,
+                archived_at=project.archived_at,
+                deleted_at=project.deleted_at,
+                limit_dollars=limit_dollars,
+                budget_started_at=(
+                    project_budget_start(project.created_at, gateway_started_at) if limit_dollars is not None else None
+                ),
+            )
+            for project, limit_dollars, gateway_started_at in rows
+        ]
+    if include_spend:
+        scopes = [
+            LimitedProject(project.id, project.org_id, project.budget_started_at, project.limit_dollars)
+            for project in projects
+            if project.deleted_at is None
+            and project.budget_started_at is not None
+            and project.limit_dollars is not None
+            and project.limit_dollars > 0
+        ]
+        if scopes:
+            try:
+                totals = read_budget_totals(scopes)
+            except SPEND_ERRORS as error:
+                raise HTTPException(503, "Project budget spend is unavailable") from error
+            for project in projects:
+                if project.id in totals:
+                    project.spend_usd = totals[project.id].total
+    return ProjectCatalog(projects=projects)
 
 
 def _project(session: Session, org_id: UUID, project_id: UUID, lock: bool = False) -> Project:
@@ -1457,12 +1473,12 @@ def list_key_directory(org_id: UUID, bound: Annotated[Engine, Depends(engine)]) 
         except SPEND_ERRORS:
             logger.exception("Directory allowance spend is unavailable")
     for scope in scopes:
-        spend = totals[scope.id].total if scope.id in totals else None
+        spend = totals.get(scope.id)
         assert scope.limit is not None
         projects[scope.id].allowance = ProjectDirectoryAllowance(
             limit_dollars=scope.limit,
-            spend_dollars=spend,
-            remaining_dollars=scope.limit - spend if spend is not None else None,
+            spend_dollars=spend.total if spend is not None else None,
+            remaining_dollars=spend.remaining(scope.limit) if spend is not None else None,
         )
     return ProjectDirectoryResponse(projects=list(projects.values()))
 

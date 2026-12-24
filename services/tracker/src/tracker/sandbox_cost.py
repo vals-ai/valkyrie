@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from functools import partial
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
-from threading import Event, Thread
 from time import monotonic
 from typing import Any, TypeVar, cast
 from uuid import UUID
@@ -27,6 +25,7 @@ from sqlmodel import Session
 
 from tracker.database.models import Org
 from tracker.database.session import database_call, engine
+from tracker.leader_loop import LeaderLoop
 from tracker.logging import get_logger
 from tracker.services.sandboxes.costs import sweep_priced_sandbox_costs
 from tracker.modal_cost import sweep_modal_costs
@@ -34,7 +33,7 @@ from tracker.repositories.cost import CostRepository, SandboxUsage
 from tracker.repositories.organization import OrganizationRepository
 from tracker.repositories.provider_secret import ProviderSecretRepository
 from tracker.config import AUTH_REQUIRED
-from tracker.repositories.advisory_lock import PostgresAdvisoryLock, sandbox_cost_sweep_lock
+from tracker.repositories.advisory_lock import sandbox_cost_sweep_lock
 from tracker.outbound_security import validate_custom_service_destination, validate_service_url_syntax
 from tracker.secret_access import resolve_secret_name, tenant_secret_prefix
 
@@ -54,8 +53,7 @@ SWEEP_TIME_BUDGET = timedelta(minutes=10)
 USAGE_SETTLE_LAG = timedelta(hours=2)
 ACCOUNTING_START = datetime(2026, 11, 1, tzinfo=UTC)
 DAYTONA_PROVIDER = "daytona"
-_SWEEP_INTERVAL_SECONDS = 900.0
-_SHUTDOWN_TIMEOUT_SECONDS = 5.0
+SWEEP_INTERVAL_SECONDS = 900.0
 
 
 def _as_utc(moment: datetime) -> datetime:
@@ -541,65 +539,15 @@ def _log_sweep(
     )
 
 
-async def sweep_sandbox_costs_as_leader(
-    leader: PostgresAdvisoryLock,
-    bind: Engine,
-    *,
-    now: datetime,
-) -> int | None:
-    if not await leader.still_held():
-        if not await leader.acquire():
-            logger.debug("Sandbox cost sweep skipped because another worker leads")
-            return None
-        logger.info("Sandbox cost sweep leadership acquired", extra={"pid": os.getpid()})
-    return (
-        await sweep_modal_costs(bind, now=now)
-        + await sweep_sandbox_costs(bind, now=now)
-        + await sweep_priced_sandbox_costs(bind, now=now)
-    )
+class AutomaticSandboxCost(LeaderLoop):
+    name = "sandbox-cost"
+    failure_message = "Sandbox cost sweep failed"
 
+    def __init__(self, *, interval_seconds: float = SWEEP_INTERVAL_SECONDS) -> None:
+        super().__init__(sandbox_cost_sweep_lock(engine), interval_seconds=interval_seconds)
 
-def run_sandbox_cost_loop(stop_event: Event, *, interval_seconds: float = _SWEEP_INTERVAL_SECONDS) -> None:
-    leader = sandbox_cost_sweep_lock(engine)
-    try:
-        while not stop_event.is_set():
-            try:
-                asyncio.run(
-                    sweep_sandbox_costs_as_leader(
-                        leader,
-                        engine,
-                        now=datetime.now(ZoneInfo("UTC")),
-                    )
-                )
-            except Exception:
-                logger.exception("Sandbox cost sweep failed")
-            stop_event.wait(interval_seconds)
-    finally:
-        asyncio.run(leader.release())
-
-
-class AutomaticSandboxCost:
-    def __init__(
-        self,
-        *,
-        interval_seconds: float = _SWEEP_INTERVAL_SECONDS,
-        shutdown_timeout_seconds: float = _SHUTDOWN_TIMEOUT_SECONDS,
-    ) -> None:
-        self._stop_event = Event()
-        self._shutdown_timeout_seconds = shutdown_timeout_seconds
-        self._thread = Thread(
-            target=run_sandbox_cost_loop,
-            args=(self._stop_event,),
-            kwargs={"interval_seconds": interval_seconds},
-            name="sandbox-cost",
-            daemon=True,
-        )
-
-    def start(self) -> None:
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        self._thread.join(self._shutdown_timeout_seconds)
-        if self._thread.is_alive():
-            logger.error("Sandbox cost thread did not stop before shutdown")
+    async def work(self) -> None:
+        now = datetime.now(UTC)
+        await sweep_modal_costs(engine, now=now)
+        await sweep_sandbox_costs(engine, now=now)
+        await sweep_priced_sandbox_costs(engine, now=now)

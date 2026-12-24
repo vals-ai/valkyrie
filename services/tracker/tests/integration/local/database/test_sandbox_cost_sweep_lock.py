@@ -17,12 +17,9 @@ WAIT_SECONDS = 10.0
 
 class Loop:
     def __init__(self) -> None:
-        self.stop_event = threading.Event()
-        self.thread = threading.Thread(
-            target=sandbox_cost.run_sandbox_cost_loop,
-            args=(self.stop_event,),
-            kwargs={"interval_seconds": TICK_SECONDS},
-        )
+        sweep = sandbox_cost.AutomaticSandboxCost(interval_seconds=TICK_SECONDS)
+        self.stop_event = sweep.stop_event
+        self.thread = sweep.thread
         self.thread.name = f"loop-{id(self)}"
 
     def stop(self) -> None:

@@ -33,6 +33,28 @@ RECORD = RAISE | {
     "decided_at": None,
 }
 KEY_CAP = {"key_id": str(uuid4()), "limit_dollars": "0", "period": "daily", "revision": 1}
+BUDGET_SPEND = {
+    "total": "19",
+    "data_through": "2026-11-16T12:00:00Z",
+    "rows": [
+        {
+            "bucket": "2026-11-16T00:00:00Z",
+            "managed_key": None,
+            "member": "alice@vals.ai",
+            "model": "model",
+            "benchmark": None,
+            "cost": "19",
+        }
+    ],
+    "limit_dollars": "15",
+    "started_at": "2026-11-16T00:00:00Z",
+}
+PROJECT_BUDGET = {
+    "limit_usd": "15",
+    "spend_usd": "8.25",
+    "remaining_usd": "6.75",
+    "data_through": "2026-11-16T11:00:00Z",
+}
 
 
 class LimitRequestRoutes:
@@ -45,16 +67,10 @@ class LimitRequestRoutes:
     def handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/budget-spend"):
             self.sent.append(request)
-            return httpx.Response(
-                200,
-                json={
-                    "total": "0",
-                    "data_through": "2026-11-16T12:00:00Z",
-                    "rows": [],
-                    "limit_dollars": None,
-                    "started_at": "2026-11-16T00:00:00Z",
-                },
-            )
+            return httpx.Response(200, json=BUDGET_SPEND)
+        if request.url.path.endswith("/budget"):
+            self.sent.append(request)
+            return httpx.Response(200, json=PROJECT_BUDGET)
         if "/key-limits" in request.url.path:
             self.sent.append(request)
             if request.method == "GET":
@@ -124,7 +140,9 @@ def _make_org_admin(descope: MagicMock) -> None:
     descope.mgmt.user.load_by_user_id.return_value["user"]["userTenants"][0]["roleNames"] = [DESCOPE_ORG_ADMIN_ROLE]
 
 
-@pytest.mark.description("Members can read spend and key caps but only platform admins can change key caps.")
+@pytest.mark.description(
+    "Members read the scalar budget separately from history and key caps, but only platform admins can change caps."
+)
 def test_project_budget_proxies(
     database_session: Session, project: Project, descope: MagicMock, limit_requests: LimitRequestRoutes
 ) -> None:
@@ -132,7 +150,11 @@ def test_project_budget_proxies(
     cap_path = f"{path}/key-limits/{uuid4()}?org_id={project.org_id}"
     cap = {"period": "weekly", "limit_dollars": "0", "expected_revision": None}
 
-    assert client.get(f"{path}/budget-spend", headers=HUMAN).json()["total"] == "0"
+    budget = client.get(f"{path}/budget", params={"org_id": str(project.org_id)}, headers=HUMAN)
+    history = client.get(f"{path}/budget-spend", headers=HUMAN)
+
+    assert (budget.status_code, budget.json()) == (200, PROJECT_BUDGET)
+    assert (history.status_code, history.json()) == (200, BUDGET_SPEND)
     assert client.get(f"{path}/key-limits", headers=HUMAN).json() == [KEY_CAP]
     _make_org_admin(descope)
     assert client.put(cap_path, json=cap, headers=HUMAN).status_code == 403
@@ -140,7 +162,7 @@ def test_project_budget_proxies(
     saved = client.put(cap_path, json=cap, headers=HUMAN).json()
     assert saved["period"] == "weekly"
     assert client.delete(f"{cap_path}&expected_revision={saved['revision']}", headers=HUMAN).status_code == 204
-    assert [request.method for request in limit_requests.sent] == ["GET", "GET", "PUT", "DELETE"]
+    assert [request.method for request in limit_requests.sent] == ["GET", "GET", "GET", "PUT", "DELETE"]
     assert all(
         request.url.path.startswith(f"/orgs/{project.org_id}/projects/{project.id}/") for request in limit_requests.sent
     )

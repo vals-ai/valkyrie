@@ -5566,6 +5566,56 @@
         }
       }
     },
+    "/benchmarks/{benchmark_id}/tasks/{task_id}/checkpoints": {
+      "get": {
+        "summary": "Get Task Checkpoints",
+        "description": "Return the sandbox checkpoints of a task's current attempt.",
+        "operationId": "get_task_checkpoints",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Task Id"
+            }
+          },
+          {
+            "name": "benchmark_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Benchmark Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskCheckpointsResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/benchmarks/{benchmark_id}/tasks/{task_id}/artifacts": {
       "get": {
         "summary": "Get Task Artifacts",
@@ -7146,7 +7196,7 @@
     "/projects/{handle}/budget": {
       "get": {
         "summary": "Get Project Budget",
-        "description": "Return a project's limit and its all-time spend by cost type, archived projects included.\n\nSpend adds Tracker's sandbox, search and reported costs to the Gateway's model spend.\n\n`limit_dollars` is null when no limit is set. When the Gateway is unavailable, model spend is left out and `model_spend_available` is false.",
+        "description": "Return a project's limit, spend counted against that limit and remaining dollars through the export watermark. Archived projects are included.",
         "operationId": "get_project_budget",
         "parameters": [
           {
@@ -7419,6 +7469,84 @@
           },
           "409": {
             "description": "The requested reduction is below the project's current spend.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/projects/by-id/{project_id}/budget": {
+      "get": {
+        "summary": "Get Project Budget By Id",
+        "description": "Return a project's limit, counted spend and remaining dollars through the export watermark.",
+        "operationId": "get_project_budget_by_id",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectBudget"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organization has no project with this ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The project service is unavailable.",
             "content": {
               "application/json": {
                 "schema": {
@@ -18658,6 +18786,15 @@
         ],
         "title": "BudgetPolicyValidationError"
       },
+      "CheckpointState": {
+        "type": "string",
+        "enum": [
+          "saved",
+          "expired",
+          "deleted"
+        ],
+        "title": "CheckpointState"
+      },
       "CostsByEmailResponse": {
         "properties": {
           "start": {
@@ -23179,18 +23316,7 @@
       },
       "ProjectBudget": {
         "properties": {
-          "limit_dollars": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Limit Dollars"
-          },
-          "limit_reason": {
+          "limit_usd": {
             "anyOf": [
               {
                 "type": "string"
@@ -23199,60 +23325,35 @@
                 "type": "null"
               }
             ],
-            "title": "Limit Reason"
+            "title": "Limit Usd"
           },
-          "limit_applied": {
-            "type": "boolean",
-            "title": "Limit Applied"
+          "spend_usd": {
+            "type": "string",
+            "title": "Spend Usd"
           },
-          "total_usd": {
-            "type": "number",
-            "title": "Total Usd"
-          },
-          "by_type_usd": {
-            "additionalProperties": {
-              "type": "number"
-            },
-            "type": "object",
-            "title": "By Type Usd"
-          },
-          "model_spend_available": {
-            "type": "boolean",
-            "title": "Model Spend Available"
-          },
-          "model_grading_usd": {
+          "remaining_usd": {
             "anyOf": [
               {
-                "type": "number"
+                "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Model Grading Usd"
+            "title": "Remaining Usd"
           },
-          "model_through": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Model Through"
+          "data_through": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Data Through"
           }
         },
         "type": "object",
         "required": [
-          "limit_dollars",
-          "limit_reason",
-          "limit_applied",
-          "total_usd",
-          "by_type_usd",
-          "model_spend_available",
-          "model_through"
+          "limit_usd",
+          "spend_usd",
+          "remaining_usd",
+          "data_through"
         ],
         "title": "ProjectBudget"
       },
@@ -28302,6 +28403,73 @@
           "generation_elapsed_seconds"
         ],
         "title": "TaskBreakdown"
+      },
+      "TaskCheckpoint": {
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/CheckpointState",
+            "description": "`saved` until it expires, `expired` while it waits for deletion, then `deleted`."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "deleted_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deleted At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "state",
+          "created_at",
+          "expires_at",
+          "deleted_at"
+        ],
+        "title": "TaskCheckpoint"
+      },
+      "TaskCheckpointsResponse": {
+        "properties": {
+          "attempt_id": {
+            "type": "string",
+            "title": "Attempt Id"
+          },
+          "checkpoints": {
+            "items": {
+              "$ref": "#/components/schemas/TaskCheckpoint"
+            },
+            "type": "array",
+            "title": "Checkpoints",
+            "description": "Newest first, up to 20."
+          }
+        },
+        "type": "object",
+        "required": [
+          "attempt_id",
+          "checkpoints"
+        ],
+        "title": "TaskCheckpointsResponse"
       },
       "TaskErrorEvent": {
         "properties": {

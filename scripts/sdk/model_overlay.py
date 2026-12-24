@@ -311,8 +311,12 @@ MODELS: dict[str, ModelOverlay] = {
     "ProjectsResponse": {"module": "projects", "doc": "The organization's projects, by handle."},
     "ProjectBudget": {
         "module": "projects",
-        "doc": "A project's limit and its all-time spend in total and per cost type.",
-        "fields": {"model_through": {**DATETIME}},
+        "doc": "A project's spend counted against its limit, remaining budget, and spend data watermark.",
+        "fields": {
+            "limit_usd": {"replace": {"type": ["number", "null"], "format": "decimal"}},
+            "spend_usd": {"replace": {"type": "number", "format": "decimal"}},
+            "remaining_usd": {"replace": {"type": ["number", "null"], "format": "decimal"}},
+        },
     },
     "GatewaySessionRequest": {
         "module": "projects",

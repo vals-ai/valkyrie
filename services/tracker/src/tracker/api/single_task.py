@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime
 from uuid import UUID
 
 from benchmark_service.sandbox.types import SandboxNotFoundError
@@ -20,12 +21,15 @@ from tracker.auth.identity import get_current_org
 from tracker.runtime.logs import task_log_stream_name
 from tracker.aws.s3 import S3_BENCHMARKS_PREFIX
 from tracker.aws.services import CloudRuntimeServices
-from tracker.database.models import Org, Task
+from tracker.database.models import Org, SandboxCheckpointRecord, Task
 from tracker.domain import TaskStatus, budget_wait_label, classify_task_outcomes
 from tracker.database.session import database_call, get_session
+from tracker.executor.control_queue import task_attempt_id
+from tracker.repositories.sandbox_checkpoint import SandboxCheckpointRepositoryDependency
 from tracker.repositories.benchmark import BenchmarkRepository, BenchmarkRepositoryDependency, TaskResultRow
 from tracker.services.datasets.rewards import headline_reward
 from tracker.types import (
+    CheckpointState,
     ErrorMessage,
     ActiveNativeOutput,
     NativeOutputFile,
@@ -33,6 +37,8 @@ from tracker.types import (
     SingleTaskResponse,
     TaskArtifactsResponse,
     TaskBreakdown as TaskBreakdownResponse,
+    TaskCheckpoint,
+    TaskCheckpointsResponse,
     TaskTrajectoryResponse,
 )
 from tracker.runtime.artifacts import (
@@ -52,6 +58,7 @@ from tracker.sandbox import runtime_sandbox
 
 router = APIRouter(prefix="/benchmarks")
 
+MAX_CHECKPOINTS = 20
 MAX_TRAJECTORY_BYTES = 25 * 1024 * 1024
 _TRAJECTORY_PATH = re.compile(r"(?:steps/[^/]+/)?atif/(?:converted/(?:[^/]+/)?)?trajectory\.json")
 
@@ -120,6 +127,42 @@ def summarize_task(row: TaskResultRow) -> SingleTaskResponse:
         execution_outcome=execution_outcome,
         grading_outcome=grading_outcome,
         task_breakdown=TaskBreakdownResponse.model_validate(breakdown) if breakdown is not None else None,
+    )
+
+
+def _checkpoint(record: SandboxCheckpointRecord, now: datetime) -> TaskCheckpoint:
+    if record.deleted_at is not None:
+        state = CheckpointState.DELETED
+    elif record.expires_at is not None and record.expires_at <= now:
+        state = CheckpointState.EXPIRED
+    else:
+        state = CheckpointState.SAVED
+    return TaskCheckpoint(
+        state=state, created_at=record.created_at, expires_at=record.expires_at, deleted_at=record.deleted_at
+    )
+
+
+@router.get(
+    "/{benchmark_id}/tasks/{task_id}/checkpoints",
+    response_model=TaskCheckpointsResponse,
+    description="Return the sandbox checkpoints of a task's current attempt.",
+)
+def get_task_checkpoints(
+    repository: BenchmarkRepositoryDependency,
+    checkpoints: SandboxCheckpointRepositoryDependency,
+    benchmark_id: TrackedBenchmarkId,
+    task_id: str,
+    benchmark: RunBenchmarkDependency,
+    org: Org = Depends(get_current_org),
+) -> TaskCheckpointsResponse:
+    task = load_task_for_benchmark_or_404(benchmark, task_id, org, repository)
+    attempt_id = task_attempt_id(task.id, task.started_at)
+    now = datetime.now(UTC)
+    return TaskCheckpointsResponse(
+        attempt_id=attempt_id,
+        checkpoints=[
+            _checkpoint(record, now) for record in checkpoints.latest(benchmark_id, attempt_id, MAX_CHECKPOINTS)
+        ],
     )
 
 

@@ -1,11 +1,7 @@
-import io
 import json
-import urllib.error
-import urllib.request
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from email.message import Message
 from functools import partial
 from typing import Any
 from unittest.mock import Mock
@@ -16,7 +12,7 @@ import httpx
 import pytest
 from botocore.credentials import Credentials
 from fastapi.testclient import TestClient
-from projects import cost, gateway, tracker_cost, usage_spend
+from projects import cost, gateway, usage_spend
 from projects.database import engine
 from projects.main import app
 from projects.models import Project, ProjectLimit, SpendType
@@ -27,15 +23,12 @@ from sqlalchemy.orm import Session
 _ORG = UUID("00000000-0000-0000-0000-0000000000a1")
 _PROJECT = UUID("00000000-0000-0000-0000-0000000000c1")
 _TOKEN = {"Authorization": "Bearer project-token"}
-_TRACKER = "http://tracker.test"
 _GATEWAY = "http://gateway.test"
 _USAGE = "https://abc123.lambda-url.us-west-2.on.aws"
 _INTROSPECT = f"{_GATEWAY}/admin/managed-auth/machine/run-tokens/introspect"
 _RUN_TOKEN = "mgwt_test"
 _RUN_AUTH = {"Authorization": f"Bearer {_RUN_TOKEN}"}
 _THROUGH = "2026-11-11T23:55:00Z"
-_KEPT = "00000000-0000-0000-0000-000000000ad1"
-_IDLE = "00000000-0000-0000-0000-0000000000d2"
 _NOW = datetime(2026, 11, 12, 14, 30, tzinfo=UTC)
 
 
@@ -53,23 +46,13 @@ class UsageUpstream:
     def __init__(self) -> None:
         self.rows: list[dict[str, Any]] = []
         self.batch_results: list[dict[str, Any]] | None = None
+        self.window_rows: list[dict[str, Any]] = []
         self.as_of: str | None = _THROUGH
         self.truncated = False
         self.usage_failure: int | Exception | None = None
-        self.tracker_runs: list[dict[str, Any]] = []
-        self.linked: list[str] = []
-        self.legacy_through: list[str] = [_THROUGH]
-        self.legacy_failure: int | Exception | None = None
         self.introspect_failure: int | Exception | None = None
         self.usage_calls: list[tuple[str, dict[str, str], dict[str, Any]]] = []
         self.calls: list[tuple[str, str, dict[str, str], Any]] = []
-        self.timeouts: list[float | None] = []
-
-    def legacy_run_sums_response(self, body: dict[str, Any]) -> httpx.Response:
-        through = self.legacy_through.pop(0) if len(self.legacy_through) > 1 else self.legacy_through[0]
-        runs = [{"run_id": run_id, "amount_usd": 5, "grading_usd": 1} for run_id in body["run_ids"]]
-        key = [{"run_id": None, "amount_usd": 7, "grading_usd": 2}] if body["project_id"] else []
-        return httpx.Response(200, json={"runs": runs, "project_key": key, "through": through})
 
     def handle_httpx(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -88,14 +71,9 @@ class UsageUpstream:
                 wrapped = [item if "status" in item else {"status": 200, "body": item} for item in items]
                 return httpx.Response(200, json={"results": wrapped})
             if request.url.path == "/aggregate/windows":
-                dim = body["dimension"]
-                rows: list[dict[str, Any]] = []
-                if self.batch_results is not None:
-                    for window, item in zip(body["windows"], self.batch_results, strict=False):
-                        item_body = item["body"] if "body" in item else item
-                        for row in item_body.get("rows", []):
-                            rows.append({dim: window["value"], **row})
-                return httpx.Response(200, json={"rows": rows, "asOf": self.as_of, "truncated": self.truncated})
+                return httpx.Response(
+                    200, json={"rows": self.window_rows, "asOf": self.as_of, "truncated": self.truncated}
+                )
             return httpx.Response(200, json={"rows": self.rows, "asOf": self.as_of, "truncated": self.truncated})
         self.calls.append((request.method, url, headers, body))
         if url == _INTROSPECT:
@@ -104,31 +82,7 @@ class UsageUpstream:
             if isinstance(self.introspect_failure, int):
                 return httpx.Response(self.introspect_failure, json={"detail": "failed"})
             return httpx.Response(200, json={"org_id": str(_ORG), "project_id": str(_PROJECT)})
-        if request.url.path.endswith("/run-costs"):
-            if isinstance(self.legacy_failure, int):
-                return httpx.Response(self.legacy_failure)
-            runs = [
-                {"by_type": {"sandbox": run["cost_usd"]}, **run} if "by_type" not in run else run
-                for run in self.tracker_runs
-            ]
-            return httpx.Response(200, json={"runs": runs})
-        if request.url.path.endswith("/linked-runs"):
-            return httpx.Response(200, json={"run_ids": self.linked})
         raise AssertionError(f"Unexpected httpx request: {request.method} {url}")
-
-    def handle_urllib(self, request: urllib.request.Request, timeout: float | None = None) -> io.BytesIO:
-        self.timeouts.append(timeout)
-        raw = request.data
-        assert isinstance(raw, bytes)
-        body: dict[str, Any] = json.loads(raw)
-        headers = {key.lower(): value for key, value in request.header_items()}
-        self.calls.append((request.get_method(), request.full_url, headers, body))
-        if isinstance(self.legacy_failure, Exception):
-            raise self.legacy_failure
-        if isinstance(self.legacy_failure, int):
-            raise urllib.error.HTTPError(request.full_url, self.legacy_failure, "error", Message(), None)
-        response = self.legacy_run_sums_response(body)
-        return io.BytesIO(response.content)
 
 
 @pytest.fixture
@@ -138,14 +92,11 @@ def upstreams(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> Iterator[U
     monkeypatch.setenv("USAGE_API_URL", _USAGE)
     monkeypatch.setenv("GATEWAY_STAGE", "dev")
     monkeypatch.setenv("VALKYRIE_STAGE", "dev")
-    monkeypatch.setenv("TRACKER_URL", _TRACKER)
     monkeypatch.setenv("MODEL_GATEWAY_URL", _GATEWAY)
     monkeypatch.setenv("MODEL_GATEWAY_PROJECT_AUTH_KEY", "shared-projects-test-key")
     monkeypatch.setattr(boto3, "Session", lambda: fake_session)
     monkeypatch.setattr(httpx, "Client", partial(httpx.Client, transport=httpx.MockTransport(fake.handle_httpx)))
-    monkeypatch.setattr(urllib.request, "urlopen", fake.handle_urllib)
     usage_spend.usage_spend.cache_clear()
-    tracker_cost.tracker.cache_clear()
     gateway.registry_gateway.cache_clear()
     with Session(app.dependency_overrides[engine]()) as session:
         session.add(
@@ -162,7 +113,6 @@ def upstreams(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> Iterator[U
         session.commit()
     yield fake
     usage_spend.usage_spend.cache_clear()
-    tracker_cost.tracker.cache_clear()
     gateway.registry_gateway.cache_clear()
 
 
@@ -223,7 +173,7 @@ class TestUsageSpendClient:
             "measures": ["cost"],
         }
 
-    @pytest.mark.description("Grouped budget spend keeps each project budget start and sums key and unattributed rows.")
+    @pytest.mark.description("Grouped spend preserves each budget start and keeps rows without a key.")
     def test_grouped_budget_spend(self, upstreams: UsageUpstream) -> None:
         other = UUID(int=2)
         key = UUID(int=3)
@@ -247,10 +197,10 @@ class TestUsageSpendClient:
         spend = usage_spend.UsageSpend().grouped_budget_spend(projects, _NOW)
 
         assert spend[_PROJECT].data_through == datetime.fromisoformat(_THROUGH)
-        assert spend[_PROJECT].total == Decimal(5)
+        assert spend[_PROJECT].rows[2].managed_key is None
         assert spend[_PROJECT].rows[1].managed_key == str(key)
         assert spend[_PROJECT].rows[1].cost == Decimal("1.5")
-        assert spend[other].total == Decimal(0)
+        assert spend[other].rows == []
         [(path, _, body)] = upstreams.usage_calls
         assert path == "/aggregate/batch"
         assert body == {
@@ -377,51 +327,14 @@ class TestProjectCost:
         assert not upstreams.usage_calls
 
     @pytest.mark.parametrize("stage", ["bench", "prod"])
-    @pytest.mark.description("Unconfigured bench and prod fall back to Tracker and Gateway run-sums.")
-    def test_unconfigured_stage_reads_legacy_gateway(
+    @pytest.mark.description("Bench and prod cannot substitute Tracker and Gateway when Usage is unconfigured.")
+    def test_missing_usage_url(
         self, client: TestClient, upstreams: UsageUpstream, monkeypatch: pytest.MonkeyPatch, stage: str
     ) -> None:
         monkeypatch.setenv("VALKYRIE_STAGE", stage)
+        monkeypatch.setenv("TRACKER_URL", "http://tracker.test")
         monkeypatch.setenv("MODEL_GATEWAY_MACHINE_API_KEY", "machine-test-key")
-        for setting in usage_spend.READER_SETTINGS:
-            monkeypatch.delenv(setting)
-        upstreams.tracker_runs = [{"run_id": _KEPT, "cost_usd": 1.0}]
-
-        response = _cost(client, environment=stage)
-
-        fields = ("tracker_usd", "run_model_usd", "key_model_usd", "grading_model_usd", "total_usd")
-        assert _dollars(response, *fields) == (Decimal(1), Decimal(5), Decimal(7), Decimal(3), Decimal(13))
-        assert response.json()["through"] == _THROUGH
-        assert not upstreams.usage_calls
-        assert upstreams.calls[-1][3] == {"run_ids": [_KEPT], "project_environment": stage, "project_id": str(_PROJECT)}
-
-    @pytest.mark.description("Legacy fallback batches runs and takes the earliest cutoff across batches.")
-    def test_legacy_batches(
-        self, client: TestClient, upstreams: UsageUpstream, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("VALKYRIE_STAGE", "bench")
-        monkeypatch.setenv("MODEL_GATEWAY_MACHINE_API_KEY", "machine-test-key")
-        for setting in usage_spend.READER_SETTINGS:
-            monkeypatch.delenv(setting)
-        monkeypatch.setattr(cost, "GATEWAY_RUN_LIMIT", 1)
-        upstreams.tracker_runs = [{"run_id": run_id, "cost_usd": 1} for run_id in (_KEPT, _IDLE)]
-        upstreams.legacy_through = ["2026-11-12T00:00:00Z", _THROUGH]
-
-        response = _cost(client, environment="bench")
-
-        assert _dollars(response, "run_model_usd", "key_model_usd", "total_usd") == (10, 7, 19)
-        assert response.json()["through"] == _THROUGH
-        assert [call[3]["project_id"] for call in upstreams.calls[1:]] == [str(_PROJECT), None]
-
-    @pytest.mark.parametrize("stage", ["bench", "prod"])
-    @pytest.mark.description("Legacy fallback returns 503 when the machine key is missing.")
-    def test_missing_legacy_machine_key(
-        self, client: TestClient, upstreams: UsageUpstream, monkeypatch: pytest.MonkeyPatch, stage: str
-    ) -> None:
-        monkeypatch.setenv("VALKYRIE_STAGE", stage)
-        monkeypatch.delenv("MODEL_GATEWAY_MACHINE_API_KEY", raising=False)
-        for setting in usage_spend.READER_SETTINGS:
-            monkeypatch.delenv(setting)
+        monkeypatch.delenv("USAGE_API_URL")
 
         response = _cost(client, environment=stage)
 
@@ -439,10 +352,10 @@ class TestProjectCost:
 
 
 class TestProjectBudget:
-    @pytest.mark.description("The budget balance matches the total in the grouped breakdown.")
-    def test_grouped_spend_and_remaining_budget(self, client: TestClient, upstreams: UsageUpstream) -> None:
+    @pytest.mark.description("The scalar budget and grouped history each use their own Analytics read.")
+    def test_budget_and_grouped_history_can_differ(self, client: TestClient, upstreams: UsageUpstream) -> None:
         _save_limit("10")
-        upstreams.batch_results = [_total_cost_reply(4.75)]
+        upstreams.window_rows = [{"project": str(_PROJECT), "cost": 4.75}]
 
         response = _budget(client)
 
@@ -454,18 +367,22 @@ class TestProjectBudget:
         assert response.json()["data_through"] == _THROUGH
         assert len(upstreams.usage_calls) == 1
 
-        upstreams.batch_results = [_grouped_cost_reply(1.5, 3.25)]
+        chart_through = "2026-11-11T23:59:00Z"
+        upstreams.batch_results = [{**_grouped_cost_reply(1.5, 2.25), "asOf": chart_through}]
 
         breakdown = client.get(f"/orgs/{_ORG}/projects/{_PROJECT}/budget-spend", headers=_TOKEN)
         assert breakdown.status_code == 200
         grouped = breakdown.json()
-        assert grouped["total"] == "4.75"
-        assert grouped["data_through"] == _THROUGH
+        assert set(grouped) == {"total", "limit_dollars", "started_at", "data_through", "rows"}
+        assert grouped["total"] == "3.75"
+        assert Decimal(grouped["limit_dollars"]) == Decimal(10)
+        assert grouped["data_through"] == chart_through
         assert [row["managed_key"] for row in grouped["rows"]] == [str(UUID(int=0)), str(UUID(int=1))]
+        assert [path for path, _, _ in upstreams.usage_calls] == ["/aggregate/windows", "/aggregate/batch"]
 
     @pytest.mark.description("A project with no saved limit has a null limit and null remaining dollars.")
     def test_no_limit(self, client: TestClient, upstreams: UsageUpstream) -> None:
-        upstreams.batch_results = [_total_cost_reply(0.75)]
+        upstreams.window_rows = [{"project": str(_PROJECT), "cost": 0.75}]
 
         response = _budget(client)
 
@@ -473,13 +390,21 @@ class TestProjectBudget:
         assert (response.json()["limit_usd"], response.json()["remaining_usd"]) == (None, None)
 
     @pytest.mark.description("Spend over the limit leaves zero remaining dollars, never a negative amount.")
-    def test_spend_over_limit(self, client: TestClient, upstreams: UsageUpstream) -> None:
+    def test_spend_over_limit(
+        self, client: TestClient, upstreams: UsageUpstream, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MODEL_GATEWAY_LEGACY_RETIRED", "true")
         _save_limit("1")
-        upstreams.batch_results = [_total_cost_reply(3)]
+        upstreams.window_rows = [{"project": str(_PROJECT), "cost": 3}]
 
         response = _budget(client)
 
         assert _dollars(response, "limit_usd", "spend_usd", "remaining_usd") == (Decimal(1), Decimal(3), Decimal(0))
+        directory = client.get(f"/orgs/{_ORG}/key-directory", headers=_TOKEN)
+        assert directory.status_code == 200
+        allowance = directory.json()["projects"][0]["allowance"]
+        assert Decimal(allowance["spend_dollars"]) == 3
+        assert Decimal(allowance["remaining_dollars"]) == 0
 
     @pytest.mark.description("A project not in the org is 404 and no upstream is called.")
     def test_unknown_project(self, client: TestClient, upstreams: UsageUpstream) -> None:
@@ -494,9 +419,16 @@ class TestProjectBudget:
 
         assert _budget(client, environment="prod").status_code == 409
 
-    @pytest.mark.description("The budget route answers 503 when the Usage API fails, never a remaining amount.")
+    @pytest.mark.description("Grouped history failure leaves the scalar budget available unless its own read fails.")
     def test_upstream_failure(self, client: TestClient, upstreams: UsageUpstream) -> None:
         _save_limit("10")
+        upstreams.window_rows = [{"project": str(_PROJECT), "cost": 4.75}]
+        upstreams.batch_results = [{"status": 503, "body": {"detail": "failed"}}]
+
+        breakdown = client.get(f"/orgs/{_ORG}/projects/{_PROJECT}/budget-spend", headers=_TOKEN)
+        assert breakdown.status_code == 503
+        assert _dollars(_budget(client), "remaining_usd") == (Decimal("5.25"),)
+
         upstreams.usage_failure = 503
 
         assert _budget(client).status_code == 503
@@ -524,15 +456,11 @@ def _grouped_cost_reply(*amounts: float) -> dict[str, Any]:
     }
 
 
-def _total_cost_reply(total: float) -> dict[str, Any]:
-    return {"rows": [{"cost": total}], "asOf": _THROUGH, "truncated": False}
-
-
 class TestRunTokenBudget:
     @pytest.mark.description("A run token reads the saved project budget for the project Gateway resolves.")
     def test_returns_verified_project_budget(self, client: TestClient, upstreams: UsageUpstream) -> None:
         _save_limit("10")
-        upstreams.batch_results = [_total_cost_reply(4.75)]
+        upstreams.window_rows = [{"project": str(_PROJECT), "cost": 4.75}]
         expected = _budget(client).json()
         upstreams.calls.clear()
 

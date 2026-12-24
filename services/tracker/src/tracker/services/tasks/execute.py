@@ -60,7 +60,7 @@ from tracker.services.gateway.tokens import (
 from tracker.runtime.task_logs import TaskLogBuffer
 from tracker.services.checkpoints.capture import (
     KeptCheckpoint,
-    checkpoint_triggers,
+    takes_checkpoints,
     configured_checkpoint_policy,
     keep_checkpoints,
 )
@@ -2181,7 +2181,7 @@ async def _process_task_attempt(
                             sandbox,
                             attempt_id=attempt_id,
                             policy=checkpoint_policy,
-                            triggers=checkpoint_triggers(
+                            enabled=takes_checkpoints(
                                 checkpoint_policy,
                                 sandbox_provider,
                                 task_data.source,

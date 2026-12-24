@@ -1,6 +1,7 @@
 from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum, auto
 from threading import Lock
 from time import monotonic
@@ -320,6 +321,7 @@ def apply_claim_cycle_policies(
     policies: Mapping[str, budget_client.PolicyResolution | None],
     model_keys: set[str],
     *,
+    observed_at: datetime,
     deadline: float | None,
 ) -> dict[str, str]:
     remember_claim_policies(session, policies, deadline=deadline)
@@ -334,27 +336,36 @@ def apply_claim_cycle_policies(
         if not policy.enabled or current.get(key) in {"budget_unreachable", "registry_snapshot_stale"}:
             pauses[policy.quota_key] = None
     pauses.update(dict.fromkeys(unresolved.values(), "registry_snapshot_stale"))
-    return _write_quota_pauses(repository, pauses, deadline=deadline)
+    return _write_quota_pauses(repository, pauses, observed_at=observed_at, deadline=deadline)
 
 
 def pause_unreachable_quotas(
-    repository: ModelBudgetRepository, model_keys: set[str], *, deadline: float | None
+    repository: ModelBudgetRepository,
+    model_keys: set[str],
+    *,
+    observed_at: datetime,
+    deadline: float | None,
 ) -> dict[str, str]:
     repository.set_cycle_timeouts(deadline)
     return _write_quota_pauses(
         repository,
         dict.fromkeys(repository.enabled_quota_keys(model_keys).values(), "budget_unreachable"),
+        observed_at=observed_at,
         deadline=deadline,
     )
 
 
 def _write_quota_pauses(
-    repository: ModelBudgetRepository, pauses: Mapping[str, str | None], *, deadline: float | None
+    repository: ModelBudgetRepository,
+    pauses: Mapping[str, str | None],
+    *,
+    observed_at: datetime,
+    deadline: float | None,
 ) -> dict[str, str]:
     alerts: dict[str, str] = {}
     for key, reason in sorted(pauses.items()):
         repository.set_cycle_timeouts(deadline)
-        if repository.set_quota_pause(key, reason, deadline=deadline) and reason is not None:
+        if repository.set_quota_pause(key, reason, observed_at=observed_at, deadline=deadline) and reason is not None:
             alerts[key] = reason
     return alerts
 

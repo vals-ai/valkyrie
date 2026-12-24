@@ -1,0 +1,14 @@
+{
+  "over_limit": {
+    "limit_usd": "100.00",
+    "spend_usd": "125.123456",
+    "remaining_usd": "0",
+    "data_through": "2026-12-18T12:00:00Z"
+  },
+  "uncapped": {
+    "limit_usd": null,
+    "spend_usd": "25.123456",
+    "remaining_usd": null,
+    "data_through": "2026-12-18T12:00:00Z"
+  }
+}

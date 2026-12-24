@@ -3,6 +3,7 @@ from __future__ import annotations
 import random
 import re
 from datetime import UTC, datetime, timezone
+from enum import StrEnum
 from decimal import Decimal
 from enum import Enum
 import json
@@ -740,14 +741,10 @@ class GatewayService(BaseModel):
 
 
 class ProjectBudget(BaseModel):
-    limit_dollars: float | None
-    limit_reason: str | None
-    limit_applied: bool
-    total_usd: float
-    by_type_usd: dict[str, float]
-    model_spend_available: bool
-    model_grading_usd: float | None = None
-    model_through: datetime | None
+    limit_usd: Decimal | None
+    spend_usd: Decimal
+    remaining_usd: Decimal | None
+    data_through: datetime
 
 
 class LimitRequestStatus(str, Enum):
@@ -1729,6 +1726,26 @@ class SingleTaskResponse(TaskSummary):
     error_message: str | None = Field(default=...)
     evaluation_result: dict[str, Any] | None
     agent_caused_exit_reason: str | None = Field(default=...)
+
+
+class CheckpointState(StrEnum):
+    SAVED = "saved"
+    EXPIRED = "expired"
+    DELETED = "deleted"
+
+
+class TaskCheckpoint(BaseModel):
+    state: CheckpointState = Field(
+        description="`saved` until it expires, `expired` while it waits for deletion, then `deleted`."
+    )
+    created_at: datetime
+    expires_at: datetime | None
+    deleted_at: datetime | None
+
+
+class TaskCheckpointsResponse(BaseModel):
+    attempt_id: str
+    checkpoints: list[TaskCheckpoint] = Field(description="Newest first, up to 20.")
 
 
 class AgentEntry(BaseModel):

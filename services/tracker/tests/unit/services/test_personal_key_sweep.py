@@ -15,7 +15,6 @@ import tracker.repositories.project as project_repository
 from tests.utils import TEST_ORG_ID
 from tracker.clients.projects import ProjectServiceClient
 from tracker.database.models import DEFAULT_ORG_NAME
-from tracker.repositories.advisory_lock import PostgresAdvisoryLock
 from tracker.services.gateway import personal_key_sweep
 from tracker.services.gateway.personal_key_sweep import sweep_personal_key_owners
 
@@ -124,47 +123,15 @@ class TestPersonalKeySweep:
         counter.assert_called_once_with(personal_key_sweep.CHECK_FAILED_METRIC, tags={"suspended": False})
 
 
-class TestPersonalKeySweepLeader:
-    @pytest.mark.description(
-        "Only the Tracker worker holding the sweep lock runs the sweep each interval, so each person is checked "
-        "once per interval, not once per worker."
-    )
-    @pytest.mark.parametrize("free", [True, False])
-    async def test_only_the_lock_holder_sweeps(
-        self, database_session: Session, monkeypatch: MonkeyPatch, free: bool
-    ) -> None:
-        writes = _owner_writes(monkeypatch)
-        monkeypatch.setattr(auth_descope, "live_user", AsyncMock(return_value=None))
-        leader = MagicMock(spec=PostgresAdvisoryLock)
-        leader.still_held.return_value = False
-        leader.acquire.return_value = free
-
-        swept = await personal_key_sweep.sweep_personal_key_owners_as_leader(leader, database_session)
-
-        assert (swept, writes) == (free, [SUSPEND_EVERYWHERE] if free else [])
-
-    @pytest.mark.description("The sweep loop retries with the same lock after a failed pass and releases it on stop.")
-    @pytest.mark.timeout(10)
-    def test_sweep_loop_retries_and_releases_its_lock(self, monkeypatch: MonkeyPatch) -> None:
-        lock, stop, counter, ticks = MagicMock(), Event(), MagicMock(), []
-        lock.release = AsyncMock()
-        monkeypatch.setattr(personal_key_sweep, "personal_key_sweep_lock", lambda _engine: lock)
+class TestPersonalKeySweepFailure:
+    @pytest.mark.description("A failed sweep pass counts toward the pass-failed metric.")
+    def test_a_failed_pass_is_counted(self, monkeypatch: MonkeyPatch) -> None:
+        counter = MagicMock()
         monkeypatch.setattr(personal_key_sweep, "incr", counter)
 
-        async def tick(leader: object, _session: Session) -> bool:
-            ticks.append(leader)
-            if len(ticks) == 1:
-                raise RuntimeError("database unreachable")
-            stop.set()
-            return True
+        personal_key_sweep.AutomaticPersonalKeySweep().failed(RuntimeError("database unreachable"))
 
-        monkeypatch.setattr(personal_key_sweep, "sweep_personal_key_owners_as_leader", tick)
-
-        personal_key_sweep.run_personal_key_sweep_loop(stop, interval_seconds=0)
-
-        assert ticks == [lock, lock]
         counter.assert_called_once_with(personal_key_sweep.PASS_FAILED_METRIC)
-        lock.release.assert_awaited_once()
 
 
 class TestPersonalKeySweepHandoff:
@@ -172,7 +139,7 @@ class TestPersonalKeySweepHandoff:
     def test_gateway_keeps_owner_checks_until_retirement(self, monkeypatch: MonkeyPatch) -> None:
         monkeypatch.delenv("MODEL_GATEWAY_LEGACY_RETIRED", raising=False)
         checked = Event()
-        monkeypatch.setattr(personal_key_sweep, "run_personal_key_sweep_loop", lambda *_, **__: checked.set())
+        monkeypatch.setattr(personal_key_sweep.AutomaticPersonalKeySweep, "run", lambda _: checked.set())
         sweep = personal_key_sweep.AutomaticPersonalKeySweep()
         sweep.start()
         sweep.stop()
@@ -187,7 +154,7 @@ class TestPersonalKeySweepHandoff:
         else:
             monkeypatch.setenv("PERSONAL_KEY_OWNER_SWEEP", setting)
         started = Event()
-        monkeypatch.setattr(personal_key_sweep, "run_personal_key_sweep_loop", lambda *_, **__: started.set())
+        monkeypatch.setattr(personal_key_sweep.AutomaticPersonalKeySweep, "run", lambda _: started.set())
         sweep = personal_key_sweep.AutomaticPersonalKeySweep()
 
         sweep.start()
@@ -201,7 +168,7 @@ class TestPersonalKeySweepHandoff:
         started, logger = Event(), MagicMock()
         monkeypatch.setattr(personal_key_sweep, "_logger", logger)
         monkeypatch.setattr(auth_descope, "descope_management", lambda: None)
-        monkeypatch.setattr(personal_key_sweep, "run_personal_key_sweep_loop", lambda *_, **__: started.set())
+        monkeypatch.setattr(personal_key_sweep.AutomaticPersonalKeySweep, "run", lambda _: started.set())
         sweep = personal_key_sweep.AutomaticPersonalKeySweep()
 
         sweep.start()

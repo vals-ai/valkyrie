@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -20,10 +20,9 @@ from tracker.services.checkpoints.capture import (
     RecordCheckpoint,
     capture_delay,
     checkpoint_name,
-    checkpoint_triggers,
     keep_checkpoints,
+    takes_checkpoints,
 )
-from tracker.services.checkpoints.triggers import CheckpointTrigger, TimerTrigger, merged_signals
 
 POLICY = CheckpointPolicy(interval_seconds=0.01, retain=2, cooldown_seconds=0)
 
@@ -51,16 +50,6 @@ class FakeProvider:
 
 
 @dataclass
-class Signals:
-    reasons: list[str]
-
-    async def signals(self) -> AsyncGenerator[str]:
-        for reason in self.reasons:
-            yield reason
-        await asyncio.Event().wait()
-
-
-@dataclass
 class Records:
     refs: list[str] = field(default_factory=list)
 
@@ -68,43 +57,62 @@ class Records:
         self.refs.append(kept.checkpoint.ref)
 
 
-async def run_keeper(
-    sandbox: FakeSandbox, reasons: list[str], record: RecordCheckpoint, policy: CheckpointPolicy = POLICY
-) -> None:
+async def run_keeper(sandbox: FakeSandbox, record: RecordCheckpoint, *, until: Callable[[], bool]) -> None:
     async with keep_checkpoints(
         cast(Sandbox, cast(Any, sandbox)),
         attempt_id="attempt/1",
-        policy=policy,
-        triggers=[Signals(reasons)],
+        policy=POLICY,
+        enabled=True,
         record=record,
     ):
-        await asyncio.sleep(0.05)
+        async with asyncio.timeout(5):
+            while not until():
+                await asyncio.sleep(0.001)
 
 
 class TestKeepCheckpoints:
-    @pytest.mark.description("Each signal records one checkpoint, and separate agent stages never reuse a name.")
+    @pytest.mark.description("Each interval records one checkpoint, and separate agent stages never reuse a name.")
     async def test_records_each_checkpoint_under_a_unique_name(self) -> None:
         sandbox, records = FakeSandbox(), Records()
 
-        await run_keeper(sandbox, ["timer", "timer"], records)
-        await run_keeper(sandbox, ["timer"], records)
+        await run_keeper(sandbox, records, until=lambda: len(records.refs) == 2)
+        await run_keeper(sandbox, records, until=lambda: len(records.refs) == 3)
 
         assert records.refs == ["snap-1", "snap-2", "snap-3"]
         assert len(set(sandbox.names)) == 3
+
+    @pytest.mark.description("The cooldown separates two checkpoints and never delays the first one.")
+    async def test_cooldown_starts_after_the_first_checkpoint(self) -> None:
+        sandbox, records = FakeSandbox(), Records()
+
+        async with keep_checkpoints(
+            cast(Sandbox, cast(Any, sandbox)),
+            attempt_id="attempt/1",
+            policy=CheckpointPolicy(interval_seconds=0.01, retain=2, cooldown_seconds=60),
+            enabled=True,
+            record=records,
+        ):
+            await asyncio.sleep(0.05)
+
+        assert records.refs == ["snap-1"]
 
     @pytest.mark.description("A provider refusal stops further checkpoints for the attempt without failing the agent.")
     async def test_refusal_stops_capturing(self) -> None:
         sandbox, records = FakeSandbox(failures=[SandboxRejectedError("cold-booted image")]), Records()
 
-        await run_keeper(sandbox, ["timer", "timer"], records)
+        async with keep_checkpoints(
+            cast(Sandbox, cast(Any, sandbox)), attempt_id="attempt/1", policy=POLICY, enabled=True, record=records
+        ):
+            await asyncio.sleep(0.05)
 
+        assert sandbox.failures == []
         assert records.refs == []
 
     @pytest.mark.description("Checkpoints resume after a run of transient failures, however long.")
     async def test_capturing_resumes_after_repeated_failures(self) -> None:
         sandbox, records = FakeSandbox(failures=[SandboxError("busy")] * 5), Records()
 
-        await run_keeper(sandbox, ["timer"] * 6, records)
+        await run_keeper(sandbox, records, until=lambda: len(records.refs) == 1)
 
         assert records.refs == ["snap-1"]
 
@@ -113,20 +121,7 @@ class TestKeepCheckpoints:
         assert [capture_delay(60, failures) for failures in (0, 1, 2, 5, 5000)] == [60, 120, 240, 900, 900]
         assert capture_delay(1800, 3) == 1800
 
-    @pytest.mark.description("Signals that arrive within the cooldown of the last checkpoint are ignored.")
-    async def test_cooldown_skips_close_signals(self) -> None:
-        sandbox, records = FakeSandbox(), Records()
-
-        await run_keeper(
-            sandbox,
-            ["timer", "event"],
-            records,
-            CheckpointPolicy(interval_seconds=1, retain=2, cooldown_seconds=60),
-        )
-
-        assert records.refs == ["snap-1"]
-
-    @pytest.mark.description("A failed checkpoint record is contained, and the next signal still takes a checkpoint.")
+    @pytest.mark.description("A failed checkpoint record is contained, and the next interval still takes a checkpoint.")
     async def test_record_failure_is_contained(self) -> None:
         sandbox, attempted = FakeSandbox(), list[str]()
 
@@ -134,12 +129,12 @@ class TestKeepCheckpoints:
             attempted.append(kept.checkpoint.ref)
             raise RuntimeError("control unavailable")
 
-        await run_keeper(sandbox, ["timer", "timer"], failing)
+        await run_keeper(sandbox, failing, until=lambda: len(attempted) == 2)
 
         assert attempted == ["snap-1", "snap-2"]
 
 
-class TestCheckpointTriggers:
+class TestTakesCheckpoints:
     @pytest.mark.description(
         "The timer runs only when enabled, on a Vals account, for a sandbox that can take memory checkpoints."
     )
@@ -149,33 +144,22 @@ class TestCheckpointTriggers:
         provider = cast(SandboxProvider, cast(Any, FakeProvider()))
         files_only = cast(SandboxProvider, cast(Any, FakeProvider(kinds=frozenset({CheckpointKind.FILES}))))
 
-        def triggers(
+        def takes(
             policy: CheckpointPolicy = POLICY,
             candidate: SandboxProvider | None = provider,
             source: SandboxSource = image,
             customer_account: bool = False,
-        ) -> list[CheckpointTrigger]:
-            return checkpoint_triggers(policy, candidate, source, customer_account=customer_account)
+        ) -> bool:
+            return takes_checkpoints(policy, candidate, source, customer_account=customer_account)
 
-        assert triggers() == [TimerTrigger(0.01)]
-        assert triggers(policy=CheckpointPolicy(0, 2, 0)) == []
-        assert triggers(candidate=None) == []
-        assert triggers(candidate=files_only) == []
-        assert triggers(source=files) == []
-        assert triggers(customer_account=True) == []
+        assert takes()
+        assert not takes(policy=CheckpointPolicy(0, 2, 0))
+        assert not takes(candidate=None)
+        assert not takes(candidate=files_only)
+        assert not takes(source=files)
+        assert not takes(customer_account=True)
 
     @pytest.mark.description("Checkpoint names keep only characters Daytona accepts and stay within 128 characters.")
     def test_checkpoint_name_is_provider_safe(self) -> None:
         assert checkpoint_name("ab/cd:ef", 3) == "valkyrie-ab-cd-ef-3"
         assert len(checkpoint_name("x" * 300, 1)) == 128
-
-
-class TestMergedSignals:
-    @pytest.mark.description("Signals from several triggers arrive on one stream in the order they fire.")
-    async def test_merges_sources(self) -> None:
-        stream = merged_signals([Signals(["timer"]), Signals(["tool_result"])])
-
-        received = {await anext(stream), await anext(stream)}
-        await stream.aclose()
-
-        assert received == {"timer", "tool_result"}
